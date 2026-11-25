@@ -7,6 +7,8 @@ import {
   Download,
   Trash2,
   HardDrive,
+  Usb,
+  Network,
   Cloud,
   Server,
   ChevronDown,
@@ -15,12 +17,13 @@ import {
   Power,
   PlugZap,
 } from 'lucide-react';
-import { SpecialLocation, StorageVolume } from '../types';
+import { SpecialLocation, StorageVolume, SystemFolder } from '../types';
 import { formatCapacity } from '../utils/format';
 import { Tooltip } from './Tooltip';
 
 interface SidebarProps {
   volumes: StorageVolume[];
+  systemFolders: SystemFolder[];
   activeLocation: SpecialLocation;
   trashCount: number;
   onNavigate: (loc: SpecialLocation) => void;
@@ -31,6 +34,7 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({
   volumes,
+  systemFolders,
   activeLocation,
   trashCount,
   onNavigate,
@@ -104,19 +108,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const renderVolumeRow = (vol: StorageVolume) => {
     const active = isFolderActive(vol.rootFolderId);
-    const pct = Math.min(100, Math.round((vol.usedBytes / vol.totalBytes) * 100));
+    const hasCapacity = vol.totalBytes > 0;
+    const pct = hasCapacity
+      ? Math.min(100, Math.max(0, Math.round((vol.usedBytes / vol.totalBytes) * 100)))
+      : 0;
+    const freeBytes = Math.max(0, vol.totalBytes - vol.usedBytes);
     const isDropTarget = dragOverId === vol.id;
 
     const IconComponent =
       vol.category === 'local'
-        ? HardDrive
+        ? vol.driveType === 'removable'
+          ? Usb
+          : vol.driveType === 'network'
+            ? Network
+            : HardDrive
         : vol.category === 'cloud'
           ? Cloud
           : Server;
 
     const iconTint =
       vol.category === 'local'
-        ? 'text-neutral-500 dark:text-neutral-400'
+        ? vol.driveType === 'removable'
+          ? 'text-emerald-600 dark:text-emerald-400'
+          : vol.driveType === 'network'
+            ? 'text-indigo-600 dark:text-indigo-400'
+            : 'text-neutral-500 dark:text-neutral-400'
         : vol.category === 'cloud'
           ? 'text-sky-600 dark:text-sky-400'
           : vol.mounted
@@ -183,11 +199,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
             <div className="mt-0.5 flex items-center justify-between gap-2 text-[10.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
               <span className="truncate">{vol.subtitle}</span>
-              {vol.mounted && (
-                <span className="shrink-0 opacity-80">{formatCapacity(vol.totalBytes - vol.usedBytes)} 空闲</span>
+              {vol.mounted && hasCapacity && (
+                <span className="shrink-0 opacity-80">{formatCapacity(freeBytes)} 空闲</span>
               )}
             </div>
-            {vol.mounted && (
+            {vol.mounted && hasCapacity && (
               <div className="mt-1 h-[3px] w-full rounded-full bg-black/[0.07] dark:bg-white/[0.09] overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all duration-300 ${
@@ -256,30 +272,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <Star className="w-4 h-4 shrink-0 text-amber-500" strokeWidth={1.85} />
               <span className="truncate">星标收藏</span>
             </button>
-            <button
-              type="button"
-              onClick={() => onNavigate({ type: 'folder', folderId: 'c-desktop' })}
-              className={getItemClass(isFolderActive('c-desktop'))}
-            >
-              <Monitor className="w-4 h-4 shrink-0 text-[#007AFF] dark:text-[#409CFF]" strokeWidth={1.85} />
-              <span className="truncate">桌面</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate({ type: 'folder', folderId: 'c-documents' })}
-              className={getItemClass(isFolderActive('c-documents'))}
-            >
-              <FileText className="w-4 h-4 shrink-0 text-[#007AFF] dark:text-[#409CFF]" strokeWidth={1.85} />
-              <span className="truncate">文稿</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate({ type: 'folder', folderId: 'c-downloads' })}
-              className={getItemClass(isFolderActive('c-downloads'))}
-            >
-              <Download className="w-4 h-4 shrink-0 text-[#007AFF] dark:text-[#409CFF]" strokeWidth={1.85} />
-              <span className="truncate">下载</span>
-            </button>
+            {systemFolders.map((folder) => {
+              const FolderIcon =
+                folder.key === 'desktop'
+                  ? Monitor
+                  : folder.key === 'documents'
+                    ? FileText
+                    : Download;
+              return (
+                <button
+                  key={folder.key}
+                  type="button"
+                  title={folder.nativePath || folder.name}
+                  onClick={() => onNavigate({ type: 'folder', folderId: folder.nodeId })}
+                  className={getItemClass(isFolderActive(folder.nodeId))}
+                >
+                  <FolderIcon
+                    className="w-4 h-4 shrink-0 text-[#007AFF] dark:text-[#409CFF]"
+                    strokeWidth={1.85}
+                  />
+                  <span className="truncate">{folder.name}</span>
+                </button>
+              );
+            })}
             <button
               type="button"
               onClick={() => onNavigate({ type: 'trash' })}

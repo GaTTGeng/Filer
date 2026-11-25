@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Filer.Host.Storage;
+using Filer.Host.Storage.Local;
 using NfsSharp.Client;
 
 namespace Filer.Host.Bridge;
@@ -13,6 +14,8 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly ConcurrentDictionary<string, RpcMethodHandler> _handlers = new(StringComparer.Ordinal);
     private readonly IWindowController _windowController;
     private readonly StorageRegistry _storageRegistry;
+    private readonly LocalVolumeManager? _localVolumeManager;
+    private readonly ISystemFolderResolver? _systemFolderResolver;
     private bool _disposed;
 
     public event Action<string>? EventPublished;
@@ -21,10 +24,15 @@ public sealed class BridgeDispatcher : IDisposable
 
     public BridgeDispatcher(
         IWindowController? windowController = null,
-        StorageRegistry? storageRegistry = null)
+        StorageRegistry? storageRegistry = null,
+        LocalVolumeManager? localVolumeManager = null,
+        ISystemFolderResolver? systemFolderResolver = null)
     {
         _windowController = windowController ?? new NoOpWindowController();
         _storageRegistry = storageRegistry ?? new StorageRegistry();
+        _localVolumeManager = localVolumeManager;
+        _systemFolderResolver = systemFolderResolver
+            ?? (localVolumeManager is not null ? new SystemFolderResolver(localVolumeManager) : null);
         _windowController.StateChanged += OnWindowStateChanged;
         _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
 
@@ -132,6 +140,8 @@ public sealed class BridgeDispatcher : IDisposable
                     "window.controls",
                     "nfs.client.inproc",
                     "storage.registry",
+                    "storage.local.volumes",
+                    "storage.systemFolders",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -183,6 +193,18 @@ public sealed class BridgeDispatcher : IDisposable
         {
             var request = DeserializeOptionalParams<ListVolumesParams>(parameters);
             return await _storageRegistry.ListVolumesAsync(request?.Category, ct).ConfigureAwait(false);
+        });
+
+        Register("storage.refreshLocalVolumes", async (_, ct) =>
+        {
+            _localVolumeManager?.RefreshVolumes();
+            return await _storageRegistry.ListVolumesAsync(StorageCategory.Local, ct).ConfigureAwait(false);
+        });
+
+        Register("storage.listSystemFolders", (_, _) =>
+        {
+            var folders = _systemFolderResolver?.GetSystemFolders() ?? Array.Empty<SystemFolderDto>();
+            return Task.FromResult<object?>(folders);
         });
 
         Register("storage.getVolume", async (parameters, ct) =>

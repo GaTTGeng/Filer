@@ -76,6 +76,8 @@ export interface CloudMountConfig {
   syncMode: '按需同步' | '离线镜像' | '直连挂载';
 }
 
+export type LocalDriveType = 'fixed' | 'removable' | 'network';
+
 export interface StorageVolume {
   id: string;
   name: string;
@@ -89,9 +91,21 @@ export interface StorageVolume {
   totalBytes: number;
   fileSystem: string;
   driveLetter?: string;
+  driveType?: LocalDriveType;
   nfsConfig?: NfsMountConfig;
   cloudConfig?: CloudMountConfig;
   capabilities?: StorageCapabilities;
+}
+
+export type SystemFolderKey = 'desktop' | 'documents' | 'downloads';
+
+export interface SystemFolder {
+  key: SystemFolderKey;
+  name: string;
+  nativePath: string;
+  address: StorageAddress;
+  nodeId: string;
+  exists: boolean;
 }
 
 export type FileKind =

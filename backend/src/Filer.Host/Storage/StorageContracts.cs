@@ -90,6 +90,14 @@ public sealed record CloudMountConfigDto
     public string SyncMode { get; init; } = "直连挂载";
 }
 
+[JsonConverter(typeof(CamelCaseEnumJsonConverter<LocalDriveType>))]
+public enum LocalDriveType
+{
+    Fixed,
+    Removable,
+    Network,
+}
+
 public sealed record StorageVolumeDto
 {
     public string Id { get; init; } = string.Empty;
@@ -104,9 +112,20 @@ public sealed record StorageVolumeDto
     public long TotalBytes { get; init; }
     public string FileSystem { get; init; } = string.Empty;
     public string? DriveLetter { get; init; }
+    public LocalDriveType? DriveType { get; init; }
     public NfsMountConfigDto? NfsConfig { get; init; }
     public CloudMountConfigDto? CloudConfig { get; init; }
     public StorageCapabilities Capabilities { get; init; } = new();
+}
+
+public sealed record SystemFolderDto
+{
+    public string Key { get; init; } = string.Empty;
+    public string Name { get; init; } = string.Empty;
+    public string NativePath { get; init; } = string.Empty;
+    public StorageAddress Address { get; init; } = new();
+    public string NodeId { get; init; } = string.Empty;
+    public bool Exists { get; init; }
 }
 
 public sealed record FileNodeDto

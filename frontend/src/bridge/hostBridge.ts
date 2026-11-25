@@ -10,7 +10,13 @@ import {
   StorageCategory,
   StorageErrorPayload,
   StorageVolume,
+  SystemFolder,
 } from '../types';
+
+export interface StorageVolumesChangedEvent {
+  volumeId: string;
+  action: 'registered' | 'updated' | 'unregistered';
+}
 
 export interface HostBootstrapConfig {
   transport: 'webview2' | 'loopback';
@@ -317,6 +323,10 @@ export class HostBridgeClient {
   readonly storage = {
     listVolumes: (category?: StorageCategory): Promise<StorageVolume[]> =>
       this.call<StorageVolume[]>('storage.listVolumes', category ? { category } : undefined),
+    refreshLocalVolumes: (): Promise<StorageVolume[]> =>
+      this.call<StorageVolume[]>('storage.refreshLocalVolumes'),
+    listSystemFolders: (): Promise<SystemFolder[]> =>
+      this.call<SystemFolder[]>('storage.listSystemFolders'),
     getVolume: (volumeId: string): Promise<StorageVolume> =>
       this.call<StorageVolume>('storage.getVolume', { volumeId }),
     listDirectory: (
