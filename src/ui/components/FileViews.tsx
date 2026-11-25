@@ -1,0 +1,1198 @@
+import React, { useState, useRef, useEffect } from 'react';
+import {
+  ChevronRight,
+  ChevronDown,
+  ArrowUp,
+  ArrowDown,
+  FolderPlus,
+  RotateCcw,
+  Eye,
+  CornerUpRight,
+  Cloud,
+} from 'lucide-react';
+import {
+  FileNode,
+  SortDirection,
+  SortField,
+  SpecialLocation,
+  StorageVolume,
+  ViewMode,
+} from '../types';
+import {
+  formatBytes,
+  formatDateTime,
+  formatPosixMode,
+  getVolumeCategoryLabel,
+} from '../utils/format';
+import { FileIcon } from './FileIcon';
+
+interface FileViewsProps {
+  viewMode: ViewMode;
+  items: FileNode[];
+  allFiles: FileNode[];
+  volumes: StorageVolume[];
+  activeLocation: SpecialLocation;
+  selectedIds: string[];
+  draggingIds: string[];
+  renamingId: string | null;
+  sortField: SortField;
+  sortDirection: SortDirection;
+  isTrashView: boolean;
+  onSelect: (ids: string[]) => void;
+  onOpenNode: (node: FileNode) => void;
+  onNavigateFolder: (folderId: string) => void;
+  onSortChange: (field: SortField) => void;
+  onContextMenu: (e: React.MouseEvent, nodeId: string | null) => void;
+  onCommitRename: (id: string, newName: string) => void;
+  onCancelRename: () => void;
+  onNewFolder: () => void;
+  onRestoreFromTrash: (ids: string[]) => void;
+  onEmptyTrash: () => void;
+  onQuickLook: (node: FileNode) => void;
+  onDropOnFolder: (targetFolderId: string, draggedIds: string[]) => void;
+  onDragStartIds: (ids: string[]) => void;
+  onDragEndIds: () => void;
+}
+
+interface MarqueeBox {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export const FileViews: React.FC<FileViewsProps> = ({
+  viewMode,
+  items,
+  allFiles,
+  volumes,
+  activeLocation,
+  selectedIds,
+  draggingIds,
+  renamingId,
+  sortField,
+  sortDirection,
+  isTrashView,
+  onSelect,
+  onOpenNode,
+  onNavigateFolder,
+  onSortChange,
+  onContextMenu,
+  onCommitRename,
+  onCancelRename,
+  onNewFolder,
+  onRestoreFromTrash,
+  onEmptyTrash,
+  onQuickLook,
+  onDropOnFolder,
+  onDragStartIds,
+  onDragEndIds,
+}) => {
+  const [expandedFolderIds, setExpandedFolderIds] = useState<Record<string, boolean>>({});
+  const [renameDraft, setRenameDraft] = useState('');
+  const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
+  const [dragOverCanvas, setDragOverCanvas] = useState(false);
+  const [dragOverColumnId, setDragOverColumnId] = useState<string | null>(null);
+
+  // Rubber-band marquee selection state
+  const [marqueeBox, setMarqueeBox] = useState<MarqueeBox | null>(null);
+  const marqueeContainerRef = useRef<HTMLDivElement>(null);
+  const suppressNextClickRef = useRef(false);
+
+  const renameInputRef = useRef<HTMLInputElement>(null);
+  const columnsContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (renamingId) {
+      const target = allFiles.find((f) => f.id === renamingId);
+      setRenameDraft(target?.name ?? '');
+      setTimeout(() => {
+        renameInputRef.current?.focus();
+        renameInputRef.current?.select();
+      }, 20);
+    }
+  }, [renamingId, allFiles]);
+
+  useEffect(() => {
+    if (draggingIds.length === 0) {
+      setDragOverFolderId(null);
+      setDragOverCanvas(false);
+      setDragOverColumnId(null);
+    }
+  }, [draggingIds]);
+
+  useEffect(() => {
+    if (viewMode === 'columns' && columnsContainerRef.current) {
+      columnsContainerRef.current.scrollTo({
+        left: columnsContainerRef.current.scrollWidth,
+        behavior: 'smooth',
+      });
+    }
+  }, [viewMode, activeLocation, selectedIds]);
+
+  const currentFolderNode =
+    activeLocation.type === 'folder'
+      ? allFiles.find((f) => f.id === activeLocation.folderId)
+      : undefined;
+
+  const extractDraggedIds = (e: React.DragEvent): string[] => {
+    const raw = e.dataTransfer.getData('application/x-findawin-ids');
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as string[];
+        if (parsed.length > 0) return parsed;
+      } catch {
+        // fallback to React drag state
+      }
+    }
+    return draggingIds;
+  };
+
+  // Start rubber-band marquee selection on canvas mousedown
+  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || renamingId) return;
+    const target = e.target as HTMLElement;
+    // Do not start marquee when pressing directly on a file item, header, input, or button
+    if (
+      target.closest('[data-file-id]') ||
+      target.closest('thead') ||
+      target.closest('button') ||
+      target.closest('input')
+    ) {
+      return;
+    }
+
+    const container = marqueeContainerRef.current;
+    if (!container) return;
+
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+    const initialSelection = additive ? [...selectedIds] : [];
+    let hasMoved = false;
+
+    const handleMouseMove = (moveEvt: MouseEvent) => {
+      const dx = moveEvt.clientX - startClientX;
+      const dy = moveEvt.clientY - startClientY;
+      if (!hasMoved && Math.hypot(dx, dy) < 4) return;
+      hasMoved = true;
+
+      const rect = container.getBoundingClientRect();
+      const clampedStartX = Math.max(rect.left, Math.min(rect.right, startClientX));
+      const clampedStartY = Math.max(rect.top, Math.min(rect.bottom, startClientY));
+      const clampedCurX = Math.max(rect.left, Math.min(rect.right, moveEvt.clientX));
+      const clampedCurY = Math.max(rect.top, Math.min(rect.bottom, moveEvt.clientY));
+
+      const boxLeftViewport = Math.min(clampedStartX, clampedCurX);
+      const boxTopViewport = Math.min(clampedStartY, clampedCurY);
+      const boxRightViewport = Math.max(clampedStartX, clampedCurX);
+      const boxBottomViewport = Math.max(clampedStartY, clampedCurY);
+
+      setMarqueeBox({
+        left: boxLeftViewport - rect.left + container.scrollLeft,
+        top: boxTopViewport - rect.top + container.scrollTop,
+        width: boxRightViewport - boxLeftViewport,
+        height: boxBottomViewport - boxTopViewport,
+      });
+
+      const hitIds: string[] = [];
+      const elements = container.querySelectorAll<HTMLElement>('[data-file-id]');
+      elements.forEach((el) => {
+        const elRect = el.getBoundingClientRect();
+        const intersects =
+          elRect.left <= boxRightViewport &&
+          elRect.right >= boxLeftViewport &&
+          elRect.top <= boxBottomViewport &&
+          elRect.bottom >= boxTopViewport;
+        if (intersects) {
+          const id = el.dataset.fileId;
+          if (id) hitIds.push(id);
+        }
+      });
+
+      if (additive) {
+        const merged = Array.from(new Set([...initialSelection, ...hitIds]));
+        onSelect(merged);
+      } else {
+        onSelect(hitIds);
+      }
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      setMarqueeBox(null);
+      if (hasMoved) {
+        suppressNextClickRef.current = true;
+        setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 0);
+      }
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  const handleCanvasClick = () => {
+    if (suppressNextClickRef.current) return;
+    onSelect([]);
+  };
+
+  const handleCanvasDragOver = (e: React.DragEvent) => {
+    if (activeLocation.type !== 'folder' || isTrashView) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    if (!dragOverFolderId) {
+      setDragOverCanvas(true);
+    }
+  };
+
+  const handleCanvasDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDragOverCanvas(false);
+    }
+  };
+
+  const handleCanvasDrop = (e: React.DragEvent) => {
+    if (activeLocation.type !== 'folder' || isTrashView) return;
+    e.preventDefault();
+    setDragOverCanvas(false);
+    setDragOverFolderId(null);
+    const ids = extractDraggedIds(e);
+    if (ids.length > 0) {
+      onDropOnFolder(activeLocation.folderId, ids);
+    }
+    onDragEndIds();
+  };
+
+  const handleRowClick = (e: React.MouseEvent, node: FileNode) => {
+    e.stopPropagation();
+    if (e.ctrlKey || e.metaKey) {
+      if (selectedIds.includes(node.id)) {
+        onSelect(selectedIds.filter((id) => id !== node.id));
+      } else {
+        onSelect([...selectedIds, node.id]);
+      }
+    } else if (e.shiftKey && selectedIds.length > 0) {
+      const lastId = selectedIds[selectedIds.length - 1];
+      const idxA = items.findIndex((i) => i.id === lastId);
+      const idxB = items.findIndex((i) => i.id === node.id);
+      if (idxA !== -1 && idxB !== -1) {
+        const [start, end] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+        onSelect(items.slice(start, end + 1).map((i) => i.id));
+      } else {
+        onSelect([node.id]);
+      }
+    } else {
+      onSelect([node.id]);
+    }
+  };
+
+  const handleDragStart = (e: React.DragEvent, node: FileNode) => {
+    const ids = selectedIds.includes(node.id) ? selectedIds : [node.id];
+    if (!selectedIds.includes(node.id)) {
+      onSelect(ids);
+    }
+    e.dataTransfer.setData('application/x-findawin-ids', JSON.stringify(ids));
+    e.dataTransfer.effectAllowed = 'copyMove';
+    onDragStartIds(ids);
+  };
+
+  const handleDragEnd = () => {
+    setDragOverFolderId(null);
+    setDragOverCanvas(false);
+    setDragOverColumnId(null);
+    onDragEndIds();
+  };
+
+  const renderRenameInput = (node: FileNode) => (
+    <input
+      ref={renameInputRef}
+      type="text"
+      value={renameDraft}
+      onChange={(e) => setRenameDraft(e.target.value)}
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') {
+          const trimmed = renameDraft.trim();
+          if (trimmed) onCommitRename(node.id, trimmed);
+          else onCancelRename();
+        } else if (e.key === 'Escape') {
+          onCancelRename();
+        }
+      }}
+      onBlur={() => {
+        const trimmed = renameDraft.trim();
+        if (trimmed && trimmed !== node.name) {
+          onCommitRename(node.id, trimmed);
+        } else {
+          onCancelRename();
+        }
+      }}
+      className="w-full max-w-[240px] px-1.5 py-0.5 text-[13px] rounded bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white border border-[#007AFF] outline-none shadow-xs"
+    />
+  );
+
+  // Subtle floating hint when dragging onto the current directory canvas
+  const CanvasDropIndicator =
+    dragOverCanvas && !dragOverFolderId && currentFolderNode ? (
+      <div className="pointer-events-none fixed bottom-10 left-1/2 -translate-x-1/2 z-40 px-3.5 py-1.5 rounded-[8px] bg-[#007AFF] text-white text-[12px] font-medium shadow-lg">
+        松开鼠标以移动到「{currentFolderNode.name}」
+      </div>
+    ) : null;
+
+  // Empty state (also accepts drops directly into current directory!)
+  if (items.length === 0 && viewMode !== 'columns') {
+    return (
+      <div
+        onClick={handleCanvasClick}
+        onContextMenu={(e) => onContextMenu(e, null)}
+        onDragOver={handleCanvasDragOver}
+        onDragLeave={handleCanvasDragLeave}
+        onDrop={handleCanvasDrop}
+        className={`flex-1 flex flex-col items-center justify-center p-10 text-center select-none transition-colors ${
+          dragOverCanvas
+            ? 'bg-[#007AFF]/[0.05] ring-2 ring-inset ring-[#007AFF]/50'
+            : 'bg-white dark:bg-[#141517]'
+        }`}
+      >
+        <div className="w-14 h-14 rounded-2xl bg-neutral-100 dark:bg-white/[0.05] flex items-center justify-center mb-4 text-neutral-400 dark:text-neutral-500">
+          <FolderPlus className="w-6 h-6" strokeWidth={1.6} />
+        </div>
+        <p className="text-[14px] font-medium text-neutral-800 dark:text-neutral-200">
+          {isTrashView ? '废纸篓是空的' : '当前位置暂无项目'}
+        </p>
+        <p className="mt-1 text-[12.5px] text-neutral-500 dark:text-neutral-400 max-w-xs">
+          {isTrashView
+            ? '删除的文件会暂存于此，可随时还原至原本地磁盘、云盘或 NFS 共享目录。'
+            : '您可以新建文件夹，或将其他目录的文件直接拖拽到此空白区域。'}
+        </p>
+        {!isTrashView && activeLocation.type === 'folder' && (
+          <button
+            type="button"
+            onClick={onNewFolder}
+            className="mt-4 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-[#007AFF] hover:bg-[#0066D6] text-white transition-colors cursor-pointer"
+          >
+            新建文件夹
+          </button>
+        )}
+        {CanvasDropIndicator}
+      </div>
+    );
+  }
+
+  // Trash banner if in trash view
+  const TrashBanner =
+    isTrashView && items.length > 0 ? (
+      <div className="shrink-0 px-4 py-2 bg-neutral-50 dark:bg-[#1A1B1E] border-b border-neutral-200/80 dark:border-white/[0.07] flex items-center justify-between gap-4 text-[12.5px]">
+        <span className="text-neutral-600 dark:text-neutral-400">
+          废纸篓中包含 {items.length} 个项目，支持跨协议一键还原。
+        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {selectedIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onRestoreFromTrash(selectedIds)}
+              className="flex items-center gap-1.5 px-3 py-1 rounded-[6px] bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>还原所选</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onEmptyTrash}
+            className="px-3 py-1 rounded-[6px] bg-rose-600 hover:bg-rose-700 text-white font-medium transition-colors cursor-pointer whitespace-nowrap"
+          >
+            清倒废纸篓
+          </button>
+        </div>
+      </div>
+    ) : null;
+
+  // ================= 1. LIST VIEW =================
+  if (viewMode === 'list') {
+    const SortArrow = ({ field }: { field: SortField }) => {
+      if (sortField !== field) return null;
+      return sortDirection === 'asc' ? (
+        <ArrowUp className="w-3 h-3 inline ml-1 opacity-75" />
+      ) : (
+        <ArrowDown className="w-3 h-3 inline ml-1 opacity-75" />
+      );
+    };
+
+    const renderListRow = (node: FileNode, depth = 0) => {
+      const selected = selectedIds.includes(node.id);
+      const isExpanded = !!expandedFolderIds[node.id];
+      const vol = volumes.find((v) => v.id === node.volumeId);
+      const children =
+        node.kind === 'folder' && isExpanded && !isTrashView
+          ? allFiles
+              .filter((f) => f.parentId === node.id && !f.trashed)
+              .sort((a, b) => {
+                if (a.kind === 'folder' && b.kind !== 'folder') return -1;
+                if (a.kind !== 'folder' && b.kind === 'folder') return 1;
+                return a.name.localeCompare(b.name, 'zh-CN');
+              })
+          : [];
+
+      const isDragOver = dragOverFolderId === node.id;
+
+      const protocolCell =
+        vol?.category === 'nfs'
+          ? `${formatPosixMode(node.posixMode, node.kind === 'folder', node.kind === 'symlink')} · ${node.uid ?? 1000}:${node.gid ?? 1000}`
+          : vol?.category === 'cloud'
+            ? `${vol.cloudConfig?.provider ?? '云盘'} · ${node.cloudStatus ?? '已同步'}`
+            : getVolumeCategoryLabel(vol);
+
+      return (
+        <React.Fragment key={node.id}>
+          <tr
+            data-file-id={node.id}
+            draggable={!isTrashView && renamingId !== node.id}
+            onDragStart={(e) => handleDragStart(e, node)}
+            onDragEnd={handleDragEnd}
+            onDragOver={(e) => {
+              if (node.kind === 'folder' && !isTrashView) {
+                e.preventDefault();
+                e.stopPropagation();
+                setDragOverCanvas(false);
+                setDragOverFolderId(node.id);
+              }
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDragOverFolderId((prev) => (prev === node.id ? null : prev));
+              }
+            }}
+            onDrop={(e) => {
+              if (node.kind !== 'folder' || isTrashView) return;
+              e.preventDefault();
+              e.stopPropagation();
+              setDragOverFolderId(null);
+              setDragOverCanvas(false);
+              const ids = extractDraggedIds(e);
+              if (ids.length > 0) onDropOnFolder(node.id, ids);
+              onDragEndIds();
+            }}
+            onClick={(e) => handleRowClick(e, node)}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              onOpenNode(node);
+            }}
+            onContextMenu={(e) => {
+              e.stopPropagation();
+              if (!selectedIds.includes(node.id)) onSelect([node.id]);
+              onContextMenu(e, node.id);
+            }}
+            className={`h-[36px] text-[13px] transition-colors cursor-default select-none ${
+              isDragOver
+                ? 'bg-[#007AFF]/18 ring-1 ring-inset ring-[#007AFF]'
+                : selected
+                  ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+                  : 'odd:bg-white even:bg-[#F9FAFB] dark:odd:bg-[#141517] dark:even:bg-[#18191C] text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100/90 dark:hover:bg-white/[0.05]'
+            }`}
+          >
+            {/* Name */}
+            <td className="pl-3 pr-3 py-1">
+              <div
+                className="flex items-center gap-2 min-w-0"
+                style={{ paddingLeft: `${depth * 18}px` }}
+              >
+                {node.kind === 'folder' && !isTrashView ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setExpandedFolderIds((prev) => ({
+                        ...prev,
+                        [node.id]: !prev[node.id],
+                      }));
+                    }}
+                    className={`w-4 h-4 flex items-center justify-center rounded cursor-pointer ${
+                      selected
+                        ? 'text-white/90 hover:bg-white/20'
+                        : 'text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200'
+                    }`}
+                  >
+                    {isExpanded ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                ) : (
+                  <span className="w-4 shrink-0" />
+                )}
+
+                <FileIcon node={node} size="sm" showThumbnail={false} />
+
+                {renamingId === node.id ? (
+                  renderRenameInput(node)
+                ) : (
+                  <span className="truncate font-normal">{node.name}</span>
+                )}
+
+                {node.kind === 'symlink' && node.symlinkTarget && (
+                  <span
+                    className={`text-[11px] font-mono truncate hidden xl:inline ${
+                      selected ? 'text-white/80' : 'text-neutral-400 dark:text-neutral-500'
+                    }`}
+                  >
+                    → {node.symlinkTarget}
+                  </span>
+                )}
+              </div>
+            </td>
+
+            {/* Modified */}
+            <td
+              className={`px-3 py-1 whitespace-nowrap font-mono-tabular text-[12px] ${
+                selected ? 'text-white/90' : 'text-neutral-500 dark:text-neutral-400'
+              }`}
+            >
+              {formatDateTime(node.modifiedAt)}
+            </td>
+
+            {/* Size */}
+            <td
+              className={`px-3 py-1 whitespace-nowrap text-right font-mono-tabular text-[12px] ${
+                selected ? 'text-white/90' : 'text-neutral-500 dark:text-neutral-400'
+              }`}
+            >
+              {node.kind === 'folder' ? '--' : formatBytes(node.sizeBytes)}
+            </td>
+
+            {/* Kind */}
+            <td
+              className={`px-3 py-1 whitespace-nowrap text-[12px] ${
+                selected ? 'text-white/90' : 'text-neutral-500 dark:text-neutral-400'
+              }`}
+            >
+              {node.kindLabel}
+            </td>
+
+            {/* Storage / POSIX */}
+            <td
+              className={`pl-3 pr-4 py-1 whitespace-nowrap text-[12px] font-mono-tabular hidden lg:table-cell ${
+                selected ? 'text-white/90' : 'text-neutral-500 dark:text-neutral-400'
+              }`}
+            >
+              {protocolCell}
+            </td>
+          </tr>
+
+          {children.map((child) => renderListRow(child, depth + 1))}
+        </React.Fragment>
+      );
+    };
+
+    return (
+      <div className="flex-1 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
+        {TrashBanner}
+        <div
+          ref={marqueeContainerRef}
+          onMouseDown={handleCanvasMouseDown}
+          onClick={handleCanvasClick}
+          onContextMenu={(e) => onContextMenu(e, null)}
+          onDragOver={handleCanvasDragOver}
+          onDragLeave={handleCanvasDragLeave}
+          onDrop={handleCanvasDrop}
+          className={`relative flex-1 overflow-auto pb-28 transition-colors ${
+            dragOverCanvas && !dragOverFolderId
+              ? 'bg-[#007AFF]/[0.035] ring-2 ring-inset ring-[#007AFF]/45'
+              : ''
+          }`}
+        >
+          <table className="w-full border-collapse text-left">
+            <thead
+              onClick={(e) => e.stopPropagation()}
+              className="sticky top-0 z-10 bg-[#F8F9FA]/95 dark:bg-[#1B1C20]/95 backdrop-blur-md border-b border-neutral-200/90 dark:border-white/[0.08] text-[11.5px] font-medium text-neutral-500 dark:text-neutral-400 select-none"
+            >
+              <tr>
+                <th
+                  onClick={() => onSortChange('name')}
+                  className={`pl-10 pr-3 py-2 font-medium cursor-pointer hover:text-neutral-900 dark:hover:text-white transition-colors ${
+                    sortField === 'name' ? 'text-neutral-900 dark:text-white' : ''
+                  }`}
+                >
+                  <span className="inline-flex items-center">
+                    名称
+                    <SortArrow field="name" />
+                  </span>
+                </th>
+                <th
+                  onClick={() => onSortChange('modifiedAt')}
+                  className={`px-3 py-2 font-medium w-[155px] cursor-pointer hover:text-neutral-900 dark:hover:text-white transition-colors ${
+                    sortField === 'modifiedAt' ? 'text-neutral-900 dark:text-white' : ''
+                  }`}
+                >
+                  <span className="inline-flex items-center">
+                    修改日期
+                    <SortArrow field="modifiedAt" />
+                  </span>
+                </th>
+                <th
+                  onClick={() => onSortChange('size')}
+                  className={`px-3 py-2 font-medium text-right w-[100px] cursor-pointer hover:text-neutral-900 dark:hover:text-white transition-colors ${
+                    sortField === 'size' ? 'text-neutral-900 dark:text-white' : ''
+                  }`}
+                >
+                  <span className="inline-flex items-center justify-end">
+                    大小
+                    <SortArrow field="size" />
+                  </span>
+                </th>
+                <th
+                  onClick={() => onSortChange('kind')}
+                  className={`px-3 py-2 font-medium w-[135px] cursor-pointer hover:text-neutral-900 dark:hover:text-white transition-colors ${
+                    sortField === 'kind' ? 'text-neutral-900 dark:text-white' : ''
+                  }`}
+                >
+                  <span className="inline-flex items-center">
+                    种类
+                    <SortArrow field="kind" />
+                  </span>
+                </th>
+                <th className="pl-3 pr-4 py-2 font-medium hidden lg:table-cell w-[210px]">
+                  存储 / 权限
+                </th>
+              </tr>
+            </thead>
+            <tbody>{items.map((node) => renderListRow(node, 0))}</tbody>
+          </table>
+
+          {/* Rubber-band Marquee Selection Rectangle */}
+          {marqueeBox && (
+            <div
+              style={{
+                left: marqueeBox.left,
+                top: marqueeBox.top,
+                width: marqueeBox.width,
+                height: marqueeBox.height,
+              }}
+              className="absolute z-20 pointer-events-none bg-[#007AFF]/14 border border-[#007AFF]/70 rounded-[3px]"
+            />
+          )}
+          {CanvasDropIndicator}
+        </div>
+      </div>
+    );
+  }
+
+  // ================= 2. ICON GRID VIEW =================
+  if (viewMode === 'icons') {
+    return (
+      <div className="flex-1 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
+        {TrashBanner}
+        <div
+          ref={marqueeContainerRef}
+          onMouseDown={handleCanvasMouseDown}
+          onClick={handleCanvasClick}
+          onContextMenu={(e) => onContextMenu(e, null)}
+          onDragOver={handleCanvasDragOver}
+          onDragLeave={handleCanvasDragLeave}
+          onDrop={handleCanvasDrop}
+          className={`relative flex-1 overflow-auto p-5 pb-28 transition-colors ${
+            dragOverCanvas && !dragOverFolderId
+              ? 'bg-[#007AFF]/[0.035] ring-2 ring-inset ring-[#007AFF]/45'
+              : ''
+          }`}
+        >
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3">
+            {items.map((node) => {
+              const selected = selectedIds.includes(node.id);
+              const isDragOver = dragOverFolderId === node.id;
+              return (
+                <div
+                  key={node.id}
+                  data-file-id={node.id}
+                  draggable={!isTrashView && renamingId !== node.id}
+                  onDragStart={(e) => handleDragStart(e, node)}
+                  onDragEnd={handleDragEnd}
+                  onDragOver={(e) => {
+                    if (node.kind === 'folder' && !isTrashView) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragOverCanvas(false);
+                      setDragOverFolderId(node.id);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDragOverFolderId((prev) => (prev === node.id ? null : prev));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (node.kind !== 'folder' || isTrashView) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDragOverFolderId(null);
+                    setDragOverCanvas(false);
+                    const ids = extractDraggedIds(e);
+                    if (ids.length > 0) onDropOnFolder(node.id, ids);
+                    onDragEndIds();
+                  }}
+                  onClick={(e) => handleRowClick(e, node)}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    onOpenNode(node);
+                  }}
+                  onContextMenu={(e) => {
+                    e.stopPropagation();
+                    if (!selectedIds.includes(node.id)) onSelect([node.id]);
+                    onContextMenu(e, node.id);
+                  }}
+                  className={`group flex flex-col items-center p-3 rounded-[10px] transition-colors cursor-default select-none ${
+                    isDragOver
+                      ? 'bg-[#007AFF]/15 ring-1 ring-[#007AFF]'
+                      : selected
+                        ? 'bg-black/[0.06] dark:bg-white/[0.09]'
+                        : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.04]'
+                  }`}
+                >
+                  <div className="h-[74px] flex items-center justify-center mb-2">
+                    <FileIcon node={node} size="lg" />
+                  </div>
+
+                  {renamingId === node.id ? (
+                    renderRenameInput(node)
+                  ) : (
+                    <div
+                      className={`max-w-full px-1.5 py-0.5 rounded-[5px] text-[12.5px] leading-snug text-center line-clamp-2 break-all ${
+                        selected
+                          ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white font-medium'
+                          : 'text-neutral-800 dark:text-neutral-200'
+                      }`}
+                    >
+                      {node.name}
+                    </div>
+                  )}
+
+                  <div className="mt-1 flex items-center justify-center gap-1.5 text-[11px] text-neutral-400 dark:text-neutral-500 tabular-nums">
+                    <span>
+                      {node.kind === 'folder' ? node.kindLabel : formatBytes(node.sizeBytes)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Rubber-band Marquee Selection Rectangle */}
+          {marqueeBox && (
+            <div
+              style={{
+                left: marqueeBox.left,
+                top: marqueeBox.top,
+                width: marqueeBox.width,
+                height: marqueeBox.height,
+              }}
+              className="absolute z-20 pointer-events-none bg-[#007AFF]/14 border border-[#007AFF]/70 rounded-[3px]"
+            />
+          )}
+          {CanvasDropIndicator}
+        </div>
+      </div>
+    );
+  }
+
+  // ================= 3. MILLER COLUMNS VIEW =================
+  if (viewMode === 'columns') {
+    type ColumnSpec = {
+      id: string;
+      folderId: string | null;
+      entries: FileNode[];
+      activeId: string | null;
+    };
+
+    const columns: ColumnSpec[] = [];
+
+    if (activeLocation.type === 'folder') {
+      const chain: FileNode[] = [];
+      let cursor = allFiles.find((f) => f.id === activeLocation.folderId);
+      while (cursor) {
+        chain.unshift(cursor);
+        cursor = cursor.parentId
+          ? allFiles.find((f) => f.id === cursor!.parentId)
+          : undefined;
+      }
+
+      chain.forEach((folder, idx) => {
+        const nextFolderId = chain[idx + 1]?.id ?? null;
+        const children = allFiles
+          .filter((f) => f.parentId === folder.id && !f.trashed)
+          .sort((a, b) => {
+            if (a.kind === 'folder' && b.kind !== 'folder') return -1;
+            if (a.kind !== 'folder' && b.kind === 'folder') return 1;
+            return a.name.localeCompare(b.name, 'zh-CN');
+          });
+        const isLastCol = idx === chain.length - 1;
+        columns.push({
+          id: folder.id,
+          folderId: folder.id,
+          entries: children,
+          activeId: isLastCol ? selectedIds[0] ?? null : nextFolderId,
+        });
+      });
+
+      const selNode = allFiles.find((f) => f.id === selectedIds[0]);
+      if (selNode && selNode.kind === 'folder' && selNode.parentId === activeLocation.folderId) {
+        const subChildren = allFiles
+          .filter((f) => f.parentId === selNode.id && !f.trashed)
+          .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+        columns.push({
+          id: selNode.id,
+          folderId: selNode.id,
+          entries: subChildren,
+          activeId: null,
+        });
+      }
+    } else {
+      columns.push({
+        id: 'virtual-col',
+        folderId: null,
+        entries: items,
+        activeId: selectedIds[0] ?? null,
+      });
+    }
+
+    const previewNode =
+      selectedIds.length === 1
+        ? allFiles.find((f) => f.id === selectedIds[0] && f.kind !== 'folder')
+        : undefined;
+
+    return (
+      <div className="flex-1 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
+        {TrashBanner}
+        <div
+          ref={columnsContainerRef}
+          className="flex-1 flex overflow-x-auto overflow-y-hidden divide-x divide-neutral-200/85 dark:divide-white/[0.08]"
+          onContextMenu={(e) => onContextMenu(e, null)}
+        >
+          {columns.map((col, colIdx) => {
+            const isColDragOver = col.folderId !== null && dragOverColumnId === col.folderId;
+            return (
+              <div
+                key={`${col.id}-${colIdx}`}
+                onDragOver={(e) => {
+                  if (!col.folderId || isTrashView) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (!dragOverFolderId) setDragOverColumnId(col.folderId);
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragOverColumnId((prev) => (prev === col.folderId ? null : prev));
+                  }
+                }}
+                onDrop={(e) => {
+                  if (!col.folderId || isTrashView) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDragOverColumnId(null);
+                  setDragOverFolderId(null);
+                  const ids = extractDraggedIds(e);
+                  if (ids.length > 0) onDropOnFolder(col.folderId, ids);
+                  onDragEndIds();
+                }}
+                className={`w-[248px] shrink-0 h-full overflow-y-auto py-1.5 px-1.5 transition-colors ${
+                  isColDragOver && !dragOverFolderId
+                    ? 'bg-[#007AFF]/[0.05] ring-2 ring-inset ring-[#007AFF]/45'
+                    : 'bg-white dark:bg-[#141517]'
+                }`}
+              >
+                {col.entries.length === 0 ? (
+                  <div className="h-full flex items-center justify-center text-[12px] text-neutral-400 dark:text-neutral-500">
+                    空文件夹
+                  </div>
+                ) : (
+                  <div className="space-y-0.5 pb-16">
+                    {col.entries.map((entry) => {
+                      const isActive = col.activeId === entry.id;
+                      const isPrimarySelected = selectedIds.includes(entry.id);
+                      const isEntryDragOver = dragOverFolderId === entry.id;
+                      return (
+                        <div
+                          key={entry.id}
+                          data-file-id={entry.id}
+                          draggable={!isTrashView}
+                          onDragStart={(e) => handleDragStart(e, entry)}
+                          onDragEnd={handleDragEnd}
+                          onDragOver={(e) => {
+                            if (entry.kind === 'folder' && !isTrashView) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setDragOverColumnId(null);
+                              setDragOverFolderId(entry.id);
+                            }
+                          }}
+                          onDragLeave={(e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                              setDragOverFolderId((prev) => (prev === entry.id ? null : prev));
+                            }
+                          }}
+                          onDrop={(e) => {
+                            if (entry.kind !== 'folder' || isTrashView) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setDragOverFolderId(null);
+                            setDragOverColumnId(null);
+                            const ids = extractDraggedIds(e);
+                            if (ids.length > 0) onDropOnFolder(entry.id, ids);
+                            onDragEndIds();
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (entry.kind === 'folder' && activeLocation.type === 'folder') {
+                              onNavigateFolder(entry.id);
+                            } else {
+                              onSelect([entry.id]);
+                            }
+                          }}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            onOpenNode(entry);
+                          }}
+                          onContextMenu={(e) => {
+                            e.stopPropagation();
+                            onSelect([entry.id]);
+                            onContextMenu(e, entry.id);
+                          }}
+                          className={`flex items-center gap-2 px-2 py-[6px] rounded-[6px] text-[13px] transition-colors cursor-default select-none ${
+                            isEntryDragOver
+                              ? 'bg-[#007AFF]/18 ring-1 ring-[#007AFF]'
+                              : isPrimarySelected
+                                ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
+                                : isActive
+                                  ? 'bg-black/[0.08] dark:bg-white/[0.12] text-neutral-900 dark:text-white font-medium'
+                                  : 'text-neutral-800 dark:text-neutral-200 hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <FileIcon node={entry} size="sm" showThumbnail={false} />
+                          <span className="truncate flex-1">{entry.name}</span>
+                          {entry.kind === 'folder' && (
+                            <ChevronRight
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                isPrimarySelected ? 'text-white/85' : 'text-neutral-400'
+                              }`}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {/* Rightmost Preview Column in Miller Columns View */}
+          {previewNode && (
+            <div className="w-[310px] shrink-0 h-full overflow-y-auto p-5 bg-[#FAFAFB] dark:bg-[#18191D] flex flex-col">
+              <div className="flex flex-col items-center text-center pb-4 border-b border-neutral-200/80 dark:border-white/[0.08]">
+                {previewNode.imageUrl ? (
+                  <div className="w-full aspect-16/10 rounded-lg overflow-hidden bg-neutral-200 dark:bg-neutral-800 ring-1 ring-black/10 dark:ring-white/10 mb-3">
+                    <img
+                      src={previewNode.imageUrl}
+                      alt={previewNode.name}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                ) : (
+                  <div className="my-4">
+                    <FileIcon node={previewNode} size="xl" showThumbnail={false} />
+                  </div>
+                )}
+
+                <h3 className="text-[14px] font-semibold text-neutral-900 dark:text-white break-all">
+                  {previewNode.name}
+                </h3>
+                <p className="mt-1 text-[12px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+                  {previewNode.kindLabel} · {formatBytes(previewNode.sizeBytes)}
+                </p>
+
+                <button
+                  type="button"
+                  onClick={() => onQuickLook(previewNode)}
+                  className="mt-3 flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
+                  <span>快速预览</span>
+                </button>
+              </div>
+
+              <dl className="mt-4 space-y-2.5 text-[12px]">
+                <div className="flex justify-between gap-3">
+                  <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">修改日期</dt>
+                  <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
+                    {formatDateTime(previewNode.modifiedAt)}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">创建日期</dt>
+                  <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
+                    {formatDateTime(previewNode.createdAt)}
+                  </dd>
+                </div>
+                {previewNode.imageDimensions && (
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">分辨率</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
+                      {previewNode.imageDimensions}
+                    </dd>
+                  </div>
+                )}
+                {previewNode.posixMode !== undefined && (
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">NFS 权限</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
+                      {formatPosixMode(previewNode.posixMode, false, previewNode.kind === 'symlink')}
+                    </dd>
+                  </div>
+                )}
+                {previewNode.symlinkTarget && (
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">链接目标</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200 font-mono text-right truncate">
+                      {previewNode.symlinkTarget}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+
+              {previewNode.textContent && (
+                <div className="mt-4 pt-4 border-t border-neutral-200/80 dark:border-white/[0.08]">
+                  <div className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400 mb-1.5">
+                    内容摘要
+                  </div>
+                  <pre className="p-2.5 rounded-lg bg-white dark:bg-[#121316] border border-neutral-200/80 dark:border-white/[0.07] text-[11px] leading-relaxed font-mono text-neutral-700 dark:text-neutral-300 overflow-x-auto max-h-40 whitespace-pre-wrap">
+                    {previewNode.textContent.slice(0, 320)}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ================= 4. GALLERY VIEW =================
+  const activeGalleryNode = items.find((i) => i.id === selectedIds[0]) ?? items[0];
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
+      {TrashBanner}
+      <div
+        onDragOver={handleCanvasDragOver}
+        onDragLeave={handleCanvasDragLeave}
+        onDrop={handleCanvasDrop}
+        className={`flex-1 min-h-0 flex flex-col items-center justify-center p-6 overflow-hidden transition-colors ${
+          dragOverCanvas
+            ? 'bg-[#007AFF]/[0.04] ring-2 ring-inset ring-[#007AFF]/45'
+            : 'bg-[#F8F9FA] dark:bg-[#111214]'
+        }`}
+        onContextMenu={(e) => onContextMenu(e, activeGalleryNode?.id ?? null)}
+      >
+        {activeGalleryNode && (
+          <div className="w-full max-w-3xl h-full flex flex-col items-center justify-center">
+            {activeGalleryNode.imageUrl ? (
+              <div className="relative max-h-[68%] rounded-xl overflow-hidden shadow-md ring-1 ring-black/10 dark:ring-white/10 bg-neutral-200 dark:bg-neutral-900">
+                <img
+                  src={activeGalleryNode.imageUrl}
+                  alt={activeGalleryNode.name}
+                  referrerPolicy="no-referrer"
+                  className="max-h-[46vh] w-auto object-contain"
+                />
+              </div>
+            ) : activeGalleryNode.textContent ? (
+              <div className="w-full max-w-2xl max-h-[44vh] rounded-xl bg-white dark:bg-[#1A1B1F] border border-neutral-200 dark:border-white/[0.09] shadow-sm overflow-hidden flex flex-col">
+                <div className="px-4 py-2 border-b border-neutral-200/80 dark:border-white/[0.07] flex items-center justify-between text-[12px] text-neutral-500 dark:text-neutral-400">
+                  <span className="font-mono truncate">{activeGalleryNode.name}</span>
+                  <span className="shrink-0">{activeGalleryNode.kindLabel}</span>
+                </div>
+                <pre className="p-4 text-[12px] leading-relaxed font-mono text-neutral-800 dark:text-neutral-200 overflow-auto whitespace-pre-wrap">
+                  {activeGalleryNode.textContent}
+                </pre>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center">
+                <FileIcon node={activeGalleryNode} size="xl" showThumbnail={false} />
+              </div>
+            )}
+
+            <div className="mt-4 flex flex-col items-center text-center">
+              <div className="flex items-center gap-2">
+                <h2 className="text-[15px] font-semibold text-neutral-900 dark:text-white">
+                  {activeGalleryNode.name}
+                </h2>
+              </div>
+              <div className="mt-1 flex items-center gap-2 text-[12px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+                <span>{activeGalleryNode.kindLabel}</span>
+                <span aria-hidden="true">·</span>
+                <span>{formatBytes(activeGalleryNode.sizeBytes)}</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono-tabular">
+                  {formatDateTime(activeGalleryNode.modifiedAt)}
+                </span>
+                {activeGalleryNode.cloudStatus && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1">
+                      <Cloud className="w-3 h-3" />
+                      {activeGalleryNode.cloudStatus}
+                    </span>
+                  </>
+                )}
+                {activeGalleryNode.symlinkTarget && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1 font-mono">
+                      <CornerUpRight className="w-3 h-3" />
+                      {activeGalleryNode.symlinkTarget}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+        {CanvasDropIndicator}
+      </div>
+
+      {/* Bottom Filmstrip */}
+      <div className="h-[112px] shrink-0 px-4 py-2.5 bg-white dark:bg-[#18191D] border-t border-neutral-200/90 dark:border-white/[0.08] flex items-center gap-2.5 overflow-x-auto">
+        {items.map((node) => {
+          const isCurrent = activeGalleryNode?.id === node.id;
+          return (
+            <button
+              key={node.id}
+              type="button"
+              draggable={!isTrashView}
+              onDragStart={(e) => handleDragStart(e, node)}
+              onDragEnd={handleDragEnd}
+              onClick={() => onSelect([node.id])}
+              onDoubleClick={() => onOpenNode(node)}
+              className={`w-[96px] h-[88px] shrink-0 rounded-[9px] p-2 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                isCurrent
+                  ? 'bg-[#007AFF]/12 ring-2 ring-[#007AFF] dark:ring-[#0A84FF]'
+                  : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+              }`}
+            >
+              <div className="h-11 flex items-center justify-center">
+                <FileIcon node={node} size="md" />
+              </div>
+              <span className="w-full text-[11px] truncate text-center text-neutral-700 dark:text-neutral-300">
+                {node.name}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+};

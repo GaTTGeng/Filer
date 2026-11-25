@@ -1,0 +1,289 @@
+import React, { useEffect, useRef } from 'react';
+import {
+  FolderOpen,
+  Eye,
+  Pencil,
+  Copy,
+  Scissors,
+  ClipboardPaste,
+  Trash2,
+  Info,
+  FolderPlus,
+  ExternalLink,
+  RotateCcw,
+} from 'lucide-react';
+import { ContextMenuState, FileNode } from '../types';
+
+interface ContextMenuProps {
+  menu: ContextMenuState | null;
+  targetNode: FileNode | null;
+  canPaste: boolean;
+  isTrashView: boolean;
+  canCreateFolder: boolean;
+  onClose: () => void;
+  onOpen: (node: FileNode) => void;
+  onOpenInNewTab: (folderId: string) => void;
+  onQuickLook: (node: FileNode) => void;
+  onStartRename: (nodeId: string) => void;
+  onCopy: () => void;
+  onCut: () => void;
+  onPaste: () => void;
+  onDelete: () => void;
+  onRestore: () => void;
+  onShowInfo: () => void;
+  onNewFolder: () => void;
+}
+
+export const ContextMenu: React.FC<ContextMenuProps> = ({
+  menu,
+  targetNode,
+  canPaste,
+  isTrashView,
+  canCreateFolder,
+  onClose,
+  onOpen,
+  onOpenInNewTab,
+  onQuickLook,
+  onStartRename,
+  onCopy,
+  onCut,
+  onPaste,
+  onDelete,
+  onRestore,
+  onShowInfo,
+  onNewFolder,
+}) => {
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menu) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [menu, onClose]);
+
+  if (!menu) return null;
+
+  // Keep inside viewport bounds
+  const left = Math.min(menu.x, window.innerWidth - 236);
+  const top = Math.min(menu.y, window.innerHeight - 360);
+
+  const itemCls =
+    'w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-neutral-800 dark:text-neutral-200 hover:bg-[#007AFF] hover:text-white transition-colors cursor-pointer disabled:opacity-35 disabled:pointer-events-none';
+
+  return (
+    <div
+      ref={ref}
+      style={{ left, top }}
+      className="fixed z-50 w-[224px] p-1.5 rounded-[11px] bg-white/95 dark:bg-[#26282C]/96 backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-xl select-none"
+    >
+      {targetNode ? (
+        <>
+          <button
+            type="button"
+            onClick={() => {
+              onOpen(targetNode);
+              onClose();
+            }}
+            className={itemCls}
+          >
+            <span className="flex items-center gap-2">
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>打开</span>
+            </span>
+            <span className="text-[11px] opacity-60">Enter</span>
+          </button>
+
+          {targetNode.kind === 'folder' && !isTrashView && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenInNewTab(targetNode.id);
+                onClose();
+              }}
+              className={itemCls}
+            >
+              <span className="flex items-center gap-2">
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>在新标签页中打开</span>
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              onQuickLook(targetNode);
+              onClose();
+            }}
+            className={itemCls}
+          >
+            <span className="flex items-center gap-2">
+              <Eye className="w-3.5 h-3.5" />
+              <span>快速预览</span>
+            </span>
+            <span className="text-[11px] opacity-60">Space</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onShowInfo();
+              onClose();
+            }}
+            className={itemCls}
+          >
+            <span className="flex items-center gap-2">
+              <Info className="w-3.5 h-3.5" />
+              <span>显示简介</span>
+            </span>
+            <span className="text-[11px] opacity-60">Ctrl+I</span>
+          </button>
+
+          <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
+
+          {!isTrashView ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  onStartRename(targetNode.id);
+                  onClose();
+                }}
+                className={itemCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>重命名</span>
+                </span>
+                <span className="text-[11px] opacity-60">F2</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onCopy();
+                  onClose();
+                }}
+                className={itemCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>拷贝</span>
+                </span>
+                <span className="text-[11px] opacity-60">Ctrl+C</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onCut();
+                  onClose();
+                }}
+                className={itemCls}
+              >
+                <span className="flex items-center gap-2">
+                  <Scissors className="w-3.5 h-3.5" />
+                  <span>剪切</span>
+                </span>
+                <span className="text-[11px] opacity-60">Ctrl+X</span>
+              </button>
+
+              <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
+
+              <button
+                type="button"
+                onClick={() => {
+                  onDelete();
+                  onClose();
+                }}
+                className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>移到废纸篓</span>
+                </span>
+                <span className="text-[11px] opacity-70">Del</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                onRestore();
+                onClose();
+              }}
+              className={itemCls}
+            >
+              <span className="flex items-center gap-2">
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>放回原处</span>
+              </span>
+            </button>
+          )}
+        </>
+      ) : (
+        /* Empty canvas menu */
+        <>
+          <button
+            type="button"
+            disabled={!canCreateFolder}
+            onClick={() => {
+              onNewFolder();
+              onClose();
+            }}
+            className={itemCls}
+          >
+            <span className="flex items-center gap-2">
+              <FolderPlus className="w-3.5 h-3.5" />
+              <span>新建文件夹</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!canPaste}
+            onClick={() => {
+              onPaste();
+              onClose();
+            }}
+            className={itemCls}
+          >
+            <span className="flex items-center gap-2">
+              <ClipboardPaste className="w-3.5 h-3.5" />
+              <span>粘贴项目</span>
+            </span>
+            <span className="text-[11px] opacity-60">Ctrl+V</span>
+          </button>
+
+          <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
+
+          <button
+            type="button"
+            onClick={() => {
+              onShowInfo();
+              onClose();
+            }}
+            className={itemCls}
+          >
+            <span className="flex items-center gap-2">
+              <Info className="w-3.5 h-3.5" />
+              <span>查看当前卷简介</span>
+            </span>
+          </button>
+        </>
+      )}
+    </div>
+  );
+};

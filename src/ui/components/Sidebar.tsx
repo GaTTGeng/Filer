@@ -1,0 +1,331 @@
+import React, { useState } from 'react';
+import {
+  Clock,
+  Star,
+  Monitor,
+  FileText,
+  Download,
+  Trash2,
+  HardDrive,
+  Cloud,
+  Server,
+  ChevronDown,
+  ChevronRight,
+  Plus,
+  Power,
+  PlugZap,
+} from 'lucide-react';
+import { SpecialLocation, StorageVolume } from '../types';
+import { formatCapacity } from '../utils/format';
+import { Tooltip } from './Tooltip';
+
+interface SidebarProps {
+  volumes: StorageVolume[];
+  activeLocation: SpecialLocation;
+  trashCount: number;
+  onNavigate: (loc: SpecialLocation) => void;
+  onToggleMount: (volumeId: string) => void;
+  onOpenMountModal: (defaultTab: 'nfs' | 'cloud') => void;
+  onDropOnVolume: (targetVolumeId: string, draggedIds: string[]) => void;
+}
+
+export const Sidebar: React.FC<SidebarProps> = ({
+  volumes,
+  activeLocation,
+  trashCount,
+  onNavigate,
+  onToggleMount,
+  onOpenMountModal,
+  onDropOnVolume,
+}) => {
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({
+    favorites: false,
+    local: false,
+    cloud: false,
+    nfs: false,
+  });
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+
+  const toggleSection = (key: string) => {
+    setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const localVolumes = volumes.filter((v) => v.category === 'local');
+  const cloudVolumes = volumes.filter((v) => v.category === 'cloud');
+  const nfsVolumes = volumes.filter((v) => v.category === 'nfs');
+
+  const isFolderActive = (folderId: string) =>
+    activeLocation.type === 'folder' && activeLocation.folderId === folderId;
+
+  const itemBase =
+    'group w-full flex items-center gap-2.5 px-2.5 py-[6px] rounded-[7px] text-[13px] transition-colors duration-150 cursor-pointer select-none text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]';
+
+  const getItemClass = (active: boolean, isDragOver = false) =>
+    `${itemBase} ${
+      isDragOver
+        ? 'bg-[#007AFF]/18 text-[#0051B3] dark:text-[#66B2FF] ring-1 ring-[#007AFF]/50'
+        : active
+          ? 'bg-black/[0.08] dark:bg-white/[0.11] text-neutral-900 dark:text-white font-medium'
+          : 'text-neutral-700 dark:text-neutral-300 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]'
+    }`;
+
+  const renderSectionHeader = (
+    key: string,
+    label: string,
+    onQuickAdd?: () => void,
+    addTitle?: string
+  ) => (
+    <div className="flex items-center justify-between px-2 pt-3 pb-1">
+      <button
+        type="button"
+        onClick={() => toggleSection(key)}
+        className="flex items-center gap-1 text-[11px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200 transition-colors cursor-pointer"
+      >
+        {collapsed[key] ? (
+          <ChevronRight className="w-3 h-3 opacity-70" />
+        ) : (
+          <ChevronDown className="w-3 h-3 opacity-70" />
+        )}
+        <span>{label}</span>
+      </button>
+      {onQuickAdd && (
+        <Tooltip label={addTitle ?? '添加存储'} placement="right">
+          <button
+            type="button"
+            onClick={onQuickAdd}
+            className="p-0.5 rounded text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+        </Tooltip>
+      )}
+    </div>
+  );
+
+  const renderVolumeRow = (vol: StorageVolume) => {
+    const active = isFolderActive(vol.rootFolderId);
+    const pct = Math.min(100, Math.round((vol.usedBytes / vol.totalBytes) * 100));
+    const isDropTarget = dragOverId === vol.id;
+
+    const IconComponent =
+      vol.category === 'local'
+        ? HardDrive
+        : vol.category === 'cloud'
+          ? Cloud
+          : Server;
+
+    const iconTint =
+      vol.category === 'local'
+        ? 'text-neutral-500 dark:text-neutral-400'
+        : vol.category === 'cloud'
+          ? 'text-sky-600 dark:text-sky-400'
+          : vol.mounted
+            ? 'text-[#007AFF] dark:text-[#409CFF]'
+            : 'text-neutral-400 dark:text-neutral-500';
+
+    return (
+      <div
+        key={vol.id}
+        onDragOver={(e) => {
+          if (!vol.mounted) return;
+          e.preventDefault();
+          setDragOverId(vol.id);
+        }}
+        onDragLeave={() => setDragOverId(null)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOverId(null);
+          if (!vol.mounted) return;
+          const raw = e.dataTransfer.getData('application/x-findawin-ids');
+          if (raw) {
+            try {
+              const ids = JSON.parse(raw) as string[];
+              if (ids.length > 0) onDropOnVolume(vol.id, ids);
+            } catch {
+              // ignore malformed payload
+            }
+          }
+        }}
+        className="relative"
+      >
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => {
+            if (vol.mounted) {
+              onNavigate({ type: 'folder', folderId: vol.rootFolderId });
+            } else {
+              onToggleMount(vol.id);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              if (vol.mounted) {
+                onNavigate({ type: 'folder', folderId: vol.rootFolderId });
+              } else {
+                onToggleMount(vol.id);
+              }
+            }
+          }}
+          className={getItemClass(active, isDropTarget)}
+        >
+          <IconComponent className={`w-4 h-4 shrink-0 ${iconTint}`} strokeWidth={1.85} />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-1">
+              <span
+                className={`truncate ${
+                  !vol.mounted ? 'text-neutral-400 dark:text-neutral-500' : ''
+                }`}
+              >
+                {vol.name}
+              </span>
+            </div>
+            <div className="mt-0.5 flex items-center justify-between gap-2 text-[10.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+              <span className="truncate">{vol.subtitle}</span>
+              {vol.mounted && (
+                <span className="shrink-0 opacity-80">{formatCapacity(vol.totalBytes - vol.usedBytes)} 空闲</span>
+              )}
+            </div>
+            {vol.mounted && (
+              <div className="mt-1 h-[3px] w-full rounded-full bg-black/[0.07] dark:bg-white/[0.09] overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    pct > 85
+                      ? 'bg-amber-500'
+                      : vol.category === 'nfs'
+                        ? 'bg-[#007AFF] dark:bg-[#0A84FF]'
+                        : vol.category === 'cloud'
+                          ? 'bg-sky-500 dark:bg-sky-400'
+                          : 'bg-neutral-500 dark:bg-neutral-400'
+                  }`}
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+            )}
+          </div>
+
+          {vol.category !== 'local' && (
+            <Tooltip label={vol.mounted ? '卸载该存储卷' : '立即挂载该存储卷'} placement="right">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleMount(vol.id);
+                }}
+                className={`shrink-0 p-1 rounded-md transition-colors cursor-pointer ${
+                  vol.mounted
+                    ? 'opacity-0 group-hover:opacity-100 focus:opacity-100 text-neutral-400 hover:text-neutral-800 dark:hover:text-white hover:bg-black/[0.08] dark:hover:bg-white/[0.12]'
+                    : 'text-[#007AFF] dark:text-[#409CFF] hover:bg-[#007AFF]/12'
+                }`}
+              >
+                {vol.mounted ? (
+                  <Power className="w-3.5 h-3.5" />
+                ) : (
+                  <PlugZap className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </Tooltip>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <aside className="w-[254px] shrink-0 h-full flex flex-col bg-[#F3F4F6]/92 dark:bg-[#1C1D20]/95 backdrop-blur-xl border-r border-neutral-200/90 dark:border-white/[0.08] select-none">
+      {/* Scrollable sidebar groups */}
+      <div className="flex-1 overflow-y-auto px-2.5 pb-4 pt-1 space-y-0.5">
+        {/* Favorites */}
+        {renderSectionHeader('favorites', '个人收藏')}
+        {!collapsed.favorites && (
+          <div className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => onNavigate({ type: 'recents' })}
+              className={getItemClass(activeLocation.type === 'recents')}
+            >
+              <Clock className="w-4 h-4 shrink-0 text-[#007AFF] dark:text-[#409CFF]" strokeWidth={1.85} />
+              <span className="truncate">最近使用</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate({ type: 'favorites' })}
+              className={getItemClass(activeLocation.type === 'favorites')}
+            >
+              <Star className="w-4 h-4 shrink-0 text-amber-500" strokeWidth={1.85} />
+              <span className="truncate">星标收藏</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate({ type: 'folder', folderId: 'c-desktop' })}
+              className={getItemClass(isFolderActive('c-desktop'))}
+            >
+              <Monitor className="w-4 h-4 shrink-0 text-[#007AFF] dark:text-[#409CFF]" strokeWidth={1.85} />
+              <span className="truncate">桌面</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate({ type: 'folder', folderId: 'c-documents' })}
+              className={getItemClass(isFolderActive('c-documents'))}
+            >
+              <FileText className="w-4 h-4 shrink-0 text-[#007AFF] dark:text-[#409CFF]" strokeWidth={1.85} />
+              <span className="truncate">文稿</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate({ type: 'folder', folderId: 'c-downloads' })}
+              className={getItemClass(isFolderActive('c-downloads'))}
+            >
+              <Download className="w-4 h-4 shrink-0 text-[#007AFF] dark:text-[#409CFF]" strokeWidth={1.85} />
+              <span className="truncate">下载</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate({ type: 'trash' })}
+              className={getItemClass(activeLocation.type === 'trash')}
+            >
+              <Trash2 className="w-4 h-4 shrink-0 text-neutral-500 dark:text-neutral-400" strokeWidth={1.85} />
+              <span className="truncate flex-1">废纸篓</span>
+              {trashCount > 0 && (
+                <span className="text-[11px] text-neutral-400 dark:text-neutral-500 tabular-nums">
+                  {trashCount}
+                </span>
+              )}
+            </button>
+          </div>
+        )}
+
+        {/* Local Windows Disks */}
+        {renderSectionHeader('local', '本地磁盘')}
+        {!collapsed.local && (
+          <div className="space-y-1">{localVolumes.map(renderVolumeRow)}</div>
+        )}
+
+        {/* Cloud Drives */}
+        {renderSectionHeader('cloud', '云盘存储', () => onOpenMountModal('cloud'), '连接云盘或对象存储')}
+        {!collapsed.cloud && (
+          <div className="space-y-1">{cloudVolumes.map(renderVolumeRow)}</div>
+        )}
+
+        {/* NFS Shares (NfsSharp) */}
+        {renderSectionHeader('nfs', 'NFS 共享盘', () => onOpenMountModal('nfs'), '通过 NfsSharp 挂载 NFS 导出')}
+        {!collapsed.nfs && (
+          <div className="space-y-1">{nfsVolumes.map(renderVolumeRow)}</div>
+        )}
+      </div>
+
+      {/* Bottom Mount Action */}
+      <div className="p-2.5 border-t border-neutral-200/80 dark:border-white/[0.07]">
+        <button
+          type="button"
+          onClick={() => onOpenMountModal('nfs')}
+          className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-[8px] text-[12.5px] font-medium bg-white dark:bg-white/[0.07] hover:bg-neutral-50 dark:hover:bg-white/[0.11] text-neutral-800 dark:text-neutral-100 border border-neutral-200/90 dark:border-white/[0.1] shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition-colors cursor-pointer whitespace-nowrap"
+        >
+          <Plus className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
+          <span>挂载 NFS / 云盘</span>
+        </button>
+      </div>
+    </aside>
+  );
+};

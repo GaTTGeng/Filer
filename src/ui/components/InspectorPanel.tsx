@@ -1,0 +1,437 @@
+import React from 'react';
+import {
+  X,
+  Eye,
+  Star,
+  Server,
+  Cloud,
+  HardDrive,
+  Share2,
+  ShieldCheck,
+} from 'lucide-react';
+import { FileNode, StorageVolume } from '../types';
+import {
+  formatBytes,
+  formatCapacity,
+  formatDateTime,
+  formatPosixMode,
+  formatPosixOctal,
+} from '../utils/format';
+import { FileIcon } from './FileIcon';
+import { Tooltip } from './Tooltip';
+
+interface InspectorPanelProps {
+  selectedNodes: FileNode[];
+  currentVolume?: StorageVolume;
+  allVolumes: StorageVolume[];
+  onClose: () => void;
+  onToggleStar: (nodeId: string) => void;
+  onUpdatePosixBit: (nodeId: string, bitMask: number) => void;
+  onToggleCloudShare: (nodeId: string) => void;
+  onQuickLook: (node: FileNode) => void;
+}
+
+export const InspectorPanel: React.FC<InspectorPanelProps> = ({
+  selectedNodes,
+  currentVolume,
+  allVolumes,
+  onClose,
+  onToggleStar,
+  onUpdatePosixBit,
+  onToggleCloudShare,
+  onQuickLook,
+}) => {
+  const singleNode = selectedNodes.length === 1 ? selectedNodes[0] : null;
+  const nodeVolume = singleNode
+    ? allVolumes.find((v) => v.id === singleNode.volumeId)
+    : currentVolume;
+
+  const totalSelectedBytes = selectedNodes.reduce((acc, n) => acc + n.sizeBytes, 0);
+
+  return (
+    <aside className="w-[292px] shrink-0 h-full bg-[#FAFAFB] dark:bg-[#1A1B1F] border-l border-neutral-200/90 dark:border-white/[0.08] flex flex-col overflow-hidden select-none">
+      {/* Header */}
+      <div className="h-[42px] px-4 border-b border-neutral-200/80 dark:border-white/[0.07] flex items-center justify-between">
+        <span className="text-[12.5px] font-semibold text-neutral-800 dark:text-neutral-100">
+          {singleNode
+            ? '项目简介'
+            : selectedNodes.length > 1
+              ? `已选 ${selectedNodes.length} 项`
+              : '存储卷简介'}
+        </span>
+        <Tooltip label="关闭简介面板" shortcut="Ctrl+I">
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded-md text-neutral-400 hover:text-neutral-800 dark:hover:text-white hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </Tooltip>
+      </div>
+
+      {/* Body */}
+      <div className="flex-1 overflow-y-auto p-4 space-y-5">
+        {singleNode ? (
+          <>
+            {/* Preview & Title */}
+            <div className="flex flex-col items-center text-center pb-4 border-b border-neutral-200/80 dark:border-white/[0.07]">
+              {singleNode.imageUrl ? (
+                <div className="w-full aspect-16/10 rounded-lg overflow-hidden bg-neutral-200 dark:bg-neutral-800 ring-1 ring-black/10 dark:ring-white/10 mb-3">
+                  <img
+                    src={singleNode.imageUrl}
+                    alt={singleNode.name}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+              ) : (
+                <div className="my-2">
+                  <FileIcon node={singleNode} size="xl" showThumbnail={false} />
+                </div>
+              )}
+
+              <h3 className="mt-1 text-[13.5px] font-semibold text-neutral-900 dark:text-white break-all">
+                {singleNode.name}
+              </h3>
+              <p className="mt-0.5 text-[12px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+                {singleNode.kindLabel} ·{' '}
+                {singleNode.kind === 'folder' ? '目录' : formatBytes(singleNode.sizeBytes)}
+              </p>
+
+              <div className="mt-3 flex items-center gap-2">
+                {singleNode.kind !== 'folder' && (
+                  <button
+                    type="button"
+                    onClick={() => onQuickLook(singleNode)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium bg-white dark:bg-white/[0.07] border border-neutral-200 dark:border-white/[0.12] text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-white/[0.12] transition-colors cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
+                    <span>快速预览</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onToggleStar(singleNode.id)}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium border transition-colors cursor-pointer ${
+                    singleNode.starred
+                      ? 'bg-amber-500/12 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                      : 'bg-white dark:bg-white/[0.07] border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.12]'
+                  }`}
+                >
+                  <Star
+                    className={`w-3.5 h-3.5 ${singleNode.starred ? 'fill-amber-500 text-amber-500' : ''}`}
+                  />
+                  <span>{singleNode.starred ? '已收藏' : '收藏'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* General Metadata */}
+            <div>
+              <h4 className="text-[11.5px] font-semibold text-neutral-500 dark:text-neutral-400 mb-2.5">
+                通用信息
+              </h4>
+              <dl className="space-y-2 text-[12px]">
+                <div className="flex justify-between gap-3">
+                  <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">所在存储</dt>
+                  <dd className="text-neutral-800 dark:text-neutral-200 text-right truncate">
+                    {nodeVolume?.name ?? '本地磁盘'}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">修改时间</dt>
+                  <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
+                    {formatDateTime(singleNode.modifiedAt)}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">创建时间</dt>
+                  <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
+                    {formatDateTime(singleNode.createdAt)}
+                  </dd>
+                </div>
+                {singleNode.imageDimensions && (
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">尺寸</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
+                      {singleNode.imageDimensions}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </div>
+
+            {/* Protocol-Specific Details: NFS (NfsSharp) */}
+            {nodeVolume?.category === 'nfs' && (
+              <div className="pt-4 border-t border-neutral-200/80 dark:border-white/[0.07]">
+                <div className="flex items-center justify-between mb-2.5">
+                  <h4 className="text-[11.5px] font-semibold text-neutral-500 dark:text-neutral-400 flex items-center gap-1.5">
+                    <Server className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
+                    <span>NFS 协议属性 (NfsSharp)</span>
+                  </h4>
+                  <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
+                    {formatPosixOctal(singleNode.posixMode ?? 0o644)}
+                  </span>
+                </div>
+
+                <dl className="space-y-1.5 text-[12px] mb-3.5">
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-neutral-500 dark:text-neutral-400">导出路径</dt>
+                    <dd className="font-mono text-neutral-800 dark:text-neutral-200 truncate">
+                      {nodeVolume.nfsConfig?.exportPath}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-neutral-500 dark:text-neutral-400">协议版本</dt>
+                    <dd className="font-mono text-neutral-800 dark:text-neutral-200">
+                      {nodeVolume.nfsConfig?.protocol}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-neutral-500 dark:text-neutral-400">AUTH_SYS UID:GID</dt>
+                    <dd className="font-mono-tabular text-neutral-800 dark:text-neutral-200">
+                      {singleNode.uid ?? 1000}:{singleNode.gid ?? 1000}
+                    </dd>
+                  </div>
+                  {singleNode.inode && (
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-neutral-500 dark:text-neutral-400">FileId / Inode</dt>
+                      <dd className="font-mono-tabular text-neutral-800 dark:text-neutral-200">
+                        #{singleNode.inode}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+
+                {/* Interactive POSIX Permission Matrix */}
+                <div className="rounded-lg bg-white dark:bg-[#131417] border border-neutral-200/85 dark:border-white/[0.08] p-2.5">
+                  <div className="flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400 mb-2">
+                    <span className="flex items-center gap-1">
+                      <ShieldCheck className="w-3 h-3 text-[#007AFF] dark:text-[#409CFF]" />
+                      POSIX 权限 (SETATTR)
+                    </span>
+                    <span className="font-mono text-neutral-800 dark:text-neutral-200">
+                      {formatPosixMode(
+                        singleNode.posixMode ?? 0o644,
+                        singleNode.kind === 'folder',
+                        singleNode.kind === 'symlink'
+                      )}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-1 text-[11px] text-center items-center">
+                    <div className="text-left text-neutral-400">角色</div>
+                    <div className="text-neutral-400">读 (r)</div>
+                    <div className="text-neutral-400">写 (w)</div>
+                    <div className="text-neutral-400">执行 (x)</div>
+
+                    {[
+                      { label: '所有者', bits: [0o400, 0o200, 0o100] },
+                      { label: '所属组', bits: [0o040, 0o020, 0o010] },
+                      { label: '其他', bits: [0o004, 0o002, 0o001] },
+                    ].map((row) => (
+                      <React.Fragment key={row.label}>
+                        <div className="text-left text-neutral-700 dark:text-neutral-300 py-0.5">
+                          {row.label}
+                        </div>
+                        {row.bits.map((mask) => {
+                          const checked = ((singleNode.posixMode ?? 0o644) & mask) !== 0;
+                          return (
+                            <div key={mask} className="flex justify-center">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={nodeVolume.nfsConfig?.readOnly}
+                                onChange={() => onUpdatePosixBit(singleNode.id, mask)}
+                                className="w-3.5 h-3.5 accent-[#007AFF] rounded cursor-pointer disabled:opacity-40"
+                              />
+                            </div>
+                          );
+                        })}
+                      </React.Fragment>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Protocol-Specific Details: Cloud */}
+            {nodeVolume?.category === 'cloud' && (
+              <div className="pt-4 border-t border-neutral-200/80 dark:border-white/[0.07]">
+                <h4 className="text-[11.5px] font-semibold text-neutral-500 dark:text-neutral-400 flex items-center gap-1.5 mb-2.5">
+                  <Cloud className="w-3.5 h-3.5 text-sky-500" />
+                  <span>云盘同步状态</span>
+                </h4>
+                <dl className="space-y-1.5 text-[12px] mb-3">
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-neutral-500 dark:text-neutral-400">服务商</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200">
+                      {nodeVolume.cloudConfig?.provider}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-neutral-500 dark:text-neutral-400">同步模式</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200">
+                      {nodeVolume.cloudConfig?.syncMode}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-neutral-500 dark:text-neutral-400">本地缓存</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200">
+                      {singleNode.cloudStatus ?? '已同步'}
+                    </dd>
+                  </div>
+                  {singleNode.etag && (
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-neutral-500 dark:text-neutral-400">ETag</dt>
+                      <dd className="font-mono text-[11px] text-neutral-600 dark:text-neutral-400 truncate max-w-[160px]">
+                        {singleNode.etag}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+
+                <button
+                  type="button"
+                  onClick={() => onToggleCloudShare(singleNode.id)}
+                  className={`w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-[7px] text-[12px] font-medium border transition-colors cursor-pointer ${
+                    singleNode.cloudShareEnabled
+                      ? 'bg-[#007AFF]/10 border-[#007AFF]/35 text-[#007AFF] dark:text-[#409CFF]'
+                      : 'bg-white dark:bg-white/[0.07] border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.12]'
+                  }`}
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>
+                    {singleNode.cloudShareEnabled ? '已开启只读外链共享' : '生成云端外链共享'}
+                  </span>
+                </button>
+              </div>
+            )}
+          </>
+        ) : selectedNodes.length > 1 ? (
+          /* Multi-Selection Summary */
+          <div className="py-6 text-center space-y-3">
+            <div className="text-[28px] font-semibold text-neutral-900 dark:text-white tabular-nums">
+              {selectedNodes.length} 项
+            </div>
+            <p className="text-[12.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+              总计大小：{formatBytes(totalSelectedBytes)}
+            </p>
+            <p className="text-[12px] text-neutral-400 dark:text-neutral-500 leading-relaxed">
+              可直接拖拽所选项目至左侧任意本地磁盘、云盘或 NFS 共享盘，执行跨协议流式复制。
+            </p>
+          </div>
+        ) : currentVolume ? (
+          /* Volume Overview when nothing selected */
+          <div className="space-y-4">
+            <div className="flex items-center gap-3 pb-4 border-b border-neutral-200/80 dark:border-white/[0.07]">
+              <div className="w-11 h-11 rounded-xl bg-white dark:bg-white/[0.07] border border-neutral-200/90 dark:border-white/[0.1] flex items-center justify-center text-[#007AFF] dark:text-[#409CFF]">
+                {currentVolume.category === 'nfs' ? (
+                  <Server className="w-5 h-5" />
+                ) : currentVolume.category === 'cloud' ? (
+                  <Cloud className="w-5 h-5" />
+                ) : (
+                  <HardDrive className="w-5 h-5" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-[14px] font-semibold text-neutral-900 dark:text-white truncate">
+                  {currentVolume.name}
+                </h3>
+                <p className="text-[12px] text-neutral-500 dark:text-neutral-400 truncate font-mono">
+                  {currentVolume.subtitle}
+                </p>
+              </div>
+            </div>
+
+            {/* Capacity bar */}
+            <div>
+              <div className="flex justify-between text-[12px] mb-1.5 tabular-nums">
+                <span className="text-neutral-600 dark:text-neutral-300">
+                  已用 {formatCapacity(currentVolume.usedBytes)}
+                </span>
+                <span className="text-neutral-400 dark:text-neutral-500">
+                  共 {formatCapacity(currentVolume.totalBytes)}
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-neutral-200 dark:bg-white/[0.08] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[#007AFF] dark:bg-[#0A84FF]"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round((currentVolume.usedBytes / currentVolume.totalBytes) * 100)
+                    )}%`,
+                  }}
+                />
+              </div>
+              <div className="mt-1.5 text-[11.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+                可用空间：{formatCapacity(currentVolume.totalBytes - currentVolume.usedBytes)}
+              </div>
+            </div>
+
+            <dl className="pt-3 border-t border-neutral-200/80 dark:border-white/[0.07] space-y-2 text-[12px]">
+              <div className="flex justify-between">
+                <dt className="text-neutral-500 dark:text-neutral-400">文件系统 / 协议</dt>
+                <dd className="font-mono text-neutral-800 dark:text-neutral-200">
+                  {currentVolume.fileSystem}
+                </dd>
+              </div>
+              {currentVolume.driveLetter && (
+                <div className="flex justify-between">
+                  <dt className="text-neutral-500 dark:text-neutral-400">Windows 盘符</dt>
+                  <dd className="font-mono text-neutral-800 dark:text-neutral-200">
+                    {currentVolume.driveLetter}\
+                  </dd>
+                </div>
+              )}
+              {currentVolume.nfsConfig && (
+                <>
+                  <div className="flex justify-between">
+                    <dt className="text-neutral-500 dark:text-neutral-400">服务端地址</dt>
+                    <dd className="font-mono text-neutral-800 dark:text-neutral-200">
+                      {currentVolume.nfsConfig.host}:{currentVolume.nfsConfig.port}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-neutral-500 dark:text-neutral-400">目录缓存</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200">
+                      {currentVolume.nfsConfig.directoryCache ? 'READDIRPLUS 已开启' : '已关闭'}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-neutral-500 dark:text-neutral-400">特权源端口</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200">
+                      {currentVolume.nfsConfig.privilegedSourcePort ? '启用 (< 1024)' : '非特权端口'}
+                    </dd>
+                  </div>
+                </>
+              )}
+              {currentVolume.cloudConfig && (
+                <>
+                  <div className="flex justify-between">
+                    <dt className="text-neutral-500 dark:text-neutral-400">接入账号</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200 truncate max-w-[160px]">
+                      {currentVolume.cloudConfig.account}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-neutral-500 dark:text-neutral-400">挂载模式</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200">
+                      {currentVolume.cloudConfig.syncMode}
+                    </dd>
+                  </div>
+                </>
+              )}
+            </dl>
+          </div>
+        ) : (
+          <div className="py-10 text-center text-[12.5px] text-neutral-500 dark:text-neutral-400">
+            单击任意文件或文件夹查看详细属性与协议元数据。
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+};

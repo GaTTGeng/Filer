@@ -1,0 +1,53 @@
+# Build outputs
+bin/
+obj/
+[Bb]uild/
+[Dd]ebug/
+[Rr]elease/
+artifacts/
+artifacts-*/
+artifacts*/
+TestResults/
+coverage/
+coverage-*/
+*.coverage
+*.coveragexml
+*.opencover.xml
+*.trx
+*.nupkg
+*.snupkg
+*.user
+*.suo
+*.rsuser
+
+# IDE files
+.idea/
+.vs/
+.vscode/
+*.sln.iml
+
+# Agent/local tooling docs
+AGENTS.md
+
+# .NET tooling and NuGet
+.dotnet/
+.nuget/
+packages/
+project.lock.json
+project.fragment.lock.json
+*.nuget.props
+*.nuget.targets
+NuGet.Config.user
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*~

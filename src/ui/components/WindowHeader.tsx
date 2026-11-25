@@ -1,0 +1,647 @@
+import React, { useState, useRef, useEffect } from 'react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  ChevronDown,
+  LayoutGrid,
+  List,
+  Columns3,
+  GalleryHorizontal,
+  ArrowUpDown,
+  FolderPlus,
+  Search,
+  PanelRight,
+  Sun,
+  Moon,
+  Plus,
+  X,
+  Minus,
+  Square,
+  Copy,
+  ArrowDownUp,
+  Eye,
+  Check,
+  HardDrive,
+  Cloud,
+  Server,
+  Clock,
+  Star,
+  Trash2,
+} from 'lucide-react';
+import {
+  FileNode,
+  FinderTab,
+  SortDirection,
+  SortField,
+  SpecialLocation,
+  StorageVolume,
+  TransferTask,
+  ViewMode,
+} from '../types';
+import { Tooltip } from './Tooltip';
+
+interface WindowHeaderProps {
+  title: string;
+  breadcrumbs: FileNode[];
+  activeLocation: SpecialLocation;
+  volume?: StorageVolume;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  viewMode: ViewMode;
+  sortField: SortField;
+  sortDirection: SortDirection;
+  searchQuery: string;
+  searchOpen: boolean;
+  inspectorOpen: boolean;
+  darkMode: boolean;
+  isMaximized: boolean;
+  hasSelection: boolean;
+  tabs: FinderTab[];
+  activeTabId: string;
+  getTabTitle: (tab: FinderTab) => string;
+  transfers: TransferTask[];
+  transferPopoverOpen: boolean;
+  draggingIds: string[];
+  onGoBack: () => void;
+  onGoForward: () => void;
+  onNavigateFolder: (folderId: string) => void;
+  onDropOnFolder: (targetFolderId: string, draggedIds: string[]) => void;
+  onViewModeChange: (mode: ViewMode) => void;
+  onSortChange: (field: SortField) => void;
+  onSearchChange: (q: string) => void;
+  onSearchOpenChange: (open: boolean) => void;
+  onNewFolder: () => void;
+  onQuickLook: () => void;
+  onToggleInspector: () => void;
+  onToggleDarkMode: () => void;
+  onToggleMaximize: () => void;
+  onSelectTab: (id: string) => void;
+  onCloseTab: (id: string) => void;
+  onNewTab: () => void;
+  onToggleTransferPopover: () => void;
+}
+
+export const WindowHeader: React.FC<WindowHeaderProps> = ({
+  title,
+  breadcrumbs,
+  activeLocation,
+  volume,
+  canGoBack,
+  canGoForward,
+  viewMode,
+  sortField,
+  sortDirection,
+  searchQuery,
+  searchOpen,
+  inspectorOpen,
+  darkMode,
+  isMaximized,
+  hasSelection,
+  tabs,
+  activeTabId,
+  getTabTitle,
+  transfers,
+  transferPopoverOpen,
+  draggingIds,
+  onGoBack,
+  onGoForward,
+  onNavigateFolder,
+  onDropOnFolder,
+  onViewModeChange,
+  onSortChange,
+  onSearchChange,
+  onSearchOpenChange,
+  onNewFolder,
+  onQuickLook,
+  onToggleInspector,
+  onToggleDarkMode,
+  onToggleMaximize,
+  onSelectTab,
+  onCloseTab,
+  onNewTab,
+  onToggleTransferPopover,
+}) => {
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
+  const [dragOverCrumbId, setDragOverCrumbId] = useState<string | null>(null);
+  const viewMenuRef = useRef<HTMLDivElement>(null);
+  const sortRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const springTimerRef = useRef<number | null>(null);
+
+  const clearSpringTimer = () => {
+    if (springTimerRef.current !== null) {
+      window.clearTimeout(springTimerRef.current);
+      springTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    if (draggingIds.length === 0) {
+      clearSpringTimer();
+      setDragOverCrumbId(null);
+    }
+  }, [draggingIds]);
+
+  useEffect(() => {
+    return () => clearSpringTimer();
+  }, []);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (viewMenuRef.current && !viewMenuRef.current.contains(e.target as Node)) {
+        setViewMenuOpen(false);
+      }
+      if (sortRef.current && !sortRef.current.contains(e.target as Node)) {
+        setSortMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  useEffect(() => {
+    if (searchOpen) {
+      setTimeout(() => searchInputRef.current?.focus(), 20);
+    }
+  }, [searchOpen]);
+
+  const runningTransfers = transfers.filter((t) => t.status === 'running').length;
+
+  const viewOptions: { mode: ViewMode; label: string; icon: React.ReactNode }[] = [
+    { mode: 'icons', label: '图标', icon: <LayoutGrid className="w-3.5 h-3.5" /> },
+    { mode: 'list', label: '列表', icon: <List className="w-3.5 h-3.5" /> },
+    { mode: 'columns', label: '分栏', icon: <Columns3 className="w-3.5 h-3.5" /> },
+    { mode: 'gallery', label: '画廊', icon: <GalleryHorizontal className="w-3.5 h-3.5" /> },
+  ];
+
+  const currentViewOption =
+    viewOptions.find((v) => v.mode === viewMode) ?? viewOptions[1];
+
+  const sortOptions: { field: SortField; label: string }[] = [
+    { field: 'name', label: '名称' },
+    { field: 'modifiedAt', label: '修改日期' },
+    { field: 'size', label: '大小' },
+    { field: 'kind', label: '种类' },
+  ];
+
+  const renderLocationLeadingIcon = () => {
+    if (activeLocation.type === 'recents') {
+      return <Clock className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF]" />;
+    }
+    if (activeLocation.type === 'favorites') {
+      return <Star className="w-3.5 h-3.5 shrink-0 text-amber-500" />;
+    }
+    if (activeLocation.type === 'trash') {
+      return <Trash2 className="w-3.5 h-3.5 shrink-0 text-neutral-500" />;
+    }
+    if (volume?.category === 'nfs') {
+      return <Server className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF]" />;
+    }
+    if (volume?.category === 'cloud') {
+      return <Cloud className="w-3.5 h-3.5 shrink-0 text-sky-500 dark:text-sky-400" />;
+    }
+    return <HardDrive className="w-3.5 h-3.5 shrink-0 text-neutral-500 dark:text-neutral-400" />;
+  };
+
+  return (
+    <header className="relative z-30 shrink-0 bg-[#F8F9FA]/95 dark:bg-[#232428]/95 backdrop-blur-xl border-b border-neutral-200/90 dark:border-white/[0.08] select-none">
+      {/* Row 1 (Top): Multi-Tab Strip + Native Windows 11 Window Caption Controls */}
+      <div className="h-[38px] pl-2 pr-1.5 bg-[#ECEEF1]/90 dark:bg-[#191A1D]/95 border-b border-neutral-200/80 dark:border-white/[0.06] flex items-center justify-between gap-2">
+        <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar">
+          {tabs.map((tab) => {
+            const isActive = tab.id === activeTabId;
+            const tabTitle = getTabTitle(tab);
+            return (
+              <div
+                key={tab.id}
+                onClick={() => onSelectTab(tab.id)}
+                role="tab"
+                aria-selected={isActive}
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectTab(tab.id);
+                  }
+                }}
+                className={`group flex-1 min-w-[124px] max-w-[228px] h-[28px] px-2.5 rounded-[7px] flex items-center justify-between gap-2 text-[12px] transition-all cursor-pointer ${
+                  isActive
+                    ? 'bg-white dark:bg-[#2B2D32] text-neutral-900 dark:text-white font-medium shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:bg-black/[0.045] dark:hover:bg-white/[0.05]'
+                }`}
+              >
+                <span className="truncate flex-1">{tabTitle}</span>
+                {tabs.length > 1 && (
+                  <Tooltip label="关闭标签页">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onCloseTab(tab.id);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded hover:bg-black/[0.08] dark:hover:bg-white/[0.12] transition-opacity cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+            );
+          })}
+
+          <Tooltip label="新建标签页" shortcut="Ctrl+T">
+            <button
+              type="button"
+              onClick={onNewTab}
+              className="w-7 h-[28px] shrink-0 flex items-center justify-center rounded-[7px] text-neutral-500 dark:text-neutral-400 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] hover:text-neutral-900 dark:hover:text-white transition-colors cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </Tooltip>
+        </div>
+
+        {/* Native Windows 11 Window Controls */}
+        <div className="hidden md:flex items-center shrink-0 pl-2 border-l border-neutral-200/80 dark:border-white/[0.08]">
+          <Tooltip label="最小化预览">
+            <button
+              type="button"
+              onClick={onToggleMaximize}
+              className="w-9 h-7 flex items-center justify-center rounded-md text-neutral-500 dark:text-neutral-400 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+          </Tooltip>
+          <Tooltip label={isMaximized ? '还原窗口边距' : '最大化窗口'}>
+            <button
+              type="button"
+              onClick={onToggleMaximize}
+              className="w-9 h-7 flex items-center justify-center rounded-md text-neutral-500 dark:text-neutral-400 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+            >
+              {isMaximized ? (
+                <Copy className="w-3 h-3" />
+              ) : (
+                <Square className="w-3 h-3" />
+              )}
+            </button>
+          </Tooltip>
+          <Tooltip label="切换窗口模式">
+            <button
+              type="button"
+              onClick={onToggleMaximize}
+              className="w-9 h-7 flex items-center justify-center rounded-md text-neutral-500 dark:text-neutral-400 hover:bg-[#E81123] hover:text-white transition-colors cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </Tooltip>
+        </div>
+      </div>
+
+      {/* Row 2 (Toolbar): Back/Forward + Primary Clickable Breadcrumb Bar + Compact Actions */}
+      <div className="h-[46px] px-3 flex items-center gap-2.5">
+        {/* Back / Forward */}
+        <div className="flex items-center gap-0.5 shrink-0">
+          <Tooltip label="返回" disabled={!canGoBack}>
+            <button
+              type="button"
+              onClick={onGoBack}
+              disabled={!canGoBack}
+              className="p-1.5 rounded-[7px] text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-30 disabled:pointer-events-none transition-colors cursor-pointer"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+          </Tooltip>
+          <Tooltip label="前进" disabled={!canGoForward}>
+            <button
+              type="button"
+              onClick={onGoForward}
+              disabled={!canGoForward}
+              className="p-1.5 rounded-[7px] text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-30 disabled:pointer-events-none transition-colors cursor-pointer"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </Tooltip>
+        </div>
+
+        {/* Center Primary Area: Full Clickable Breadcrumb Path Bar (or Expanded Search Input) */}
+        <div className="flex-1 min-w-0">
+          {searchOpen ? (
+            <div className="h-[32px] w-full flex items-center gap-2 px-3 rounded-[8px] bg-white dark:bg-[#16171A] border border-[#007AFF]/70 shadow-[0_0_0_2px_rgba(0,122,255,0.12)]">
+              <Search className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF]" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => onSearchChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    onSearchChange('');
+                    onSearchOpenChange(false);
+                  }
+                }}
+                placeholder="搜索全部本地磁盘、云盘与 NFS 共享文件..."
+                className="flex-1 min-w-0 bg-transparent text-[13px] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none"
+              />
+              <Tooltip label="关闭搜索" shortcut="Esc">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSearchChange('');
+                    onSearchOpenChange(false);
+                  }}
+                  className="p-0.5 rounded text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-100 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </Tooltip>
+            </div>
+          ) : (
+            <nav
+              aria-label="面包屑路径栏"
+              className="h-[32px] w-full px-2.5 rounded-[8px] bg-white/90 dark:bg-[#16171A]/90 border border-neutral-200/90 dark:border-white/[0.09] flex items-center justify-between gap-3 overflow-hidden"
+            >
+              <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
+                {breadcrumbs.length > 0 ? (
+                  breadcrumbs.map((crumb, idx) => {
+                    const isFirst = idx === 0;
+                    const isLast = idx === breadcrumbs.length - 1;
+                    const isDragOver = dragOverCrumbId === crumb.id;
+                    return (
+                      <React.Fragment key={crumb.id}>
+                        {!isFirst && (
+                          <ChevronRight className="w-3.5 h-3.5 shrink-0 text-neutral-400/80 dark:text-neutral-500" />
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onNavigateFolder(crumb.id)}
+                          onDragEnter={(e) => {
+                            e.preventDefault();
+                            if (dragOverCrumbId !== crumb.id) {
+                              setDragOverCrumbId(crumb.id);
+                              clearSpringTimer();
+                              // Spring-loaded folder: auto-switch to hovered breadcrumb after 550ms
+                              if (!isLast) {
+                                springTimerRef.current = window.setTimeout(() => {
+                                  onNavigateFolder(crumb.id);
+                                  springTimerRef.current = null;
+                                }, 550);
+                              }
+                            }
+                          }}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
+                            if (dragOverCrumbId !== crumb.id) {
+                              setDragOverCrumbId(crumb.id);
+                            }
+                          }}
+                          onDragLeave={(e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                              clearSpringTimer();
+                              setDragOverCrumbId((prev) => (prev === crumb.id ? null : prev));
+                            }
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            clearSpringTimer();
+                            setDragOverCrumbId(null);
+                            const raw = e.dataTransfer.getData('application/x-findawin-ids');
+                            let ids: string[] = draggingIds;
+                            if (raw) {
+                              try {
+                                ids = JSON.parse(raw) as string[];
+                              } catch {
+                                // fallback to draggingIds
+                              }
+                            }
+                            if (ids.length > 0) {
+                              onDropOnFolder(crumb.id, ids);
+                            }
+                          }}
+                          className={`flex items-center gap-1.5 px-1.5 py-0.5 rounded-[5px] text-[13px] transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                            isDragOver
+                              ? 'bg-[#007AFF]/18 text-[#0051B3] dark:text-[#66B2FF] ring-1 ring-[#007AFF]/60 font-medium'
+                              : isLast
+                                ? 'text-neutral-900 dark:text-white font-semibold'
+                                : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.07]'
+                          }`}
+                        >
+                          {isFirst && renderLocationLeadingIcon()}
+                          <span>{crumb.name}</span>
+                        </button>
+                      </React.Fragment>
+                    );
+                  })
+                ) : (
+                  <div className="flex items-center gap-2 px-1 text-[13px] font-semibold text-neutral-900 dark:text-white whitespace-nowrap">
+                    {renderLocationLeadingIcon()}
+                    <span>{title}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Quiet protocol context on the right edge of the address bar */}
+              {volume && (
+                <span className="hidden lg:inline text-[11.5px] font-mono text-neutral-400 dark:text-neutral-500 whitespace-nowrap shrink-0">
+                  {volume.category === 'nfs' && volume.nfsConfig
+                    ? `${volume.nfsConfig.host}:${volume.nfsConfig.exportPath}`
+                    : volume.category === 'cloud' && volume.cloudConfig
+                      ? volume.cloudConfig.provider
+                      : volume.fileSystem}
+                </span>
+              )}
+            </nav>
+          )}
+        </div>
+
+        {/* Right Compact Action Cluster */}
+        <div className="flex items-center gap-1 shrink-0">
+          {/* Search Trigger Button */}
+          <Tooltip label="搜索文件" shortcut="Ctrl+F">
+            <button
+              type="button"
+              onClick={() => {
+                if (searchOpen) {
+                  onSearchChange('');
+                  onSearchOpenChange(false);
+                } else {
+                  onSearchOpenChange(true);
+                }
+              }}
+              className={`p-1.5 rounded-[7px] transition-colors cursor-pointer ${
+                searchOpen || searchQuery
+                  ? 'bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]'
+                  : 'text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
+              }`}
+            >
+              <Search className="w-4 h-4" />
+            </button>
+          </Tooltip>
+
+          {/* Compact Single-Button View Mode Switcher */}
+          <div className="relative" ref={viewMenuRef}>
+            <Tooltip label={`显示方式：${currentViewOption.label}`} disabled={viewMenuOpen}>
+              <button
+                type="button"
+                onClick={() => {
+                  setSortMenuOpen(false);
+                  setViewMenuOpen((o) => !o);
+                }}
+                className={`flex items-center gap-1 px-2 py-1.5 rounded-[7px] text-[12px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  viewMenuOpen
+                    ? 'bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]'
+                    : 'text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
+                }`}
+              >
+                {currentViewOption.icon}
+                <ChevronDown className="w-3 h-3 opacity-70" />
+              </button>
+            </Tooltip>
+
+            {viewMenuOpen && (
+              <div className="absolute right-0 mt-1.5 w-36 p-1 rounded-[10px] bg-white/98 dark:bg-[#2A2C30]/98 backdrop-blur-xl border border-neutral-200/90 dark:border-white/[0.12] shadow-xl z-50">
+                {viewOptions.map((opt) => {
+                  const selected = viewMode === opt.mode;
+                  return (
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      onClick={() => {
+                        onViewModeChange(opt.mode);
+                        setViewMenuOpen(false);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-[6px] text-left text-[12.5px] flex items-center justify-between gap-2 text-neutral-700 dark:text-neutral-200 hover:bg-[#007AFF] hover:text-white transition-colors cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        {opt.icon}
+                        <span>{opt.label}</span>
+                      </span>
+                      {selected && <Check className="w-3.5 h-3.5" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Sort dropdown */}
+          <div className="relative" ref={sortRef}>
+            <Tooltip label="排序方式" disabled={sortMenuOpen}>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMenuOpen(false);
+                  setSortMenuOpen((o) => !o);
+                }}
+                className={`p-1.5 rounded-[7px] transition-colors cursor-pointer ${
+                  sortMenuOpen
+                    ? 'bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]'
+                    : 'text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
+                }`}
+              >
+                <ArrowUpDown className="w-4 h-4" />
+              </button>
+            </Tooltip>
+            {sortMenuOpen && (
+              <div className="absolute right-0 mt-1.5 w-44 p-1 rounded-[10px] bg-white/98 dark:bg-[#2A2C30]/98 backdrop-blur-xl border border-neutral-200/90 dark:border-white/[0.12] shadow-xl z-50">
+                {sortOptions.map((opt) => {
+                  const selected = sortField === opt.field;
+                  return (
+                    <button
+                      key={opt.field}
+                      type="button"
+                      onClick={() => {
+                        onSortChange(opt.field);
+                        setSortMenuOpen(false);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-[6px] text-left text-[12.5px] flex items-center justify-between text-neutral-700 dark:text-neutral-200 hover:bg-[#007AFF] hover:text-white transition-colors cursor-pointer"
+                    >
+                      <span>{opt.label}</span>
+                      {selected && (
+                        <span className="text-[11px] opacity-85">
+                          {sortDirection === 'asc' ? '升序 ↑' : '降序 ↓'}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="h-4 w-px mx-0.5 bg-neutral-200 dark:bg-white/[0.1]" />
+
+          {/* New Folder */}
+          <Tooltip label="新建文件夹">
+            <button
+              type="button"
+              onClick={onNewFolder}
+              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+            >
+              <FolderPlus className="w-4 h-4" />
+            </button>
+          </Tooltip>
+
+          {/* Quick Look */}
+          <Tooltip label="快速预览" shortcut="Space" disabled={!hasSelection}>
+            <button
+              type="button"
+              onClick={onQuickLook}
+              disabled={!hasSelection}
+              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+            >
+              <Eye className="w-4 h-4" />
+            </button>
+          </Tooltip>
+
+          {/* Transfer Queue */}
+          <Tooltip label="传输任务队列">
+            <button
+              type="button"
+              onClick={onToggleTransferPopover}
+              className={`relative flex items-center gap-1 p-1.5 rounded-[7px] text-[12px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                transferPopoverOpen
+                  ? 'bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]'
+                  : 'text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
+              }`}
+            >
+              <ArrowDownUp className="w-4 h-4" />
+              {runningTransfers > 0 && (
+                <span className="text-[11px] font-mono tabular-nums text-[#007AFF] dark:text-[#409CFF]">
+                  {runningTransfers}
+                </span>
+              )}
+            </button>
+          </Tooltip>
+
+          {/* Inspector Toggle */}
+          <Tooltip label={inspectorOpen ? '隐藏简介面板' : '显示简介面板'} shortcut="Ctrl+I">
+            <button
+              type="button"
+              onClick={onToggleInspector}
+              className={`p-1.5 rounded-[7px] transition-colors cursor-pointer ${
+                inspectorOpen
+                  ? 'bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]'
+                  : 'text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
+              }`}
+            >
+              <PanelRight className="w-4 h-4" />
+            </button>
+          </Tooltip>
+
+          {/* Light / Dark Theme Toggle */}
+          <Tooltip label={darkMode ? '切换浅色外观' : '切换深色外观'}>
+            <button
+              type="button"
+              onClick={onToggleDarkMode}
+              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </Tooltip>
+        </div>
+      </div>
+    </header>
+  );
+};
