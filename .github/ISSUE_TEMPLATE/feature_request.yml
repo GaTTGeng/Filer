@@ -1,11 +1,11 @@
 name: Feature Request
-description: Suggest a new feature or improvement
+description: Suggest a new feature or improvement for Filer
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Describe the use case first so the proposed API can be evaluated against a concrete requirement.
+        Describe the use case first so the proposed feature can be evaluated against a concrete workflow.
 
   - type: textarea
     id: problem
@@ -19,7 +19,7 @@ body:
     id: solution
     attributes:
       label: Proposed solution
-      description: Describe the API or behavior you would like.
+      description: Describe the UI, behavior, or architecture you would like.
     validations:
       required: true
 
@@ -33,4 +33,4 @@ body:
     id: context
     attributes:
       label: Additional context
-      description: Include protocol versions, RFC sections, server implementations, or sample code when relevant.
+      description: Include screenshots, mockups, or references when relevant.

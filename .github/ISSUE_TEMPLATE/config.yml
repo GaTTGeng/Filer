@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Questions and usage help
-    url: https://github.com/GaTTGeng/NfsSharp/discussions
-    about: Ask usage questions and discuss design ideas in GitHub Discussions.
+  - name: NfsSharp Protocol SDK Issues
+    url: https://github.com/GaTTGeng/NfsSharp/issues
+    about: Report NFS protocol library bugs or RFC compatibility gaps in the upstream NfsSharp repository.
   - name: Security vulnerability
-    url: https://github.com/GaTTGeng/NfsSharp/security/advisories/new
+    url: https://github.com/GaTTGeng/Filer/security/advisories/new
     about: Please report suspected vulnerabilities privately.

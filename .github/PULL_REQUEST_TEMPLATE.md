@@ -4,20 +4,20 @@
 
 ## Why is this change needed?
 
-<!-- Link to an issue, or explain the motivation. -->
+<!-- Link to an issue (e.g., Closes #123), or explain the motivation. -->
 
 ## How was this tested?
 
 <!-- Describe the tests you ran, or note if this is a docs-only change. -->
 
-- [ ] `dotnet restore NfsSharp.sln`
-- [ ] `dotnet build NfsSharp.sln --configuration Release --no-restore`
-- [ ] `dotnet test NfsSharp.sln --configuration Release --no-build --no-restore`
-- [ ] NFSv3 integration suite run, or not required for this change
+- [ ] `cd frontend && npm run lint && npm run build`
+- [ ] `dotnet restore Filer.sln`
+- [ ] `dotnet build Filer.sln --configuration Release --no-restore`
+- [ ] `dotnet test Filer.sln --configuration Release --no-build --no-restore`
 
 ## Checklist
 
 - [ ] Code follows the existing style of the project
 - [ ] New or updated tests cover the changes
-- [ ] Compatibility docs are backed by matching test or CI evidence
+- [ ] Documentation is updated if needed
 - [ ] No unrelated changes are included
