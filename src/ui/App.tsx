@@ -23,6 +23,7 @@ import { MountModal } from './components/MountModal';
 import { ContextMenu } from './components/ContextMenu';
 import { TransferPopover } from './components/TransferPopover';
 import { PathStatusBar } from './components/PathStatusBar';
+import { hostBridge, WindowStateSnapshot } from './bridge/hostBridge';
 
 const INITIAL_TABS: FinderTab[] = [
   {
@@ -87,8 +88,9 @@ export const App: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const isDesktopHost = hostBridge.isDesktopHost;
   const [darkMode, setDarkMode] = useState(false);
-  const [isMaximized, setIsMaximized] = useState(true);
+  const [isMaximized, setIsMaximized] = useState(!isDesktopHost);
 
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [draggingIds, setDraggingIds] = useState<string[]>([]);
@@ -116,6 +118,71 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  useEffect(() => {
+    if (!isDesktopHost) return;
+
+    let active = true;
+    const unsubscribe = hostBridge.onEvent<WindowStateSnapshot>(
+      'window.stateChanged',
+      (state) => {
+        if (active && typeof state?.isMaximized === 'boolean') {
+          setIsMaximized(state.isMaximized);
+        }
+      }
+    );
+
+    hostBridge.windowControls
+      .getState()
+      .then((state) => {
+        if (active) setIsMaximized(state.isMaximized);
+      })
+      .catch(() => {
+        // Ignore bridge errors if host is shutting down.
+      });
+
+    hostBridge.ping().catch(() => {
+      // Initial handshake check; errors are surfaced on subsequent RPCs.
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [isDesktopHost]);
+
+  const handleMinimizeWindow = useCallback(() => {
+    if (isDesktopHost) {
+      void hostBridge.windowControls.minimize().catch(() => {});
+    } else {
+      setIsMaximized((m) => !m);
+    }
+  }, [isDesktopHost]);
+
+  const handleToggleMaximize = useCallback(() => {
+    if (isDesktopHost) {
+      void hostBridge.windowControls
+        .toggleMaximize()
+        .then((state) => setIsMaximized(state.isMaximized))
+        .catch(() => {});
+    } else {
+      setIsMaximized((m) => !m);
+    }
+  }, [isDesktopHost]);
+
+  const handleCloseWindow = useCallback(() => {
+    if (isDesktopHost) {
+      void hostBridge.windowControls.close().catch(() => {});
+    } else {
+      setIsMaximized((m) => !m);
+    }
+  }, [isDesktopHost]);
+
+  const handleStartWindowDrag = useCallback(() => {
+    if (isDesktopHost) {
+      void hostBridge.windowControls.startDrag().catch(() => {});
+    }
+  }, [isDesktopHost]);
 
   useEffect(() => {
     const clearDrag = () => setDraggingIds([]);
@@ -970,20 +1037,22 @@ export const App: React.FC = () => {
     ? files.find((f) => f.id === contextMenu.targetNodeId) ?? null
     : null;
 
+  const useSimulatedBrowserFrame = !isDesktopHost && !isMaximized;
+
   return (
     <div
       className={`h-screen w-screen overflow-hidden transition-colors duration-200 ${
-        isMaximized
-          ? 'bg-white dark:bg-[#141517]'
-          : 'p-4 sm:p-6 bg-[#DCE3EC] dark:bg-[#0D0F13]'
+        useSimulatedBrowserFrame
+          ? 'p-4 sm:p-6 bg-[#DCE3EC] dark:bg-[#0D0F13]'
+          : 'bg-white dark:bg-[#141517]'
       }`}
     >
       {/* Main Desktop Application Window */}
       <div
         className={`w-full h-full flex overflow-hidden bg-white dark:bg-[#141517] text-neutral-900 dark:text-neutral-100 transition-all duration-200 ${
-          isMaximized
-            ? ''
-            : 'rounded-[14px] shadow-[0_24px_70px_rgba(0,0,0,0.22)] ring-1 ring-black/12 dark:ring-white/12'
+          useSimulatedBrowserFrame
+            ? 'rounded-[14px] shadow-[0_24px_70px_rgba(0,0,0,0.22)] ring-1 ring-black/12 dark:ring-white/12'
+            : ''
         }`}
       >
         {/* Left Frosted Finder Sidebar */}
@@ -1018,6 +1087,7 @@ export const App: React.FC = () => {
             searchOpen={searchOpen}
             inspectorOpen={inspectorOpen}
             darkMode={darkMode}
+            isDesktopHost={isDesktopHost}
             isMaximized={isMaximized}
             hasSelection={activeTab.selectedIds.length > 0}
             tabs={tabs}
@@ -1043,7 +1113,10 @@ export const App: React.FC = () => {
             }}
             onToggleInspector={() => setInspectorOpen((v) => !v)}
             onToggleDarkMode={() => setDarkMode((d) => !d)}
-            onToggleMaximize={() => setIsMaximized((m) => !m)}
+            onMinimizeWindow={handleMinimizeWindow}
+            onToggleMaximize={handleToggleMaximize}
+            onCloseWindow={handleCloseWindow}
+            onStartWindowDrag={handleStartWindowDrag}
             onSelectTab={setActiveTabId}
             onCloseTab={handleCloseTab}
             onNewTab={() => handleNewTab()}

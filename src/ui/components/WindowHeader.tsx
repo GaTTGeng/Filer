@@ -54,6 +54,7 @@ interface WindowHeaderProps {
   searchOpen: boolean;
   inspectorOpen: boolean;
   darkMode: boolean;
+  isDesktopHost: boolean;
   isMaximized: boolean;
   hasSelection: boolean;
   tabs: FinderTab[];
@@ -74,7 +75,10 @@ interface WindowHeaderProps {
   onQuickLook: () => void;
   onToggleInspector: () => void;
   onToggleDarkMode: () => void;
+  onMinimizeWindow: () => void;
   onToggleMaximize: () => void;
+  onCloseWindow: () => void;
+  onStartWindowDrag: () => void;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onNewTab: () => void;
@@ -95,6 +99,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   searchOpen,
   inspectorOpen,
   darkMode,
+  isDesktopHost,
   isMaximized,
   hasSelection,
   tabs,
@@ -115,7 +120,10 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   onQuickLook,
   onToggleInspector,
   onToggleDarkMode,
+  onMinimizeWindow,
   onToggleMaximize,
+  onCloseWindow,
+  onStartWindowDrag,
   onSelectTab,
   onCloseTab,
   onNewTab,
@@ -207,7 +215,24 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   return (
     <header className="relative z-30 shrink-0 bg-[#F8F9FA]/95 dark:bg-[#232428]/95 backdrop-blur-xl border-b border-neutral-200/90 dark:border-white/[0.08] select-none">
       {/* Row 1 (Top): Multi-Tab Strip + Native Windows 11 Window Caption Controls */}
-      <div className="h-[38px] pl-2 pr-1.5 bg-[#ECEEF1]/90 dark:bg-[#191A1D]/95 border-b border-neutral-200/80 dark:border-white/[0.06] flex items-center justify-between gap-2">
+      <div
+        onMouseDown={(e) => {
+          if (e.button !== 0 || e.detail > 1) return;
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('button, [role="tab"], input, a, [data-no-drag="true"]')) {
+            return;
+          }
+          onStartWindowDrag();
+        }}
+        onDoubleClick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('button, [role="tab"], input, a, [data-no-drag="true"]')) {
+            return;
+          }
+          onToggleMaximize();
+        }}
+        className="h-[38px] pl-2 pr-1.5 bg-[#ECEEF1]/90 dark:bg-[#191A1D]/95 border-b border-neutral-200/80 dark:border-white/[0.06] flex items-center justify-between gap-2"
+      >
         <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar">
           {tabs.map((tab) => {
             const isActive = tab.id === activeTabId;
@@ -262,19 +287,32 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
         </div>
 
         {/* Native Windows 11 Window Controls */}
-        <div className="hidden md:flex items-center shrink-0 pl-2 border-l border-neutral-200/80 dark:border-white/[0.08]">
-          <Tooltip label="最小化预览">
+        <div
+          data-no-drag="true"
+          className={`${isDesktopHost ? 'flex' : 'hidden md:flex'} items-center shrink-0 pl-2 border-l border-neutral-200/80 dark:border-white/[0.08]`}
+        >
+          <Tooltip label={isDesktopHost ? '最小化' : '最小化预览'}>
             <button
               type="button"
-              onClick={onToggleMaximize}
+              aria-label={isDesktopHost ? '最小化' : '最小化预览'}
+              onClick={onMinimizeWindow}
               className="w-9 h-7 flex items-center justify-center rounded-md text-neutral-500 dark:text-neutral-400 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
             >
               <Minus className="w-3.5 h-3.5" />
             </button>
           </Tooltip>
-          <Tooltip label={isMaximized ? '还原窗口边距' : '最大化窗口'}>
+          <Tooltip
+            label={
+              isMaximized
+                ? isDesktopHost
+                  ? '向下还原'
+                  : '还原窗口边距'
+                : '最大化'
+            }
+          >
             <button
               type="button"
+              aria-label={isMaximized ? '向下还原' : '最大化'}
               onClick={onToggleMaximize}
               className="w-9 h-7 flex items-center justify-center rounded-md text-neutral-500 dark:text-neutral-400 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
             >
@@ -285,10 +323,11 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               )}
             </button>
           </Tooltip>
-          <Tooltip label="切换窗口模式">
+          <Tooltip label={isDesktopHost ? '关闭' : '切换窗口模式'}>
             <button
               type="button"
-              onClick={onToggleMaximize}
+              aria-label={isDesktopHost ? '关闭' : '切换窗口模式'}
+              onClick={onCloseWindow}
               className="w-9 h-7 flex items-center justify-center rounded-md text-neutral-500 dark:text-neutral-400 hover:bg-[#E81123] hover:text-white transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
