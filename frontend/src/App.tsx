@@ -1055,6 +1055,13 @@ export const App: React.FC = () => {
         navigateTo({ type: 'folder', folderId: target.rootFolderId });
       } else {
         showToast(`已安全推出 ${target.name}`);
+        const fallbackVol =
+          volumes.find((v) => v.category === 'local' && v.mounted && v.id !== volumeId) ??
+          volumes.find((v) => v.mounted && v.id !== volumeId);
+        const fallback: SpecialLocation = fallbackVol
+          ? { type: 'folder', folderId: fallbackVol.rootFolderId }
+          : { type: 'recents' };
+
         // Redirect tabs that were inside the unmounted volume
         setTabs((prev) =>
           prev.map((t) => {
@@ -1062,7 +1069,6 @@ export const App: React.FC = () => {
               const currentFolderId = t.location.folderId;
               const f = files.find((n) => n.id === currentFolderId);
               if (f?.volumeId === volumeId) {
-                const fallback: SpecialLocation = { type: 'folder', folderId: 'root-local-d' };
                 return {
                   ...t,
                   location: fallback,
