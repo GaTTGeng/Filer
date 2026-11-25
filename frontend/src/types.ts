@@ -5,6 +5,55 @@ export type ViewMode = 'icons' | 'list' | 'columns' | 'gallery';
 export type SortField = 'name' | 'modifiedAt' | 'size' | 'kind';
 export type SortDirection = 'asc' | 'desc';
 
+export type ConflictResolution = 'fail' | 'overwrite' | 'keepBoth' | 'skip';
+
+export type StorageErrorCode =
+  | 'UNKNOWN'
+  | 'INVALID_PATH'
+  | 'VOLUME_NOT_FOUND'
+  | 'VOLUME_ALREADY_REGISTERED'
+  | 'VOLUME_NOT_MOUNTED'
+  | 'PATH_NOT_FOUND'
+  | 'PERMISSION_DENIED'
+  | 'READ_ONLY_VOLUME'
+  | 'ALREADY_EXISTS'
+  | 'NOT_A_DIRECTORY'
+  | 'IS_A_DIRECTORY'
+  | 'DIRECTORY_NOT_EMPTY'
+  | 'INVALID_OPERATION'
+  | 'UNSUPPORTED_OPERATION'
+  | 'INSUFFICIENT_SPACE'
+  | 'NETWORK_TIMEOUT'
+  | 'NETWORK_UNREACHABLE'
+  | 'CANCELLED'
+  | 'IO_ERROR';
+
+export interface StorageErrorPayload {
+  errorCode: StorageErrorCode;
+  rpcCode: number;
+  message: string;
+  volumeId?: string;
+  path?: string;
+  retryable: boolean;
+  details?: string;
+}
+
+export interface StorageAddress {
+  volumeId: string;
+  path: string; // Canonical POSIX-style virtual path starting with '/', root is '/'
+}
+
+export interface StorageCapabilities {
+  supportsPosixMode: boolean;
+  supportsRecycleBin: boolean;
+  supportsSymlinks: boolean;
+  supportsDirectoryWatch: boolean;
+  supportsStreamingRead: boolean;
+  supportsStreamingWrite: boolean;
+  supportsCaseSensitiveNames: boolean;
+  isReadOnly: boolean;
+}
+
 export interface NfsMountConfig {
   host: string;
   port: number;
@@ -33,13 +82,16 @@ export interface StorageVolume {
   subtitle: string;
   category: StorageCategory;
   rootFolderId: string;
+  rootPath?: string; // Always '/' from backend providers
   mounted: boolean;
+  readOnly?: boolean;
   usedBytes: number;
   totalBytes: number;
   fileSystem: string;
   driveLetter?: string;
   nfsConfig?: NfsMountConfig;
   cloudConfig?: CloudMountConfig;
+  capabilities?: StorageCapabilities;
 }
 
 export type FileKind =
@@ -58,6 +110,8 @@ export interface FileNode {
   id: string;
   parentId: string | null;
   volumeId: string;
+  path?: string; // Canonical virtual path within volumeId
+  parentPath?: string | null;
   name: string;
   kind: FileKind;
   kindLabel: string;
@@ -68,6 +122,9 @@ export interface FileNode {
   starred?: boolean;
   trashed?: boolean;
   originalParentId?: string | null;
+  isHidden?: boolean;
+  isReadOnly?: boolean;
+  isSystem?: boolean;
   // Preview payloads
   imageUrl?: string;
   imageDimensions?: string;
@@ -82,6 +139,32 @@ export interface FileNode {
   cloudStatus?: '已同步' | '仅云端' | '正在同步';
   cloudShareEnabled?: boolean;
   etag?: string;
+}
+
+export interface DirectoryListing {
+  address: StorageAddress;
+  entries: FileNode[];
+  listedAtUtc: string;
+}
+
+export interface ListDirectoryOptions {
+  includeHidden?: boolean;
+  resolveSymlinks?: boolean;
+}
+
+export interface CreateDirectoryOptions {
+  createParents?: boolean;
+  posixMode?: number;
+}
+
+export interface CreateFileOptions {
+  overwrite?: boolean;
+  posixMode?: number;
+}
+
+export interface DeleteOptions {
+  recursive?: boolean;
+  useRecycleBin?: boolean;
 }
 
 export type SpecialLocation =
@@ -104,16 +187,22 @@ export interface ClipboardState {
   sourceVolumeId: string;
 }
 
+export type TransferTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+
 export interface TransferTask {
   id: string;
   title: string;
   sourceLabel: string;
   targetLabel: string;
+  source?: StorageAddress;
+  target?: StorageAddress;
   totalBytes: number;
   transferredBytes: number;
+  bytesPerSecond?: number;
   speedLabel: string;
-  status: 'running' | 'completed';
+  status: TransferTaskStatus;
   protocolHint: string;
+  error?: StorageErrorPayload;
 }
 
 export interface ContextMenuState {

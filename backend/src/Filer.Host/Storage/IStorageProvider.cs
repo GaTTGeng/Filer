@@ -1,0 +1,53 @@
+namespace Filer.Host.Storage;
+
+/// <summary>
+/// Unified virtual filesystem provider abstraction implemented by Local, NFS, and future storage backends.
+/// All path parameters use canonical virtual paths starting with '/' where '/' is the volume root.
+/// </summary>
+public interface IStorageProvider
+{
+    string VolumeId { get; }
+    StorageCategory Category { get; }
+    StorageCapabilities Capabilities { get; }
+
+    Task<StorageVolumeDto> GetVolumeInfoAsync(CancellationToken cancellationToken = default);
+
+    Task<DirectoryListingDto> ListDirectoryAsync(
+        string path,
+        ListDirectoryOptions? options = null,
+        CancellationToken cancellationToken = default);
+
+    Task<FileNodeDto> GetNodeAsync(
+        string path,
+        CancellationToken cancellationToken = default);
+
+    Task<FileNodeDto> CreateDirectoryAsync(
+        string path,
+        CreateDirectoryOptions? options = null,
+        CancellationToken cancellationToken = default);
+
+    Task<FileNodeDto> CreateFileAsync(
+        string path,
+        CreateFileOptions? options = null,
+        CancellationToken cancellationToken = default);
+
+    Task<FileNodeDto> MoveAsync(
+        string sourcePath,
+        string destinationPath,
+        ConflictResolution conflictResolution = ConflictResolution.Fail,
+        CancellationToken cancellationToken = default);
+
+    Task DeleteAsync(
+        string path,
+        DeleteOptions? options = null,
+        CancellationToken cancellationToken = default);
+
+    Task<Stream> OpenReadAsync(
+        string path,
+        CancellationToken cancellationToken = default);
+
+    Task<Stream> OpenWriteAsync(
+        string path,
+        WriteFileOptions? options = null,
+        CancellationToken cancellationToken = default);
+}

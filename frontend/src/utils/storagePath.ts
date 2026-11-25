@@ -1,0 +1,104 @@
+import { StorageAddress } from '../types';
+
+export const STORAGE_ROOT_PATH = '/';
+
+export function validateVolumeId(volumeId: string): string {
+  const trimmed = volumeId.trim();
+  if (!trimmed) {
+    throw new Error('Volume ID must not be empty.');
+  }
+  if (
+    trimmed.includes('\0') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes(':')
+  ) {
+    throw new Error(`Volume ID '${volumeId}' contains invalid characters.`);
+  }
+  return trimmed;
+}
+
+export function normalizeStoragePath(path?: string | null): string {
+  if (!path) {
+    return STORAGE_ROOT_PATH;
+  }
+
+  if (path.includes('\0')) {
+    throw new Error('Path must not contain null characters.');
+  }
+
+  const unified = path.replace(/\\/g, '/');
+  if (!unified || unified === STORAGE_ROOT_PATH) {
+    return STORAGE_ROOT_PATH;
+  }
+
+  const rawSegments = unified.split('/').filter((segment) => segment.length > 0);
+  const resolved: string[] = [];
+
+  for (const segment of rawSegments) {
+    if (segment === '.') {
+      continue;
+    }
+    if (segment === '..') {
+      if (resolved.length === 0) {
+        throw new Error(`Path '${path}' attempts to traverse above the volume root.`);
+      }
+      resolved.pop();
+      continue;
+    }
+    resolved.push(segment);
+  }
+
+  return resolved.length === 0 ? STORAGE_ROOT_PATH : `/${resolved.join('/')}`;
+}
+
+export function isRootStoragePath(path?: string | null): boolean {
+  return normalizeStoragePath(path) === STORAGE_ROOT_PATH;
+}
+
+export function getStoragePathSegments(path?: string | null): string[] {
+  const normalized = normalizeStoragePath(path);
+  return normalized === STORAGE_ROOT_PATH ? [] : normalized.slice(1).split('/');
+}
+
+export function getParentStoragePath(path?: string | null): string | null {
+  const normalized = normalizeStoragePath(path);
+  if (normalized === STORAGE_ROOT_PATH) {
+    return null;
+  }
+  const lastSlash = normalized.lastIndexOf('/');
+  return lastSlash <= 0 ? STORAGE_ROOT_PATH : normalized.slice(0, lastSlash);
+}
+
+export function getStorageFileName(path?: string | null): string {
+  const normalized = normalizeStoragePath(path);
+  if (normalized === STORAGE_ROOT_PATH) {
+    return '';
+  }
+  const lastSlash = normalized.lastIndexOf('/');
+  return lastSlash < 0 ? normalized : normalized.slice(lastSlash + 1);
+}
+
+export function combineStoragePath(basePath: string | null | undefined, ...segments: string[]): string {
+  let current = normalizeStoragePath(basePath);
+  for (const segment of segments) {
+    if (!segment) {
+      continue;
+    }
+    const cleaned = segment.replace(/\\/g, '/').replace(/^\/+/, '');
+    current = normalizeStoragePath(current === STORAGE_ROOT_PATH ? `/${cleaned}` : `${current}/${cleaned}`);
+  }
+  return current;
+}
+
+export function createStorageAddress(volumeId: string, path: string = STORAGE_ROOT_PATH): StorageAddress {
+  return {
+    volumeId: validateVolumeId(volumeId),
+    path: normalizeStoragePath(path),
+  };
+}
+
+export function toStorageNodeId(address: StorageAddress): string {
+  const normalized = createStorageAddress(address.volumeId, address.path);
+  return `${normalized.volumeId}:${normalized.path}`;
+}
