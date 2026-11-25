@@ -7,14 +7,19 @@ export function validateVolumeId(volumeId: string): string {
   if (!trimmed) {
     throw new Error('Volume ID must not be empty.');
   }
-  if (trimmed.includes('\0') || trimmed.includes('/') || trimmed.includes('\\')) {
+  if (
+    trimmed.includes('\0') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes(':')
+  ) {
     throw new Error(`Volume ID '${volumeId}' contains invalid characters.`);
   }
   return trimmed;
 }
 
 export function normalizeStoragePath(path?: string | null): string {
-  if (!path || !path.trim()) {
+  if (!path) {
     return STORAGE_ROOT_PATH;
   }
 
@@ -22,7 +27,7 @@ export function normalizeStoragePath(path?: string | null): string {
     throw new Error('Path must not contain null characters.');
   }
 
-  const unified = path.trim().replace(/\\/g, '/');
+  const unified = path.replace(/\\/g, '/');
   if (!unified || unified === STORAGE_ROOT_PATH) {
     return STORAGE_ROOT_PATH;
   }
@@ -77,7 +82,7 @@ export function getStorageFileName(path?: string | null): string {
 export function combineStoragePath(basePath: string | null | undefined, ...segments: string[]): string {
   let current = normalizeStoragePath(basePath);
   for (const segment of segments) {
-    if (!segment || !segment.trim()) {
+    if (!segment) {
       continue;
     }
     const cleaned = segment.replace(/\\/g, '/').replace(/^\/+/, '');

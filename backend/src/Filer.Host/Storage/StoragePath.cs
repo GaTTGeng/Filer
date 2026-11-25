@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Filer.Host.Storage;
 
 public static class StoragePath
@@ -15,11 +17,14 @@ public static class StoragePath
         }
 
         var trimmed = volumeId.Trim();
-        if (trimmed.Contains('\0') || trimmed.Contains('/') || trimmed.Contains('\\'))
+        if (trimmed.Contains('\0') ||
+            trimmed.Contains('/') ||
+            trimmed.Contains('\\') ||
+            trimmed.Contains(':'))
         {
             throw new StorageException(
                 StorageErrorCode.InvalidPath,
-                $"Volume ID '{volumeId}' contains invalid path separator or control characters.",
+                $"Volume ID '{volumeId}' contains invalid delimiter or control characters.",
                 volumeId: volumeId);
         }
 
@@ -28,7 +33,7 @@ public static class StoragePath
 
     public static bool TryNormalize(string? path, out string normalized, out string? error)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        if (string.IsNullOrEmpty(path))
         {
             normalized = Root;
             error = null;
@@ -42,7 +47,7 @@ public static class StoragePath
             return false;
         }
 
-        var unified = path.Trim().Replace('\\', Separator);
+        var unified = path.Replace('\\', Separator);
         if (unified.Length == 0 || unified == Root)
         {
             normalized = Root;
@@ -146,7 +151,7 @@ public static class StoragePath
         var combined = current;
         foreach (var segment in segments)
         {
-            if (string.IsNullOrWhiteSpace(segment))
+            if (string.IsNullOrEmpty(segment))
             {
                 continue;
             }
@@ -177,7 +182,7 @@ public static class StoragePath
 
     public static string FromNativeRelativePath(string? nativeRelativePath)
     {
-        if (string.IsNullOrWhiteSpace(nativeRelativePath))
+        if (string.IsNullOrEmpty(nativeRelativePath))
         {
             return Root;
         }
@@ -191,10 +196,13 @@ public sealed record StorageAddress
     public string VolumeId { get; init; } = string.Empty;
     public string Path { get; init; } = StoragePath.Root;
 
+    [JsonIgnore]
     public bool IsRoot => StoragePath.IsRoot(Path);
 
+    [JsonIgnore]
     public string Name => StoragePath.GetFileName(Path);
 
+    [JsonIgnore]
     public StorageAddress? Parent
     {
         get

@@ -7,7 +7,6 @@ public sealed class StoragePathTests
     [Theory]
     [InlineData(null, "/")]
     [InlineData("", "/")]
-    [InlineData("   ", "/")]
     [InlineData("/", "/")]
     [InlineData("///", "/")]
     [InlineData("\\", "/")]
@@ -18,6 +17,9 @@ public sealed class StoragePathTests
     [InlineData("Users/Alice/./Projects/../Documents/report.pdf", "/Users/Alice/Documents/report.pdf")]
     [InlineData("\\srv\\media\\.\\2026\\..\\raw\\clip.mov", "/srv/media/raw/clip.mov")]
     [InlineData("/中文目录/子目录/测试 文件.txt", "/中文目录/子目录/测试 文件.txt")]
+    [InlineData("/report.txt ", "/report.txt ")]
+    [InlineData("/ leading.txt", "/ leading.txt")]
+    [InlineData("   ", "/   ")]
     public void Normalize_CanonicalizesSeparatorsAndSegments(string? input, string expected)
     {
         var normalized = StoragePath.Normalize(input);
@@ -61,7 +63,8 @@ public sealed class StoragePathTests
     {
         Assert.Equal("/Users/Alice/docs/notes.txt", StoragePath.Combine("/", "Users\\Alice", "docs", "notes.txt"));
         Assert.Equal("/Users/Bob", StoragePath.Combine("/Users/Alice", "..", "Bob"));
-        Assert.Equal("/Users/Alice", StoragePath.Combine("/Users/Alice/", "", "   "));
+        Assert.Equal("/Users/Alice", StoragePath.Combine("/Users/Alice/", ""));
+        Assert.Equal("/Users/Alice/report.txt ", StoragePath.Combine("/Users/Alice", "report.txt "));
     }
 
     [Fact]
@@ -102,6 +105,7 @@ public sealed class StoragePathTests
     [InlineData("vol/bad")]
     [InlineData("vol\\bad")]
     [InlineData("vol\0bad")]
+    [InlineData("nas:media")]
     public void ValidateVolumeId_RejectsInvalidIds(string invalidVolumeId)
     {
         var ex = Assert.Throws<StorageException>(() => StorageAddress.Create(invalidVolumeId, "/"));

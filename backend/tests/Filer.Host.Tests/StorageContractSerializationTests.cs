@@ -134,4 +134,24 @@ public sealed class StorageContractSerializationTests
         Assert.Equal("\"cancelled\"", JsonSerializer.Serialize(TransferTaskStatus.Cancelled, BridgeJsonOptions.Default));
         Assert.Equal("\"symlink\"", JsonSerializer.Serialize(FileKind.Symlink, BridgeJsonOptions.Default));
     }
+
+    [Fact]
+    public void StorageAddress_SerializesOnlyVolumeIdAndPath_EvenForDeeplyNestedPaths()
+    {
+        var deepPath = "/" + string.Join('/', Enumerable.Range(1, 100).Select(i => $"dir{i}"));
+        var listing = new DirectoryListingDto
+        {
+            Address = StorageAddress.Create("vol-nfs-media", deepPath),
+            Entries = Array.Empty<FileNodeDto>(),
+        };
+
+        var json = JsonSerializer.Serialize(listing, BridgeJsonOptions.Default);
+        using var doc = JsonDocument.Parse(json);
+        var address = doc.RootElement.GetProperty("address");
+
+        var propertyNames = address.EnumerateObject().Select(p => p.Name).OrderBy(n => n).ToArray();
+        Assert.Equal(["path", "volumeId"], propertyNames);
+        Assert.Equal("vol-nfs-media", address.GetProperty("volumeId").GetString());
+        Assert.Equal(deepPath, address.GetProperty("path").GetString());
+    }
 }
