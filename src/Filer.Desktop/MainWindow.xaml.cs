@@ -210,8 +210,13 @@ public partial class MainWindow : Window
               <div class="card">
                 <h1>{{WebUtility.HtmlEncode(title)}}</h1>
                 <p>{{detailHtml}}</p>
-                <button onclick="window.location.href = {{safeRetryUrl}}">重新连接</button>
+                <button id="retry-btn" type="button">重新连接</button>
               </div>
+              <script>
+                document.getElementById('retry-btn').addEventListener('click', function () {
+                  window.location.href = {{safeRetryUrl}};
+                });
+              </script>
             </body>
             </html>
             """;
