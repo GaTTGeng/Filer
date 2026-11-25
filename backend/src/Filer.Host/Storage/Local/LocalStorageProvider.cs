@@ -284,7 +284,60 @@ public sealed class LocalStorageProvider : IStorageProvider
         }
 
         var relative = StoragePath.ToNativeRelativePath(normalized, Path.DirectorySeparatorChar);
-        return Path.Combine(RootNativePath, relative);
+        if (IsDriveQualifiedOrRooted(relative))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                $"Path '{virtualPath}' must be relative to volume '{VolumeId}' and cannot contain a drive qualifier or root prefix.",
+                VolumeId,
+                normalized);
+        }
+
+        var combined = Path.Combine(RootNativePath, relative);
+        var fullRoot = Path.GetFullPath(RootNativePath);
+        var fullCombined = Path.GetFullPath(combined);
+
+        var rootWithSep = fullRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? fullRoot
+            : fullRoot + Path.DirectorySeparatorChar;
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        if (!string.Equals(fullCombined, fullRoot, comparison) &&
+            !fullCombined.StartsWith(rootWithSep, comparison))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                $"Resolved path for '{virtualPath}' escapes volume root '{VolumeId}'.",
+                VolumeId,
+                normalized);
+        }
+
+        return fullCombined;
+    }
+
+    private static bool IsDriveQualifiedOrRooted(string relativePath)
+    {
+        if (string.IsNullOrEmpty(relativePath))
+        {
+            return false;
+        }
+
+        if (Path.IsPathRooted(relativePath))
+        {
+            return true;
+        }
+
+        // Guard Windows drive-letter prefixes (e.g., "D:\Data" or "D:Data") even when running on non-Windows hosts.
+        if (relativePath.Length >= 2 &&
+            char.IsAsciiLetter(relativePath[0]) &&
+            relativePath[1] == ':')
+        {
+            return true;
+        }
+
+        return false;
     }
 
     public static StorageVolumeDto ToVolumeDto(LocalDriveSnapshot snapshot)

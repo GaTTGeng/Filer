@@ -432,8 +432,45 @@ export const App: React.FC = () => {
 
         setFiles((prev) => {
           const previousById = new Map(prev.map((n) => [n.id, n]));
+          const nextEntryIds = new Set(listing.entries.map((entry) => entry.id));
+
+          // Evict removed direct children AND all of their cached descendants so deleted subtrees
+          // do not linger in global search, Recents, or Favorites.
+          const childrenByParent = new Map<string, string[]>();
+          for (const node of prev) {
+            if (!node.parentId) continue;
+            const list = childrenByParent.get(node.parentId);
+            if (list) {
+              list.push(node.id);
+            } else {
+              childrenByParent.set(node.parentId, [node.id]);
+            }
+          }
+
+          const evictedIds = new Set<string>();
+          const queue: string[] = [];
+          for (const node of prev) {
+            if (node.parentId === folderId && !nextEntryIds.has(node.id)) {
+              evictedIds.add(node.id);
+              queue.push(node.id);
+            }
+          }
+          while (queue.length > 0) {
+            const currentId = queue.pop()!;
+            const childIds = childrenByParent.get(currentId);
+            if (!childIds) continue;
+            for (const childId of childIds) {
+              if (!evictedIds.has(childId)) {
+                evictedIds.add(childId);
+                queue.push(childId);
+              }
+            }
+          }
+
           // Replace direct children of the listed folder while preserving ancestor nodes and other folders.
-          const withoutOldChildren = prev.filter((n) => n.parentId !== folderId);
+          const withoutOldChildren = prev.filter(
+            (n) => n.parentId !== folderId && !evictedIds.has(n.id)
+          );
           const byId = new Map(withoutOldChildren.map((n) => [n.id, n]));
           for (const ancestor of ancestors) {
             if (!byId.has(ancestor.id)) {

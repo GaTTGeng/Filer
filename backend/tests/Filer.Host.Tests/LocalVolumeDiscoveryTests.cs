@@ -412,6 +412,28 @@ public sealed class LocalVolumeDiscoveryTests
             evt.Contains("\"vol-local-e\"", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("/D:/Data")]
+    [InlineData("/d:/secret/file.txt")]
+    [InlineData("/C:Windows")]
+    public void LocalStorageProvider_ToNativePath_RejectsDriveQualifiedPaths(string invalidVirtualPath)
+    {
+        var provider = new LocalStorageProvider(new LocalDriveSnapshot
+        {
+            VolumeId = "vol-local-c",
+            RootNativePath = Path.GetTempPath(),
+            DriveLetter = "C:",
+            DriveType = LocalDriveType.Fixed,
+            FileSystem = "NTFS",
+            TotalBytes = 100 * GiB,
+            FreeBytes = 50 * GiB,
+            IsReady = true,
+        });
+
+        var ex = Assert.Throws<StorageException>(() => provider.ToNativePath(invalidVirtualPath));
+        Assert.Equal(StorageErrorCode.InvalidPath, ex.ErrorCode);
+    }
+
     private sealed class FakeDriveEnumerator : ILocalDriveEnumerator
     {
         private readonly Func<IReadOnlyList<LocalDriveSnapshot>> _provider;
