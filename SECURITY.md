@@ -2,21 +2,21 @@
 
 ## Supported Versions
 
-Security fixes are applied to the latest released version. Older versions may require upgrading.
+Security fixes are applied to the latest version on `main` and the most recent release.
 
 ## Reporting a Vulnerability
 
 Do not open a public issue for a suspected vulnerability.
 
-Use GitHub private vulnerability reporting for the repository when available. Otherwise, contact the repository owner privately through their GitHub profile and include:
+Use GitHub private vulnerability reporting for [GaTTGeng/Filer](https://github.com/GaTTGeng/Filer/security/advisories/new) when available. Otherwise, contact the repository owner privately through their GitHub profile and include:
 
-- The affected package and version.
+- The affected component (`Filer.Desktop`, `Filer.Host`, or `frontend`) and version/commit.
 - A minimal reproduction or proof of concept.
 - The expected impact.
 - Any suggested mitigation.
 
-Please allow maintainers reasonable time to investigate before public disclosure.
+If the vulnerability is in the underlying NFS protocol client library, please report it to [GaTTGeng/NfsSharp](https://github.com/GaTTGeng/NfsSharp/security/advisories/new).
 
 ## Credential Safety
 
-NfsSharp does not require repository-stored NuGet API keys. Releases use NuGet Trusted Publishing and GitHub Actions OIDC. Never commit NFS credentials, Kerberos material, NuGet keys, or private server addresses.
+Never commit NFS credentials, Kerberos keytabs, cloud storage tokens, or private server addresses to the repository.

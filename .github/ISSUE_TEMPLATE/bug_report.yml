@@ -1,99 +1,57 @@
 name: Bug Report
-description: Report a bug in NfsSharp
+description: Report a bug in Filer
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. Please provide enough detail for the issue to be reproduced.
+        Thanks for reporting a bug in Filer. Please provide enough detail for the issue to be reproduced.
+        If the issue is strictly inside the underlying `NfsSharp` protocol library, please consider filing it in `GaTTGeng/NfsSharp`.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Desktop Host (WPF / WebView2)
+        - Backend / Bridge (Filer.Host)
+        - Frontend UI (React)
+        - Local Storage
+        - NFS Integration
+        - Build / Packaging
+        - Other or unsure
+    validations:
+      required: true
 
   - type: input
     id: version
     attributes:
-      label: NfsSharp version
-      description: Which NfsSharp package version are you using?
-      placeholder: "1.0.0"
-    validations:
-      required: true
-
-  - type: dropdown
-    id: package
-    attributes:
-      label: Package
-      options:
-        - NfsSharp.Client
-        - NfsSharp.Protocol
-        - Both or unsure
+      label: Filer version or commit
+      placeholder: "v0.1.0 or commit SHA"
     validations:
       required: true
 
   - type: input
-    id: dotnet-version
+    id: environment
     attributes:
-      label: .NET version
-      description: Which target framework and SDK version are you using?
-      placeholder: "net8.0 with SDK 8.0.4xx"
+      label: Environment
+      description: Windows version, WebView2 Runtime version, .NET SDK / Node.js version (if building from source).
+      placeholder: "Windows 11 24H2, .NET 8.0, Node 22"
     validations:
       required: true
-
-  - type: dropdown
-    id: protocol
-    attributes:
-      label: NFS protocol
-      options:
-        - NFSv3
-        - NFSv4.0 (experimental)
-        - NFSv4.1 (experimental)
-        - NFSv4.2 (experimental)
-        - Not protocol-specific or unsure
-    validations:
-      required: true
-
-  - type: input
-    id: server
-    attributes:
-      label: NFS server
-      description: Identify the server implementation and version when known.
-      placeholder: "Linux nfs-kernel-server 2.6.x"
 
   - type: textarea
-    id: description
+    id: reproduction
     attributes:
-      label: What happened?
-      description: Describe the observed behavior clearly.
+      label: Steps to reproduce
+      description: Provide clear steps to reproduce the issue.
     validations:
       required: true
 
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior
-      description: What did you expect to happen?
+      label: Expected vs. actual behavior
+      description: Describe what you expected to happen and what actually happened.
     validations:
       required: true
-
-  - type: textarea
-    id: repro
-    attributes:
-      label: Steps to reproduce
-      description: Provide the smallest code sample and server setup that reproduces the issue.
-      placeholder: |
-        1. Connect to ...
-        2. Mount ...
-        3. Call ...
-        4. Observe ...
-    validations:
-      required: true
-
-  - type: textarea
-    id: logs
-    attributes:
-      label: Relevant logs or error output
-      description: Remove credentials, hostnames, file contents, and other sensitive data.
-      render: shell
-
-  - type: textarea
-    id: context
-    attributes:
-      label: Additional context
-      description: Include client OS, transport details, authentication mode, or packet captures when relevant.

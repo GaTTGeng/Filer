@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Description>Cross-platform desktop host core, JSON-RPC bridge dispatcher, and loopback HTTP/WebSocket server for Filer.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NfsSharp.Client" Version="1.3.0" />
+  </ItemGroup>
+
+</Project>

@@ -1,166 +1,84 @@
-# NfsSharp
+# Filer
 
-[![CI](https://github.com/GaTTGeng/NfsSharp/actions/workflows/ci.yml/badge.svg)](https://github.com/GaTTGeng/NfsSharp/actions/workflows/ci.yml)
-[![NuGet](https://img.shields.io/nuget/v/NfsSharp.Client.svg)](https://www.nuget.org/packages/NfsSharp.Client)
-[![NuGet Downloads](https://img.shields.io/nuget/dt/NfsSharp.Client.svg)](https://www.nuget.org/packages/NfsSharp.Client)
-[![License](https://img.shields.io/github/license/GaTTGeng/NfsSharp.svg)](LICENSE)
+English | [简体中文](README.zh-CN.md)
 
-[简体中文](README.zh-CN.md)
+**Filer** is a macOS Finder-inspired unified file manager for Windows, built with a **.NET 8 + WPF + WebView2** desktop host and a **React + TypeScript + Tailwind CSS** frontend. It manages local Windows volumes and remote NFS shares in one workspace, using [`NfsSharp.Client`](https://github.com/GaTTGeng/NfsSharp) via NuGet for managed NFS protocol access.
 
-NfsSharp is a managed NFS client SDK for .NET. It provides asynchronous APIs for discovering exports, mounting an export, browsing directories, reading and writing files, managing links and attributes, and querying file-system capabilities without invoking native NFS command-line tools.
+> [!NOTE]
+> Filer consumes [`NfsSharp.Client`](https://www.nuget.org/packages/NfsSharp.Client) as a NuGet dependency. The NFS protocol library itself is developed and maintained in the separate [GaTTGeng/NfsSharp](https://github.com/GaTTGeng/NfsSharp) repository.
 
-The high-level `NfsClient` facade currently supports NFSv3 over TCP. A lower-level `NfsV4Client` provides experimental NFSv4.0, NFSv4.1, and NFSv4.2 COMPOUND APIs; that surface is not yet covered by the same compatibility and integration guarantees as the NFSv3 client.
+## Repository Structure
 
-## Packages
-
-| Package | Purpose |
-| --- | --- |
-| [`NfsSharp.Client`](https://www.nuget.org/packages/NfsSharp.Client) | High-level NFSv3 client plus experimental direct NFSv4 COMPOUND APIs. |
-| [`NfsSharp.Protocol`](https://www.nuget.org/packages/NfsSharp.Protocol) | XDR primitives, NFSv3/NFSv4 models, status codes, and RPCSEC_GSS abstractions. |
-
-Most applications should install `NfsSharp.Client`; it brings in `NfsSharp.Protocol` transitively.
-
-## Requirements
-
-- .NET 8, .NET 9, or .NET 10.
-- An NFSv3 server reachable over TCP.
-- Access to portmapper/rpcbind, mountd, and the NFS service.
-- Server permissions matching the configured AUTH_SYS identity.
-- A privileged source port may be required by some servers. It is enabled by default and may require elevated process permissions.
-
-.NET Framework is not supported because the packages do not currently target .NET Standard.
-
-## Installation
-
-```powershell
-dotnet add package NfsSharp.Client
+```text
+Filer/
+├── Filer.sln                        # .NET solution for backend and desktop host
+├── NuGet.config                     # NuGet package sources
+├── frontend/                        # React + Vite + TypeScript UI
+│   ├── index.html
+│   ├── package.json
+│   ├── tsconfig.json
+│   ├── vite.config.ts
+│   └── src/
+│       ├── bridge/                  # WebView2 / Loopback HTTP+WS RPC client
+│       ├── components/              # Finder-style UI components
+│       ├── data/                    # Initial/mock workspace data (being replaced in M2-M4)
+│       ├── assets/                  # Static preview assets
+│       └── utils/
+├── backend/                         # .NET 8 desktop host and bridge services
+│   ├── Directory.Build.props
+│   ├── src/
+│   │   ├── Filer.Host/              # Cross-platform JSON-RPC dispatcher, loopback HTTP/WS server, host helpers
+│   │   └── Filer.Desktop/           # Windows WPF + WebView2 desktop shell
+│   └── tests/
+│       └── Filer.Host.Tests/        # xUnit tests for host & bridge core
+└── docs/                            # Project documentation
 ```
 
-For protocol-only scenarios:
+## Prerequisites
 
-```powershell
-dotnet add package NfsSharp.Protocol
-```
+- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (for building `Filer.Host`, `Filer.Desktop`, and running backend tests)
+- [Node.js 22+](https://nodejs.org/) and `npm` (for developing and building the frontend)
+- Windows 10/11 with Microsoft Edge WebView2 Runtime (required to run `Filer.Desktop`; `Filer.Host` and `Filer.Host.Tests` run cross-platform)
 
 ## Quick Start
 
-```csharp
-using NfsSharp.Client;
+### 1. Frontend
 
-await using var client = new NfsClientBuilder()
-    .WithCredentials(userId: 1000, groupId: 1000)
-    .WithPrivilegedSourcePort(false)
-    .Build();
-
-await client.ConnectAsync("nfs.example.internal");
-
-var exports = await client.GetExportedDevicesAsync();
-foreach (var export in exports)
-{
-    Console.WriteLine(export.Path);
-}
-
-await client.MountDeviceAsync("/srv/data");
-
-var entries = await client.GetItemListAsync(".");
-foreach (var entry in entries)
-{
-    Console.WriteLine(entry.Name);
-}
-
-await using var destination = File.Create("download.bin");
-await client.ReadAsync("backups/latest.bin", destination);
-
-await client.UnMountDeviceAsync();
+```bash
+cd frontend
+npm install
+npm run dev      # Start Vite dev server at http://localhost:3000
+npm run lint     # TypeScript type-check (tsc --noEmit)
+npm run build    # Production build -> frontend/dist/
 ```
 
-## Direct NFSv3 Client
+### 2. Backend & Desktop Host
 
-Applications that prefer a direct mounted client can use `NfsV3Client`:
-
-```csharp
-using NfsSharp.Client;
-using NfsSharp.Protocol;
-
-var options = new NfsClientOptions
-{
-    UserId = 1000,
-    GroupId = 1000,
-    UsePrivilegedSourcePort = false,
-    CommandTimeout = TimeSpan.FromSeconds(30)
-};
-
-await using var client = await NfsV3Client.ConnectAsync(
-    "nfs.example.internal",
-    "/srv/data",
-    options,
-    CancellationToken.None);
-
-var attributes = await client.GetAttributesAsync("documents/report.pdf", CancellationToken.None);
-Console.WriteLine($"{attributes.Size} bytes");
+```bash
+dotnet restore Filer.sln
+dotnet build Filer.sln --configuration Release --no-restore
+dotnet test Filer.sln --configuration Release --no-build --no-restore
 ```
 
-## Supported Operations
+When `frontend/dist/index.html` exists, building `backend/src/Filer.Desktop` automatically bundles `frontend/dist/` into the desktop output directory (`dist/`).
 
-- Export discovery and mount/unmount.
-- Path lookup and attribute queries.
-- Directory listing through READDIR and READDIRPLUS.
-- Streaming and offset-based file reads and writes, including staged streamed file replacement and result-returning write and commit APIs for stability and verifier inspection.
-- File and directory creation and deletion.
-- Rename, symbolic links, and hard links.
-- Permission, ownership, timestamp, file-size, and guarded attribute updates.
-- ACCESS, READLINK, COMMIT, FSSTAT, FSINFO, and PATHCONF.
-- Configurable retries, timeouts, socket options, directory caching, logging, and AUTH_SYS identity.
-- RPCSEC_GSS negotiation/extension hooks, fail-closed context/data reply-verifier checks, and protected-body validation for integrity/privacy services. `WithKerberos` creates and disposes an independent mechanism for each mounted session and currently uses an experimental Linux MIT GSSAPI mechanism with the process credential cache; explicit credentials and other platforms are not supported. `NoOpGssMechanism` is restricted to protocol fixtures and rejected in client configuration. The [Kerberos fixture](tests/integration/README.md#kerberos-integration-fixture) verifies NFS-Ganesha 4.3 on Linux for context lifecycle, concurrent calls, data I/O, authorization, verifier/body tampering, expiry rollover, and service keytab rekey; Linux kernel NFS with Kerberos, non-Linux platforms, explicit credentials, and transparent context refresh remain unverified. Do not treat this surface as a cross-platform or multi-server Kerberos production guarantee.
-- Experimental NFSv4.0, NFSv4.1, and NFSv4.2 COMPOUND operations through `NfsV4Client`.
+### 3. Running `Filer.Desktop` on Windows
 
-## Current Scope
-
-- NFSv3 over TCP is the primary supported protocol and the only protocol exposed by the high-level facade.
-- NFSv2 is not implemented.
-- NFSv4 APIs are experimental and currently lack dedicated automated and multi-server integration coverage.
-- End-to-end behavior depends on the server's export policy, identity mapping, firewall, rpcbind, and mountd configuration.
-- The automated suite covers protocol encoding and local behavior. CI runs the NFSv3 integration suite against NFS-Ganesha and the Ubuntu Linux kernel NFS server; a broader server interoperability matrix remains a roadmap item.
+- **Development mode** (Debug build default, or `--dev` / `FILER_UI_MODE=dev`): loads the Vite dev server at `http://localhost:3000` (override with `--dev-url` or `FILER_DEV_SERVER_URL`).
+- **Production mode** (Release build default, or `--prod` / `FILER_UI_MODE=prod`): serves `dist/` via WebView2 virtual host mapping (`https://app.filer.local/index.html`, override with `--dist-dir` or `FILER_DIST_DIR`).
 
 ## Documentation
 
-- [Documentation index](https://github.com/GaTTGeng/NfsSharp/blob/HEAD/docs/README.md)
-- [NFSv3 integration tests](https://github.com/GaTTGeng/NfsSharp/blob/HEAD/tests/integration/README.md)
+- [Documentation index](docs/README.md)
+- [Contributing guide](CONTRIBUTING.md)
+- [Support](SUPPORT.md)
+- [Security policy](SECURITY.md)
+- [Changelog](CHANGELOG.md)
 
-## Build
+## Related Projects
 
-```powershell
-dotnet restore NfsSharp.sln
-dotnet build NfsSharp.sln --configuration Release --no-restore
-dotnet test NfsSharp.sln --configuration Release --no-build --no-restore
-```
-
-## Pack
-
-```powershell
-dotnet pack NfsSharp.sln --configuration Release --no-build --output artifacts/packages
-```
-
-NuGet metadata is defined in `src/Directory.Build.props`. Package artifacts include this README, SourceLink information, and symbol packages.
-
-## Continuous Integration and Release
-
-- `.github/workflows/ci.yml` restores, builds, tests, packs, and uploads package artifacts for pushes and pull requests.
-- `.github/workflows/release-nuget.yml` builds versioned packages and publishes them to NuGet.org using Trusted Publishing.
-- A tag such as `<version>` or `v<version>` resolves to the corresponding NuGet package version.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## Security
-
-Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
-
-## Support
-
-See [SUPPORT.md](SUPPORT.md) for usage questions and bug reports.
+- [NfsSharp](https://github.com/GaTTGeng/NfsSharp) — Managed .NET NFS client SDK (`NfsSharp.Client` / `NfsSharp.Protocol`) used by Filer for NFSv3/NFSv4 connectivity.
 
 ## License
 
-NfsSharp is licensed under the [MIT License](LICENSE).
+MIT — see [LICENSE](LICENSE).

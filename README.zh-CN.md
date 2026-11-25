@@ -1,127 +1,84 @@
-# NfsSharp
+# Filer
 
-[![CI](https://github.com/GaTTGeng/NfsSharp/actions/workflows/ci.yml/badge.svg)](https://github.com/GaTTGeng/NfsSharp/actions/workflows/ci.yml)
-[![NuGet](https://img.shields.io/nuget/v/NfsSharp.Client.svg)](https://www.nuget.org/packages/NfsSharp.Client)
-[![License](https://img.shields.io/github/license/GaTTGeng/NfsSharp.svg)](LICENSE)
+[English](README.md) | 简体中文
 
-[English](README.md)
+**Filer** 是一款面向 Windows 的类 macOS 访达（Finder）统一文件管理中心，采用 **.NET 8 + WPF + WebView2** 作为桌面宿主壳、**React + TypeScript + Tailwind CSS** 构建前端界面。它在一个工作区内统一管理 Windows 本地磁盘与远程 NFS 共享盘，并通过 NuGet 引用 [`NfsSharp.Client`](https://github.com/GaTTGeng/NfsSharp) 提供托管 NFS 协议能力。
 
-NfsSharp 是一个面向 .NET 的托管 NFS 客户端 SDK。它提供异步 API，可用于发现导出目录、挂载导出、浏览目录、读写文件、管理链接和属性，以及查询文件系统能力，无需调用本机 NFS 命令行工具。
+> [!NOTE]
+> 本仓库仅通过 NuGet 引用 [`NfsSharp.Client`](https://www.nuget.org/packages/NfsSharp.Client)。底层 NFS 协议库本身位于独立仓库 [GaTTGeng/NfsSharp](https://github.com/GaTTGeng/NfsSharp) 中开发与维护。
 
-高层 `NfsClient` facade 当前支持基于 TCP 的 NFSv3。较低层的 `NfsV4Client` 提供实验性的 NFSv4.0、NFSv4.1 和 NFSv4.2 COMPOUND API，但目前还没有达到与 NFSv3 客户端相同的兼容性和集成验证水平。
+## 仓库目录结构
 
-## NuGet 包
-
-| 包 | 用途 |
-| --- | --- |
-| [`NfsSharp.Client`](https://www.nuget.org/packages/NfsSharp.Client) | 高层 NFSv3 客户端，以及实验性的直接 NFSv4 COMPOUND API。 |
-| [`NfsSharp.Protocol`](https://www.nuget.org/packages/NfsSharp.Protocol) | XDR 基础类型、NFSv3/NFSv4 模型、状态码和 RPCSEC_GSS 抽象。 |
-
-大多数应用只需要安装 `NfsSharp.Client`，它会传递引用 `NfsSharp.Protocol`。
+```text
+Filer/
+├── Filer.sln                        # .NET 后端与桌面宿主解决方案
+├── NuGet.config                     # NuGet 包源配置
+├── frontend/                        # React + Vite + TypeScript 前端工程
+│   ├── index.html
+│   ├── package.json
+│   ├── tsconfig.json
+│   ├── vite.config.ts
+│   └── src/
+│       ├── bridge/                  # WebView2 / Loopback HTTP+WS RPC 客户端
+│       ├── components/              # 类访达 UI 组件
+│       ├── data/                    # 初始/原型数据（M2-M4 逐步替换为真实后端数据）
+│       ├── assets/                  # 静态预览资源
+│       └── utils/
+├── backend/                         # .NET 8 后端与桌面宿主工程
+│   ├── Directory.Build.props
+│   ├── src/
+│   │   ├── Filer.Host/              # 跨平台 JSON-RPC 调度器、Loopback HTTP/WS 服务与宿主核心
+│   │   └── Filer.Desktop/           # Windows WPF + WebView2 桌面宿主壳
+│   └── tests/
+│       └── Filer.Host.Tests/        # 后端核心与桥接层 xUnit 单元测试
+└── docs/                            # 项目文档
+```
 
 ## 环境要求
 
-- .NET 8、.NET 9 或 .NET 10。
-- 可通过 TCP 访问的 NFSv3 服务端。
-- 能访问 portmapper/rpcbind、mountd 和 NFS 服务。
-- 服务端允许配置的 AUTH_SYS 用户身份访问。
-- 部分服务端要求客户端使用特权源端口。该选项默认开启，进程可能需要更高权限。
-
-当前包不面向 .NET Standard，因此不支持 .NET Framework。
-
-## 安装
-
-```powershell
-dotnet add package NfsSharp.Client
-```
-
-只使用协议层时：
-
-```powershell
-dotnet add package NfsSharp.Protocol
-```
+- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)（用于构建 `Filer.Host`、`Filer.Desktop` 与运行后端测试）
+- [Node.js 22+](https://nodejs.org/) 与 `npm`（用于前端开发与打包）
+- Windows 10/11 及 Microsoft Edge WebView2 Runtime（运行 `Filer.Desktop` 所需；`Filer.Host` 与 `Filer.Host.Tests` 支持跨平台构建与测试）
 
 ## 快速开始
 
-```csharp
-using NfsSharp.Client;
+### 1. 前端开发与构建
 
-await using var client = new NfsClientBuilder()
-    .WithCredentials(userId: 1000, groupId: 1000)
-    .WithPrivilegedSourcePort(false)
-    .Build();
-
-await client.ConnectAsync("nfs.example.internal");
-
-var exports = await client.GetExportedDevicesAsync();
-foreach (var export in exports)
-{
-    Console.WriteLine(export.Path);
-}
-
-await client.MountDeviceAsync("/srv/data");
-
-var entries = await client.GetItemListAsync(".");
-foreach (var entry in entries)
-{
-    Console.WriteLine(entry.Name);
-}
-
-await using var destination = File.Create("download.bin");
-await client.ReadAsync("backups/latest.bin", destination);
-
-await client.UnMountDeviceAsync();
+```bash
+cd frontend
+npm install
+npm run dev      # 启动 Vite 开发服务器（http://localhost:3000）
+npm run lint     # TypeScript 类型检查（tsc --noEmit）
+npm run build    # 生产构建，输出至 frontend/dist/
 ```
 
-## 已支持能力
+### 2. 后端构建与测试
 
-- 导出目录发现、挂载和卸载。
-- 路径查询和属性查询。
-- READDIR 和 READDIRPLUS 目录读取。
-- 流式与偏移量文件读写，包括暂存式流文件替换，以及可返回写入稳定性和 verifier 的写入与提交 API。
-- 文件和目录创建、删除与重命名。
-- 符号链接和硬链接。
-- 权限、所有者、时间戳、文件大小和 guarded 属性更新。
-- ACCESS、READLINK、COMMIT、FSSTAT、FSINFO 和 PATHCONF。
-- 重试、超时、Socket 参数、目录缓存、日志和 AUTH_SYS 身份配置。
-- RPCSEC_GSS 协商/扩展钩子、上下文与数据回复 verifier 的 fail-closed 校验，以及完整性/隐私服务的受保护正文校验。`WithKerberos` 为每个已挂载会话创建并释放独立机制；当前使用实验性的 Linux MIT GSSAPI 机制和进程凭据缓存，暂不支持显式凭据及其他平台。`NoOpGssMechanism` 仅用于协议测试夹具，且客户端配置会拒绝它。[Kerberos 测试夹具](tests/integration/README.md#kerberos-integration-fixture)已在 Linux 上针对 NFS-Ganesha 4.3 验证了上下文生命周期、并发调用、数据读写、权限隔离与导出策略、verifier/正文篡改检测、票据过期切换及服务 keytab 重新密钥协商；Linux 内核 NFS Kerberos、非 Linux 平台、显式凭据及透明上下文刷新仍未验证。请勿将该接口视为跨平台或多服务端的 Kerberos 生产级保证。
-- 通过 `NfsV4Client` 提供实验性的 NFSv4.0、NFSv4.1 和 NFSv4.2 COMPOUND 操作。
-
-## 当前范围
-
-- 基于 TCP 的 NFSv3 是当前主要支持的协议，也是高层 facade 唯一暴露的协议。
-- 尚未实现 NFSv2。
-- NFSv4 API 仍处于实验阶段，尚缺少专门的自动化测试和多服务端集成验证。
-- 端到端行为取决于服务端导出策略、身份映射、防火墙、rpcbind 和 mountd 配置。
-- 自动化测试覆盖协议编码和本地行为；CI 会针对 NFS-Ganesha 和 Ubuntu Linux 内核 NFS 服务端运行 NFSv3 集成测试。更广泛的服务端互操作矩阵仍属于后续路线图。
-
-## 文档
-
-- [文档导航](https://github.com/GaTTGeng/NfsSharp/blob/HEAD/docs/README.md)
-- [NFSv3 集成测试](https://github.com/GaTTGeng/NfsSharp/blob/HEAD/tests/integration/README.md)
-
-## 构建与测试
-
-```powershell
-dotnet restore NfsSharp.sln
-dotnet build NfsSharp.sln --configuration Release --no-restore
-dotnet test NfsSharp.sln --configuration Release --no-build --no-restore
+```bash
+dotnet restore Filer.sln
+dotnet build Filer.sln --configuration Release --no-restore
+dotnet test Filer.sln --configuration Release --no-build --no-restore
 ```
 
-## 持续集成与发布
+当 `frontend/dist/index.html` 存在时，构建 `backend/src/Filer.Desktop` 会自动将 `frontend/dist/` 复制到桌面输出目录的 `dist/` 中。
 
-- `.github/workflows/ci.yml` 在 push 和 pull request 时执行 restore、build、test、pack，并上传包产物。
-- `.github/workflows/release-nuget.yml` 使用 NuGet Trusted Publishing 发布包。
-- `<version>` 或 `v<version>` 这样的 Git tag 会生成对应版本的 NuGet 包。
+### 3. 在 Windows 上运行 `Filer.Desktop`
 
-## 参与贡献
+- **开发模式**（Debug 默认，或传入 `--dev` / `FILER_UI_MODE=dev`）：连接本地 Vite 开发服务器 `http://localhost:3000`（可通过 `--dev-url` 或 `FILER_DEV_SERVER_URL` 覆盖）。
+- **发布模式**（Release 默认，或传入 `--prod` / `FILER_UI_MODE=prod`）：通过 WebView2 虚拟主机映射加载本地 `dist/` 静态资源（`https://app.filer.local/index.html`，可通过 `--dist-dir` 或 `FILER_DIST_DIR` 覆盖）。
 
-请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+## 文档导航
 
-## 安全问题
+- [文档索引](docs/README.md)
+- [贡献指南](CONTRIBUTING.md)
+- [问题反馈与支持](SUPPORT.md)
+- [安全策略](SECURITY.md)
+- [变更日志](CHANGELOG.md)
 
-请按照 [SECURITY.md](SECURITY.md) 私下报告安全漏洞。
+## 相关项目
+
+- [NfsSharp](https://github.com/GaTTGeng/NfsSharp) — Filer 所引用的托管 .NET NFS 客户端 SDK（`NfsSharp.Client` / `NfsSharp.Protocol`）。
 
 ## 许可证
 
-NfsSharp 使用 [MIT License](LICENSE)。
+MIT — 详见 [LICENSE](LICENSE)。
