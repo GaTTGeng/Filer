@@ -1,0 +1,203 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Filer.Host.Storage;
+
+[JsonConverter(typeof(CamelCaseEnumJsonConverter<StorageCategory>))]
+public enum StorageCategory
+{
+    Local,
+    Cloud,
+    Nfs,
+}
+
+[JsonConverter(typeof(CamelCaseEnumJsonConverter<FileKind>))]
+public enum FileKind
+{
+    Folder,
+    Code,
+    Image,
+    Document,
+    Archive,
+    Video,
+    Audio,
+    Config,
+    Symlink,
+    Binary,
+}
+
+[JsonConverter(typeof(CamelCaseEnumJsonConverter<TransferTaskStatus>))]
+public enum TransferTaskStatus
+{
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+[JsonConverter(typeof(CamelCaseEnumJsonConverter<ConflictResolution>))]
+public enum ConflictResolution
+{
+    Fail,
+    Overwrite,
+    KeepBoth,
+    Skip,
+}
+
+internal sealed class CamelCaseEnumJsonConverter<TEnum> : JsonStringEnumConverter<TEnum>
+    where TEnum : struct, Enum
+{
+    public CamelCaseEnumJsonConverter()
+        : base(JsonNamingPolicy.CamelCase, allowIntegerValues: false)
+    {
+    }
+}
+
+public sealed record StorageCapabilities
+{
+    public bool SupportsPosixMode { get; init; }
+    public bool SupportsRecycleBin { get; init; }
+    public bool SupportsSymlinks { get; init; }
+    public bool SupportsDirectoryWatch { get; init; }
+    public bool SupportsStreamingRead { get; init; } = true;
+    public bool SupportsStreamingWrite { get; init; } = true;
+    public bool SupportsCaseSensitiveNames { get; init; }
+    public bool IsReadOnly { get; init; }
+}
+
+public sealed record NfsMountConfigDto
+{
+    public string Host { get; init; } = string.Empty;
+    public int Port { get; init; } = 2049;
+    public string ExportPath { get; init; } = StoragePath.Root;
+    public string Protocol { get; init; } = "NFSv3 (TCP)";
+    public int Uid { get; init; }
+    public int Gid { get; init; }
+    public bool PrivilegedSourcePort { get; init; }
+    public bool DirectoryCache { get; init; } = true;
+    public bool ReadOnly { get; init; }
+    public string AuthMode { get; init; } = "AUTH_SYS";
+    public string? DriveLetter { get; init; }
+}
+
+public sealed record CloudMountConfigDto
+{
+    public string Provider { get; init; } = string.Empty;
+    public string Endpoint { get; init; } = string.Empty;
+    public string BucketOrRoot { get; init; } = StoragePath.Root;
+    public string Account { get; init; } = string.Empty;
+    public string SyncMode { get; init; } = "直连挂载";
+}
+
+public sealed record StorageVolumeDto
+{
+    public string Id { get; init; } = string.Empty;
+    public string Name { get; init; } = string.Empty;
+    public string Subtitle { get; init; } = string.Empty;
+    public StorageCategory Category { get; init; }
+    public string RootFolderId { get; init; } = string.Empty;
+    public string RootPath { get; init; } = StoragePath.Root;
+    public bool Mounted { get; init; }
+    public bool ReadOnly { get; init; }
+    public long UsedBytes { get; init; }
+    public long TotalBytes { get; init; }
+    public string FileSystem { get; init; } = string.Empty;
+    public string? DriveLetter { get; init; }
+    public NfsMountConfigDto? NfsConfig { get; init; }
+    public CloudMountConfigDto? CloudConfig { get; init; }
+    public StorageCapabilities Capabilities { get; init; } = new();
+}
+
+public sealed record FileNodeDto
+{
+    public string Id { get; init; } = string.Empty;
+    public string? ParentId { get; init; }
+    public string VolumeId { get; init; } = string.Empty;
+    public string Path { get; init; } = StoragePath.Root;
+    public string? ParentPath { get; init; }
+    public string Name { get; init; } = string.Empty;
+    public FileKind Kind { get; init; }
+    public string KindLabel { get; init; } = string.Empty;
+    public string? Extension { get; init; }
+    public long SizeBytes { get; init; }
+    public DateTimeOffset ModifiedAt { get; init; }
+    public DateTimeOffset CreatedAt { get; init; }
+    public bool? Starred { get; init; }
+    public bool? Trashed { get; init; }
+    public string? OriginalParentId { get; init; }
+    public bool? IsHidden { get; init; }
+    public bool? IsReadOnly { get; init; }
+    public bool? IsSystem { get; init; }
+
+    // Preview payloads
+    public string? ImageUrl { get; init; }
+    public string? ImageDimensions { get; init; }
+    public string? TextContent { get; init; }
+    public string? Language { get; init; }
+    public string? SymlinkTarget { get; init; }
+
+    // Protocol metadata
+    public int? PosixMode { get; init; }
+    public int? Uid { get; init; }
+    public int? Gid { get; init; }
+    public ulong? Inode { get; init; }
+    public string? CloudStatus { get; init; }
+    public bool? CloudShareEnabled { get; init; }
+    public string? Etag { get; init; }
+}
+
+public sealed record TransferTaskDto
+{
+    public string Id { get; init; } = string.Empty;
+    public string Title { get; init; } = string.Empty;
+    public string SourceLabel { get; init; } = string.Empty;
+    public string TargetLabel { get; init; } = string.Empty;
+    public StorageAddress? Source { get; init; }
+    public StorageAddress? Target { get; init; }
+    public long TotalBytes { get; init; }
+    public long TransferredBytes { get; init; }
+    public double? BytesPerSecond { get; init; }
+    public string SpeedLabel { get; init; } = string.Empty;
+    public TransferTaskStatus Status { get; init; }
+    public string ProtocolHint { get; init; } = string.Empty;
+    public StorageErrorPayload? Error { get; init; }
+}
+
+public sealed record DirectoryListingDto
+{
+    public StorageAddress Address { get; init; } = new();
+    public IReadOnlyList<FileNodeDto> Entries { get; init; } = Array.Empty<FileNodeDto>();
+    public DateTimeOffset ListedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+}
+
+public sealed record ListDirectoryOptions
+{
+    public bool IncludeHidden { get; init; } = true;
+    public bool ResolveSymlinks { get; init; } = true;
+}
+
+public sealed record CreateDirectoryOptions
+{
+    public bool CreateParents { get; init; }
+    public int? PosixMode { get; init; }
+}
+
+public sealed record CreateFileOptions
+{
+    public bool Overwrite { get; init; }
+    public int? PosixMode { get; init; }
+}
+
+public sealed record DeleteOptions
+{
+    public bool Recursive { get; init; }
+    public bool UseRecycleBin { get; init; }
+}
+
+public sealed record WriteFileOptions
+{
+    public bool Overwrite { get; init; } = true;
+    public long? ExpectedLength { get; init; }
+    public int? PosixMode { get; init; }
+}

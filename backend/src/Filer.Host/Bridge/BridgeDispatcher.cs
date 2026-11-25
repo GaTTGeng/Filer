@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Filer.Host.Storage;
 using NfsSharp.Client;
 
 namespace Filer.Host.Bridge;
@@ -11,14 +12,21 @@ public sealed class BridgeDispatcher : IDisposable
 {
     private readonly ConcurrentDictionary<string, RpcMethodHandler> _handlers = new(StringComparer.Ordinal);
     private readonly IWindowController _windowController;
+    private readonly StorageRegistry _storageRegistry;
     private bool _disposed;
 
     public event Action<string>? EventPublished;
 
-    public BridgeDispatcher(IWindowController? windowController = null)
+    public StorageRegistry StorageRegistry => _storageRegistry;
+
+    public BridgeDispatcher(
+        IWindowController? windowController = null,
+        StorageRegistry? storageRegistry = null)
     {
         _windowController = windowController ?? new NoOpWindowController();
+        _storageRegistry = storageRegistry ?? new StorageRegistry();
         _windowController.StateChanged += OnWindowStateChanged;
+        _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
 
         RegisterBuiltInHandlers();
     }
@@ -87,9 +95,13 @@ public sealed class BridgeDispatcher : IDisposable
         {
             return RpcResponse.Fail(request.Id, ex.Code, ex.Message, ex.ErrorData);
         }
+        catch (StorageException ex)
+        {
+            return RpcResponse.Fail(request.Id, ex.RpcCode, ex.Message, ex.ToErrorPayload());
+        }
         catch (OperationCanceledException)
         {
-            return RpcResponse.Fail(request.Id, RpcErrorCodes.InternalError, "The RPC request was canceled.");
+            return RpcResponse.Fail(request.Id, RpcErrorCodes.Cancelled, "The RPC request was canceled.");
         }
         catch (Exception ex)
         {
@@ -119,6 +131,7 @@ public sealed class BridgeDispatcher : IDisposable
                     "stream.range",
                     "window.controls",
                     "nfs.client.inproc",
+                    "storage.registry",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -160,11 +173,135 @@ public sealed class BridgeDispatcher : IDisposable
             _windowController.StartDrag();
             return Task.FromResult<object?>(new { dragging = true });
         });
+
+        RegisterStorageHandlers();
+    }
+
+    private void RegisterStorageHandlers()
+    {
+        Register("storage.listVolumes", async (parameters, ct) =>
+        {
+            var request = DeserializeOptionalParams<ListVolumesParams>(parameters);
+            return await _storageRegistry.ListVolumesAsync(request?.Category, ct).ConfigureAwait(false);
+        });
+
+        Register("storage.getVolume", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "storage.getVolume");
+            return await _storageRegistry.GetVolumeInfoAsync(request.VolumeId, ct).ConfigureAwait(false);
+        });
+
+        Register("storage.listDirectory", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<ListDirectoryParams>(parameters, "storage.listDirectory");
+            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var options = new ListDirectoryOptions
+            {
+                IncludeHidden = request.IncludeHidden ?? true,
+                ResolveSymlinks = request.ResolveSymlinks ?? true,
+            };
+            return await _storageRegistry.ListDirectoryAsync(address, options, ct).ConfigureAwait(false);
+        });
+
+        Register("storage.getNode", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<StorageAddressParams>(parameters, "storage.getNode");
+            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            return await _storageRegistry.GetNodeAsync(address, ct).ConfigureAwait(false);
+        });
+
+        Register("storage.createDirectory", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<CreateDirectoryParams>(parameters, "storage.createDirectory");
+            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var options = new CreateDirectoryOptions
+            {
+                CreateParents = request.CreateParents ?? false,
+                PosixMode = request.PosixMode,
+            };
+            return await _storageRegistry.CreateDirectoryAsync(address, options, ct).ConfigureAwait(false);
+        });
+
+        Register("storage.createFile", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<CreateFileParams>(parameters, "storage.createFile");
+            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var options = new CreateFileOptions
+            {
+                Overwrite = request.Overwrite ?? false,
+                PosixMode = request.PosixMode,
+            };
+            return await _storageRegistry.CreateFileAsync(address, options, ct).ConfigureAwait(false);
+        });
+
+        Register("storage.move", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<MoveParams>(parameters, "storage.move");
+            if (request.Source is null || request.Destination is null)
+            {
+                throw new BridgeException(
+                    RpcErrorCodes.InvalidParams,
+                    "Both 'source' and 'destination' addresses are required for 'storage.move'.");
+            }
+
+            var source = StorageAddress.Create(request.Source.VolumeId, request.Source.Path);
+            var destination = StorageAddress.Create(request.Destination.VolumeId, request.Destination.Path);
+            var conflict = request.ConflictResolution ?? ConflictResolution.Fail;
+            return await _storageRegistry.MoveAsync(source, destination, conflict, ct).ConfigureAwait(false);
+        });
+
+        Register("storage.delete", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<DeleteParams>(parameters, "storage.delete");
+            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var options = new DeleteOptions
+            {
+                Recursive = request.Recursive ?? false,
+                UseRecycleBin = request.UseRecycleBin ?? false,
+            };
+            await _storageRegistry.DeleteAsync(address, options, ct).ConfigureAwait(false);
+            return new { deleted = true };
+        });
+    }
+
+    private static T? DeserializeOptionalParams<T>(JsonElement? parameters) where T : class
+    {
+        if (!parameters.HasValue || parameters.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return null;
+        }
+
+        try
+        {
+            return parameters.Value.Deserialize<T>(BridgeJsonOptions.Default);
+        }
+        catch (JsonException ex)
+        {
+            throw new BridgeException(RpcErrorCodes.InvalidParams, $"Invalid RPC parameters: {ex.Message}");
+        }
+    }
+
+    private static T DeserializeRequiredParams<T>(JsonElement? parameters, string method) where T : class
+    {
+        var value = DeserializeOptionalParams<T>(parameters);
+        if (value is null)
+        {
+            throw new BridgeException(
+                RpcErrorCodes.InvalidParams,
+                $"Missing required parameters for RPC method '{method}'.");
+        }
+
+        return value;
     }
 
     private void OnWindowStateChanged(object? sender, WindowStateSnapshot state)
     {
         PublishEvent("window.stateChanged", state);
+    }
+
+    private void OnStorageVolumesChanged(object? sender, StorageVolumesChangedEventArgs e)
+    {
+        PublishEvent("storage.volumesChanged", new { volumeId = e.VolumeId, action = e.Action });
     }
 
     private static string SerializeResponse(RpcResponse response) =>
@@ -179,5 +316,15 @@ public sealed class BridgeDispatcher : IDisposable
 
         _disposed = true;
         _windowController.StateChanged -= OnWindowStateChanged;
+        _storageRegistry.VolumesChanged -= OnStorageVolumesChanged;
     }
+
+    private sealed record ListVolumesParams(StorageCategory? Category);
+    private sealed record VolumeIdParams(string VolumeId);
+    private sealed record StorageAddressParams(string VolumeId, string? Path);
+    private sealed record ListDirectoryParams(string VolumeId, string? Path, bool? IncludeHidden, bool? ResolveSymlinks);
+    private sealed record CreateDirectoryParams(string VolumeId, string? Path, bool? CreateParents, int? PosixMode);
+    private sealed record CreateFileParams(string VolumeId, string? Path, bool? Overwrite, int? PosixMode);
+    private sealed record MoveParams(StorageAddress? Source, StorageAddress? Destination, ConflictResolution? ConflictResolution);
+    private sealed record DeleteParams(string VolumeId, string? Path, bool? Recursive, bool? UseRecycleBin);
 }

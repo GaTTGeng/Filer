@@ -1,3 +1,17 @@
+import {
+  ConflictResolution,
+  CreateDirectoryOptions,
+  CreateFileOptions,
+  DeleteOptions,
+  DirectoryListing,
+  FileNode,
+  ListDirectoryOptions,
+  StorageAddress,
+  StorageCategory,
+  StorageErrorPayload,
+  StorageVolume,
+} from '../types';
+
 export interface HostBootstrapConfig {
   transport: 'webview2' | 'loopback';
   platform: string;
@@ -62,15 +76,33 @@ declare global {
   }
 }
 
+export function isStorageErrorPayload(value: unknown): value is StorageErrorPayload {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.errorCode === 'string' &&
+    typeof candidate.rpcCode === 'number' &&
+    typeof candidate.message === 'string' &&
+    typeof candidate.retryable === 'boolean'
+  );
+}
+
 export class BridgeRpcError extends Error {
   readonly code: number;
   readonly data?: unknown;
+  readonly storageError?: StorageErrorPayload;
 
   constructor(payload: RpcErrorPayload) {
     super(payload.message);
     this.name = 'BridgeRpcError';
     this.code = payload.code;
     this.data = payload.data;
+    if (isStorageErrorPayload(payload.data)) {
+      this.storageError = payload.data;
+    }
   }
 }
 
@@ -280,6 +312,64 @@ export class HostBridgeClient {
       this.call<{ closing: boolean }>('window.close'),
     startDrag: (): Promise<{ dragging: boolean }> =>
       this.call<{ dragging: boolean }>('window.startDrag'),
+  };
+
+  readonly storage = {
+    listVolumes: (category?: StorageCategory): Promise<StorageVolume[]> =>
+      this.call<StorageVolume[]>('storage.listVolumes', category ? { category } : undefined),
+    getVolume: (volumeId: string): Promise<StorageVolume> =>
+      this.call<StorageVolume>('storage.getVolume', { volumeId }),
+    listDirectory: (
+      address: StorageAddress,
+      options?: ListDirectoryOptions
+    ): Promise<DirectoryListing> =>
+      this.call<DirectoryListing>('storage.listDirectory', {
+        volumeId: address.volumeId,
+        path: address.path,
+        ...options,
+      }),
+    getNode: (address: StorageAddress): Promise<FileNode> =>
+      this.call<FileNode>('storage.getNode', {
+        volumeId: address.volumeId,
+        path: address.path,
+      }),
+    createDirectory: (
+      address: StorageAddress,
+      options?: CreateDirectoryOptions
+    ): Promise<FileNode> =>
+      this.call<FileNode>('storage.createDirectory', {
+        volumeId: address.volumeId,
+        path: address.path,
+        ...options,
+      }),
+    createFile: (
+      address: StorageAddress,
+      options?: CreateFileOptions
+    ): Promise<FileNode> =>
+      this.call<FileNode>('storage.createFile', {
+        volumeId: address.volumeId,
+        path: address.path,
+        ...options,
+      }),
+    move: (
+      source: StorageAddress,
+      destination: StorageAddress,
+      conflictResolution: ConflictResolution = 'fail'
+    ): Promise<FileNode> =>
+      this.call<FileNode>('storage.move', {
+        source,
+        destination,
+        conflictResolution,
+      }),
+    delete: (
+      address: StorageAddress,
+      options?: DeleteOptions
+    ): Promise<{ deleted: boolean }> =>
+      this.call<{ deleted: boolean }>('storage.delete', {
+        volumeId: address.volumeId,
+        path: address.path,
+        ...options,
+      }),
   };
 }
 

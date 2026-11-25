@@ -22,6 +22,25 @@ public static class RpcErrorCodes
     public const int InvalidParams = -32602;
     public const int InternalError = -32603;
     public const int Unauthorized = -32001;
+
+    // Storage subsystem server errors (-32010 .. -32026)
+    public const int VolumeNotFound = -32010;
+    public const int VolumeAlreadyRegistered = -32011;
+    public const int VolumeNotMounted = -32012;
+    public const int PathNotFound = -32013;
+    public const int PermissionDenied = -32014;
+    public const int ReadOnlyVolume = -32015;
+    public const int AlreadyExists = -32016;
+    public const int NotADirectory = -32017;
+    public const int IsADirectory = -32018;
+    public const int DirectoryNotEmpty = -32019;
+    public const int InvalidOperation = -32020;
+    public const int UnsupportedOperation = -32021;
+    public const int InsufficientSpace = -32022;
+    public const int NetworkTimeout = -32023;
+    public const int NetworkUnreachable = -32024;
+    public const int Cancelled = -32025;
+    public const int IoError = -32026;
 }
 
 public sealed record RpcRequest
