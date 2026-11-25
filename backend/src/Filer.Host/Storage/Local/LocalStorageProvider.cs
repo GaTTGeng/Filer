@@ -62,8 +62,14 @@ public sealed class LocalStorageProvider : IStorageProvider
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (_snapshotRefresher is not null)
+        if (_snapshotRefresher is null)
         {
+            return Task.FromResult(ToVolumeDto(CurrentSnapshot));
+        }
+
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 var refreshed = _snapshotRefresher();
@@ -76,9 +82,9 @@ public sealed class LocalStorageProvider : IStorageProvider
             {
                 // Keep last known snapshot if live refresh fails transiently.
             }
-        }
 
-        return Task.FromResult(ToVolumeDto(CurrentSnapshot));
+            return ToVolumeDto(CurrentSnapshot);
+        }, cancellationToken);
     }
 
     public Task<DirectoryListingDto> ListDirectoryAsync(
@@ -89,6 +95,18 @@ public sealed class LocalStorageProvider : IStorageProvider
         cancellationToken.ThrowIfCancellationRequested();
         var normalizedPath = StoragePath.Normalize(path, VolumeId);
         var nativePath = ToNativePath(normalizedPath);
+        var includeHidden = options?.IncludeHidden ?? true;
+
+        return Task.Run(() => ListDirectoryCore(normalizedPath, nativePath, includeHidden, cancellationToken), cancellationToken);
+    }
+
+    private DirectoryListingDto ListDirectoryCore(
+        string normalizedPath,
+        string nativePath,
+        bool includeHidden,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (!Directory.Exists(nativePath))
         {
@@ -108,7 +126,6 @@ public sealed class LocalStorageProvider : IStorageProvider
                 normalizedPath);
         }
 
-        var includeHidden = options?.IncludeHidden ?? true;
         var dirInfo = new DirectoryInfo(nativePath);
         var entries = new List<FileNodeDto>();
 
@@ -149,12 +166,12 @@ public sealed class LocalStorageProvider : IStorageProvider
             }
         }
 
-        return Task.FromResult(new DirectoryListingDto
+        return new DirectoryListingDto
         {
             Address = StorageAddress.Create(VolumeId, normalizedPath),
             Entries = entries,
             ListedAtUtc = DateTimeOffset.UtcNow,
-        });
+        };
     }
 
     public Task<FileNodeDto> GetNodeAsync(
@@ -165,32 +182,37 @@ public sealed class LocalStorageProvider : IStorageProvider
         var normalizedPath = StoragePath.Normalize(path, VolumeId);
         var nativePath = ToNativePath(normalizedPath);
 
-        if (Directory.Exists(nativePath))
+        return Task.Run(() =>
         {
-            var dirInfo = new DirectoryInfo(nativePath);
-            var parentPath = StoragePath.GetParentPath(normalizedPath);
-            var dto = BuildNodeDto(dirInfo, normalizedPath, parentPath);
-            if (normalizedPath == StoragePath.Root)
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (Directory.Exists(nativePath))
             {
-                var volumeName = FormatDisplayName(CurrentSnapshot);
-                dto = dto with { Name = volumeName };
+                var dirInfo = new DirectoryInfo(nativePath);
+                var parentPath = StoragePath.GetParentPath(normalizedPath);
+                var dto = BuildNodeDto(dirInfo, normalizedPath, parentPath);
+                if (normalizedPath == StoragePath.Root)
+                {
+                    var volumeName = FormatDisplayName(CurrentSnapshot);
+                    dto = dto with { Name = volumeName };
+                }
+
+                return dto;
             }
 
-            return Task.FromResult(dto);
-        }
+            if (File.Exists(nativePath))
+            {
+                var fileInfo = new FileInfo(nativePath);
+                var parentPath = StoragePath.GetParentPath(normalizedPath);
+                return BuildNodeDto(fileInfo, normalizedPath, parentPath);
+            }
 
-        if (File.Exists(nativePath))
-        {
-            var fileInfo = new FileInfo(nativePath);
-            var parentPath = StoragePath.GetParentPath(normalizedPath);
-            return Task.FromResult(BuildNodeDto(fileInfo, normalizedPath, parentPath));
-        }
-
-        throw new StorageException(
-            StorageErrorCode.PathNotFound,
-            $"Path '{normalizedPath}' was not found.",
-            VolumeId,
-            normalizedPath);
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"Path '{normalizedPath}' was not found.",
+                VolumeId,
+                normalizedPath);
+        }, cancellationToken);
     }
 
     public Task<FileNodeDto> CreateDirectoryAsync(

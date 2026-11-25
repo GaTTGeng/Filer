@@ -703,6 +703,11 @@ export const App: React.FC = () => {
     []
   );
 
+  const isRealLocalVolume = useCallback(
+    (volumeId?: string | null) => Boolean(volumeId && realLocalVolumeIds.has(volumeId)),
+    [realLocalVolumeIds]
+  );
+
   // File Operations
   const handleNewFolder = useCallback(() => {
     if (activeTab.location.type !== 'folder') {
@@ -712,6 +717,10 @@ export const App: React.FC = () => {
     const parentId = activeTab.location.folderId;
     const parentNode = files.find((f) => f.id === parentId);
     if (!parentNode) return;
+    if (isRealLocalVolume(parentNode.volumeId)) {
+      showToast('本地磁盘写操作将在后续版本接入真实文件系统，当前暂不支持新建文件夹');
+      return;
+    }
     const vol = volumes.find((v) => v.id === parentNode.volumeId);
     if (vol?.nfsConfig?.readOnly) {
       showToast('当前 NFS 共享卷为只读挂载，无法创建文件夹');
@@ -749,46 +758,81 @@ export const App: React.FC = () => {
     setFiles((prev) => [...prev, newFolder]);
     handleSelectIds([newId]);
     setRenamingId(newId);
-  }, [activeTab.location, files, volumes, handleSelectIds, showToast]);
+  }, [activeTab.location, files, volumes, isRealLocalVolume, handleSelectIds, showToast]);
 
-  const handleCommitRename = useCallback((id: string, newName: string) => {
-    setFiles((prev) =>
-      prev.map((f) =>
-        f.id === id
-          ? { ...f, name: newName, modifiedAt: new Date().toISOString() }
-          : f
-      )
-    );
-    setRenamingId(null);
-  }, []);
+  const handleStartRename = useCallback(
+    (id: string) => {
+      const target = files.find((f) => f.id === id);
+      if (isRealLocalVolume(target?.volumeId)) {
+        showToast('本地磁盘写操作将在后续版本接入真实文件系统，当前暂不支持重命名');
+        return;
+      }
+      setRenamingId(id);
+    },
+    [files, isRealLocalVolume, showToast]
+  );
+
+  const handleCommitRename = useCallback(
+    (id: string, newName: string) => {
+      const target = files.find((f) => f.id === id);
+      if (isRealLocalVolume(target?.volumeId)) {
+        setRenamingId(null);
+        showToast('本地磁盘写操作将在后续版本接入真实文件系统，当前暂不支持重命名');
+        return;
+      }
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.id === id
+            ? { ...f, name: newName, modifiedAt: new Date().toISOString() }
+            : f
+        )
+      );
+      setRenamingId(null);
+    },
+    [files, isRealLocalVolume, showToast]
+  );
 
   const handleCopy = useCallback(() => {
     if (activeTab.selectedIds.length === 0) return;
-    const first = files.find((f) => f.id === activeTab.selectedIds[0]);
+    const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
+    if (selected.some((f) => isRealLocalVolume(f.volumeId))) {
+      showToast('本地磁盘文件复制将在后续版本接入真实传输引擎，当前暂不支持');
+      return;
+    }
+    const first = selected[0];
     setClipboard({
       mode: 'copy',
       itemIds: activeTab.selectedIds,
       sourceVolumeId: first?.volumeId ?? '',
     });
     showToast(`已拷贝 ${activeTab.selectedIds.length} 个项目`);
-  }, [activeTab.selectedIds, files, showToast]);
+  }, [activeTab.selectedIds, files, isRealLocalVolume, showToast]);
 
   const handleCut = useCallback(() => {
     if (activeTab.selectedIds.length === 0) return;
-    const first = files.find((f) => f.id === activeTab.selectedIds[0]);
+    const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
+    if (selected.some((f) => isRealLocalVolume(f.volumeId))) {
+      showToast('本地磁盘文件移动将在后续版本接入真实文件系统，当前暂不支持');
+      return;
+    }
+    const first = selected[0];
     setClipboard({
       mode: 'cut',
       itemIds: activeTab.selectedIds,
       sourceVolumeId: first?.volumeId ?? '',
     });
     showToast(`已剪切 ${activeTab.selectedIds.length} 个项目`);
-  }, [activeTab.selectedIds, files, showToast]);
+  }, [activeTab.selectedIds, files, isRealLocalVolume, showToast]);
 
   const performTransferToFolder = useCallback(
     (itemIds: string[], targetFolderId: string, mode: 'copy' | 'cut') => {
       const targetFolder = files.find((f) => f.id === targetFolderId);
       if (!targetFolder) return;
       const targetVol = volumes.find((v) => v.id === targetFolder.volumeId);
+      if (isRealLocalVolume(targetFolder.volumeId)) {
+        showToast('本地磁盘文件写入将在后续版本接入真实传输引擎，当前暂不支持');
+        return;
+      }
       if (targetVol?.nfsConfig?.readOnly) {
         showToast('目标 NFS 共享卷为只读挂载，操作已取消');
         return;
@@ -813,6 +857,10 @@ export const App: React.FC = () => {
           !(mode === 'cut' && f.parentId === targetFolderId)
       );
       if (sourceNodes.length === 0) return;
+      if (sourceNodes.some((n) => isRealLocalVolume(n.volumeId))) {
+        showToast('本地磁盘文件传输将在后续版本接入真实传输引擎，当前暂不支持');
+        return;
+      }
 
       const validIds = new Set(sourceNodes.map((n) => n.id));
       const sourceVol = volumes.find((v) => v.id === sourceNodes[0].volumeId);
@@ -870,7 +918,7 @@ export const App: React.FC = () => {
 
       if (mode === 'cut') setClipboard(null);
     },
-    [files, volumes, enqueueTransfer, showToast, handleSelectIds]
+    [files, volumes, isRealLocalVolume, enqueueTransfer, showToast, handleSelectIds]
   );
 
   const handlePaste = useCallback(() => {
@@ -880,6 +928,11 @@ export const App: React.FC = () => {
 
   const handleDeleteSelected = useCallback(() => {
     if (activeTab.selectedIds.length === 0) return;
+    const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
+    if (selected.some((f) => isRealLocalVolume(f.volumeId))) {
+      showToast('本地磁盘删除与回收站集成将在后续版本接入，当前暂不支持');
+      return;
+    }
     if (activeTab.location.type === 'trash') {
       setFiles((prev) => prev.filter((f) => !activeTab.selectedIds.includes(f.id)));
       handleSelectIds([]);
@@ -896,7 +949,7 @@ export const App: React.FC = () => {
     );
     handleSelectIds([]);
     showToast(`已将 ${activeTab.selectedIds.length} 个项目移到废纸篓`);
-  }, [activeTab.selectedIds, activeTab.location.type, handleSelectIds, showToast]);
+  }, [activeTab.selectedIds, activeTab.location.type, files, isRealLocalVolume, handleSelectIds, showToast]);
 
   const handleRestoreFromTrash = useCallback(
     (ids: string[]) => {
@@ -1240,7 +1293,7 @@ export const App: React.FC = () => {
         }
       } else if (e.key === 'F2' && activeTab.selectedIds.length === 1) {
         e.preventDefault();
-        setRenamingId(activeTab.selectedIds[0]);
+        handleStartRename(activeTab.selectedIds[0]);
       } else if (e.key === 'Delete' && activeTab.selectedIds.length > 0) {
         e.preventDefault();
         handleDeleteSelected();
@@ -1281,6 +1334,7 @@ export const App: React.FC = () => {
     handleCopy,
     handleCut,
     handlePaste,
+    handleStartRename,
     handleDeleteSelected,
     handleNewTab,
   ]);
@@ -1486,14 +1540,21 @@ export const App: React.FC = () => {
       <ContextMenu
         menu={contextMenu}
         targetNode={contextMenuTargetNode}
-        canPaste={!!clipboard && activeTab.location.type === 'folder'}
+        canPaste={
+          !!clipboard &&
+          activeTab.location.type === 'folder' &&
+          !isRealLocalVolume(locationInfo.volume?.id)
+        }
         isTrashView={activeTab.location.type === 'trash'}
-        canCreateFolder={activeTab.location.type === 'folder'}
+        canCreateFolder={
+          activeTab.location.type === 'folder' &&
+          !isRealLocalVolume(locationInfo.volume?.id)
+        }
         onClose={() => setContextMenu(null)}
         onOpen={handleOpenNode}
         onOpenInNewTab={(folderId) => handleNewTab({ type: 'folder', folderId })}
         onQuickLook={(node) => setQuickLookId(node.id)}
-        onStartRename={(id) => setRenamingId(id)}
+        onStartRename={handleStartRename}
         onCopy={handleCopy}
         onCut={handleCut}
         onPaste={handlePaste}
