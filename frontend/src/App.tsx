@@ -430,16 +430,29 @@ export const App: React.FC = () => {
         const ancestors = buildAncestorFolderNodes(parsed, targetVol);
 
         setFiles((prev) => {
+          const previousById = new Map(prev.map((n) => [n.id, n]));
           // Replace direct children of the listed folder while preserving ancestor nodes and other folders.
           const withoutOldChildren = prev.filter((n) => n.parentId !== folderId);
           const byId = new Map(withoutOldChildren.map((n) => [n.id, n]));
           for (const ancestor of ancestors) {
             if (!byId.has(ancestor.id)) {
-              byId.set(ancestor.id, ancestor);
+              const previousAncestor = previousById.get(ancestor.id);
+              byId.set(
+                ancestor.id,
+                previousAncestor?.starred !== undefined
+                  ? { ...ancestor, starred: previousAncestor.starred }
+                  : ancestor
+              );
             }
           }
           for (const entry of listing.entries) {
-            byId.set(entry.id, entry);
+            const previousEntry = previousById.get(entry.id);
+            byId.set(
+              entry.id,
+              previousEntry?.starred !== undefined && entry.starred === undefined
+                ? { ...entry, starred: previousEntry.starred }
+                : entry
+            );
           }
           return Array.from(byId.values());
         });
