@@ -288,6 +288,10 @@ export const App: React.FC = () => {
         return Array.from(byId.values());
       });
 
+      const shouldResetInitialLocalTab =
+        isInitialLoad && !hasSyncedInitialLocalVolumes.current;
+      hasSyncedInitialLocalVolumes.current = true;
+
       const firstMountedLocal = localVolumes.find((v) => v.mounted) ?? localVolumes[0];
       if (firstMountedLocal) {
         const defaultLoc: SpecialLocation = {
@@ -300,8 +304,7 @@ export const App: React.FC = () => {
             if (tab.location.type !== 'folder') return tab;
             const folderId = tab.location.folderId;
             const parsed = parseStorageNodeId(folderId);
-            const isMockLocalTab =
-              isInitialLoad && !hasSyncedInitialLocalVolumes.current && tab.id === 'tab-1';
+            const isMockLocalTab = shouldResetInitialLocalTab && tab.id === 'tab-1';
             const isRemovedLocalVolume =
               parsed !== null &&
               parsed.volumeId.startsWith('vol-local-') &&
@@ -320,8 +323,6 @@ export const App: React.FC = () => {
           })
         );
       }
-
-      hasSyncedInitialLocalVolumes.current = true;
     } catch {
       // Fall back to existing state if host bridge is temporarily unavailable.
     }
