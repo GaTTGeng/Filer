@@ -4,6 +4,8 @@ obj/
 [Bb]uild/
 [Dd]ebug/
 [Rr]elease/
+dist/
+node_modules/
 artifacts/
 artifacts-*/
 artifacts*/

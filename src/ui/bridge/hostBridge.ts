@@ -1,0 +1,286 @@
+export interface HostBootstrapConfig {
+  transport: 'webview2' | 'loopback';
+  platform: string;
+  mode: 'development' | 'production';
+  loopbackBaseUrl: string;
+  wsUrl: string;
+  token: string;
+}
+
+export interface WindowStateSnapshot {
+  isMaximized: boolean;
+  isMinimized: boolean;
+  isFocused: boolean;
+}
+
+export interface PingResult {
+  pong: boolean;
+  serverTimeUtc: string;
+  runtime: string;
+  hostPlatform: string;
+  nfsClientVersion: string;
+  bridgeVersion: string;
+  capabilities: string[];
+}
+
+export interface RpcErrorPayload {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+interface RpcResponseEnvelope<T = unknown> {
+  jsonrpc: '2.0';
+  id?: string | number | null;
+  result?: T;
+  error?: RpcErrorPayload;
+}
+
+interface RpcEventEnvelope<T = unknown> {
+  jsonrpc: '2.0';
+  event: string;
+  payload: T;
+  timestampUtc: string;
+}
+
+interface WebView2MessageEvent {
+  data: unknown;
+}
+
+interface WebView2Bridge {
+  postMessage: (message: unknown) => void;
+  addEventListener: (type: 'message', listener: (event: WebView2MessageEvent) => void) => void;
+  removeEventListener: (type: 'message', listener: (event: WebView2MessageEvent) => void) => void;
+}
+
+declare global {
+  interface Window {
+    __FILER_HOST__?: HostBootstrapConfig;
+    chrome?: {
+      webview?: WebView2Bridge;
+    };
+  }
+}
+
+export class BridgeRpcError extends Error {
+  readonly code: number;
+  readonly data?: unknown;
+
+  constructor(payload: RpcErrorPayload) {
+    super(payload.message);
+    this.name = 'BridgeRpcError';
+    this.code = payload.code;
+    this.data = payload.data;
+  }
+}
+
+type EventHandler<T = unknown> = (payload: T) => void;
+
+interface PendingRequest {
+  resolve: (value: unknown) => void;
+  reject: (reason?: unknown) => void;
+  timer: number;
+}
+
+const DEFAULT_RPC_TIMEOUT_MS = 15_000;
+
+export class HostBridgeClient {
+  private nextRequestId = 1;
+  private readonly pending = new Map<string, PendingRequest>();
+  private readonly listeners = new Map<string, Set<EventHandler>>();
+  private webViewAttached = false;
+  private socket: WebSocket | null = null;
+  private readonly boundWebViewListener = (event: WebView2MessageEvent) => {
+    this.handleIncomingMessage(event.data);
+  };
+
+  get config(): HostBootstrapConfig | undefined {
+    return typeof window !== 'undefined' ? window.__FILER_HOST__ : undefined;
+  }
+
+  get isDesktopHost(): boolean {
+    if (typeof window === 'undefined') return false;
+    return Boolean(window.chrome?.webview || window.__FILER_HOST__);
+  }
+
+  private get webView(): WebView2Bridge | undefined {
+    return typeof window !== 'undefined' ? window.chrome?.webview : undefined;
+  }
+
+  private ensureTransportInitialized(): void {
+    const wv = this.webView;
+    if (wv && !this.webViewAttached) {
+      wv.addEventListener('message', this.boundWebViewListener);
+      this.webViewAttached = true;
+      return;
+    }
+
+    const cfg = this.config;
+    if (!wv && cfg?.wsUrl && !this.socket && typeof WebSocket !== 'undefined') {
+      const wsUrl = `${cfg.wsUrl}?token=${encodeURIComponent(cfg.token)}`;
+      const ws = new WebSocket(wsUrl);
+      ws.onmessage = (evt) => this.handleIncomingMessage(evt.data);
+      ws.onclose = () => {
+        if (this.socket === ws) {
+          this.socket = null;
+        }
+      };
+      this.socket = ws;
+    }
+  }
+
+  private handleIncomingMessage(raw: unknown): void {
+    let parsed: unknown = raw;
+    if (typeof raw === 'string') {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return;
+      }
+    }
+
+    if (!parsed || typeof parsed !== 'object') {
+      return;
+    }
+
+    const envelope = parsed as Partial<RpcResponseEnvelope & RpcEventEnvelope>;
+
+    if (typeof envelope.event === 'string') {
+      const handlers = this.listeners.get(envelope.event);
+      if (handlers) {
+        handlers.forEach((handler) => {
+          try {
+            handler(envelope.payload);
+          } catch {
+            // Isolate listener errors so other subscribers still receive events.
+          }
+        });
+      }
+      return;
+    }
+
+    if (envelope.id !== undefined && envelope.id !== null) {
+      const key = String(envelope.id);
+      const pending = this.pending.get(key);
+      if (!pending) {
+        return;
+      }
+
+      this.pending.delete(key);
+      window.clearTimeout(pending.timer);
+
+      if (envelope.error) {
+        pending.reject(new BridgeRpcError(envelope.error));
+      } else {
+        pending.resolve(envelope.result);
+      }
+    }
+  }
+
+  async call<TResult = unknown>(
+    method: string,
+    params?: unknown,
+    timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS
+  ): Promise<TResult> {
+    this.ensureTransportInitialized();
+
+    const id = `rpc-${this.nextRequestId++}`;
+    const requestPayload = {
+      jsonrpc: '2.0' as const,
+      id,
+      method,
+      ...(params !== undefined ? { params } : {}),
+    };
+
+    const wv = this.webView;
+    if (wv) {
+      return new Promise<TResult>((resolve, reject) => {
+        const timer = window.setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`RPC call '${method}' timed out after ${timeoutMs}ms.`));
+        }, timeoutMs);
+
+        this.pending.set(id, {
+          resolve: resolve as (value: unknown) => void,
+          reject,
+          timer,
+        });
+
+        wv.postMessage(requestPayload);
+      });
+    }
+
+    const cfg = this.config;
+    if (cfg?.loopbackBaseUrl) {
+      const response = await fetch(`${cfg.loopbackBaseUrl}/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Filer-Token': cfg.token,
+        },
+        body: JSON.stringify(requestPayload),
+      });
+
+      const envelope = (await response.json()) as RpcResponseEnvelope<TResult>;
+      if (envelope.error) {
+        throw new BridgeRpcError(envelope.error);
+      }
+
+      return envelope.result as TResult;
+    }
+
+    throw new Error(`Desktop host bridge is unavailable for RPC method '${method}'.`);
+  }
+
+  onEvent<TPayload = unknown>(eventName: string, handler: EventHandler<TPayload>): () => void {
+    this.ensureTransportInitialized();
+
+    let set = this.listeners.get(eventName);
+    if (!set) {
+      set = new Set<EventHandler>();
+      this.listeners.set(eventName, set);
+    }
+
+    const wrapped = handler as EventHandler;
+    set.add(wrapped);
+
+    return () => {
+      set?.delete(wrapped);
+      if (set && set.size === 0) {
+        this.listeners.delete(eventName);
+      }
+    };
+  }
+
+  ping(): Promise<PingResult> {
+    return this.call<PingResult>('system.ping');
+  }
+
+  echoEvent<T = unknown>(payload?: T): Promise<{ published: boolean; event: string }> {
+    return this.call<{ published: boolean; event: string }>('system.echoEvent', payload);
+  }
+
+  getStreamUrl(streamId: string): string | null {
+    const cfg = this.config;
+    if (!cfg?.loopbackBaseUrl || !cfg.token) {
+      return null;
+    }
+
+    return `${cfg.loopbackBaseUrl}/stream/${encodeURIComponent(streamId)}?token=${encodeURIComponent(cfg.token)}`;
+  }
+
+  readonly windowControls = {
+    getState: (): Promise<WindowStateSnapshot> =>
+      this.call<WindowStateSnapshot>('window.getState'),
+    minimize: (): Promise<WindowStateSnapshot> =>
+      this.call<WindowStateSnapshot>('window.minimize'),
+    toggleMaximize: (): Promise<WindowStateSnapshot> =>
+      this.call<WindowStateSnapshot>('window.toggleMaximize'),
+    close: (): Promise<{ closing: boolean }> =>
+      this.call<{ closing: boolean }>('window.close'),
+    startDrag: (): Promise<{ dragging: boolean }> =>
+      this.call<{ dragging: boolean }>('window.startDrag'),
+  };
+}
+
+export const hostBridge = new HostBridgeClient();
