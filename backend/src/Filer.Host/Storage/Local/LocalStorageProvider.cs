@@ -825,13 +825,20 @@ public sealed class LocalStorageProvider : IStorageProvider
         }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Win32FileTime
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct Win32FindData
+    internal struct Win32FindData
     {
         public uint dwFileAttributes;
-        public long ftCreationTime;
-        public long ftLastAccessTime;
-        public long ftLastWriteTime;
+        public Win32FileTime ftCreationTime;
+        public Win32FileTime ftLastAccessTime;
+        public Win32FileTime ftLastWriteTime;
         public uint nFileSizeHigh;
         public uint nFileSizeLow;
         public uint dwReserved0;

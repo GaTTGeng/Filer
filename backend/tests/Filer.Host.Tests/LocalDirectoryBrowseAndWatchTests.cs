@@ -1,3 +1,5 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Filer.Host.Bridge;
 using Filer.Host.Storage;
@@ -7,6 +9,22 @@ namespace Filer.Host.Tests;
 
 public sealed class LocalDirectoryBrowseAndWatchTests
 {
+    [Fact]
+    public void Win32FindData_MatchesNativeFileTimeAlignmentAndReparseTagOffset()
+    {
+        var findDataType = typeof(LocalStorageProvider).GetNestedType("Win32FindData", BindingFlags.NonPublic);
+        Assert.NotNull(findDataType);
+
+        // Native WIN32_FIND_DATAW layout:
+        // dwFileAttributes (0..3), ftCreationTime (4..11), ftLastAccessTime (12..19),
+        // ftLastWriteTime (20..27), nFileSizeHigh (28..31), nFileSizeLow (32..35),
+        // dwReserved0 (36..39), dwReserved1 (40..43), cFileName (44..).
+        Assert.Equal(4, (int)Marshal.OffsetOf(findDataType!, "ftCreationTime"));
+        Assert.Equal(36, (int)Marshal.OffsetOf(findDataType!, "dwReserved0"));
+        Assert.Equal(40, (int)Marshal.OffsetOf(findDataType!, "dwReserved1"));
+        Assert.Equal(44, (int)Marshal.OffsetOf(findDataType!, "cFileName"));
+    }
+
     [Fact]
     public async Task ListDirectoryAsync_ExtractsRealMetadataClassificationAndAttributes()
     {

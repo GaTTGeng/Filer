@@ -552,6 +552,7 @@ export const App: React.FC = () => {
     if (!isDesktopHost) return;
 
     if (activeTab.location.type !== 'folder') {
+      localListingSeqRef.current += 1;
       activeLocalTargetRef.current = null;
       void hostBridge.storage.unwatchDirectory('active').catch(() => {});
       return;
@@ -560,6 +561,7 @@ export const App: React.FC = () => {
     const folderId = activeTab.location.folderId;
     const parsed = parseStorageNodeId(folderId);
     if (!parsed || !realLocalVolumeIds.has(parsed.volumeId)) {
+      localListingSeqRef.current += 1;
       activeLocalTargetRef.current = null;
       void hostBridge.storage.unwatchDirectory('active').catch(() => {});
       return;
@@ -570,6 +572,10 @@ export const App: React.FC = () => {
     void hostBridge.storage.watchDirectory(parsed, 'active').catch(() => {
       // Directory listing already reports permission/not-found errors to the user.
     });
+
+    return () => {
+      localListingSeqRef.current += 1;
+    };
   }, [isDesktopHost, activeTab.location, realLocalVolumeIds, refreshLocalDirectory]);
 
   const updateActiveTab = useCallback(
