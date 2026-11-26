@@ -278,6 +278,30 @@ public sealed class LocalFileOperationsTests : IDisposable
         Assert.Equal("original-file", await File.ReadAllTextAsync(externalTargetFile));
     }
 
+    [Fact]
+    public async Task CopyAndMoveAsync_RejectDestinationInsideSymlinkedAncestorOfSource()
+    {
+        var provider = CreateProvider();
+        await provider.CreateDirectoryAsync("/Source/Child", new CreateDirectoryOptions { CreateParents = true });
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "Source", "Child", "data.txt"), "hello");
+
+        var aliasPath = Path.Combine(_tempRoot, "Alias");
+        Directory.CreateSymbolicLink(aliasPath, Path.Combine(_tempRoot, "Source"));
+
+        var copyEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CopyAsync("/Source", "/Alias/Source", ConflictResolution.Fail));
+        Assert.Equal(StorageErrorCode.InvalidOperation, copyEx.ErrorCode);
+        Assert.False(Directory.Exists(Path.Combine(_tempRoot, "Source", "Source")));
+
+        var nestedCopyEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CopyAsync("/Source", "/Alias/Child/Loop", ConflictResolution.Fail));
+        Assert.Equal(StorageErrorCode.InvalidOperation, nestedCopyEx.ErrorCode);
+
+        var moveEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.MoveAsync("/Source", "/Alias/Source", ConflictResolution.Fail));
+        Assert.Equal(StorageErrorCode.InvalidOperation, moveEx.ErrorCode);
+    }
+
     // ---- DeleteAsync & Recycle Bin tests ----
 
     [Fact]

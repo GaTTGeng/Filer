@@ -496,6 +496,15 @@ public sealed class LocalStorageProvider : IStorageProvider
             var destParentIoPath = WindowsLongPath.ToIoPath(ToNativePath(destParentPath));
             EnsureParentDirectoryExists(destParentPath, destParentIoPath);
 
+            if (sourceIsDir && IsPhysicalDestinationInsideSource(sourceIoPath, destParentIoPath, !Capabilities.SupportsCaseSensitiveNames))
+            {
+                throw new StorageException(
+                    StorageErrorCode.InvalidOperation,
+                    $"无法将文件夹 '{StoragePath.GetFileName(normalizedSource)}' 移动到其自身或物理子目录中。",
+                    VolumeId,
+                    normalizedSource);
+            }
+
             var finalDestPath = normalizedDest;
             var finalDestIoPath = WindowsLongPath.ToIoPath(ToNativePath(finalDestPath));
 
@@ -632,6 +641,15 @@ public sealed class LocalStorageProvider : IStorageProvider
             var destParentPath = StoragePath.GetParentPath(normalizedDest) ?? StoragePath.Root;
             var destParentIoPath = WindowsLongPath.ToIoPath(ToNativePath(destParentPath));
             EnsureParentDirectoryExists(destParentPath, destParentIoPath);
+
+            if (sourceIsDir && IsPhysicalDestinationInsideSource(sourceIoPath, destParentIoPath, ignoreCase))
+            {
+                throw new StorageException(
+                    StorageErrorCode.InvalidOperation,
+                    $"无法将文件夹 '{StoragePath.GetFileName(normalizedSource)}' 复制到其自身或物理子目录中。",
+                    VolumeId,
+                    normalizedSource);
+            }
 
             var finalDestPath = normalizedDest;
             var finalDestIoPath = WindowsLongPath.ToIoPath(ToNativePath(finalDestPath));
@@ -932,6 +950,74 @@ public sealed class LocalStorageProvider : IStorageProvider
 
         var prefix = ancestor == StoragePath.Root ? StoragePath.Root : ancestor + StoragePath.Separator;
         return candidate.StartsWith(prefix, comparison);
+    }
+
+    private static bool IsPhysicalDestinationInsideSource(
+        string sourceDirIoPath,
+        string destParentIoPath,
+        bool ignoreCase)
+    {
+        var sourceInfo = new DirectoryInfo(sourceDirIoPath);
+        if (IsLinkOrReparsePoint(sourceInfo))
+        {
+            // Moving or copying a symlink itself does not recurse into its target.
+            return false;
+        }
+
+        var physicalSource = ResolvePhysicalDirectoryPath(sourceDirIoPath);
+        var physicalDestParent = ResolvePhysicalDirectoryPath(destParentIoPath);
+        var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        if (string.Equals(physicalDestParent, physicalSource, comparison))
+        {
+            return true;
+        }
+
+        var sourcePrefix = physicalSource.EndsWith(Path.DirectorySeparatorChar)
+            ? physicalSource
+            : physicalSource + Path.DirectorySeparatorChar;
+        return physicalDestParent.StartsWith(sourcePrefix, comparison);
+    }
+
+    private static string ResolvePhysicalDirectoryPath(string ioPath)
+    {
+        var stripped = WindowsLongPath.StripExtendedPrefix(Path.GetFullPath(ioPath));
+        var root = Path.GetPathRoot(stripped);
+        if (string.IsNullOrEmpty(root))
+        {
+            return stripped;
+        }
+
+        var remainder = stripped[root.Length..];
+        var segments = remainder.Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+
+        var current = root;
+        const int maxLinkResolutions = 40;
+        var resolutions = 0;
+
+        for (var i = 0; i < segments.Length; i++)
+        {
+            current = Path.Combine(current, segments[i]);
+            var dirInfo = new DirectoryInfo(WindowsLongPath.ToIoPath(current));
+            if (!dirInfo.Exists)
+            {
+                continue;
+            }
+
+            if (resolutions < maxLinkResolutions && IsLinkOrReparsePoint(dirInfo))
+            {
+                var resolved = SafeResolveLinkTarget(dirInfo);
+                if (resolved is not null)
+                {
+                    resolutions++;
+                    current = WindowsLongPath.StripExtendedPrefix(Path.GetFullPath(resolved.FullName));
+                }
+            }
+        }
+
+        return Path.TrimEndingDirectorySeparator(current);
     }
 
     private string GenerateUniqueSiblingPath(string desiredPath, bool isDirectory)

@@ -959,6 +959,30 @@ export const App: React.FC = () => {
     [refreshLocalDirectory]
   );
 
+  const evictLocalNodesFromState = useCallback((deletedIds: string[]) => {
+    if (deletedIds.length === 0) return;
+    const deletedSet = new Set(deletedIds);
+    const prefixes = deletedIds.map((id) => `${id}/`);
+    const isDeletedOrDescendant = (candidateId: string): boolean =>
+      deletedSet.has(candidateId) || prefixes.some((prefix) => candidateId.startsWith(prefix));
+
+    setFiles((prev) => prev.filter((node) => !isDeletedOrDescendant(node.id)));
+    setTabs((prev) =>
+      prev.map((tab) => {
+        if (tab.selectedIds.length === 0) return tab;
+        const remaining = tab.selectedIds.filter((id) => !isDeletedOrDescendant(id));
+        return remaining.length === tab.selectedIds.length
+          ? tab
+          : { ...tab, selectedIds: remaining };
+      })
+    );
+    setClipboard((prev) => {
+      if (!prev) return prev;
+      const remaining = prev.itemIds.filter((id) => !isDeletedOrDescendant(id));
+      return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
+    });
+  }, []);
+
   // File Operations
   const handleNewFolder = useCallback(() => {
     if (activeTab.location.type !== 'folder') {
@@ -1443,6 +1467,7 @@ export const App: React.FC = () => {
       const mockTargets = targets.filter((f) => !isRealLocalVolume(f.volumeId));
 
       let deletedCount = 0;
+      const deletedLocalIds: string[] = [];
       const touchedParentIds = new Set<string>();
 
       for (const node of localTargets) {
@@ -1451,11 +1476,16 @@ export const App: React.FC = () => {
         if (node.parentId) touchedParentIds.add(node.parentId);
         try {
           await hostBridge.storage.delete(addr, { recursive: true, useRecycleBin: false });
+          deletedLocalIds.push(node.id);
           deletedCount += 1;
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : `永久删除「${node.name}」失败`;
           showToast(message);
         }
+      }
+
+      if (deletedLocalIds.length > 0) {
+        evictLocalNodesFromState(deletedLocalIds);
       }
 
       if (mockTargets.length > 0) {
@@ -1473,7 +1503,13 @@ export const App: React.FC = () => {
         showToast(`已永久删除 ${deletedCount} 个项目`);
       }
     },
-    [isRealLocalVolume, refreshActiveLocalIfMatching, handleSelectIds, showToast]
+    [
+      isRealLocalVolume,
+      evictLocalNodesFromState,
+      refreshActiveLocalIfMatching,
+      handleSelectIds,
+      showToast,
+    ]
   );
 
   const handlePermanentDeleteSelected = useCallback(() => {
@@ -1522,6 +1558,7 @@ export const App: React.FC = () => {
 
       void (async () => {
         let recycledCount = 0;
+        const recycledLocalIds: string[] = [];
         const touchedParentIds = new Set<string>();
 
         for (const node of localTargets) {
@@ -1530,11 +1567,16 @@ export const App: React.FC = () => {
           if (node.parentId) touchedParentIds.add(node.parentId);
           try {
             await hostBridge.storage.delete(addr, { recursive: true, useRecycleBin: true });
+            recycledLocalIds.push(node.id);
             recycledCount += 1;
           } catch (err: unknown) {
             const message = err instanceof Error ? err.message : `移至回收站失败：${node.name}`;
             showToast(message);
           }
+        }
+
+        if (recycledLocalIds.length > 0) {
+          evictLocalNodesFromState(recycledLocalIds);
         }
 
         if (mockTargets.length > 0) {
@@ -1574,6 +1616,7 @@ export const App: React.FC = () => {
     files,
     volumes,
     isRealLocalVolume,
+    evictLocalNodesFromState,
     handlePermanentDeleteSelected,
     refreshActiveLocalIfMatching,
     refreshRecycleBinInfo,
