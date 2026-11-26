@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 namespace Filer.Host.Server;
 
 public sealed record StreamContentDescriptor(
@@ -19,8 +17,9 @@ public sealed class StreamContentRegistry : IStreamContentRegistry
 {
     public const int DefaultMaxEntries = 128;
 
-    private readonly ConcurrentDictionary<string, StreamContentDescriptor> _streams = new(StringComparer.Ordinal);
-    private readonly ConcurrentQueue<string> _insertionOrder = new();
+    private readonly object _sync = new();
+    private readonly Dictionary<string, LinkedListNode<(string Id, StreamContentDescriptor Descriptor)>> _entries = new(StringComparer.Ordinal);
+    private readonly LinkedList<(string Id, StreamContentDescriptor Descriptor)> _order = new();
     private readonly int _maxEntries;
 
     public StreamContentRegistry(int maxEntries = DefaultMaxEntries)
@@ -33,15 +32,35 @@ public sealed class StreamContentRegistry : IStreamContentRegistry
         _maxEntries = maxEntries;
     }
 
-    public int Count => _streams.Count;
+    public int Count
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _entries.Count;
+            }
+        }
+    }
 
     public string Register(StreamContentDescriptor descriptor)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         var streamId = Guid.NewGuid().ToString("N");
-        _streams[streamId] = descriptor;
-        _insertionOrder.Enqueue(streamId);
-        EvictOverflow();
+
+        lock (_sync)
+        {
+            var node = _order.AddLast((streamId, descriptor));
+            _entries[streamId] = node;
+
+            while (_entries.Count > _maxEntries && _order.First is not null)
+            {
+                var oldest = _order.First;
+                _order.RemoveFirst();
+                _entries.Remove(oldest.Value.Id);
+            }
+        }
+
         return streamId;
     }
 
@@ -53,7 +72,17 @@ public sealed class StreamContentRegistry : IStreamContentRegistry
             return false;
         }
 
-        return _streams.TryGetValue(streamId, out descriptor);
+        lock (_sync)
+        {
+            if (_entries.TryGetValue(streamId, out var node))
+            {
+                descriptor = node.Value.Descriptor;
+                return true;
+            }
+        }
+
+        descriptor = null;
+        return false;
     }
 
     public bool Unregister(string streamId)
@@ -63,14 +92,15 @@ public sealed class StreamContentRegistry : IStreamContentRegistry
             return false;
         }
 
-        return _streams.TryRemove(streamId, out _);
-    }
-
-    private void EvictOverflow()
-    {
-        while (_streams.Count > _maxEntries && _insertionOrder.TryDequeue(out var oldestId))
+        lock (_sync)
         {
-            _streams.TryRemove(oldestId, out _);
+            if (_entries.Remove(streamId, out var node))
+            {
+                _order.Remove(node);
+                return true;
+            }
         }
+
+        return false;
     }
 }

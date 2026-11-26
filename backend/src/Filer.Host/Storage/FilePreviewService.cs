@@ -188,7 +188,7 @@ public sealed class FilePreviewService
 
         if (length >= 2 && buffer[0] == 0xFF && buffer[1] == 0xFE)
         {
-            var payloadLen = AlignDown(length - 2, 2);
+            var payloadLen = TrimTrailingIncompleteUtf16(buffer, 2, length - 2, truncated, bigEndian: false);
             text = Encoding.Unicode.GetString(buffer, 2, payloadLen);
             encodingName = "UTF-16 LE";
             return true;
@@ -196,7 +196,7 @@ public sealed class FilePreviewService
 
         if (length >= 2 && buffer[0] == 0xFE && buffer[1] == 0xFF)
         {
-            var payloadLen = AlignDown(length - 2, 2);
+            var payloadLen = TrimTrailingIncompleteUtf16(buffer, 2, length - 2, truncated, bigEndian: true);
             text = Encoding.BigEndianUnicode.GetString(buffer, 2, payloadLen);
             encodingName = "UTF-16 BE";
             return true;
@@ -323,6 +323,33 @@ public sealed class FilePreviewService
         }
 
         return length;
+    }
+
+    private static int TrimTrailingIncompleteUtf16(
+        byte[] buffer,
+        int offset,
+        int length,
+        bool truncated,
+        bool bigEndian)
+    {
+        var aligned = AlignDown(length, 2);
+        if (!truncated || aligned < 2)
+        {
+            return aligned;
+        }
+
+        var lastPos = offset + aligned - 2;
+        var lastCodeUnit = bigEndian
+            ? (ushort)((buffer[lastPos] << 8) | buffer[lastPos + 1])
+            : (ushort)(buffer[lastPos] | (buffer[lastPos + 1] << 8));
+
+        // Trim an unpaired trailing high surrogate (U+D800..U+DBFF) split at the truncation boundary.
+        if (lastCodeUnit is >= 0xD800 and <= 0xDBFF)
+        {
+            return aligned - 2;
+        }
+
+        return aligned;
     }
 
     private static int AlignDown(int value, int alignment) =>

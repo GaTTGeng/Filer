@@ -251,10 +251,55 @@ public sealed class LocalPreviewAndShellTests : IDisposable
     }
 
     [Fact]
-    public void StreamContentRegistry_EvictsOldestEntriesBeyondCapacity()
+    public async Task GetPreview_TruncatesUtf16SurrogatePairsCleanlyWithoutReplacementChar()
+    {
+        var (_, _, dispatcher, _) = CreateHarness();
+        using var _ = dispatcher;
+
+        // 2-byte BOM + 510 'A' chars (1020 bytes) + 1 emoji (4 bytes, high surrogate at 1022..1023, low surrogate at 1024..1025).
+        // Truncating at 1024 bytes keeps the high surrogate unless trimmed!
+        var text = new string('A', 510) + "😀" + "tail";
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "emoji_le.txt"), text, new UnicodeEncoding(bigEndian: false, byteOrderMark: true));
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "emoji_be.txt"), text, new UnicodeEncoding(bigEndian: true, byteOrderMark: true));
+
+        var leResp = await DispatchAsync(dispatcher, "storage.getPreview", new
+        {
+            volumeId = "local-test",
+            path = "/emoji_le.txt",
+            maxTextBytes = 1024,
+        });
+        var lePreview = Assert.IsType<FilePreviewDto>(leResp.Result);
+        Assert.Equal("UTF-16 LE", lePreview.Encoding);
+        Assert.True(lePreview.Truncated);
+        Assert.DoesNotContain('\uFFFD', lePreview.TextContent!);
+        Assert.Equal(new string('A', 510), lePreview.TextContent);
+
+        var beResp = await DispatchAsync(dispatcher, "storage.getPreview", new
+        {
+            volumeId = "local-test",
+            path = "/emoji_be.txt",
+            maxTextBytes = 1024,
+        });
+        var bePreview = Assert.IsType<FilePreviewDto>(beResp.Result);
+        Assert.Equal("UTF-16 BE", bePreview.Encoding);
+        Assert.True(bePreview.Truncated);
+        Assert.DoesNotContain('\uFFFD', bePreview.TextContent!);
+        Assert.Equal(new string('A', 510), bePreview.TextContent);
+    }
+
+    [Fact]
+    public void StreamContentRegistry_EvictsOldestEntriesAndCleansUpOnUnregister()
     {
         var registry = new StreamContentRegistry(maxEntries: 2);
         var descriptor = new StreamContentDescriptor("text/plain", 0, "a.txt", _ => Task.FromResult<Stream>(Stream.Null));
+
+        // Sequential register + unregister should never accumulate stale entries.
+        for (var i = 0; i < 100; i++)
+        {
+            var transientId = registry.Register(descriptor);
+            Assert.True(registry.Unregister(transientId));
+            Assert.Equal(0, registry.Count);
+        }
 
         var id1 = registry.Register(descriptor);
         var id2 = registry.Register(descriptor);
