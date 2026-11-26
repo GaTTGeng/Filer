@@ -11,6 +11,8 @@ import {
   FolderPlus,
   ExternalLink,
   RotateCcw,
+  FolderSearch,
+  Link2,
 } from 'lucide-react';
 import { ContextMenuState, FileNode } from '../types';
 
@@ -20,10 +22,14 @@ interface ContextMenuProps {
   canPaste: boolean;
   isTrashView: boolean;
   canCreateFolder: boolean;
+  canRevealInExplorer: boolean;
+  canCopyPath: boolean;
   onClose: () => void;
   onOpen: (node: FileNode) => void;
   onOpenInNewTab: (folderId: string) => void;
   onQuickLook: (node: FileNode) => void;
+  onRevealInExplorer: () => void;
+  onCopyFullPath: () => void;
   onStartRename: (nodeId: string) => void;
   onCopy: () => void;
   onCut: () => void;
@@ -41,10 +47,14 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   canPaste,
   isTrashView,
   canCreateFolder,
+  canRevealInExplorer,
+  canCopyPath,
   onClose,
   onOpen,
   onOpenInNewTab,
   onQuickLook,
+  onRevealInExplorer,
+  onCopyFullPath,
   onStartRename,
   onCopy,
   onCut,
@@ -79,7 +89,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
   // Keep inside viewport bounds
   const left = Math.min(menu.x, window.innerWidth - 236);
-  const top = Math.min(menu.y, window.innerHeight - 360);
+  const top = Math.max(8, Math.min(menu.y, window.innerHeight - 440));
 
   const itemCls =
     'w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-neutral-800 dark:text-neutral-200 hover:bg-[#007AFF] hover:text-white transition-colors cursor-pointer disabled:opacity-35 disabled:pointer-events-none';
@@ -152,6 +162,42 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             </span>
             <span className="text-[11px] opacity-60">Ctrl+I</span>
           </button>
+
+          {!isTrashView && (canRevealInExplorer || canCopyPath) && (
+            <>
+              <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
+              {canRevealInExplorer && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRevealInExplorer();
+                    onClose();
+                  }}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <FolderSearch className="w-3.5 h-3.5" />
+                    <span>在资源管理器中显示</span>
+                  </span>
+                </button>
+              )}
+              {canCopyPath && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCopyFullPath();
+                    onClose();
+                  }}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>复制完整路径</span>
+                  </span>
+                </button>
+              )}
+            </>
+          )}
 
           <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
 
@@ -302,6 +348,38 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           </button>
 
           <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
+
+          {!isTrashView && canRevealInExplorer && (
+            <button
+              type="button"
+              onClick={() => {
+                onRevealInExplorer();
+                onClose();
+              }}
+              className={itemCls}
+            >
+              <span className="flex items-center gap-2">
+                <FolderSearch className="w-3.5 h-3.5" />
+                <span>在资源管理器中显示</span>
+              </span>
+            </button>
+          )}
+
+          {!isTrashView && canCopyPath && (
+            <button
+              type="button"
+              onClick={() => {
+                onCopyFullPath();
+                onClose();
+              }}
+              className={itemCls}
+            >
+              <span className="flex items-center gap-2">
+                <Link2 className="w-3.5 h-3.5" />
+                <span>复制完整路径</span>
+              </span>
+            </button>
+          )}
 
           <button
             type="button"

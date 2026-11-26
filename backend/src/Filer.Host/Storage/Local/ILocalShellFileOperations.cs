@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -5,8 +6,8 @@ using System.Runtime.Versioning;
 namespace Filer.Host.Storage.Local;
 
 /// <summary>
-/// Abstraction for OS shell file deletion and Recycle Bin operations so <see cref="LocalStorageProvider"/>
-/// and <see cref="Bridge.BridgeDispatcher"/> remain unit-testable on non-Windows hosts.
+/// Abstraction for OS shell file deletion, Recycle Bin, default-app launch, and Explorer reveal operations
+/// so <see cref="LocalStorageProvider"/> and <see cref="Bridge.BridgeDispatcher"/> remain unit-testable on non-Windows hosts.
 /// </summary>
 public interface ILocalShellFileOperations
 {
@@ -21,6 +22,10 @@ public interface ILocalShellFileOperations
     void OpenRecycleBin();
 
     void EmptyRecycleBin();
+
+    void OpenWithDefaultApp(string nativePath);
+
+    void RevealInExplorer(string nativePath);
 }
 
 /// <summary>
@@ -237,6 +242,134 @@ public sealed class WindowsShellFileOperations : ILocalShellFileOperations
         {
             throw MapShellFailure("清空 Windows 回收站失败。", hr, null);
         }
+    }
+
+    public void OpenWithDefaultApp(string nativePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(nativePath);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                "仅 Windows 系统支持调用系统默认程序打开文件。",
+                path: nativePath);
+        }
+
+        var ioPath = WindowsLongPath.ToIoPath(nativePath);
+        if (!File.Exists(ioPath) && !Directory.Exists(ioPath))
+        {
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"路径 '{nativePath}' 不存在。",
+                path: nativePath);
+        }
+
+        var shellPath = PrepareShellPath(nativePath);
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = shellPath,
+                WorkingDirectory = Path.GetDirectoryName(shellPath) ?? string.Empty,
+                UseShellExecute = true,
+            });
+        }
+        catch (Win32Exception ex)
+        {
+            throw MapShellLaunchException(ex, nativePath);
+        }
+    }
+
+    public void RevealInExplorer(string nativePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(nativePath);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                "仅 Windows 系统支持在资源管理器中显示。",
+                path: nativePath);
+        }
+
+        var ioPath = WindowsLongPath.ToIoPath(nativePath);
+        if (!File.Exists(ioPath) && !Directory.Exists(ioPath) && !IsBrokenSymlink(ioPath))
+        {
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"路径 '{nativePath}' 不存在。",
+                path: nativePath);
+        }
+
+        var shellPath = PrepareShellPath(nativePath);
+        var arguments = BuildExplorerRevealArguments(shellPath);
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = arguments,
+                UseShellExecute = true,
+            });
+        }
+        catch (Win32Exception ex)
+        {
+            throw MapShellLaunchException(ex, nativePath);
+        }
+    }
+
+    public static string BuildExplorerRevealArguments(string shellPath)
+    {
+        var trimmed = shellPath.Trim();
+        // Drive roots such as "C:\" cannot be selected inside a parent folder; open the drive directly.
+        if (trimmed.Length == 3 &&
+            char.IsAsciiLetter(trimmed[0]) &&
+            trimmed[1] == ':' &&
+            (trimmed[2] == '\\' || trimmed[2] == '/'))
+        {
+            return $"\"{trimmed}\"";
+        }
+
+        return $"/select,\"{trimmed}\"";
+    }
+
+    private static StorageException MapShellLaunchException(Win32Exception ex, string nativePath)
+    {
+        const int ErrorFileNotFound = 2;
+        const int ErrorPathNotFound = 3;
+        const int ErrorAccessDenied = 5;
+        const int ErrorNoAssociation = 1155;
+        const int ErrorCancelled = 1223;
+
+        return ex.NativeErrorCode switch
+        {
+            ErrorFileNotFound or ErrorPathNotFound => new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"找不到指定路径 '{nativePath}'。",
+                path: nativePath,
+                innerException: ex),
+            ErrorAccessDenied => new StorageException(
+                StorageErrorCode.PermissionDenied,
+                $"没有权限打开 '{nativePath}'。",
+                path: nativePath,
+                innerException: ex),
+            ErrorNoAssociation => new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                "没有找到与该文件关联的系统默认程序。",
+                path: nativePath,
+                innerException: ex),
+            ErrorCancelled => new StorageException(
+                StorageErrorCode.Cancelled,
+                "打开操作已取消。",
+                path: nativePath,
+                innerException: ex),
+            _ => new StorageException(
+                StorageErrorCode.IoError,
+                $"调用 Windows Shell 打开失败：{ex.Message}",
+                path: nativePath,
+                innerException: ex),
+        };
     }
 
     private static string PrepareShellPath(string nativePath) =>

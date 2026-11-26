@@ -39,13 +39,14 @@ public partial class MainWindow : Window
         _localVolumeManager.RefreshVolumes();
         _systemFolderResolver = new SystemFolderResolver(_localVolumeManager);
 
+        _streamRegistry = new StreamContentRegistry();
         _dispatcher = new BridgeDispatcher(
             _windowController,
             _storageRegistry,
             _localVolumeManager,
-            _systemFolderResolver);
+            _systemFolderResolver,
+            streamRegistry: _streamRegistry);
         _deviceChangeMonitor = new DeviceChangeMonitor(this, () => _localVolumeManager.ScheduleRefresh());
-        _streamRegistry = new StreamContentRegistry();
         _loopbackServer = new LoopbackBridgeServer(_dispatcher, _streamRegistry);
 
         _dispatcher.EventPublished += OnBridgeEventPublished;

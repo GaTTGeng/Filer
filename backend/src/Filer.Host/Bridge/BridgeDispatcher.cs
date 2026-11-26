@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Filer.Host.Server;
 using Filer.Host.Storage;
 using Filer.Host.Storage.Local;
 using NfsSharp.Client;
@@ -18,6 +19,8 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly ISystemFolderResolver? _systemFolderResolver;
     private readonly LocalDirectoryWatcherManager _directoryWatcherManager;
     private readonly ILocalShellFileOperations _shellFileOperations;
+    private readonly IStreamContentRegistry _streamRegistry;
+    private readonly FilePreviewService _filePreviewService;
     private readonly bool _ownsDirectoryWatcherManager;
     private bool _disposed;
 
@@ -25,6 +28,7 @@ public sealed class BridgeDispatcher : IDisposable
 
     public StorageRegistry StorageRegistry => _storageRegistry;
     public LocalDirectoryWatcherManager DirectoryWatcherManager => _directoryWatcherManager;
+    public IStreamContentRegistry StreamRegistry => _streamRegistry;
 
     public BridgeDispatcher(
         IWindowController? windowController = null,
@@ -32,7 +36,8 @@ public sealed class BridgeDispatcher : IDisposable
         LocalVolumeManager? localVolumeManager = null,
         ISystemFolderResolver? systemFolderResolver = null,
         LocalDirectoryWatcherManager? directoryWatcherManager = null,
-        ILocalShellFileOperations? shellFileOperations = null)
+        ILocalShellFileOperations? shellFileOperations = null,
+        IStreamContentRegistry? streamRegistry = null)
     {
         _windowController = windowController ?? new NoOpWindowController();
         _storageRegistry = storageRegistry ?? new StorageRegistry();
@@ -42,6 +47,8 @@ public sealed class BridgeDispatcher : IDisposable
         _ownsDirectoryWatcherManager = directoryWatcherManager is null;
         _directoryWatcherManager = directoryWatcherManager ?? new LocalDirectoryWatcherManager(_storageRegistry);
         _shellFileOperations = shellFileOperations ?? WindowsShellFileOperations.Instance;
+        _streamRegistry = streamRegistry ?? new StreamContentRegistry();
+        _filePreviewService = new FilePreviewService(_storageRegistry, _streamRegistry);
         _windowController.StateChanged += OnWindowStateChanged;
         _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
         _directoryWatcherManager.DirectoryChanged += OnDirectoryChanged;
@@ -155,6 +162,8 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.directoryWatch",
                     "storage.local.fileOps",
                     "storage.recycleBin",
+                    "storage.preview",
+                    "storage.local.shell",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -354,6 +363,70 @@ public sealed class BridgeDispatcher : IDisposable
             var unwatched = _directoryWatcherManager.UnwatchDirectory(key);
             return Task.FromResult<object?>(new { unwatched, watchKey = key });
         });
+
+        Register("storage.getPreview", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<GetPreviewParams>(parameters, "storage.getPreview");
+            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            return await _filePreviewService.GetPreviewAsync(address, request.MaxTextBytes, ct).ConfigureAwait(false);
+        });
+
+        Register("storage.releasePreview", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<ReleasePreviewParams>(parameters, "storage.releasePreview");
+            var released = _filePreviewService.ReleasePreview(request.StreamId);
+            return Task.FromResult<object?>(new { released });
+        });
+
+        Register("storage.openWithDefaultApp", (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<StorageAddressParams>(parameters, "storage.openWithDefaultApp");
+            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var nativePath = ResolveLocalNativePath(address);
+            return Task.Run<object?>(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                _shellFileOperations.OpenWithDefaultApp(nativePath);
+                return new { opened = true, nativePath };
+            }, ct);
+        });
+
+        Register("storage.revealInExplorer", (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<StorageAddressParams>(parameters, "storage.revealInExplorer");
+            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var nativePath = ResolveLocalNativePath(address);
+            return Task.Run<object?>(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                _shellFileOperations.RevealInExplorer(nativePath);
+                return new { revealed = true, nativePath };
+            }, ct);
+        });
+
+        Register("storage.resolveNativePath", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<StorageAddressParams>(parameters, "storage.resolveNativePath");
+            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var nativePath = ResolveLocalNativePath(address);
+            return Task.FromResult<object?>(new { nativePath });
+        });
+    }
+
+    private string ResolveLocalNativePath(StorageAddress address)
+    {
+        var normalized = address.Normalize();
+        var provider = _storageRegistry.GetProvider(normalized.VolumeId);
+        if (provider is not LocalStorageProvider localProvider)
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                $"存储卷 '{normalized.VolumeId}' 不是本地磁盘，不支持 Windows Shell 操作。",
+                normalized.VolumeId,
+                normalized.Path);
+        }
+
+        return localProvider.ToNativePath(normalized.Path);
     }
 
     private static T? DeserializeOptionalParams<T>(JsonElement? parameters) where T : class
@@ -431,4 +504,6 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record DeleteParams(string VolumeId, string? Path, bool? Recursive, bool? UseRecycleBin);
     private sealed record WatchDirectoryParams(string VolumeId, string? Path, string? WatchKey);
     private sealed record UnwatchDirectoryParams(string? WatchKey);
+    private sealed record GetPreviewParams(string VolumeId, string? Path, int? MaxTextBytes);
+    private sealed record ReleasePreviewParams(string StreamId);
 }
