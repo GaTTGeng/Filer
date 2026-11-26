@@ -1082,6 +1082,10 @@ export const App: React.FC = () => {
       const wasLinkDest = Boolean(currentDest?.isSymlink || currentDest?.isJunction);
       const evictDescendants = !isRegularCopiedDir || wasLinkDest;
 
+      const cachedDescendants = evictDescendants
+        ? []
+        : files.filter((f) => f.id.startsWith(destPrefix));
+
       setFiles((prev) => {
         const previousDest = prev.find((f) => f.id === destId);
         const shouldEvict =
@@ -1112,9 +1116,117 @@ export const App: React.FC = () => {
           const remaining = prev.itemIds.filter((id) => !id.startsWith(destPrefix));
           return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
         });
+        return;
       }
+
+      if (cachedDescendants.length === 0) {
+        return;
+      }
+
+      // Reconcile previously browsed folders inside the merged destination tree so any
+      // nested directory replaced by a symlink/file has its stale descendants evicted while
+      // surviving files keep their starred metadata.
+      const cachedParentIds = Array.from(
+        new Set(
+          cachedDescendants
+            .map((node) => node.parentId)
+            .filter((parentId): parentId is string =>
+              Boolean(parentId && (parentId === destId || parentId.startsWith(destPrefix)))
+            )
+        )
+      ).sort((a, b) => a.length - b.length);
+
+      const previousByIdSnapshot = new Map(files.map((node) => [node.id, node]));
+
+      void (async () => {
+        const invalidatedSubtreePrefixes: string[] = [];
+        const isUnderInvalidated = (candidateId: string): boolean =>
+          invalidatedSubtreePrefixes.some(
+            (prefix) => candidateId === prefix.slice(0, -1) || candidateId.startsWith(prefix)
+          );
+
+        for (const parentId of cachedParentIds) {
+          if (isUnderInvalidated(parentId)) {
+            continue;
+          }
+
+          const parentAddr = parseStorageNodeId(parentId);
+          if (!parentAddr) continue;
+
+          try {
+            const listing = await hostBridge.storage.listDirectory(parentAddr);
+            const nextEntryIds = new Set(listing.entries.map((entry) => entry.id));
+            const replacedLinkSubtreeIds: string[] = [];
+
+            for (const entry of listing.entries) {
+              const prevEntry = previousByIdSnapshot.get(entry.id);
+              const becameLink = Boolean(entry.isSymlink || entry.isJunction);
+              const wasLink = Boolean(prevEntry?.isSymlink || prevEntry?.isJunction);
+              if (becameLink && !wasLink) {
+                replacedLinkSubtreeIds.push(entry.id);
+                invalidatedSubtreePrefixes.push(`${entry.id}/`);
+              }
+            }
+
+            const removedDirectChildIds = cachedDescendants
+              .filter((node) => node.parentId === parentId && !nextEntryIds.has(node.id))
+              .map((node) => node.id);
+
+            for (const removedId of removedDirectChildIds) {
+              invalidatedSubtreePrefixes.push(`${removedId}/`);
+            }
+
+            const removedSet = new Set(removedDirectChildIds);
+            const evictedPrefixes = [
+              ...removedDirectChildIds.map((id) => `${id}/`),
+              ...replacedLinkSubtreeIds.map((id) => `${id}/`),
+            ];
+            const isEvictedDescendant = (candidateId: string): boolean =>
+              removedSet.has(candidateId) ||
+              evictedPrefixes.some((prefix) => candidateId.startsWith(prefix));
+
+            setFiles((prev) => {
+              const prevMap = new Map(prev.map((n) => [n.id, n]));
+              const kept = prev.filter(
+                (n) => n.parentId !== parentId && !isEvictedDescendant(n.id)
+              );
+              const merged = new Map(kept.map((n) => [n.id, n]));
+              for (const entry of listing.entries) {
+                const prevEntry = prevMap.get(entry.id);
+                merged.set(
+                  entry.id,
+                  prevEntry?.starred !== undefined && entry.starred === undefined
+                    ? { ...entry, starred: prevEntry.starred }
+                    : entry
+                );
+              }
+              return Array.from(merged.values());
+            });
+
+            if (removedDirectChildIds.length > 0 || replacedLinkSubtreeIds.length > 0) {
+              setTabs((prev) =>
+                prev.map((tab) => {
+                  if (tab.selectedIds.length === 0) return tab;
+                  const remaining = tab.selectedIds.filter((id) => !isEvictedDescendant(id));
+                  return remaining.length === tab.selectedIds.length
+                    ? tab
+                    : { ...tab, selectedIds: remaining };
+                })
+              );
+              setClipboard((prev) => {
+                if (!prev) return prev;
+                const remaining = prev.itemIds.filter((id) => !isEvictedDescendant(id));
+                return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
+              });
+            }
+          } catch {
+            invalidatedSubtreePrefixes.push(`${parentId}/`);
+            evictLocalNodesFromState([parentId]);
+          }
+        }
+      })();
     },
-    [files]
+    [files, evictLocalNodesFromState]
   );
 
   // File Operations
