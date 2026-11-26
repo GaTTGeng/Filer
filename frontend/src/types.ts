@@ -57,6 +57,7 @@ export interface StorageCapabilities {
 export interface NfsMountConfig {
   host: string;
   port: number;
+  portmapPort?: number;
   exportPath: string;
   protocol: 'NFSv3 (TCP)' | 'NFSv4.1 (实验)';
   uid: number;
@@ -66,6 +67,44 @@ export interface NfsMountConfig {
   readOnly: boolean;
   authMode: 'AUTH_SYS' | 'RPCSEC_GSS';
   driveLetter?: string;
+}
+
+export interface NfsExportInfo {
+  path: string;
+  groups: string[];
+}
+
+export interface NfsDiscoverExportsRequest {
+  host: string;
+  port?: number;
+  portmapPort?: number;
+  protocol?: 'NFSv3 (TCP)' | 'NFSv4.1 (实验)';
+  uid?: number;
+  gid?: number;
+  privilegedSourcePort?: boolean;
+}
+
+export interface NfsDiscoverExportsResult {
+  host: string;
+  protocol: string;
+  exports: NfsExportInfo[];
+}
+
+export interface NfsMountRequest {
+  volumeId?: string;
+  displayName?: string;
+  config: NfsMountConfig;
+}
+
+export interface NfsVolumeStat {
+  volumeId: string;
+  totalBytes: number;
+  freeBytes: number;
+  availableBytes: number;
+  usedBytes: number;
+  totalFiles: number;
+  freeFiles: number;
+  availableFiles: number;
 }
 
 export interface CloudMountConfig {

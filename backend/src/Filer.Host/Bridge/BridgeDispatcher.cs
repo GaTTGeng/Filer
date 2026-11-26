@@ -4,6 +4,7 @@ using System.Text.Json;
 using Filer.Host.Server;
 using Filer.Host.Storage;
 using Filer.Host.Storage.Local;
+using Filer.Host.Storage.Nfs;
 using NfsSharp.Client;
 
 namespace Filer.Host.Bridge;
@@ -16,17 +17,20 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly IWindowController _windowController;
     private readonly StorageRegistry _storageRegistry;
     private readonly LocalVolumeManager? _localVolumeManager;
+    private readonly NfsVolumeManager _nfsVolumeManager;
     private readonly ISystemFolderResolver? _systemFolderResolver;
     private readonly LocalDirectoryWatcherManager _directoryWatcherManager;
     private readonly ILocalShellFileOperations _shellFileOperations;
     private readonly IStreamContentRegistry _streamRegistry;
     private readonly FilePreviewService _filePreviewService;
     private readonly bool _ownsDirectoryWatcherManager;
+    private readonly bool _ownsNfsVolumeManager;
     private bool _disposed;
 
     public event Action<string>? EventPublished;
 
     public StorageRegistry StorageRegistry => _storageRegistry;
+    public NfsVolumeManager NfsVolumeManager => _nfsVolumeManager;
     public LocalDirectoryWatcherManager DirectoryWatcherManager => _directoryWatcherManager;
     public IStreamContentRegistry StreamRegistry => _streamRegistry;
 
@@ -37,11 +41,14 @@ public sealed class BridgeDispatcher : IDisposable
         ISystemFolderResolver? systemFolderResolver = null,
         LocalDirectoryWatcherManager? directoryWatcherManager = null,
         ILocalShellFileOperations? shellFileOperations = null,
-        IStreamContentRegistry? streamRegistry = null)
+        IStreamContentRegistry? streamRegistry = null,
+        NfsVolumeManager? nfsVolumeManager = null)
     {
         _windowController = windowController ?? new NoOpWindowController();
         _storageRegistry = storageRegistry ?? new StorageRegistry();
         _localVolumeManager = localVolumeManager;
+        _ownsNfsVolumeManager = nfsVolumeManager is null;
+        _nfsVolumeManager = nfsVolumeManager ?? new NfsVolumeManager(_storageRegistry);
         _systemFolderResolver = systemFolderResolver
             ?? (localVolumeManager is not null ? new SystemFolderResolver(localVolumeManager) : null);
         _ownsDirectoryWatcherManager = directoryWatcherManager is null;
@@ -164,6 +171,8 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.recycleBin",
                     "storage.preview",
                     "storage.local.shell",
+                    "storage.nfs.discover",
+                    "storage.nfs.mount",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -411,6 +420,38 @@ public sealed class BridgeDispatcher : IDisposable
             var nativePath = ResolveLocalNativePath(address);
             return Task.FromResult<object?>(new { nativePath });
         });
+
+        Register("nfs.discoverExports", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<NfsDiscoverExportsRequest>(parameters, "nfs.discoverExports");
+            return await _nfsVolumeManager.DiscoverExportsAsync(request, ct).ConfigureAwait(false);
+        });
+
+        Register("nfs.mount", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<NfsMountRequest>(parameters, "nfs.mount");
+            if (request.Config is null)
+            {
+                throw new BridgeException(
+                    RpcErrorCodes.InvalidParams,
+                    "Missing required 'config' parameter for RPC method 'nfs.mount'.");
+            }
+
+            return await _nfsVolumeManager.MountAsync(request, ct).ConfigureAwait(false);
+        });
+
+        Register("nfs.unmount", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "nfs.unmount");
+            var unmounted = await _nfsVolumeManager.UnmountAsync(request.VolumeId, ct).ConfigureAwait(false);
+            return new { unmounted, volumeId = request.VolumeId };
+        });
+
+        Register("nfs.getVolumeStat", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "nfs.getVolumeStat");
+            return await _nfsVolumeManager.GetVolumeStatAsync(request.VolumeId, ct).ConfigureAwait(false);
+        });
     }
 
     private string ResolveLocalNativePath(StorageAddress address)
@@ -491,6 +532,10 @@ public sealed class BridgeDispatcher : IDisposable
         if (_ownsDirectoryWatcherManager)
         {
             _directoryWatcherManager.Dispose();
+        }
+        if (_ownsNfsVolumeManager)
+        {
+            _nfsVolumeManager.Dispose();
         }
     }
 

@@ -2,6 +2,7 @@ using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Filer.Host.Bridge;
+using NfsSharp.Protocol;
 
 namespace Filer.Host.Storage;
 
@@ -218,6 +219,11 @@ public static class StorageErrorMapper
                 innerException: exception);
         }
 
+        if (exception is NfsException nfsEx)
+        {
+            return FromNfsException(nfsEx, volumeId, path);
+        }
+
         if (exception is IOException ioEx)
         {
             var mappedCode = ClassifyIoException(ioEx);
@@ -237,6 +243,97 @@ public static class StorageErrorMapper
             path,
             details: exception.GetType().Name,
             innerException: exception);
+    }
+
+    private static StorageException FromNfsException(
+        NfsException nfsEx,
+        string? volumeId,
+        string? path)
+    {
+        if (nfsEx.InnerException is OperationCanceledException)
+        {
+            return new StorageException(
+                StorageErrorCode.Cancelled,
+                "The NFS operation was cancelled.",
+                volumeId,
+                path,
+                innerException: nfsEx);
+        }
+
+        if (nfsEx.InnerException is TimeoutException)
+        {
+            return new StorageException(
+                StorageErrorCode.NetworkTimeout,
+                nfsEx.Message,
+                volumeId,
+                path,
+                details: "NfsTimeout",
+                innerException: nfsEx);
+        }
+
+        if (nfsEx.InnerException is SocketException innerSocket)
+        {
+            var code = innerSocket.SocketErrorCode == SocketError.TimedOut
+                ? StorageErrorCode.NetworkTimeout
+                : StorageErrorCode.NetworkUnreachable;
+            return new StorageException(
+                code,
+                nfsEx.Message,
+                volumeId,
+                path,
+                details: innerSocket.SocketErrorCode.ToString(),
+                innerException: nfsEx);
+        }
+
+        if (nfsEx.Status.HasValue)
+        {
+            var status = nfsEx.Status.Value;
+            var code = status switch
+            {
+                NfsV3Status.Perm or 13u => StorageErrorCode.PermissionDenied,     // NFS3ERR_PERM / NFS3ERR_ACCES
+                NfsV3Status.NoEnt => StorageErrorCode.PathNotFound,              // NFS3ERR_NOENT
+                NfsV3Status.Io => StorageErrorCode.IoError,                      // NFS3ERR_IO
+                NfsV3Status.Exist => StorageErrorCode.AlreadyExists,             // NFS3ERR_EXIST
+                NfsV3Status.NotDir => StorageErrorCode.NotADirectory,            // NFS3ERR_NOTDIR
+                NfsV3Status.IsDir => StorageErrorCode.IsADirectory,              // NFS3ERR_ISDIR
+                NfsV3Status.Inval or 63u => StorageErrorCode.InvalidPath,        // NFS3ERR_INVAL / NFS3ERR_NAMETOOLONG
+                NfsV3Status.NoSpc or 69u => StorageErrorCode.InsufficientSpace,  // NFS3ERR_NOSPC / NFS3ERR_DQUOT
+                NfsV3Status.RoFs => StorageErrorCode.ReadOnlyVolume,             // NFS3ERR_ROFS
+                NfsV3Status.NotEmpty => StorageErrorCode.DirectoryNotEmpty,      // NFS3ERR_NOTEMPTY
+                NfsV3Status.NotSupp => StorageErrorCode.UnsupportedOperation,    // NFS3ERR_NOTSUPP
+                _ => StorageErrorCode.IoError,
+            };
+
+            return new StorageException(
+                code,
+                nfsEx.Message,
+                volumeId,
+                path,
+                details: $"NfsStatus={status}",
+                innerException: nfsEx);
+        }
+
+        var message = nfsEx.Message;
+        var fallbackCode =
+            message.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("timeout", StringComparison.OrdinalIgnoreCase)
+                ? StorageErrorCode.NetworkTimeout
+                : message.Contains("refused", StringComparison.OrdinalIgnoreCase) ||
+                  message.Contains("unreachable", StringComparison.OrdinalIgnoreCase) ||
+                  message.Contains("portmap", StringComparison.OrdinalIgnoreCase) ||
+                  message.Contains("connect", StringComparison.OrdinalIgnoreCase)
+                    ? StorageErrorCode.NetworkUnreachable
+                    : message.Contains("not mounted", StringComparison.OrdinalIgnoreCase)
+                        ? StorageErrorCode.VolumeNotMounted
+                        : StorageErrorCode.IoError;
+
+        return new StorageException(
+            fallbackCode,
+            nfsEx.Message,
+            volumeId,
+            path,
+            details: nameof(NfsException),
+            innerException: nfsEx);
     }
 
     private static StorageErrorCode ClassifyIoException(IOException ioEx)

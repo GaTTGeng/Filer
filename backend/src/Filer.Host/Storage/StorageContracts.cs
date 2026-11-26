@@ -70,6 +70,7 @@ public sealed record NfsMountConfigDto
 {
     public string Host { get; init; } = string.Empty;
     public int Port { get; init; } = 2049;
+    public int PortmapPort { get; init; } = 111;
     public string ExportPath { get; init; } = StoragePath.Root;
     public string Protocol { get; init; } = "NFSv3 (TCP)";
     public int Uid { get; init; }
@@ -79,6 +80,49 @@ public sealed record NfsMountConfigDto
     public bool ReadOnly { get; init; }
     public string AuthMode { get; init; } = "AUTH_SYS";
     public string? DriveLetter { get; init; }
+}
+
+public sealed record NfsExportDto
+{
+    public string Path { get; init; } = StoragePath.Root;
+    public IReadOnlyList<string> Groups { get; init; } = Array.Empty<string>();
+}
+
+public sealed record NfsDiscoverExportsRequest
+{
+    public string Host { get; init; } = string.Empty;
+    public int Port { get; init; } = 2049;
+    public int PortmapPort { get; init; } = 111;
+    public string Protocol { get; init; } = "NFSv3 (TCP)";
+    public int Uid { get; init; }
+    public int Gid { get; init; }
+    public bool PrivilegedSourcePort { get; init; }
+}
+
+public sealed record NfsDiscoverExportsResult
+{
+    public string Host { get; init; } = string.Empty;
+    public string Protocol { get; init; } = "NFSv3 (TCP)";
+    public IReadOnlyList<NfsExportDto> Exports { get; init; } = Array.Empty<NfsExportDto>();
+}
+
+public sealed record NfsMountRequest
+{
+    public string? VolumeId { get; init; }
+    public string? DisplayName { get; init; }
+    public NfsMountConfigDto Config { get; init; } = new();
+}
+
+public sealed record NfsVolumeStatDto
+{
+    public string VolumeId { get; init; } = string.Empty;
+    public long TotalBytes { get; init; }
+    public long FreeBytes { get; init; }
+    public long AvailableBytes { get; init; }
+    public long UsedBytes { get; init; }
+    public long TotalFiles { get; init; }
+    public long FreeFiles { get; init; }
+    public long AvailableFiles { get; init; }
 }
 
 public sealed record CloudMountConfigDto

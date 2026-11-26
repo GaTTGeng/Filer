@@ -9,14 +9,16 @@ import {
   Check,
   Loader2,
   FolderCheck,
+  AlertTriangle,
 } from 'lucide-react';
-import { CloudMountConfig, NfsMountConfig } from '../types';
+import { CloudMountConfig, NfsExportInfo, NfsMountConfig } from '../types';
+import { hostBridge } from '../bridge/hostBridge';
 
 interface MountModalProps {
   open: boolean;
   initialTab: 'nfs' | 'cloud';
   onClose: () => void;
-  onMountNfs: (displayName: string, config: NfsMountConfig) => void;
+  onMountNfs: (displayName: string, config: NfsMountConfig) => Promise<void> | void;
   onMountCloud: (displayName: string, config: CloudMountConfig) => void;
 }
 
@@ -33,17 +35,21 @@ export const MountModal: React.FC<MountModalProps> = ({
   const [host, setHost] = useState('192.168.10.88');
   const [port, setPort] = useState(2049);
   const [exportPath, setExportPath] = useState('/srv/datasets');
-  const [displayName, setDisplayName] = useState('实验室共享盘 (W:)');
+  const [displayName, setDisplayName] = useState('实验室共享盘');
   const [protocol, setProtocol] = useState<'NFSv3 (TCP)' | 'NFSv4.1 (实验)'>('NFSv3 (TCP)');
   const [uid, setUid] = useState(1000);
   const [gid, setGid] = useState(1000);
-  const [driveLetter, setDriveLetter] = useState('W:');
+  const [driveLetter, setDriveLetter] = useState('');
   const [privilegedSourcePort, setPrivilegedSourcePort] = useState(false);
   const [directoryCache, setDirectoryCache] = useState(true);
   const [readOnly, setReadOnly] = useState(false);
 
   const [discovering, setDiscovering] = useState(false);
-  const [discoveredExports, setDiscoveredExports] = useState<string[]>([]);
+  const [discoveredExports, setDiscoveredExports] = useState<NfsExportInfo[]>([]);
+  const [discoverNotice, setDiscoverNotice] = useState<string | null>(null);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [mounting, setMounting] = useState(false);
+  const [mountError, setMountError] = useState<string | null>(null);
   const [showCode, setShowCode] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
@@ -55,35 +61,77 @@ export const MountModal: React.FC<MountModalProps> = ({
   const [cloudAccount, setCloudAccount] = useState('genggatt@gmail.com');
   const [cloudSyncMode, setCloudSyncMode] = useState<CloudMountConfig['syncMode']>('直连挂载');
 
+  const isExperimentalV4 = protocol === 'NFSv4.1 (实验)';
+
   React.useEffect(() => {
     if (open) {
       setTab(initialTab);
       setDiscoveredExports([]);
+      setDiscoverNotice(null);
+      setDiscoverError(null);
+      setMountError(null);
+      setMounting(false);
     }
   }, [open, initialTab]);
 
   if (!open) return null;
 
-  const handleDiscoverExports = () => {
-    if (!host.trim()) return;
+  const parseNonNegativeInt = (value: number, fallback: number) =>
+    Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : fallback;
+
+  const handleDiscoverExports = async () => {
+    const trimmedHost = host.trim();
+    if (!trimmedHost || isExperimentalV4) return;
+
     setDiscovering(true);
-    setTimeout(() => {
-      setDiscoveredExports(['/srv/datasets', '/export/team-docs', '/mnt/nvme-scratch']);
+    setDiscoverError(null);
+    setDiscoverNotice(null);
+
+    if (!hostBridge.isDesktopHost) {
       setDiscovering(false);
-    }, 420);
+      setDiscoveredExports([]);
+      setDiscoverError('当前为浏览器预览模式，无法发起真实 Portmap/RPC 网络探测，请在 Filer 桌面客户端中使用。');
+      return;
+    }
+
+    try {
+      const result = await hostBridge.nfs.discoverExports({
+        host: trimmedHost,
+        port: Number(port) || 2049,
+        protocol,
+        uid: parseNonNegativeInt(uid, 0),
+        gid: parseNonNegativeInt(gid, 0),
+        privilegedSourcePort,
+      });
+
+      setDiscoveredExports(result.exports);
+      if (result.exports.length === 0) {
+        setDiscoverNotice(`已连接到 ${result.host}，但服务端未返回任何可见的 NFS 导出目录。`);
+      } else if (!exportPath.trim()) {
+        setExportPath(result.exports[0].path);
+      }
+    } catch (err: unknown) {
+      setDiscoveredExports([]);
+      const message = err instanceof Error ? err.message : 'Portmap 导出目录探测失败';
+      setDiscoverError(message);
+    } finally {
+      setDiscovering(false);
+    }
   };
 
   const generatedCSharp = `using NfsSharp.Client;
 
 await using var client = new NfsClientBuilder()
-    .WithCredentials(userId: ${uid}, groupId: ${gid})
+    .WithVersion(NfsVersion.V3)
+    .WithCredentials(userId: ${parseNonNegativeInt(uid, 0)}, groupId: ${parseNonNegativeInt(gid, 0)})
     .WithPrivilegedSourcePort(${privilegedSourcePort ? 'true' : 'false'})
+    .WithDirectoryCache(${directoryCache ? 'true' : 'false'})
     .Build();
 
 await client.ConnectAsync("${host.trim() || 'nfs.example.internal'}");
 var exports = await client.GetExportedDevicesAsync();
 await client.MountDeviceAsync("${exportPath.trim() || '/srv/data'}");
-var entries = await client.GetItemListAsync(".");`;
+var stat = await client.GetFileSystemStatAsync(".");`;
 
   const handleCopyCode = () => {
     navigator.clipboard?.writeText(generatedCSharp);
@@ -91,23 +139,33 @@ var entries = await client.GetItemListAsync(".");`;
     setTimeout(() => setCopiedCode(false), 1600);
   };
 
-  const handleSubmitNfs = (e: React.FormEvent) => {
+  const handleSubmitNfs = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!host.trim() || !exportPath.trim()) return;
-    onMountNfs(displayName.trim() || `${host}:${exportPath}`, {
-      host: host.trim(),
-      port: Number(port) || 2049,
-      exportPath: exportPath.trim(),
-      protocol,
-      uid: Number(uid) || 1000,
-      gid: Number(gid) || 1000,
-      privilegedSourcePort,
-      directoryCache,
-      readOnly,
-      authMode: 'AUTH_SYS',
-      driveLetter: driveLetter || undefined,
-    });
-    onClose();
+    if (!host.trim() || !exportPath.trim() || isExperimentalV4 || mounting) return;
+
+    setMounting(true);
+    setMountError(null);
+    try {
+      await onMountNfs(displayName.trim() || `${host.trim()}:${exportPath.trim()}`, {
+        host: host.trim(),
+        port: Number(port) || 2049,
+        exportPath: exportPath.trim(),
+        protocol,
+        uid: parseNonNegativeInt(uid, 0),
+        gid: parseNonNegativeInt(gid, 0),
+        privilegedSourcePort,
+        directoryCache,
+        readOnly,
+        authMode: 'AUTH_SYS',
+        driveLetter: driveLetter || undefined,
+      });
+      onClose();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : '挂载 NFS 卷失败';
+      setMountError(message);
+    } finally {
+      setMounting(false);
+    }
   };
 
   const handleSubmitCloud = (e: React.FormEvent) => {
@@ -218,9 +276,9 @@ var entries = await client.GetItemListAsync(".");`;
                   </label>
                   <button
                     type="button"
-                    onClick={handleDiscoverExports}
-                    disabled={discovering}
-                    className="flex items-center gap-1 text-[11.5px] font-medium text-[#007AFF] dark:text-[#409CFF] hover:underline cursor-pointer disabled:opacity-50"
+                    onClick={() => void handleDiscoverExports()}
+                    disabled={discovering || isExperimentalV4 || !host.trim()}
+                    className="flex items-center gap-1 text-[11.5px] font-medium text-[#007AFF] dark:text-[#409CFF] hover:underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {discovering ? (
                       <Loader2 className="w-3 h-3 animate-spin" />
@@ -239,25 +297,42 @@ var entries = await client.GetItemListAsync(".");`;
                   className={`${inputClass} font-mono`}
                 />
 
+                {discoverError && (
+                  <div className="mt-2 px-2.5 py-2 rounded-lg bg-red-50 dark:bg-red-500/10 border border-red-200/90 dark:border-red-500/25 text-[11.5px] text-red-700 dark:text-red-300 leading-relaxed">
+                    {discoverError}
+                  </div>
+                )}
+
+                {discoverNotice && !discoverError && (
+                  <div className="mt-2 px-2.5 py-2 rounded-lg bg-neutral-100 dark:bg-white/[0.05] border border-neutral-200 dark:border-white/[0.1] text-[11.5px] text-neutral-600 dark:text-neutral-300 leading-relaxed">
+                    {discoverNotice}
+                  </div>
+                )}
+
                 {discoveredExports.length > 0 && (
-                  <div className="mt-2 p-2 rounded-lg bg-white dark:bg-[#141518] border border-neutral-200 dark:border-white/[0.1] space-y-1">
+                  <div className="mt-2 p-2 rounded-lg bg-white dark:bg-[#141518] border border-neutral-200 dark:border-white/[0.1] space-y-1.5">
                     <div className="text-[11px] text-neutral-500 dark:text-neutral-400 px-1">
-                      发现 {discoveredExports.length} 个可用导出（单击选择）：
+                      通过 Portmap 发现 {discoveredExports.length} 个可用导出（单击选择）：
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {discoveredExports.map((ep) => (
                         <button
-                          key={ep}
+                          key={ep.path}
                           type="button"
-                          onClick={() => setExportPath(ep)}
+                          title={
+                            ep.groups.length > 0
+                              ? `允许客户端：${ep.groups.join(', ')}`
+                              : '无客户端访问组限制信息'
+                          }
+                          onClick={() => setExportPath(ep.path)}
                           className={`flex items-center gap-1 px-2.5 py-1 rounded-[6px] text-[12px] font-mono transition-colors cursor-pointer ${
-                            exportPath === ep
+                            exportPath === ep.path
                               ? 'bg-[#007AFF] text-white'
                               : 'bg-neutral-100 dark:bg-white/[0.07] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-white/[0.12]'
                           }`}
                         >
-                          <FolderCheck className="w-3 h-3" />
-                          <span>{ep}</span>
+                          <FolderCheck className="w-3 h-3 shrink-0" />
+                          <span>{ep.path}</span>
                         </button>
                       ))}
                     </div>
@@ -286,11 +361,11 @@ var entries = await client.GetItemListAsync(".");`;
                     onChange={(e) => setDriveLetter(e.target.value)}
                     className={inputClass}
                   >
-                    <option value="W:">W:\</option>
-                    <option value="V:">V:\</option>
-                    <option value="U:">U:\</option>
-                    <option value="T:">T:\</option>
                     <option value="">不分配盘符</option>
+                    <option value="W:">W:\ (规划中)</option>
+                    <option value="V:">V:\ (规划中)</option>
+                    <option value="U:">U:\ (规划中)</option>
+                    <option value="T:">T:\ (规划中)</option>
                   </select>
                 </div>
               </div>
@@ -303,12 +378,15 @@ var entries = await client.GetItemListAsync(".");`;
                   </label>
                   <select
                     value={protocol}
-                    onChange={(e) =>
-                      setProtocol(e.target.value as 'NFSv3 (TCP)' | 'NFSv4.1 (实验)')
-                    }
+                    onChange={(e) => {
+                      const next = e.target.value as 'NFSv3 (TCP)' | 'NFSv4.1 (实验)';
+                      setProtocol(next);
+                      setMountError(null);
+                      setDiscoverError(null);
+                    }}
                     className={inputClass}
                   >
-                    <option value="NFSv3 (TCP)">NFSv3 (TCP)</option>
+                    <option value="NFSv3 (TCP)">NFSv3 (TCP) · 推荐</option>
                     <option value="NFSv4.1 (实验)">NFSv4.1 (实验)</option>
                   </select>
                 </div>
@@ -318,6 +396,7 @@ var entries = await client.GetItemListAsync(".");`;
                   </label>
                   <input
                     type="number"
+                    min={0}
                     value={uid}
                     onChange={(e) => setUid(Number(e.target.value))}
                     className={`${inputClass} font-mono-tabular`}
@@ -329,12 +408,39 @@ var entries = await client.GetItemListAsync(".");`;
                   </label>
                   <input
                     type="number"
+                    min={0}
                     value={gid}
                     onChange={(e) => setGid(Number(e.target.value))}
                     className={`${inputClass} font-mono-tabular`}
                   />
                 </div>
               </div>
+
+              {isExperimentalV4 && (
+                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 flex items-start gap-2.5 text-[12px] text-amber-800 dark:text-amber-200 leading-relaxed">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <div className="flex-1 space-y-1.5">
+                    <p>
+                      当前版本主推成熟的 <span className="font-semibold">NFSv3 (TCP)</span>。根据{' '}
+                      <code className="font-mono text-[11px]">NfsSharp</code> 协议现状，NFSv4.1 仍为实验性
+                      COMPOUND 接口（暂未提供 mountd 导出探测与完整文件系统语义），已在 v1.0 中隔离挂载入口。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setProtocol('NFSv3 (TCP)')}
+                      className="text-[11.5px] font-medium text-[#007AFF] dark:text-[#409CFF] hover:underline cursor-pointer"
+                    >
+                      切换回 NFSv3 (TCP)
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {mountError && (
+                <div className="px-3 py-2 rounded-lg bg-red-50 dark:bg-red-500/10 border border-red-200/90 dark:border-red-500/25 text-[12px] text-red-700 dark:text-red-300 leading-relaxed">
+                  {mountError}
+                </div>
+              )}
 
               {/* NfsClientBuilder Flags */}
               <div className="pt-1 flex flex-wrap gap-x-5 gap-y-2 text-[12.5px] text-neutral-700 dark:text-neutral-300">
@@ -516,16 +622,25 @@ var entries = await client.GetItemListAsync(".");`;
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium text-neutral-700 dark:text-neutral-300 bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.13] transition-colors cursor-pointer"
+            disabled={mounting}
+            className="px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium text-neutral-700 dark:text-neutral-300 bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.13] transition-colors cursor-pointer disabled:opacity-50"
           >
             取消
           </button>
           <button
             type="submit"
             form={tab === 'nfs' ? 'mount-nfs-form' : 'mount-cloud-form'}
-            className="px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] transition-colors cursor-pointer"
+            disabled={tab === 'nfs' && (mounting || isExperimentalV4)}
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            {tab === 'nfs' ? '通过 NfsSharp 挂载' : '连接并挂载云盘'}
+            {tab === 'nfs' && mounting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>
+              {tab === 'nfs'
+                ? mounting
+                  ? '正在挂载 NFS...'
+                  : '通过 NfsSharp 挂载'
+                : '连接并挂载云盘'}
+            </span>
           </button>
         </div>
       </div>

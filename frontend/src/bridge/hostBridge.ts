@@ -9,6 +9,10 @@ import {
   FileNode,
   FilePreview,
   ListDirectoryOptions,
+  NfsDiscoverExportsRequest,
+  NfsDiscoverExportsResult,
+  NfsMountRequest,
+  NfsVolumeStat,
   RecycleBinInfo,
   StorageAddress,
   StorageCategory,
@@ -472,6 +476,21 @@ export class HostBridgeClient {
         volumeId: address.volumeId,
         path: address.path,
       }),
+  };
+
+  readonly nfs = {
+    discoverExports: (
+      request: NfsDiscoverExportsRequest
+    ): Promise<NfsDiscoverExportsResult> =>
+      this.call<NfsDiscoverExportsResult>('nfs.discoverExports', request, 25_000),
+    mount: (request: NfsMountRequest): Promise<StorageVolume> =>
+      this.call<StorageVolume>('nfs.mount', request, 30_000),
+    unmount: (
+      volumeId: string
+    ): Promise<{ unmounted: boolean; volumeId: string }> =>
+      this.call<{ unmounted: boolean; volumeId: string }>('nfs.unmount', { volumeId }),
+    getVolumeStat: (volumeId: string): Promise<NfsVolumeStat> =>
+      this.call<NfsVolumeStat>('nfs.getVolumeStat', { volumeId }),
   };
 }
 

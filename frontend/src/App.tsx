@@ -149,6 +149,27 @@ function buildLocalVolumeRootNode(vol: StorageVolume): FileNode {
   };
 }
 
+function buildNfsVolumeRootNode(vol: StorageVolume): FileNode {
+  const now = new Date().toISOString();
+  return {
+    id: vol.rootFolderId,
+    parentId: null,
+    volumeId: vol.id,
+    path: '/',
+    parentPath: null,
+    name: vol.name,
+    kind: 'folder',
+    kindLabel: `${vol.fileSystem || 'NFSv3'} 挂载点`,
+    sizeBytes: 0,
+    modifiedAt: now,
+    createdAt: now,
+    isReadOnly: vol.readOnly ?? vol.nfsConfig?.readOnly,
+    posixMode: 0o755,
+    uid: vol.nfsConfig?.uid,
+    gid: vol.nfsConfig?.gid,
+  };
+}
+
 function buildAncestorFolderNodes(
   address: StorageAddress,
   vol: StorageVolume | undefined
@@ -196,6 +217,7 @@ export const App: React.FC = () => {
   const [volumes, setVolumes] = useState<StorageVolume[]>(INITIAL_VOLUMES);
   const [systemFolders, setSystemFolders] = useState<SystemFolder[]>(MOCK_SYSTEM_FOLDERS);
   const [realLocalVolumeIds, setRealLocalVolumeIds] = useState<Set<string>>(() => new Set());
+  const [realNfsVolumeIds, setRealNfsVolumeIds] = useState<Set<string>>(() => new Set());
   const [files, setFiles] = useState<FileNode[]>(INITIAL_FILES);
   const [tabs, setTabs] = useState<FinderTab[]>(INITIAL_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tab-1');
@@ -273,24 +295,41 @@ export const App: React.FC = () => {
 
   const syncLocalVolumes = useCallback(async (isInitialLoad: boolean) => {
     try {
-      const [localVolumes, folders] = await Promise.all([
+      const [localVolumes, nfsVolumes, folders] = await Promise.all([
         hostBridge.storage.listVolumes('local'),
+        hostBridge.storage.listVolumes('nfs'),
         hostBridge.storage.listSystemFolders(),
       ]);
 
       const nextLocalIds = new Set(localVolumes.map((v) => v.id));
+      const nextMountedNfsIds = new Set(nfsVolumes.map((v) => v.id));
       const volumeById = new Map(localVolumes.map((v) => [v.id, v]));
 
       setRealLocalVolumeIds(nextLocalIds);
+      setRealNfsVolumeIds((prev) => {
+        const merged = new Set(prev);
+        for (const id of nextMountedNfsIds) {
+          merged.add(id);
+        }
+        return merged;
+      });
       setSystemFolders(folders);
-      setVolumes((prev) => [
-        ...localVolumes,
-        ...prev.filter((v) => v.category !== 'local'),
-      ]);
+      setVolumes((prev) => {
+        const nonLocalNonMountedNfs = prev.filter((v) => {
+          if (v.category === 'local') return false;
+          if (v.category === 'nfs' && nextMountedNfsIds.has(v.id)) return false;
+          return true;
+        });
+        return [...localVolumes, ...nonLocalNonMountedNfs, ...nfsVolumes];
+      });
 
       const structuralNodes = new Map<string, FileNode>();
       for (const vol of localVolumes) {
         const rootNode = buildLocalVolumeRootNode(vol);
+        structuralNodes.set(rootNode.id, rootNode);
+      }
+      for (const vol of nfsVolumes) {
+        const rootNode = buildNfsVolumeRootNode(vol);
         structuralNodes.set(rootNode.id, rootNode);
       }
       for (const folder of folders) {
@@ -2094,10 +2133,92 @@ export const App: React.FC = () => {
   );
 
   const handleToggleMount = useCallback(
-    (volumeId: string) => {
+    async (volumeId: string) => {
       const target = volumes.find((v) => v.id === volumeId);
       if (!target) return;
       const nextMounted = !target.mounted;
+
+      if (isDesktopHost && target.category === 'nfs' && realNfsVolumeIds.has(volumeId)) {
+        if (nextMounted) {
+          if (!target.nfsConfig) {
+            showToast('缺少 NFS 挂载配置，无法重新挂载');
+            return;
+          }
+          try {
+            const cleanName = target.name.replace(' (未挂载)', '');
+            const remounted = await hostBridge.nfs.mount({
+              volumeId: target.id,
+              displayName: cleanName,
+              config: target.nfsConfig,
+            });
+            setVolumes((prev) =>
+              prev.map((v) => (v.id === volumeId ? remounted : v))
+            );
+            setFiles((prev) => {
+              const rootNode = buildNfsVolumeRootNode(remounted);
+              const byId = new Map(prev.map((n) => [n.id, n]));
+              byId.set(rootNode.id, rootNode);
+              return Array.from(byId.values());
+            });
+            showToast(`已通过 NfsSharp 重新挂载 ${cleanName}`);
+            navigateTo({ type: 'folder', folderId: remounted.rootFolderId });
+          } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : '重新挂载 NFS 卷失败';
+            showToast(message);
+          }
+          return;
+        }
+
+        try {
+          await hostBridge.nfs.unmount(volumeId);
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : '卸载 NFS 卷失败';
+          showToast(message);
+          return;
+        }
+
+        const cleanName = target.name.replace(' (未挂载)', '');
+        setVolumes((prev) =>
+          prev.map((v) =>
+            v.id === volumeId
+              ? {
+                  ...v,
+                  mounted: false,
+                  name: `${cleanName} (未挂载)`,
+                }
+              : v
+          )
+        );
+        showToast(`已安全卸载 ${cleanName} 并释放底层连接`);
+
+        const fallbackVol =
+          volumes.find((v) => v.category === 'local' && v.mounted && v.id !== volumeId) ??
+          volumes.find((v) => v.mounted && v.id !== volumeId);
+        const fallback: SpecialLocation = fallbackVol
+          ? { type: 'folder', folderId: fallbackVol.rootFolderId }
+          : { type: 'recents' };
+
+        setTabs((prev) =>
+          prev.map((t) => {
+            if (t.location.type === 'folder') {
+              const currentFolderId = t.location.folderId;
+              const parsed = parseStorageNodeId(currentFolderId);
+              const f = files.find((n) => n.id === currentFolderId);
+              if (parsed?.volumeId === volumeId || f?.volumeId === volumeId) {
+                return {
+                  ...t,
+                  location: fallback,
+                  history: [fallback],
+                  historyIndex: 0,
+                  selectedIds: [],
+                };
+              }
+            }
+            return t;
+          })
+        );
+        return;
+      }
 
       setVolumes((prev) =>
         prev.map((v) =>
@@ -2144,11 +2265,42 @@ export const App: React.FC = () => {
         );
       }
     },
-    [volumes, files, navigateTo, showToast]
+    [volumes, files, isDesktopHost, realNfsVolumeIds, navigateTo, showToast]
   );
 
   const handleMountNewNfs = useCallback(
-    (displayName: string, config: NfsMountConfig) => {
+    async (displayName: string, config: NfsMountConfig) => {
+      if (isDesktopHost) {
+        const mountedVol = await hostBridge.nfs.mount({
+          displayName,
+          config,
+        });
+
+        setRealNfsVolumeIds((prev) => {
+          const next = new Set(prev);
+          next.add(mountedVol.id);
+          return next;
+        });
+
+        setVolumes((prev) => {
+          const exists = prev.some((v) => v.id === mountedVol.id);
+          return exists
+            ? prev.map((v) => (v.id === mountedVol.id ? mountedVol : v))
+            : [...prev, mountedVol];
+        });
+
+        setFiles((prev) => {
+          const rootNode = buildNfsVolumeRootNode(mountedVol);
+          const byId = new Map(prev.map((n) => [n.id, n]));
+          byId.set(rootNode.id, rootNode);
+          return Array.from(byId.values());
+        });
+
+        navigateTo({ type: 'folder', folderId: mountedVol.rootFolderId });
+        showToast(`已通过 NfsSharp 挂载 ${config.host}:${config.exportPath}`);
+        return;
+      }
+
       const ts = Date.now();
       const volId = `vol-nfs-${ts}`;
       const rootId = `root-nfs-${ts}`;
@@ -2249,7 +2401,7 @@ export const App: React.FC = () => {
       navigateTo({ type: 'folder', folderId: rootId });
       showToast(`已通过 NfsSharp 挂载 ${config.host}:${config.exportPath}`);
     },
-    [navigateTo, showToast]
+    [isDesktopHost, navigateTo, showToast]
   );
 
   const handleMountNewCloud = useCallback(
