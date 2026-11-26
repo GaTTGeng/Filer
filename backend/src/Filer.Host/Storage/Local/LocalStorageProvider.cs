@@ -1161,6 +1161,12 @@ public sealed class LocalStorageProvider : IStorageProvider
             }
         }
 
+        if (sourceInfo.LinkTarget is not null)
+        {
+            CopyFileSymlinkSafely(sourceInfo, destIoPath, overwrite);
+            return;
+        }
+
         if (overwrite && (File.Exists(destIoPath) || IsBrokenSymlink(destIoPath)))
         {
             var destFileInfo = new FileInfo(destIoPath);
@@ -1171,22 +1177,133 @@ public sealed class LocalStorageProvider : IStorageProvider
             }
         }
 
-        if (sourceInfo.LinkTarget is not null)
-        {
-            if (overwrite && (File.Exists(destIoPath) || IsBrokenSymlink(destIoPath)))
-            {
-                EnsureSymlinkDoesNotOverwriteOwnTarget(
-                    sourceInfo,
-                    destIoPath,
-                    ignoreCase: OperatingSystem.IsWindows());
-                File.Delete(destIoPath);
-            }
+        File.Copy(sourceIoPath, destIoPath, overwrite);
+    }
 
-            File.CreateSymbolicLink(destIoPath, sourceInfo.LinkTarget);
+    private static void CopyFileSymlinkSafely(FileInfo sourceInfo, string destIoPath, bool overwrite)
+    {
+        var linkTarget = sourceInfo.LinkTarget!;
+        var destExists = File.Exists(destIoPath) || IsBrokenSymlink(destIoPath);
+        if (!destExists)
+        {
+            File.CreateSymbolicLink(destIoPath, linkTarget);
             return;
         }
 
-        File.Copy(sourceIoPath, destIoPath, overwrite);
+        if (!overwrite)
+        {
+            throw new StorageException(
+                StorageErrorCode.AlreadyExists,
+                $"目标位置已存在同名文件 '{Path.GetFileName(WindowsLongPath.StripExtendedPrefix(destIoPath))}'。");
+        }
+
+        EnsureSymlinkDoesNotOverwriteOwnTarget(
+            sourceInfo,
+            destIoPath,
+            ignoreCase: OperatingSystem.IsWindows());
+
+        // Stage the replacement symlink at a sibling path first so an unprivileged
+        // CreateSymbolicLink failure never deletes the existing destination file.
+        var parentDir = Path.GetDirectoryName(destIoPath) ?? string.Empty;
+        var tempLinkPath = Path.Combine(parentDir, $".filer-symlink-{Guid.NewGuid():N}");
+        File.CreateSymbolicLink(tempLinkPath, linkTarget);
+        try
+        {
+            File.Move(tempLinkPath, destIoPath, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(tempLinkPath); } catch { /* Best-effort cleanup */ }
+            throw;
+        }
+    }
+
+    private static void CopyDirectorySymlinkSafely(DirectoryInfo sourceDir, string destIoPath, bool overwrite)
+    {
+        var linkTarget = sourceDir.LinkTarget!;
+        var destIsDir = Directory.Exists(destIoPath);
+        var destIsFileOrBrokenLink = !destIsDir && (File.Exists(destIoPath) || IsBrokenSymlink(destIoPath));
+
+        if (!destIsDir && !destIsFileOrBrokenLink)
+        {
+            Directory.CreateSymbolicLink(destIoPath, linkTarget);
+            return;
+        }
+
+        if (!overwrite)
+        {
+            throw new StorageException(
+                StorageErrorCode.AlreadyExists,
+                $"目标位置已存在同名项目 '{Path.GetFileName(WindowsLongPath.StripExtendedPrefix(destIoPath))}'。");
+        }
+
+        if (destIsFileOrBrokenLink)
+        {
+            var existingDestFile = new FileInfo(destIoPath);
+            if (!IsLinkOrReparsePoint(existingDestFile))
+            {
+                throw new StorageException(
+                    StorageErrorCode.NotADirectory,
+                    $"无法用文件夹覆盖现有文件 '{existingDestFile.Name}'。");
+            }
+        }
+        else
+        {
+            EnsureSymlinkDoesNotOverwriteOwnTarget(
+                sourceDir,
+                destIoPath,
+                ignoreCase: OperatingSystem.IsWindows());
+        }
+
+        // Stage the replacement symlink at a temporary sibling first so the existing
+        // destination directory is preserved if CreateSymbolicLink fails (e.g. missing privileges).
+        var parentDir = Path.GetDirectoryName(destIoPath) ?? string.Empty;
+        var tempLinkPath = Path.Combine(parentDir, $".filer-symlink-{Guid.NewGuid():N}");
+        Directory.CreateSymbolicLink(tempLinkPath, linkTarget);
+        try
+        {
+            if (destIsFileOrBrokenLink)
+            {
+                File.Delete(destIoPath);
+                Directory.Move(tempLinkPath, destIoPath);
+            }
+            else if (IsLinkOrReparsePoint(new DirectoryInfo(destIoPath)))
+            {
+                var backupLinkPath = Path.Combine(parentDir, $".filer-overwrite-{Guid.NewGuid():N}");
+                Directory.Move(destIoPath, backupLinkPath);
+                try
+                {
+                    Directory.Move(tempLinkPath, destIoPath);
+                }
+                catch
+                {
+                    try { Directory.Move(backupLinkPath, destIoPath); } catch { /* Best-effort rollback */ }
+                    throw;
+                }
+
+                try { Directory.Delete(backupLinkPath, recursive: false); } catch { /* Best-effort cleanup */ }
+            }
+            else
+            {
+                MoveDirectoryWithOverwriteBackup(tempLinkPath, destIoPath);
+            }
+        }
+        catch
+        {
+            try
+            {
+                if (Directory.Exists(tempLinkPath))
+                {
+                    Directory.Delete(tempLinkPath, recursive: false);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup.
+            }
+
+            throw;
+        }
     }
 
     private static void EnsureSymlinkDoesNotOverwriteOwnTarget(
@@ -1245,6 +1362,12 @@ public sealed class LocalStorageProvider : IStorageProvider
         cancellationToken.ThrowIfCancellationRequested();
 
         var sourceDir = new DirectoryInfo(sourceIoPath);
+        if (sourceDir.LinkTarget is not null)
+        {
+            CopyDirectorySymlinkSafely(sourceDir, destIoPath, overwrite);
+            return;
+        }
+
         if (Directory.Exists(destIoPath))
         {
             var existingDestDir = new DirectoryInfo(destIoPath);
@@ -1274,21 +1397,6 @@ public sealed class LocalStorageProvider : IStorageProvider
                     StorageErrorCode.NotADirectory,
                     $"无法用文件夹覆盖现有文件 '{existingDestFile.Name}'。");
             }
-        }
-
-        if (sourceDir.LinkTarget is not null)
-        {
-            if (overwrite && Directory.Exists(destIoPath))
-            {
-                EnsureSymlinkDoesNotOverwriteOwnTarget(
-                    sourceDir,
-                    destIoPath,
-                    ignoreCase: OperatingSystem.IsWindows());
-                Directory.Delete(destIoPath, recursive: true);
-            }
-
-            Directory.CreateSymbolicLink(destIoPath, sourceDir.LinkTarget);
-            return;
         }
 
         Directory.CreateDirectory(destIoPath);

@@ -68,9 +68,13 @@ public sealed class WindowsShellFileOperations : ILocalShellFileOperations
                 return;
             }
 
-            // Fallback to SHFileOperationW for legacy shell environments when path fits MAX_PATH.
+            // Only fall back to SHFileOperationW when IFileOperation COM activation itself is unavailable.
+            // If IFileOperation rejected the item (e.g. unrecyclable drive/network share under FOFX_RECYCLEONDELETE),
+            // do not bypass that safeguard with a fallback that could silently permanently delete.
+            const int RegDbEClassNotReg = unchecked((int)0x80040154);
             var stripped = WindowsLongPath.StripExtendedPrefix(shellPath);
-            if (stripped.Length < 260 &&
+            if (hr == RegDbEClassNotReg &&
+                stripped.Length < 260 &&
                 TryDeleteWithSHFileOperation(stripped, moveToRecycleBin: true, out _, out var shAborted))
             {
                 if (shAborted)
@@ -460,7 +464,9 @@ public sealed class WindowsShellFileOperations : ILocalShellFileOperations
         var flags = (ushort)(FofSilent | FofNoConfirmation | FofNoErrorUi);
         if (moveToRecycleBin)
         {
-            flags |= (ushort)FofAllowUndo;
+            // FOF_WANTNUKEWARNING overrides FOF_NOCONFIRMATION if the item cannot be recycled,
+            // preventing silent permanent deletion on unrecyclable locations.
+            flags |= (ushort)(FofAllowUndo | FofWantNukeWarning);
         }
 
         var op = new ShFileOpStruct
@@ -487,12 +493,16 @@ public sealed class WindowsShellFileOperations : ILocalShellFileOperations
         const int HResultPathNotFound = unchecked((int)0x80070003);
         const int HResultCancelled = unchecked((int)0x800704C7);
         const int HResultCopyEngineCancelled = unchecked((int)0x80270000);
+        const int HResultRecycleBinNotFound = unchecked((int)0x80270022);
+        const int HResultRecycleSizeTooBig = unchecked((int)0x80270024);
+        const int HResultRecyclePathTooLong = unchecked((int)0x80270025);
 
         var code = hresult switch
         {
             HResultAccessDenied => StorageErrorCode.PermissionDenied,
             HResultFileNotFound or HResultPathNotFound => StorageErrorCode.PathNotFound,
             HResultCancelled or HResultCopyEngineCancelled => StorageErrorCode.Cancelled,
+            HResultRecycleBinNotFound or HResultRecycleSizeTooBig or HResultRecyclePathTooLong => StorageErrorCode.UnsupportedOperation,
             _ => StorageErrorCode.IoError,
         };
 
@@ -513,6 +523,7 @@ public sealed class WindowsShellFileOperations : ILocalShellFileOperations
     private const uint FofNoConfirmation = 0x0010;
     private const uint FofAllowUndo = 0x0040;
     private const uint FofNoErrorUi = 0x0400;
+    private const uint FofWantNukeWarning = 0x4000;
     private const uint FofxRecycleOnDelete = 0x00080000;
 
     private const uint SherbNoConfirmation = 0x00000001;
