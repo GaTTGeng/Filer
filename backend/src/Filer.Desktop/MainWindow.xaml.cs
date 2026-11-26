@@ -6,6 +6,8 @@ using Filer.Desktop.Interop;
 using Filer.Host.Bridge;
 using Filer.Host.Host;
 using Filer.Host.Server;
+using Filer.Host.Storage;
+using Filer.Host.Storage.Local;
 using Microsoft.Web.WebView2.Core;
 
 namespace Filer.Desktop;
@@ -14,6 +16,10 @@ public partial class MainWindow : Window
 {
     private readonly string[] _launchArgs;
     private readonly WpfWindowController _windowController;
+    private readonly StorageRegistry _storageRegistry;
+    private readonly LocalVolumeManager _localVolumeManager;
+    private readonly SystemFolderResolver _systemFolderResolver;
+    private readonly DeviceChangeMonitor _deviceChangeMonitor;
     private readonly BridgeDispatcher _dispatcher;
     private readonly StreamContentRegistry _streamRegistry;
     private readonly LoopbackBridgeServer _loopbackServer;
@@ -28,7 +34,17 @@ public partial class MainWindow : Window
         Win32WindowInterop.AttachWorkAreaMaximizationHook(this);
 
         _windowController = new WpfWindowController(this);
-        _dispatcher = new BridgeDispatcher(_windowController);
+        _storageRegistry = new StorageRegistry();
+        _localVolumeManager = new LocalVolumeManager(_storageRegistry);
+        _localVolumeManager.RefreshVolumes();
+        _systemFolderResolver = new SystemFolderResolver(_localVolumeManager);
+
+        _dispatcher = new BridgeDispatcher(
+            _windowController,
+            _storageRegistry,
+            _localVolumeManager,
+            _systemFolderResolver);
+        _deviceChangeMonitor = new DeviceChangeMonitor(this, () => _localVolumeManager.ScheduleRefresh());
         _streamRegistry = new StreamContentRegistry();
         _loopbackServer = new LoopbackBridgeServer(_dispatcher, _streamRegistry);
 
@@ -233,6 +249,8 @@ public partial class MainWindow : Window
             WebView.CoreWebView2.NavigationCompleted -= OnNavigationCompleted;
         }
 
+        _deviceChangeMonitor.Dispose();
+        _localVolumeManager.Dispose();
         _loopbackServer.Dispose();
         _dispatcher.Dispose();
         _windowController.Dispose();

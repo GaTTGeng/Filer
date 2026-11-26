@@ -1,0 +1,466 @@
+using System.Text.Json;
+using Filer.Host.Bridge;
+using Filer.Host.Storage;
+using Filer.Host.Storage.Local;
+
+namespace Filer.Host.Tests;
+
+public sealed class LocalVolumeDiscoveryTests
+{
+    private const long GiB = 1024L * 1024 * 1024;
+
+    [Fact]
+    public void LocalVolumeId_NormalizesWindowsAndUnixDriveRoots()
+    {
+        Assert.Equal("vol-local-c", LocalVolumeId.FromDriveRoot(@"C:\"));
+        Assert.Equal("vol-local-d", LocalVolumeId.FromDriveRoot(@"d:\"));
+        Assert.Equal("vol-local-root", LocalVolumeId.FromDriveRoot("/"));
+        Assert.Equal("C:", LocalVolumeId.ExtractDriveLetter(@"c:\"));
+        Assert.Equal("Z:", LocalVolumeId.ExtractDriveLetter("Z:"));
+        Assert.Null(LocalVolumeId.ExtractDriveLetter("/mnt/data"));
+    }
+
+    [Fact]
+    public void LocalStorageProvider_FormatsDisplayNamesAndSubtitlesAcrossDriveTypes()
+    {
+        var fixedLabeled = LocalStorageProvider.ToVolumeDto(new LocalDriveSnapshot
+        {
+            RootNativePath = @"C:\",
+            DriveLetter = "C:",
+            VolumeLabel = "Windows",
+            DriveType = LocalDriveType.Fixed,
+            FileSystem = "NTFS",
+            TotalBytes = 512 * GiB,
+            FreeBytes = 200 * GiB,
+            IsReady = true,
+        });
+
+        Assert.Equal("vol-local-c", fixedLabeled.Id);
+        Assert.Equal("Windows (C:)", fixedLabeled.Name);
+        Assert.Equal("本地磁盘 · NTFS", fixedLabeled.Subtitle);
+        Assert.Equal("vol-local-c:/", fixedLabeled.RootFolderId);
+        Assert.Equal(312 * GiB, fixedLabeled.UsedBytes);
+        Assert.Equal(512 * GiB, fixedLabeled.TotalBytes);
+        Assert.Equal("NTFS", fixedLabeled.FileSystem);
+        Assert.Equal(LocalDriveType.Fixed, fixedLabeled.DriveType);
+
+        var removableUnlabeled = LocalStorageProvider.ToVolumeDto(new LocalDriveSnapshot
+        {
+            RootNativePath = @"E:\",
+            DriveLetter = "E:",
+            VolumeLabel = "",
+            DriveType = LocalDriveType.Removable,
+            FileSystem = "exFAT",
+            TotalBytes = 64 * GiB,
+            FreeBytes = 40 * GiB,
+            IsReady = true,
+        });
+
+        Assert.Equal("可移动磁盘 (E:)", removableUnlabeled.Name);
+        Assert.Equal("可移动磁盘 · exFAT", removableUnlabeled.Subtitle);
+        Assert.Equal(LocalDriveType.Removable, removableUnlabeled.DriveType);
+
+        var networkMapped = LocalStorageProvider.ToVolumeDto(new LocalDriveSnapshot
+        {
+            RootNativePath = @"Z:\",
+            DriveLetter = "Z:",
+            VolumeLabel = "NAS Share",
+            DriveType = LocalDriveType.Network,
+            FileSystem = "FAT32",
+            TotalBytes = 1024 * GiB,
+            FreeBytes = 500 * GiB,
+            IsReady = true,
+        });
+
+        Assert.Equal("NAS Share (Z:)", networkMapped.Name);
+        Assert.Equal("网络驱动器 · FAT32", networkMapped.Subtitle);
+        Assert.Equal(LocalDriveType.Network, networkMapped.DriveType);
+    }
+
+    [Fact]
+    public async Task LocalVolumeManager_TracksHotPlugArrivalRemovalAndCapacityUpdates()
+    {
+        var drives = new List<LocalDriveSnapshot>
+        {
+            new()
+            {
+                RootNativePath = @"C:\",
+                DriveLetter = "C:",
+                VolumeLabel = "System",
+                DriveType = LocalDriveType.Fixed,
+                FileSystem = "NTFS",
+                TotalBytes = 500 * GiB,
+                FreeBytes = 200 * GiB,
+                IsReady = true,
+            },
+            new()
+            {
+                RootNativePath = @"F:\",
+                DriveLetter = "F:",
+                DriveType = LocalDriveType.Removable,
+                IsReady = false, // Unready card reader should be ignored
+            },
+        };
+
+        var enumerator = new FakeDriveEnumerator(() => drives);
+        var registry = new StorageRegistry();
+        var events = new List<StorageVolumesChangedEventArgs>();
+        registry.VolumesChanged += (_, e) => events.Add(e);
+
+        using var manager = new LocalVolumeManager(registry, enumerator);
+
+        var initial = manager.RefreshVolumes();
+        Assert.Equal(["vol-local-c"], initial.AddedVolumeIds);
+        Assert.Empty(initial.RemovedVolumeIds);
+        Assert.Equal(1, registry.Count);
+
+        // No-op refresh should not emit spurious events.
+        events.Clear();
+        var noChange = manager.RefreshVolumes();
+        Assert.False(noChange.HasChanges);
+        Assert.Empty(events);
+
+        // Plug in USB removable drive E:\
+        drives.Add(new LocalDriveSnapshot
+        {
+            RootNativePath = @"E:\",
+            DriveLetter = "E:",
+            VolumeLabel = "USB Backup",
+            DriveType = LocalDriveType.Removable,
+            FileSystem = "exFAT",
+            TotalBytes = 128 * GiB,
+            FreeBytes = 100 * GiB,
+            IsReady = true,
+        });
+
+        var plugged = manager.RefreshVolumes();
+        Assert.Equal(["vol-local-e"], plugged.AddedVolumeIds);
+        Assert.Single(events, e => e.VolumeId == "vol-local-e" && e.Action == "registered");
+
+        // Update capacity on C:\
+        events.Clear();
+        drives[0] = drives[0] with { FreeBytes = 150 * GiB };
+        var updated = manager.RefreshVolumes();
+        Assert.Equal(["vol-local-c"], updated.UpdatedVolumeIds);
+        Assert.Single(events, e => e.VolumeId == "vol-local-c" && e.Action == "updated");
+
+        // Eject USB drive E:\
+        events.Clear();
+        drives.RemoveAll(d => d.DriveLetter == "E:");
+        var removed = manager.RefreshVolumes();
+        Assert.Equal(["vol-local-e"], removed.RemovedVolumeIds);
+        Assert.Single(events, e => e.VolumeId == "vol-local-e" && e.Action == "unregistered");
+
+        var remaining = await registry.ListVolumesAsync(StorageCategory.Local);
+        var onlyVolume = Assert.Single(remaining);
+        Assert.Equal("vol-local-c", onlyVolume.Id);
+        Assert.Equal(350 * GiB, onlyVolume.UsedBytes);
+    }
+
+    [Fact]
+    public async Task LocalVolumeManager_ScheduleRefresh_DebouncesAndUpdatesRegistry()
+    {
+        var drives = new List<LocalDriveSnapshot>
+        {
+            new()
+            {
+                RootNativePath = @"C:\",
+                DriveLetter = "C:",
+                DriveType = LocalDriveType.Fixed,
+                FileSystem = "NTFS",
+                TotalBytes = 500 * GiB,
+                FreeBytes = 300 * GiB,
+                IsReady = true,
+            },
+        };
+
+        var enumerator = new FakeDriveEnumerator(() => drives);
+        var registry = new StorageRegistry();
+        var addedSignal = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var manager = new LocalVolumeManager(registry, enumerator);
+        manager.RefreshVolumes();
+
+        registry.VolumesChanged += (_, e) =>
+        {
+            if (e.VolumeId == "vol-local-g" && e.Action == "registered")
+            {
+                addedSignal.TrySetResult(e.VolumeId);
+            }
+        };
+
+        drives.Add(new LocalDriveSnapshot
+        {
+            RootNativePath = @"G:\",
+            DriveLetter = "G:",
+            VolumeLabel = "SD Card",
+            DriveType = LocalDriveType.Removable,
+            FileSystem = "FAT32",
+            TotalBytes = 32 * GiB,
+            FreeBytes = 16 * GiB,
+            IsReady = true,
+        });
+
+        // Simulate rapid duplicate WM_DEVICECHANGE notifications.
+        manager.ScheduleRefresh(TimeSpan.FromMilliseconds(40));
+        manager.ScheduleRefresh(TimeSpan.FromMilliseconds(40));
+
+        var addedVolumeId = await addedSignal.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal("vol-local-g", addedVolumeId);
+    }
+
+    [Fact]
+    public void SystemFolderResolver_MapsDesktopDocumentsAndRelocatedDownloads()
+    {
+        var drives = new List<LocalDriveSnapshot>
+        {
+            new()
+            {
+                RootNativePath = @"C:\",
+                DriveLetter = "C:",
+                VolumeLabel = "Windows",
+                DriveType = LocalDriveType.Fixed,
+                FileSystem = "NTFS",
+                TotalBytes = 512 * GiB,
+                FreeBytes = 256 * GiB,
+                IsReady = true,
+            },
+            new()
+            {
+                RootNativePath = @"D:\",
+                DriveLetter = "D:",
+                VolumeLabel = "Data",
+                DriveType = LocalDriveType.Fixed,
+                FileSystem = "NTFS",
+                TotalBytes = 1024 * GiB,
+                FreeBytes = 600 * GiB,
+                IsReady = true,
+            },
+        };
+
+        var registry = new StorageRegistry();
+        using var manager = new LocalVolumeManager(registry, new FakeDriveEnumerator(() => drives));
+        manager.RefreshVolumes();
+
+        var pathProvider = new FakeSystemFolderPathProvider(
+            desktop: @"C:\Users\Alice\Desktop",
+            documents: @"c:\Users\Alice\Documents",
+            downloads: @"D:\Downloads");
+
+        var resolver = new SystemFolderResolver(
+            manager,
+            pathProvider,
+            directoryExists: path => !path.EndsWith("Missing", StringComparison.OrdinalIgnoreCase));
+
+        var folders = resolver.GetSystemFolders();
+        Assert.Equal(3, folders.Count);
+
+        var desktop = Assert.Single(folders, f => f.Key == "desktop");
+        Assert.Equal("桌面", desktop.Name);
+        Assert.Equal("vol-local-c", desktop.Address.VolumeId);
+        Assert.Equal("/Users/Alice/Desktop", desktop.Address.Path);
+        Assert.Equal("vol-local-c:/Users/Alice/Desktop", desktop.NodeId);
+        Assert.True(desktop.Exists);
+
+        var documents = Assert.Single(folders, f => f.Key == "documents");
+        Assert.Equal("文稿", documents.Name);
+        Assert.Equal("vol-local-c", documents.Address.VolumeId);
+        Assert.Equal("/Users/Alice/Documents", documents.Address.Path);
+
+        var downloads = Assert.Single(folders, f => f.Key == "downloads");
+        Assert.Equal("下载", downloads.Name);
+        Assert.Equal("vol-local-d", downloads.Address.VolumeId);
+        Assert.Equal("/Downloads", downloads.Address.Path);
+        Assert.Equal("vol-local-d:/Downloads", downloads.NodeId);
+    }
+
+    [Fact]
+    public async Task LocalStorageProvider_ListsRealTempDirectoryAndResolvesNodes()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"filer-local-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var subDir = Path.Combine(tempRoot, "Projects");
+            Directory.CreateDirectory(subDir);
+            var filePath = Path.Combine(subDir, "notes.md");
+            await File.WriteAllTextAsync(filePath, "# Hello Filer");
+
+            var provider = new LocalStorageProvider(new LocalDriveSnapshot
+            {
+                VolumeId = "vol-local-temp",
+                RootNativePath = tempRoot,
+                VolumeLabel = "Temp Disk",
+                DriveType = LocalDriveType.Fixed,
+                FileSystem = "ext4",
+                TotalBytes = 100 * GiB,
+                FreeBytes = 60 * GiB,
+                IsReady = true,
+            });
+
+            var rootListing = await provider.ListDirectoryAsync("/");
+            var projectFolder = Assert.Single(rootListing.Entries);
+            Assert.Equal("Projects", projectFolder.Name);
+            Assert.Equal(FileKind.Folder, projectFolder.Kind);
+            Assert.Equal("vol-local-temp:/Projects", projectFolder.Id);
+            Assert.Equal("vol-local-temp:/", projectFolder.ParentId);
+
+            var subListing = await provider.ListDirectoryAsync("/Projects");
+            var notesFile = Assert.Single(subListing.Entries);
+            Assert.Equal("notes.md", notesFile.Name);
+            Assert.Equal(FileKind.Document, notesFile.Kind);
+            Assert.Equal("md", notesFile.Extension);
+            Assert.True(notesFile.SizeBytes > 0);
+
+            var fetchedNode = await provider.GetNodeAsync("/Projects/notes.md");
+            Assert.Equal(notesFile.Id, fetchedNode.Id);
+
+            var notFoundEx = await Assert.ThrowsAsync<StorageException>(() =>
+                provider.ListDirectoryAsync("/DoesNotExist"));
+            Assert.Equal(StorageErrorCode.PathNotFound, notFoundEx.ErrorCode);
+
+            var notDirEx = await Assert.ThrowsAsync<StorageException>(() =>
+                provider.ListDirectoryAsync("/Projects/notes.md"));
+            Assert.Equal(StorageErrorCode.NotADirectory, notDirEx.ErrorCode);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task BridgeDispatcher_ExposesLocalVolumesSystemFoldersAndRefreshRpc()
+    {
+        var drives = new List<LocalDriveSnapshot>
+        {
+            new()
+            {
+                RootNativePath = @"C:\",
+                DriveLetter = "C:",
+                VolumeLabel = "System",
+                DriveType = LocalDriveType.Fixed,
+                FileSystem = "NTFS",
+                TotalBytes = 512 * GiB,
+                FreeBytes = 200 * GiB,
+                IsReady = true,
+            },
+        };
+
+        var registry = new StorageRegistry();
+        using var manager = new LocalVolumeManager(registry, new FakeDriveEnumerator(() => drives));
+        manager.RefreshVolumes();
+
+        var resolver = new SystemFolderResolver(
+            manager,
+            new FakeSystemFolderPathProvider(
+                desktop: @"C:\Users\Dev\Desktop",
+                documents: @"C:\Users\Dev\Documents",
+                downloads: @"C:\Users\Dev\Downloads"),
+            directoryExists: _ => true);
+
+        using var dispatcher = new BridgeDispatcher(
+            storageRegistry: registry,
+            localVolumeManager: manager,
+            systemFolderResolver: resolver);
+
+        var pushedEvents = new List<string>();
+        dispatcher.EventPublished += pushedEvents.Add;
+
+        var foldersJson = await dispatcher.DispatchJsonAsync("""
+            {"jsonrpc":"2.0","id":"sf-1","method":"storage.listSystemFolders"}
+            """);
+        using (var doc = JsonDocument.Parse(foldersJson))
+        {
+            var folders = doc.RootElement.GetProperty("result").EnumerateArray().ToArray();
+            Assert.Equal(3, folders.Length);
+            Assert.Equal("desktop", folders[0].GetProperty("key").GetString());
+            Assert.Equal("vol-local-c:/Users/Dev/Desktop", folders[0].GetProperty("nodeId").GetString());
+        }
+
+        // Plug in a removable disk and invoke storage.refreshLocalVolumes
+        drives.Add(new LocalDriveSnapshot
+        {
+            RootNativePath = @"E:\",
+            DriveLetter = "E:",
+            VolumeLabel = "Camera SD",
+            DriveType = LocalDriveType.Removable,
+            FileSystem = "exFAT",
+            TotalBytes = 64 * GiB,
+            FreeBytes = 30 * GiB,
+            IsReady = true,
+        });
+
+        var refreshJson = await dispatcher.DispatchJsonAsync("""
+            {"jsonrpc":"2.0","id":"rf-1","method":"storage.refreshLocalVolumes"}
+            """);
+        using (var doc = JsonDocument.Parse(refreshJson))
+        {
+            var volumes = doc.RootElement.GetProperty("result").EnumerateArray().ToArray();
+            Assert.Equal(2, volumes.Length);
+            Assert.Contains(volumes, v =>
+                v.GetProperty("id").GetString() == "vol-local-e" &&
+                v.GetProperty("driveType").GetString() == "removable" &&
+                v.GetProperty("fileSystem").GetString() == "exFAT");
+        }
+
+        Assert.Contains(pushedEvents, evt =>
+            evt.Contains("\"storage.volumesChanged\"", StringComparison.Ordinal) &&
+            evt.Contains("\"vol-local-e\"", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("/D:/Data")]
+    [InlineData("/d:/secret/file.txt")]
+    [InlineData("/C:Windows")]
+    public void LocalStorageProvider_ToNativePath_RejectsDriveQualifiedPaths(string invalidVirtualPath)
+    {
+        var provider = new LocalStorageProvider(new LocalDriveSnapshot
+        {
+            VolumeId = "vol-local-c",
+            RootNativePath = Path.GetTempPath(),
+            DriveLetter = "C:",
+            DriveType = LocalDriveType.Fixed,
+            FileSystem = "NTFS",
+            TotalBytes = 100 * GiB,
+            FreeBytes = 50 * GiB,
+            IsReady = true,
+        });
+
+        var ex = Assert.Throws<StorageException>(() => provider.ToNativePath(invalidVirtualPath));
+        Assert.Equal(StorageErrorCode.InvalidPath, ex.ErrorCode);
+    }
+
+    private sealed class FakeDriveEnumerator : ILocalDriveEnumerator
+    {
+        private readonly Func<IReadOnlyList<LocalDriveSnapshot>> _provider;
+
+        public FakeDriveEnumerator(Func<IReadOnlyList<LocalDriveSnapshot>> provider)
+        {
+            _provider = provider;
+        }
+
+        public IReadOnlyList<LocalDriveSnapshot> GetDrives() => _provider().ToArray();
+    }
+
+    private sealed class FakeSystemFolderPathProvider : ISystemFolderPathProvider
+    {
+        private readonly string? _desktop;
+        private readonly string? _documents;
+        private readonly string? _downloads;
+
+        public FakeSystemFolderPathProvider(string? desktop, string? documents, string? downloads)
+        {
+            _desktop = desktop;
+            _documents = documents;
+            _downloads = downloads;
+        }
+
+        public string? GetDesktopPath() => _desktop;
+        public string? GetDocumentsPath() => _documents;
+        public string? GetDownloadsPath() => _downloads;
+    }
+}

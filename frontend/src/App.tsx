@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   ClipboardState,
   CloudMountConfig,
@@ -9,7 +9,9 @@ import {
   SortDirection,
   SortField,
   SpecialLocation,
+  StorageAddress,
   StorageVolume,
+  SystemFolder,
   TransferTask,
   ViewMode,
 } from './types';
@@ -23,7 +25,16 @@ import { MountModal } from './components/MountModal';
 import { ContextMenu } from './components/ContextMenu';
 import { TransferPopover } from './components/TransferPopover';
 import { PathStatusBar } from './components/PathStatusBar';
-import { hostBridge, WindowStateSnapshot } from './bridge/hostBridge';
+import {
+  hostBridge,
+  StorageVolumesChangedEvent,
+  WindowStateSnapshot,
+} from './bridge/hostBridge';
+import {
+  getStoragePathSegments,
+  normalizeStoragePath,
+  toStorageNodeId,
+} from './utils/storagePath';
 
 const INITIAL_TABS: FinderTab[] = [
   {
@@ -66,6 +77,106 @@ const INITIAL_TABS: FinderTab[] = [
   },
 ];
 
+const MOCK_SYSTEM_FOLDERS: SystemFolder[] = [
+  {
+    key: 'desktop',
+    name: '桌面',
+    nativePath: 'C:\\Users\\Demo\\Desktop',
+    address: { volumeId: 'vol-local-c', path: '/Users/Demo/Desktop' },
+    nodeId: 'c-desktop',
+    exists: true,
+  },
+  {
+    key: 'documents',
+    name: '文稿',
+    nativePath: 'C:\\Users\\Demo\\Documents',
+    address: { volumeId: 'vol-local-c', path: '/Users/Demo/Documents' },
+    nodeId: 'c-documents',
+    exists: true,
+  },
+  {
+    key: 'downloads',
+    name: '下载',
+    nativePath: 'C:\\Users\\Demo\\Downloads',
+    address: { volumeId: 'vol-local-c', path: '/Users/Demo/Downloads' },
+    nodeId: 'c-downloads',
+    exists: true,
+  },
+];
+
+const MOCK_LOCAL_VOLUME_IDS = new Set(
+  INITIAL_VOLUMES.filter((v) => v.category === 'local').map((v) => v.id)
+);
+
+function parseStorageNodeId(nodeId: string): StorageAddress | null {
+  const idx = nodeId.indexOf(':');
+  if (idx <= 0) return null;
+  const volumeId = nodeId.slice(0, idx);
+  const rawPath = nodeId.slice(idx + 1);
+  try {
+    return {
+      volumeId,
+      path: normalizeStoragePath(rawPath),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildLocalVolumeRootNode(vol: StorageVolume): FileNode {
+  const now = new Date().toISOString();
+  return {
+    id: vol.rootFolderId,
+    parentId: null,
+    volumeId: vol.id,
+    path: '/',
+    parentPath: null,
+    name: vol.name,
+    kind: 'folder',
+    kindLabel: '磁盘卷',
+    sizeBytes: 0,
+    modifiedAt: now,
+    createdAt: now,
+  };
+}
+
+function buildAncestorFolderNodes(
+  address: StorageAddress,
+  vol: StorageVolume | undefined
+): FileNode[] {
+  const segments = getStoragePathSegments(address.path);
+  const nodes: FileNode[] = [];
+  const now = new Date().toISOString();
+
+  if (vol) {
+    nodes.push(buildLocalVolumeRootNode(vol));
+  }
+
+  let currentPath = '/';
+  for (const segment of segments) {
+    const parentPath = currentPath;
+    currentPath = currentPath === '/' ? `/${segment}` : `${currentPath}/${segment}`;
+    const nodeId = toStorageNodeId({ volumeId: address.volumeId, path: currentPath });
+    const parentId = toStorageNodeId({ volumeId: address.volumeId, path: parentPath });
+
+    nodes.push({
+      id: nodeId,
+      parentId,
+      volumeId: address.volumeId,
+      path: currentPath,
+      parentPath,
+      name: segment,
+      kind: 'folder',
+      kindLabel: '文件夹',
+      sizeBytes: 0,
+      modifiedAt: now,
+      createdAt: now,
+    });
+  }
+
+  return nodes;
+}
+
 function locationsEqual(a: SpecialLocation, b: SpecialLocation): boolean {
   if (a.type !== b.type) return false;
   if (a.type === 'folder' && b.type === 'folder') return a.folderId === b.folderId;
@@ -74,9 +185,12 @@ function locationsEqual(a: SpecialLocation, b: SpecialLocation): boolean {
 
 export const App: React.FC = () => {
   const [volumes, setVolumes] = useState<StorageVolume[]>(INITIAL_VOLUMES);
+  const [systemFolders, setSystemFolders] = useState<SystemFolder[]>(MOCK_SYSTEM_FOLDERS);
+  const [realLocalVolumeIds, setRealLocalVolumeIds] = useState<Set<string>>(() => new Set());
   const [files, setFiles] = useState<FileNode[]>(INITIAL_FILES);
   const [tabs, setTabs] = useState<FinderTab[]>(INITIAL_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tab-1');
+  const hasSyncedInitialLocalVolumes = useRef(false);
 
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [sortConfig, setSortConfig] = useState<{ field: SortField; direction: SortDirection }>({
@@ -119,15 +233,119 @@ export const App: React.FC = () => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
 
+  const syncLocalVolumes = useCallback(async (isInitialLoad: boolean) => {
+    try {
+      const [localVolumes, folders] = await Promise.all([
+        hostBridge.storage.listVolumes('local'),
+        hostBridge.storage.listSystemFolders(),
+      ]);
+
+      const nextLocalIds = new Set(localVolumes.map((v) => v.id));
+      const volumeById = new Map(localVolumes.map((v) => [v.id, v]));
+
+      setRealLocalVolumeIds(nextLocalIds);
+      setSystemFolders(folders);
+      setVolumes((prev) => [
+        ...localVolumes,
+        ...prev.filter((v) => v.category !== 'local'),
+      ]);
+
+      const structuralNodes = new Map<string, FileNode>();
+      for (const vol of localVolumes) {
+        const rootNode = buildLocalVolumeRootNode(vol);
+        structuralNodes.set(rootNode.id, rootNode);
+      }
+      for (const folder of folders) {
+        const ancestors = buildAncestorFolderNodes(
+          folder.address,
+          volumeById.get(folder.address.volumeId)
+        );
+        for (const node of ancestors) {
+          if (!structuralNodes.has(node.id)) {
+            structuralNodes.set(node.id, node);
+          }
+        }
+      }
+
+      setFiles((prev) => {
+        const kept = prev.filter((node) => {
+          // Drop mock local nodes and nodes from unplugged local volumes.
+          if (MOCK_LOCAL_VOLUME_IDS.has(node.volumeId) && !node.id.includes(':')) {
+            return false;
+          }
+          const parsed = parseStorageNodeId(node.id);
+          if (parsed && !nextLocalIds.has(parsed.volumeId) && node.volumeId.startsWith('vol-local-')) {
+            return false;
+          }
+          return true;
+        });
+
+        const byId = new Map(kept.map((n) => [n.id, n]));
+        for (const [id, node] of structuralNodes) {
+          const existing = byId.get(id);
+          byId.set(id, existing ? { ...existing, name: node.name } : node);
+        }
+        return Array.from(byId.values());
+      });
+
+      const shouldResetInitialLocalTab =
+        isInitialLoad && !hasSyncedInitialLocalVolumes.current;
+      hasSyncedInitialLocalVolumes.current = true;
+
+      const firstMountedLocal = localVolumes.find((v) => v.mounted) ?? localVolumes[0];
+      if (firstMountedLocal) {
+        const defaultLoc: SpecialLocation = {
+          type: 'folder',
+          folderId: firstMountedLocal.rootFolderId,
+        };
+
+        setTabs((prev) =>
+          prev.map((tab) => {
+            if (tab.location.type !== 'folder') return tab;
+            const folderId = tab.location.folderId;
+            const parsed = parseStorageNodeId(folderId);
+            const isMockLocalTab = shouldResetInitialLocalTab && tab.id === 'tab-1';
+            const isRemovedLocalVolume =
+              parsed !== null &&
+              parsed.volumeId.startsWith('vol-local-') &&
+              !nextLocalIds.has(parsed.volumeId);
+
+            if (isMockLocalTab || isRemovedLocalVolume) {
+              return {
+                ...tab,
+                location: defaultLoc,
+                history: [defaultLoc],
+                historyIndex: 0,
+                selectedIds: [],
+              };
+            }
+            return tab;
+          })
+        );
+      }
+    } catch {
+      // Fall back to existing state if host bridge is temporarily unavailable.
+    }
+  }, []);
+
   useEffect(() => {
     if (!isDesktopHost) return;
 
     let active = true;
-    const unsubscribe = hostBridge.onEvent<WindowStateSnapshot>(
+    const unsubscribeWindow = hostBridge.onEvent<WindowStateSnapshot>(
       'window.stateChanged',
       (state) => {
         if (active && typeof state?.isMaximized === 'boolean') {
           setIsMaximized(state.isMaximized);
+        }
+      }
+    );
+
+    const unsubscribeVolumes = hostBridge.onEvent<StorageVolumesChangedEvent>(
+      'storage.volumesChanged',
+      () => {
+        if (active) {
+          void syncLocalVolumes(false);
         }
       }
     );
@@ -145,11 +363,14 @@ export const App: React.FC = () => {
       // Initial handshake check; errors are surfaced on subsequent RPCs.
     });
 
+    void syncLocalVolumes(true);
+
     return () => {
       active = false;
-      unsubscribe();
+      unsubscribeWindow();
+      unsubscribeVolumes();
     };
-  }, [isDesktopHost]);
+  }, [isDesktopHost, syncLocalVolumes]);
 
   const handleMinimizeWindow = useCallback(() => {
     if (isDesktopHost) {
@@ -194,6 +415,96 @@ export const App: React.FC = () => {
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
     [tabs, activeTabId]
   );
+
+  useEffect(() => {
+    if (!isDesktopHost || activeTab.location.type !== 'folder') return;
+    const folderId = activeTab.location.folderId;
+    const parsed = parseStorageNodeId(folderId);
+    if (!parsed || !realLocalVolumeIds.has(parsed.volumeId)) return;
+
+    let cancelled = false;
+    hostBridge.storage
+      .listDirectory(parsed)
+      .then((listing) => {
+        if (cancelled) return;
+        const targetVol = volumes.find((v) => v.id === parsed.volumeId);
+        const ancestors = buildAncestorFolderNodes(parsed, targetVol);
+
+        setFiles((prev) => {
+          const previousById = new Map(prev.map((n) => [n.id, n]));
+          const nextEntryIds = new Set(listing.entries.map((entry) => entry.id));
+
+          // Evict removed direct children AND all of their cached descendants so deleted subtrees
+          // do not linger in global search, Recents, or Favorites.
+          const childrenByParent = new Map<string, string[]>();
+          for (const node of prev) {
+            if (!node.parentId) continue;
+            const list = childrenByParent.get(node.parentId);
+            if (list) {
+              list.push(node.id);
+            } else {
+              childrenByParent.set(node.parentId, [node.id]);
+            }
+          }
+
+          const evictedIds = new Set<string>();
+          const queue: string[] = [];
+          for (const node of prev) {
+            if (node.parentId === folderId && !nextEntryIds.has(node.id)) {
+              evictedIds.add(node.id);
+              queue.push(node.id);
+            }
+          }
+          while (queue.length > 0) {
+            const currentId = queue.pop()!;
+            const childIds = childrenByParent.get(currentId);
+            if (!childIds) continue;
+            for (const childId of childIds) {
+              if (!evictedIds.has(childId)) {
+                evictedIds.add(childId);
+                queue.push(childId);
+              }
+            }
+          }
+
+          // Replace direct children of the listed folder while preserving ancestor nodes and other folders.
+          const withoutOldChildren = prev.filter(
+            (n) => n.parentId !== folderId && !evictedIds.has(n.id)
+          );
+          const byId = new Map(withoutOldChildren.map((n) => [n.id, n]));
+          for (const ancestor of ancestors) {
+            if (!byId.has(ancestor.id)) {
+              const previousAncestor = previousById.get(ancestor.id);
+              byId.set(
+                ancestor.id,
+                previousAncestor?.starred !== undefined
+                  ? { ...ancestor, starred: previousAncestor.starred }
+                  : ancestor
+              );
+            }
+          }
+          for (const entry of listing.entries) {
+            const previousEntry = previousById.get(entry.id);
+            byId.set(
+              entry.id,
+              previousEntry?.starred !== undefined && entry.starred === undefined
+                ? { ...entry, starred: previousEntry.starred }
+                : entry
+            );
+          }
+          return Array.from(byId.values());
+        });
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        const message = err instanceof Error ? err.message : '无法读取本地目录';
+        showToast(message);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isDesktopHost, activeTab.location, realLocalVolumeIds, volumes, showToast]);
 
   const updateActiveTab = useCallback(
     (updater: (tab: FinderTab) => FinderTab) => {
@@ -443,6 +754,11 @@ export const App: React.FC = () => {
     []
   );
 
+  const isRealLocalVolume = useCallback(
+    (volumeId?: string | null) => Boolean(volumeId && realLocalVolumeIds.has(volumeId)),
+    [realLocalVolumeIds]
+  );
+
   // File Operations
   const handleNewFolder = useCallback(() => {
     if (activeTab.location.type !== 'folder') {
@@ -452,6 +768,10 @@ export const App: React.FC = () => {
     const parentId = activeTab.location.folderId;
     const parentNode = files.find((f) => f.id === parentId);
     if (!parentNode) return;
+    if (isRealLocalVolume(parentNode.volumeId)) {
+      showToast('本地磁盘写操作将在后续版本接入真实文件系统，当前暂不支持新建文件夹');
+      return;
+    }
     const vol = volumes.find((v) => v.id === parentNode.volumeId);
     if (vol?.nfsConfig?.readOnly) {
       showToast('当前 NFS 共享卷为只读挂载，无法创建文件夹');
@@ -489,46 +809,81 @@ export const App: React.FC = () => {
     setFiles((prev) => [...prev, newFolder]);
     handleSelectIds([newId]);
     setRenamingId(newId);
-  }, [activeTab.location, files, volumes, handleSelectIds, showToast]);
+  }, [activeTab.location, files, volumes, isRealLocalVolume, handleSelectIds, showToast]);
 
-  const handleCommitRename = useCallback((id: string, newName: string) => {
-    setFiles((prev) =>
-      prev.map((f) =>
-        f.id === id
-          ? { ...f, name: newName, modifiedAt: new Date().toISOString() }
-          : f
-      )
-    );
-    setRenamingId(null);
-  }, []);
+  const handleStartRename = useCallback(
+    (id: string) => {
+      const target = files.find((f) => f.id === id);
+      if (isRealLocalVolume(target?.volumeId)) {
+        showToast('本地磁盘写操作将在后续版本接入真实文件系统，当前暂不支持重命名');
+        return;
+      }
+      setRenamingId(id);
+    },
+    [files, isRealLocalVolume, showToast]
+  );
+
+  const handleCommitRename = useCallback(
+    (id: string, newName: string) => {
+      const target = files.find((f) => f.id === id);
+      if (isRealLocalVolume(target?.volumeId)) {
+        setRenamingId(null);
+        showToast('本地磁盘写操作将在后续版本接入真实文件系统，当前暂不支持重命名');
+        return;
+      }
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.id === id
+            ? { ...f, name: newName, modifiedAt: new Date().toISOString() }
+            : f
+        )
+      );
+      setRenamingId(null);
+    },
+    [files, isRealLocalVolume, showToast]
+  );
 
   const handleCopy = useCallback(() => {
     if (activeTab.selectedIds.length === 0) return;
-    const first = files.find((f) => f.id === activeTab.selectedIds[0]);
+    const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
+    if (selected.some((f) => isRealLocalVolume(f.volumeId))) {
+      showToast('本地磁盘文件复制将在后续版本接入真实传输引擎，当前暂不支持');
+      return;
+    }
+    const first = selected[0];
     setClipboard({
       mode: 'copy',
       itemIds: activeTab.selectedIds,
       sourceVolumeId: first?.volumeId ?? '',
     });
     showToast(`已拷贝 ${activeTab.selectedIds.length} 个项目`);
-  }, [activeTab.selectedIds, files, showToast]);
+  }, [activeTab.selectedIds, files, isRealLocalVolume, showToast]);
 
   const handleCut = useCallback(() => {
     if (activeTab.selectedIds.length === 0) return;
-    const first = files.find((f) => f.id === activeTab.selectedIds[0]);
+    const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
+    if (selected.some((f) => isRealLocalVolume(f.volumeId))) {
+      showToast('本地磁盘文件移动将在后续版本接入真实文件系统，当前暂不支持');
+      return;
+    }
+    const first = selected[0];
     setClipboard({
       mode: 'cut',
       itemIds: activeTab.selectedIds,
       sourceVolumeId: first?.volumeId ?? '',
     });
     showToast(`已剪切 ${activeTab.selectedIds.length} 个项目`);
-  }, [activeTab.selectedIds, files, showToast]);
+  }, [activeTab.selectedIds, files, isRealLocalVolume, showToast]);
 
   const performTransferToFolder = useCallback(
     (itemIds: string[], targetFolderId: string, mode: 'copy' | 'cut') => {
       const targetFolder = files.find((f) => f.id === targetFolderId);
       if (!targetFolder) return;
       const targetVol = volumes.find((v) => v.id === targetFolder.volumeId);
+      if (isRealLocalVolume(targetFolder.volumeId)) {
+        showToast('本地磁盘文件写入将在后续版本接入真实传输引擎，当前暂不支持');
+        return;
+      }
       if (targetVol?.nfsConfig?.readOnly) {
         showToast('目标 NFS 共享卷为只读挂载，操作已取消');
         return;
@@ -553,6 +908,10 @@ export const App: React.FC = () => {
           !(mode === 'cut' && f.parentId === targetFolderId)
       );
       if (sourceNodes.length === 0) return;
+      if (sourceNodes.some((n) => isRealLocalVolume(n.volumeId))) {
+        showToast('本地磁盘文件传输将在后续版本接入真实传输引擎，当前暂不支持');
+        return;
+      }
 
       const validIds = new Set(sourceNodes.map((n) => n.id));
       const sourceVol = volumes.find((v) => v.id === sourceNodes[0].volumeId);
@@ -610,7 +969,7 @@ export const App: React.FC = () => {
 
       if (mode === 'cut') setClipboard(null);
     },
-    [files, volumes, enqueueTransfer, showToast, handleSelectIds]
+    [files, volumes, isRealLocalVolume, enqueueTransfer, showToast, handleSelectIds]
   );
 
   const handlePaste = useCallback(() => {
@@ -620,6 +979,11 @@ export const App: React.FC = () => {
 
   const handleDeleteSelected = useCallback(() => {
     if (activeTab.selectedIds.length === 0) return;
+    const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
+    if (selected.some((f) => isRealLocalVolume(f.volumeId))) {
+      showToast('本地磁盘删除与回收站集成将在后续版本接入，当前暂不支持');
+      return;
+    }
     if (activeTab.location.type === 'trash') {
       setFiles((prev) => prev.filter((f) => !activeTab.selectedIds.includes(f.id)));
       handleSelectIds([]);
@@ -636,7 +1000,7 @@ export const App: React.FC = () => {
     );
     handleSelectIds([]);
     showToast(`已将 ${activeTab.selectedIds.length} 个项目移到废纸篓`);
-  }, [activeTab.selectedIds, activeTab.location.type, handleSelectIds, showToast]);
+  }, [activeTab.selectedIds, activeTab.location.type, files, isRealLocalVolume, handleSelectIds, showToast]);
 
   const handleRestoreFromTrash = useCallback(
     (ids: string[]) => {
@@ -728,6 +1092,13 @@ export const App: React.FC = () => {
         navigateTo({ type: 'folder', folderId: target.rootFolderId });
       } else {
         showToast(`已安全推出 ${target.name}`);
+        const fallbackVol =
+          volumes.find((v) => v.category === 'local' && v.mounted && v.id !== volumeId) ??
+          volumes.find((v) => v.mounted && v.id !== volumeId);
+        const fallback: SpecialLocation = fallbackVol
+          ? { type: 'folder', folderId: fallbackVol.rootFolderId }
+          : { type: 'recents' };
+
         // Redirect tabs that were inside the unmounted volume
         setTabs((prev) =>
           prev.map((t) => {
@@ -735,7 +1106,6 @@ export const App: React.FC = () => {
               const currentFolderId = t.location.folderId;
               const f = files.find((n) => n.id === currentFolderId);
               if (f?.volumeId === volumeId) {
-                const fallback: SpecialLocation = { type: 'folder', folderId: 'root-local-d' };
                 return {
                   ...t,
                   location: fallback,
@@ -980,7 +1350,7 @@ export const App: React.FC = () => {
         }
       } else if (e.key === 'F2' && activeTab.selectedIds.length === 1) {
         e.preventDefault();
-        setRenamingId(activeTab.selectedIds[0]);
+        handleStartRename(activeTab.selectedIds[0]);
       } else if (e.key === 'Delete' && activeTab.selectedIds.length > 0) {
         e.preventDefault();
         handleDeleteSelected();
@@ -1021,6 +1391,7 @@ export const App: React.FC = () => {
     handleCopy,
     handleCut,
     handlePaste,
+    handleStartRename,
     handleDeleteSelected,
     handleNewTab,
   ]);
@@ -1058,6 +1429,7 @@ export const App: React.FC = () => {
         {/* Left Frosted Finder Sidebar */}
         <Sidebar
           volumes={volumes}
+          systemFolders={systemFolders}
           activeLocation={activeTab.location}
           trashCount={trashCount}
           onNavigate={navigateTo}
@@ -1225,14 +1597,21 @@ export const App: React.FC = () => {
       <ContextMenu
         menu={contextMenu}
         targetNode={contextMenuTargetNode}
-        canPaste={!!clipboard && activeTab.location.type === 'folder'}
+        canPaste={
+          !!clipboard &&
+          activeTab.location.type === 'folder' &&
+          !isRealLocalVolume(locationInfo.volume?.id)
+        }
         isTrashView={activeTab.location.type === 'trash'}
-        canCreateFolder={activeTab.location.type === 'folder'}
+        canCreateFolder={
+          activeTab.location.type === 'folder' &&
+          !isRealLocalVolume(locationInfo.volume?.id)
+        }
         onClose={() => setContextMenu(null)}
         onOpen={handleOpenNode}
         onOpenInNewTab={(folderId) => handleNewTab({ type: 'folder', folderId })}
         onQuickLook={(node) => setQuickLookId(node.id)}
-        onStartRename={(id) => setRenamingId(id)}
+        onStartRename={handleStartRename}
         onCopy={handleCopy}
         onCut={handleCut}
         onPaste={handlePaste}
