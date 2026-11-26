@@ -515,6 +515,11 @@ public sealed class LocalStorageProvider : IStorageProvider
                 return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
             }
 
+            if (IsSamePhysicalEntry(sourceIoPath, finalDestIoPath, sourceIsDir, !Capabilities.SupportsCaseSensitiveNames))
+            {
+                return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
+            }
+
             if (EntryExists(finalDestIoPath))
             {
                 switch (conflictResolution)
@@ -565,6 +570,7 @@ public sealed class LocalStorageProvider : IStorageProvider
                                     !Capabilities.SupportsCaseSensitiveNames);
                             }
 
+                            WindowsShellFileOperations.ClearReadOnlyAttribute(finalDestIoPath);
                             File.Move(sourceIoPath, finalDestIoPath, overwrite: true);
                             return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
                         }
@@ -672,6 +678,11 @@ public sealed class LocalStorageProvider : IStorageProvider
             var finalDestPath = normalizedDest;
             var finalDestIoPath = WindowsLongPath.ToIoPath(ToNativePath(finalDestPath));
             var overwrite = false;
+
+            if (!isSameEntry && IsSamePhysicalEntry(sourceIoPath, finalDestIoPath, sourceIsDir, ignoreCase))
+            {
+                isSameEntry = true;
+            }
 
             if (isSameEntry || EntryExists(finalDestIoPath))
             {
@@ -1080,10 +1091,51 @@ public sealed class LocalStorageProvider : IStorageProvider
         return StoragePath.Combine(parentPath, fallbackName);
     }
 
+    private static bool IsSamePhysicalEntry(
+        string sourceIoPath,
+        string destIoPath,
+        bool sourceIsDir,
+        bool ignoreCase)
+    {
+        if (!EntryExists(destIoPath))
+        {
+            return false;
+        }
+
+        FileSystemInfo sourceInfo = sourceIsDir ? new DirectoryInfo(sourceIoPath) : new FileInfo(sourceIoPath);
+        if (IsLinkOrReparsePoint(sourceInfo))
+        {
+            return false;
+        }
+
+        var destIsDir = Directory.Exists(destIoPath);
+        if (destIsDir != sourceIsDir)
+        {
+            return false;
+        }
+
+        FileSystemInfo destInfo = destIsDir ? new DirectoryInfo(destIoPath) : new FileInfo(destIoPath);
+        if (IsLinkOrReparsePoint(destInfo))
+        {
+            return false;
+        }
+
+        var physicalSource = ResolvePhysicalPath(sourceIoPath);
+        var physicalDest = ResolvePhysicalPath(destIoPath);
+        var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(physicalSource, physicalDest, comparison);
+    }
+
+    private static string BuildSiblingTempIoPath(string ioPath, string prefix)
+    {
+        var stripped = WindowsLongPath.StripExtendedPrefix(ioPath);
+        var parentDir = Path.GetDirectoryName(stripped) ?? string.Empty;
+        return WindowsLongPath.ToIoPath(Path.Combine(parentDir, $"{prefix}{Guid.NewGuid():N}"));
+    }
+
     private static void MoveWithCaseOnlyTempHop(string sourceIoPath, string destIoPath, bool isDirectory)
     {
-        var parentDir = Path.GetDirectoryName(sourceIoPath) ?? string.Empty;
-        var tempPath = Path.Combine(parentDir, $".filer-rename-{Guid.NewGuid():N}");
+        var tempPath = BuildSiblingTempIoPath(sourceIoPath, ".filer-rename-");
 
         if (isDirectory)
         {
@@ -1115,8 +1167,7 @@ public sealed class LocalStorageProvider : IStorageProvider
 
     private static void MoveDirectoryWithOverwriteBackup(string sourceIoPath, string destIoPath)
     {
-        var parentDir = Path.GetDirectoryName(destIoPath) ?? string.Empty;
-        var backupPath = Path.Combine(parentDir, $".filer-overwrite-{Guid.NewGuid():N}");
+        var backupPath = BuildSiblingTempIoPath(destIoPath, ".filer-overwrite-");
 
         Directory.Move(destIoPath, backupPath);
         try
@@ -1131,7 +1182,16 @@ public sealed class LocalStorageProvider : IStorageProvider
 
         try
         {
-            Directory.Delete(backupPath, recursive: true);
+            var backupDir = new DirectoryInfo(backupPath);
+            if (IsLinkOrReparsePoint(backupDir))
+            {
+                Directory.Delete(backupPath, recursive: false);
+            }
+            else
+            {
+                WindowsShellFileOperations.ClearReadOnlyAttributesRecursive(backupDir);
+                Directory.Delete(backupPath, recursive: true);
+            }
         }
         catch
         {
@@ -1175,6 +1235,10 @@ public sealed class LocalStorageProvider : IStorageProvider
                 // Always replace the symlink itself rather than writing through to its target.
                 File.Delete(destIoPath);
             }
+            else
+            {
+                WindowsShellFileOperations.ClearReadOnlyAttribute(destIoPath);
+            }
         }
 
         File.Copy(sourceIoPath, destIoPath, overwrite);
@@ -1204,11 +1268,11 @@ public sealed class LocalStorageProvider : IStorageProvider
 
         // Stage the replacement symlink at a sibling path first so an unprivileged
         // CreateSymbolicLink failure never deletes the existing destination file.
-        var parentDir = Path.GetDirectoryName(destIoPath) ?? string.Empty;
-        var tempLinkPath = Path.Combine(parentDir, $".filer-symlink-{Guid.NewGuid():N}");
+        var tempLinkPath = BuildSiblingTempIoPath(destIoPath, ".filer-symlink-");
         File.CreateSymbolicLink(tempLinkPath, linkTarget);
         try
         {
+            WindowsShellFileOperations.ClearReadOnlyAttribute(destIoPath);
             File.Move(tempLinkPath, destIoPath, overwrite: true);
         }
         catch
@@ -1257,8 +1321,7 @@ public sealed class LocalStorageProvider : IStorageProvider
 
         // Stage the replacement symlink at a temporary sibling first so the existing
         // destination directory is preserved if CreateSymbolicLink fails (e.g. missing privileges).
-        var parentDir = Path.GetDirectoryName(destIoPath) ?? string.Empty;
-        var tempLinkPath = Path.Combine(parentDir, $".filer-symlink-{Guid.NewGuid():N}");
+        var tempLinkPath = BuildSiblingTempIoPath(destIoPath, ".filer-symlink-");
         Directory.CreateSymbolicLink(tempLinkPath, linkTarget);
         try
         {
@@ -1269,7 +1332,7 @@ public sealed class LocalStorageProvider : IStorageProvider
             }
             else if (IsLinkOrReparsePoint(new DirectoryInfo(destIoPath)))
             {
-                var backupLinkPath = Path.Combine(parentDir, $".filer-overwrite-{Guid.NewGuid():N}");
+                var backupLinkPath = BuildSiblingTempIoPath(destIoPath, ".filer-overwrite-");
                 Directory.Move(destIoPath, backupLinkPath);
                 try
                 {

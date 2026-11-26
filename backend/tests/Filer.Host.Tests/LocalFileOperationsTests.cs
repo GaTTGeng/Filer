@@ -255,13 +255,15 @@ public sealed class LocalFileOperationsTests : IDisposable
         await File.WriteAllTextAsync(externalFile, "untouched-original");
 
         var destDirLink = Path.Combine(_tempRoot, "DestLink");
-        Directory.CreateSymbolicLink(destDirLink, Path.Combine(_tempRoot, "ExternalTarget"));
-
-        var copiedDir = await provider.CopyAsync("/SrcDir", "/DestLink", ConflictResolution.Overwrite);
-        Assert.Equal("/DestLink", copiedDir.Path);
-        Assert.Null(new DirectoryInfo(destDirLink).LinkTarget);
-        Assert.Equal("new-payload", await File.ReadAllTextAsync(Path.Combine(destDirLink, "payload.txt")));
-        Assert.Equal("untouched-original", await File.ReadAllTextAsync(externalFile));
+        if (TryCreateDirectoryLink(destDirLink, Path.Combine(_tempRoot, "ExternalTarget")))
+        {
+            var copiedDir = await provider.CopyAsync("/SrcDir", "/DestLink", ConflictResolution.Overwrite);
+            Assert.Equal("/DestLink", copiedDir.Path);
+            Assert.Null(new DirectoryInfo(destDirLink).LinkTarget);
+            Assert.Equal(0, (int)(new DirectoryInfo(destDirLink).Attributes & FileAttributes.ReparsePoint));
+            Assert.Equal("new-payload", await File.ReadAllTextAsync(Path.Combine(destDirLink, "payload.txt")));
+            Assert.Equal("untouched-original", await File.ReadAllTextAsync(externalFile));
+        }
 
         // File symlink overwrite should also replace the link itself without modifying its target.
         var srcFile = Path.Combine(_tempRoot, "fresh.txt");
@@ -269,7 +271,10 @@ public sealed class LocalFileOperationsTests : IDisposable
         var externalTargetFile = Path.Combine(_tempRoot, "external-file.txt");
         await File.WriteAllTextAsync(externalTargetFile, "original-file");
         var destFileLink = Path.Combine(_tempRoot, "dest-file-link.txt");
-        File.CreateSymbolicLink(destFileLink, externalTargetFile);
+        if (!TryCreateFileSymbolicLink(destFileLink, externalTargetFile))
+        {
+            return;
+        }
 
         var copiedFile = await provider.CopyAsync("/fresh.txt", "/dest-file-link.txt", ConflictResolution.Overwrite);
         Assert.Equal("/dest-file-link.txt", copiedFile.Path);
@@ -286,7 +291,10 @@ public sealed class LocalFileOperationsTests : IDisposable
         await File.WriteAllTextAsync(Path.Combine(_tempRoot, "Source", "Child", "data.txt"), "hello");
 
         var aliasPath = Path.Combine(_tempRoot, "Alias");
-        Directory.CreateSymbolicLink(aliasPath, Path.Combine(_tempRoot, "Source"));
+        if (!TryCreateDirectoryLink(aliasPath, Path.Combine(_tempRoot, "Source")))
+        {
+            return;
+        }
 
         var copyEx = await Assert.ThrowsAsync<StorageException>(() =>
             provider.CopyAsync("/Source", "/Alias/Source", ConflictResolution.Fail));
@@ -311,12 +319,15 @@ public sealed class LocalFileOperationsTests : IDisposable
         await File.WriteAllTextAsync(reportFile, "important-data");
 
         await provider.CreateDirectoryAsync("/Shortcuts");
-        Directory.CreateSymbolicLink(
-            Path.Combine(_tempRoot, "Shortcuts", "Reports"),
-            Path.Combine(_tempRoot, "Reports"));
-        Directory.CreateSymbolicLink(
-            Path.Combine(_tempRoot, "Shortcuts", "ReportsAncestor"),
-            Path.Combine(_tempRoot, "Reports", "Q4"));
+        if (!TryCreateDirectorySymbolicLink(
+                Path.Combine(_tempRoot, "Shortcuts", "Reports"),
+                Path.Combine(_tempRoot, "Reports")) ||
+            !TryCreateDirectorySymbolicLink(
+                Path.Combine(_tempRoot, "Shortcuts", "ReportsAncestor"),
+                Path.Combine(_tempRoot, "Reports", "Q4")))
+        {
+            return;
+        }
 
         // Copying a symlink over its own target directory must fail without deleting /Reports
         var copyTargetEx = await Assert.ThrowsAsync<StorageException>(() =>
@@ -336,6 +347,155 @@ public sealed class LocalFileOperationsTests : IDisposable
             provider.MoveAsync("/Shortcuts/Reports", "/Reports", ConflictResolution.Overwrite));
         Assert.Equal(StorageErrorCode.InvalidOperation, moveTargetEx.ErrorCode);
         Assert.Equal("important-data", await File.ReadAllTextAsync(reportFile));
+    }
+
+    [Fact]
+    public async Task CopyAndMoveAsync_HandlePhysicallyEquivalentEntriesThroughDirectoryLink()
+    {
+        var provider = CreateProvider();
+        await provider.CreateDirectoryAsync("/Real/Sub", new CreateDirectoryOptions { CreateParents = true });
+        var docPath = Path.Combine(_tempRoot, "Real", "doc.txt");
+        await File.WriteAllTextAsync(docPath, "do-not-truncate");
+        var subFilePath = Path.Combine(_tempRoot, "Real", "Sub", "item.txt");
+        await File.WriteAllTextAsync(subFilePath, "keep-me");
+
+        var aliasPath = Path.Combine(_tempRoot, "Alias");
+        if (!TryCreateDirectoryLink(aliasPath, Path.Combine(_tempRoot, "Real")))
+        {
+            return;
+        }
+
+        // Overwrite-copying a file onto itself via an alias must fail with InvalidOperation and preserve content.
+        var copyFileEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CopyAsync("/Alias/doc.txt", "/Real/doc.txt", ConflictResolution.Overwrite));
+        Assert.Equal(StorageErrorCode.InvalidOperation, copyFileEx.ErrorCode);
+        Assert.Equal("do-not-truncate", await File.ReadAllTextAsync(docPath));
+
+        // Overwrite-copying a directory onto itself via an alias must fail with InvalidOperation.
+        var copyDirEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CopyAsync("/Alias/Sub", "/Real/Sub", ConflictResolution.Overwrite));
+        Assert.Equal(StorageErrorCode.InvalidOperation, copyDirEx.ErrorCode);
+
+        // Moving a directory onto the same physical directory via an alias should be a safe no-op.
+        var movedDir = await provider.MoveAsync("/Alias/Sub", "/Real/Sub", ConflictResolution.Overwrite);
+        Assert.Equal("/Real/Sub", movedDir.Path);
+        Assert.Equal("keep-me", await File.ReadAllTextAsync(subFilePath));
+    }
+
+    [Fact]
+    public async Task OverwriteMoveAndCopy_SucceedsWithReadOnlyTargetsAndLeavesNoBackupDirs()
+    {
+        var provider = CreateProvider();
+        await provider.CreateDirectoryAsync("/NewDir");
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "NewDir", "fresh.txt"), "new");
+
+        await provider.CreateDirectoryAsync("/OldDir/Inner", new CreateDirectoryOptions { CreateParents = true });
+        var roNestedFile = Path.Combine(_tempRoot, "OldDir", "Inner", "locked.txt");
+        await File.WriteAllTextAsync(roNestedFile, "old");
+        File.SetAttributes(roNestedFile, File.GetAttributes(roNestedFile) | FileAttributes.ReadOnly);
+
+        try
+        {
+            var moved = await provider.MoveAsync("/NewDir", "/OldDir", ConflictResolution.Overwrite);
+            Assert.Equal("/OldDir", moved.Path);
+            Assert.True(File.Exists(Path.Combine(_tempRoot, "OldDir", "fresh.txt")));
+
+            // Verify no leftover .filer-overwrite-* backup directories remain.
+            var leftovers = Directory.GetDirectories(_tempRoot, ".filer-overwrite-*");
+            Assert.Empty(leftovers);
+
+            // Overwrite-copy and overwrite-move onto a read-only file should succeed.
+            var roTargetFile = Path.Combine(_tempRoot, "readonly-target.txt");
+            await File.WriteAllTextAsync(roTargetFile, "v1");
+            File.SetAttributes(roTargetFile, File.GetAttributes(roTargetFile) | FileAttributes.ReadOnly);
+
+            await File.WriteAllTextAsync(Path.Combine(_tempRoot, "source-copy.txt"), "v2");
+            await provider.CopyAsync("/source-copy.txt", "/readonly-target.txt", ConflictResolution.Overwrite);
+            Assert.Equal("v2", await File.ReadAllTextAsync(roTargetFile));
+
+            File.SetAttributes(roTargetFile, File.GetAttributes(roTargetFile) | FileAttributes.ReadOnly);
+            await File.WriteAllTextAsync(Path.Combine(_tempRoot, "source-move.txt"), "v3");
+            await provider.MoveAsync("/source-move.txt", "/readonly-target.txt", ConflictResolution.Overwrite);
+            Assert.Equal("v3", await File.ReadAllTextAsync(roTargetFile));
+        }
+        finally
+        {
+            foreach (var file in Directory.EnumerateFiles(_tempRoot, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    File.SetAttributes(file, File.GetAttributes(file) & ~FileAttributes.ReadOnly);
+                }
+                catch
+                {
+                    // Ignore cleanup errors.
+                }
+            }
+        }
+    }
+
+    private static bool TryCreateDirectorySymbolicLink(string linkPath, string targetPath)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(linkPath, targetPath);
+            return true;
+        }
+        catch (Exception ex) when (
+            ex is UnauthorizedAccessException
+            or IOException
+            or PlatformNotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryCreateFileSymbolicLink(string linkPath, string targetPath)
+    {
+        try
+        {
+            File.CreateSymbolicLink(linkPath, targetPath);
+            return true;
+        }
+        catch (Exception ex) when (
+            ex is UnauthorizedAccessException
+            or IOException
+            or PlatformNotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryCreateDirectoryLink(string linkPath, string targetPath)
+    {
+        if (TryCreateDirectorySymbolicLink(linkPath, targetPath))
+        {
+            return true;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c mklink /J \"{linkPath}\" \"{targetPath}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            proc?.WaitForExit(5000);
+            return proc is not null && proc.ExitCode == 0 && Directory.Exists(linkPath);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     // ---- DeleteAsync & Recycle Bin tests ----

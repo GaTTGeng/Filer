@@ -239,13 +239,8 @@ public sealed class WindowsShellFileOperations : ILocalShellFileOperations
         }
     }
 
-    private static string PrepareShellPath(string nativePath)
-    {
-        var stripped = WindowsLongPath.StripExtendedPrefix(nativePath);
-        return stripped.Length >= 260
-            ? WindowsLongPath.ToExtendedPath(stripped, isWindows: true, threshold: 260)
-            : stripped;
-    }
+    private static string PrepareShellPath(string nativePath) =>
+        WindowsLongPath.StripExtendedPrefix(nativePath);
 
     private static void DeleteWithSystemIo(string ioPath, bool isDirectory, bool recursive)
     {
@@ -272,7 +267,7 @@ public sealed class WindowsShellFileOperations : ILocalShellFileOperations
         }
     }
 
-    private static void ClearReadOnlyAttributesRecursive(DirectoryInfo directory)
+    internal static void ClearReadOnlyAttributesRecursive(DirectoryInfo directory)
     {
         try
         {
@@ -310,7 +305,7 @@ public sealed class WindowsShellFileOperations : ILocalShellFileOperations
         }
     }
 
-    private static void ClearReadOnlyAttribute(string filePath)
+    internal static void ClearReadOnlyAttribute(string filePath)
     {
         try
         {
