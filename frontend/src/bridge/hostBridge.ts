@@ -3,7 +3,9 @@ import {
   CreateDirectoryOptions,
   CreateFileOptions,
   DeleteOptions,
+  DirectoryChangedEvent,
   DirectoryListing,
+  DirectoryWatchResult,
   FileNode,
   ListDirectoryOptions,
   StorageAddress,
@@ -12,6 +14,8 @@ import {
   StorageVolume,
   SystemFolder,
 } from '../types';
+
+export type { DirectoryChangedEvent };
 
 export interface StorageVolumesChangedEvent {
   volumeId: string;
@@ -380,6 +384,22 @@ export class HostBridgeClient {
         path: address.path,
         ...options,
       }),
+    watchDirectory: (
+      address: StorageAddress,
+      watchKey?: string
+    ): Promise<DirectoryWatchResult> =>
+      this.call<DirectoryWatchResult>('storage.watchDirectory', {
+        volumeId: address.volumeId,
+        path: address.path,
+        ...(watchKey ? { watchKey } : {}),
+      }),
+    unwatchDirectory: (
+      watchKey?: string
+    ): Promise<{ unwatched: boolean; watchKey: string }> =>
+      this.call<{ unwatched: boolean; watchKey: string }>(
+        'storage.unwatchDirectory',
+        watchKey ? { watchKey } : undefined
+      ),
   };
 }
 

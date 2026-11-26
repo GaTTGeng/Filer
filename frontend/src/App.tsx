@@ -26,6 +26,7 @@ import { ContextMenu } from './components/ContextMenu';
 import { TransferPopover } from './components/TransferPopover';
 import { PathStatusBar } from './components/PathStatusBar';
 import {
+  DirectoryChangedEvent,
   hostBridge,
   StorageVolumesChangedEvent,
   WindowStateSnapshot,
@@ -416,95 +417,212 @@ export const App: React.FC = () => {
     [tabs, activeTabId]
   );
 
-  useEffect(() => {
-    if (!isDesktopHost || activeTab.location.type !== 'folder') return;
-    const folderId = activeTab.location.folderId;
-    const parsed = parseStorageNodeId(folderId);
-    if (!parsed || !realLocalVolumeIds.has(parsed.volumeId)) return;
+  const volumesRef = useRef<StorageVolume[]>(volumes);
+  volumesRef.current = volumes;
 
-    let cancelled = false;
-    hostBridge.storage
-      .listDirectory(parsed)
-      .then((listing) => {
-        if (cancelled) return;
-        const targetVol = volumes.find((v) => v.id === parsed.volumeId);
-        const ancestors = buildAncestorFolderNodes(parsed, targetVol);
+  const localNavGenerationRef = useRef(0);
+  const inFlightGenerationRef = useRef<number | null>(null);
+  const pendingLocalRefreshRef = useRef<{
+    address: StorageAddress;
+    folderId: string;
+    silentError: boolean;
+  } | null>(null);
+  const activeLocalTargetRef = useRef<{ folderId: string; address: StorageAddress } | null>(null);
 
-        setFiles((prev) => {
-          const previousById = new Map(prev.map((n) => [n.id, n]));
+  const refreshLocalDirectory = useCallback(
+    async (
+      parsed: StorageAddress,
+      folderId: string,
+      options?: { silentError?: boolean }
+    ) => {
+      const generation = localNavGenerationRef.current;
+      const silentError = options?.silentError ?? false;
+
+      // Coalesce overlapping refreshes for the same active folder into a single trailing refresh
+      // so slow directories still render completed listings instead of starving under continuous changes.
+      if (inFlightGenerationRef.current === generation) {
+        const existingPending = pendingLocalRefreshRef.current;
+        pendingLocalRefreshRef.current = {
+          address: parsed,
+          folderId,
+          silentError: existingPending ? existingPending.silentError && silentError : silentError,
+        };
+        return;
+      }
+
+      inFlightGenerationRef.current = generation;
+      let currentTarget = { address: parsed, folderId, silentError };
+
+      while (true) {
+        try {
+          const listing = await hostBridge.storage.listDirectory(currentTarget.address);
+          if (localNavGenerationRef.current !== generation) {
+            return;
+          }
+
+          const targetVol = volumesRef.current.find((v) => v.id === currentTarget.address.volumeId);
+          const ancestors = buildAncestorFolderNodes(currentTarget.address, targetVol);
           const nextEntryIds = new Set(listing.entries.map((entry) => entry.id));
 
-          // Evict removed direct children AND all of their cached descendants so deleted subtrees
-          // do not linger in global search, Recents, or Favorites.
-          const childrenByParent = new Map<string, string[]>();
-          for (const node of prev) {
-            if (!node.parentId) continue;
-            const list = childrenByParent.get(node.parentId);
-            if (list) {
-              list.push(node.id);
-            } else {
-              childrenByParent.set(node.parentId, [node.id]);
-            }
-          }
+          setFiles((prev) => {
+            const previousById = new Map(prev.map((n) => [n.id, n]));
 
-          const evictedIds = new Set<string>();
-          const queue: string[] = [];
-          for (const node of prev) {
-            if (node.parentId === folderId && !nextEntryIds.has(node.id)) {
-              evictedIds.add(node.id);
-              queue.push(node.id);
-            }
-          }
-          while (queue.length > 0) {
-            const currentId = queue.pop()!;
-            const childIds = childrenByParent.get(currentId);
-            if (!childIds) continue;
-            for (const childId of childIds) {
-              if (!evictedIds.has(childId)) {
-                evictedIds.add(childId);
-                queue.push(childId);
+            // Evict removed direct children AND all of their cached descendants so deleted subtrees
+            // do not linger in global search, Recents, or Favorites.
+            const childrenByParent = new Map<string, string[]>();
+            for (const node of prev) {
+              if (!node.parentId) continue;
+              const list = childrenByParent.get(node.parentId);
+              if (list) {
+                list.push(node.id);
+              } else {
+                childrenByParent.set(node.parentId, [node.id]);
               }
             }
-          }
 
-          // Replace direct children of the listed folder while preserving ancestor nodes and other folders.
-          const withoutOldChildren = prev.filter(
-            (n) => n.parentId !== folderId && !evictedIds.has(n.id)
-          );
-          const byId = new Map(withoutOldChildren.map((n) => [n.id, n]));
-          for (const ancestor of ancestors) {
-            if (!byId.has(ancestor.id)) {
-              const previousAncestor = previousById.get(ancestor.id);
+            const evictedIds = new Set<string>();
+            const queue: string[] = [];
+            for (const node of prev) {
+              if (node.parentId === currentTarget.folderId && !nextEntryIds.has(node.id)) {
+                evictedIds.add(node.id);
+                queue.push(node.id);
+              }
+            }
+            while (queue.length > 0) {
+              const currentId = queue.pop()!;
+              const childIds = childrenByParent.get(currentId);
+              if (!childIds) continue;
+              for (const childId of childIds) {
+                if (!evictedIds.has(childId)) {
+                  evictedIds.add(childId);
+                  queue.push(childId);
+                }
+              }
+            }
+
+            // Replace direct children of the listed folder while preserving ancestor nodes and other folders.
+            const withoutOldChildren = prev.filter(
+              (n) => n.parentId !== currentTarget.folderId && !evictedIds.has(n.id)
+            );
+            const byId = new Map(withoutOldChildren.map((n) => [n.id, n]));
+            for (const ancestor of ancestors) {
+              if (!byId.has(ancestor.id)) {
+                const previousAncestor = previousById.get(ancestor.id);
+                byId.set(
+                  ancestor.id,
+                  previousAncestor?.starred !== undefined
+                    ? { ...ancestor, starred: previousAncestor.starred }
+                    : ancestor
+                );
+              }
+            }
+            for (const entry of listing.entries) {
+              const previousEntry = previousById.get(entry.id);
               byId.set(
-                ancestor.id,
-                previousAncestor?.starred !== undefined
-                  ? { ...ancestor, starred: previousAncestor.starred }
-                  : ancestor
+                entry.id,
+                previousEntry?.starred !== undefined && entry.starred === undefined
+                  ? { ...entry, starred: previousEntry.starred }
+                  : entry
               );
             }
+            return Array.from(byId.values());
+          });
+
+          // Drop deleted items from selection in tabs currently viewing this folder.
+          setTabs((prev) =>
+            prev.map((tab) => {
+              if (tab.location.type !== 'folder' || tab.location.folderId !== currentTarget.folderId) {
+                return tab;
+              }
+              if (tab.selectedIds.length === 0) return tab;
+              const remaining = tab.selectedIds.filter((id) => nextEntryIds.has(id));
+              return remaining.length === tab.selectedIds.length
+                ? tab
+                : { ...tab, selectedIds: remaining };
+            })
+          );
+        } catch (err: unknown) {
+          if (localNavGenerationRef.current !== generation) {
+            return;
           }
-          for (const entry of listing.entries) {
-            const previousEntry = previousById.get(entry.id);
-            byId.set(
-              entry.id,
-              previousEntry?.starred !== undefined && entry.starred === undefined
-                ? { ...entry, starred: previousEntry.starred }
-                : entry
-            );
+          if (!currentTarget.silentError) {
+            const message = err instanceof Error ? err.message : '无法读取本地目录';
+            showToast(message);
           }
-          return Array.from(byId.values());
-        });
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        const message = err instanceof Error ? err.message : '无法读取本地目录';
-        showToast(message);
-      });
+        }
+
+        if (localNavGenerationRef.current !== generation) {
+          return;
+        }
+
+        const nextPending = pendingLocalRefreshRef.current;
+        if (!nextPending) {
+          if (inFlightGenerationRef.current === generation) {
+            inFlightGenerationRef.current = null;
+          }
+          return;
+        }
+
+        pendingLocalRefreshRef.current = null;
+        currentTarget = nextPending;
+      }
+    },
+    [showToast]
+  );
+
+  // Subscribe to debounced FileSystemWatcher directory change events from the desktop host.
+  useEffect(() => {
+    if (!isDesktopHost) return;
+
+    const unsubscribe = hostBridge.onEvent<DirectoryChangedEvent>(
+      'storage.directoryChanged',
+      (evt) => {
+        const target = activeLocalTargetRef.current;
+        if (!target || evt.folderId !== target.folderId) {
+          return;
+        }
+        void refreshLocalDirectory(target.address, target.folderId, { silentError: true });
+      }
+    );
 
     return () => {
-      cancelled = true;
+      unsubscribe();
+      void hostBridge.storage.unwatchDirectory('active').catch(() => {});
     };
-  }, [isDesktopHost, activeTab.location, realLocalVolumeIds, volumes, showToast]);
+  }, [isDesktopHost, refreshLocalDirectory]);
+
+  // Load directory contents and manage active FileSystemWatcher handle for the current local folder.
+  useEffect(() => {
+    if (!isDesktopHost) return;
+
+    localNavGenerationRef.current += 1;
+    pendingLocalRefreshRef.current = null;
+
+    if (activeTab.location.type !== 'folder') {
+      activeLocalTargetRef.current = null;
+      void hostBridge.storage.unwatchDirectory('active').catch(() => {});
+      return;
+    }
+
+    const folderId = activeTab.location.folderId;
+    const parsed = parseStorageNodeId(folderId);
+    if (!parsed || !realLocalVolumeIds.has(parsed.volumeId)) {
+      activeLocalTargetRef.current = null;
+      void hostBridge.storage.unwatchDirectory('active').catch(() => {});
+      return;
+    }
+
+    activeLocalTargetRef.current = { folderId, address: parsed };
+    void refreshLocalDirectory(parsed, folderId, { silentError: false });
+    void hostBridge.storage.watchDirectory(parsed, 'active').catch(() => {
+      // Directory listing already reports permission/not-found errors to the user.
+    });
+
+    return () => {
+      localNavGenerationRef.current += 1;
+      pendingLocalRefreshRef.current = null;
+    };
+  }, [isDesktopHost, activeTab.location, realLocalVolumeIds, refreshLocalDirectory]);
 
   const updateActiveTab = useCallback(
     (updater: (tab: FinderTab) => FinderTab) => {
@@ -674,7 +792,11 @@ export const App: React.FC = () => {
       if (sortField === 'name') {
         cmp = a.name.localeCompare(b.name, 'zh-CN');
       } else if (sortField === 'modifiedAt') {
-        cmp = a.modifiedAt.localeCompare(b.modifiedAt);
+        const ta = Date.parse(a.modifiedAt);
+        const tb = Date.parse(b.modifiedAt);
+        cmp = Number.isNaN(ta) || Number.isNaN(tb)
+          ? a.modifiedAt.localeCompare(b.modifiedAt)
+          : ta - tb;
       } else if (sortField === 'size') {
         cmp = a.sizeBytes - b.sizeBytes;
       } else if (sortField === 'kind') {

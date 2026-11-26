@@ -155,6 +155,8 @@ public sealed record FileNodeDto
     public string? TextContent { get; init; }
     public string? Language { get; init; }
     public string? SymlinkTarget { get; init; }
+    public bool? IsSymlink { get; init; }
+    public bool? IsJunction { get; init; }
 
     // Protocol metadata
     public int? PosixMode { get; init; }
@@ -220,3 +222,43 @@ public sealed record WriteFileOptions
     public long? ExpectedLength { get; init; }
     public int? PosixMode { get; init; }
 }
+
+[JsonConverter(typeof(CamelCaseEnumJsonConverter<DirectoryChangeKind>))]
+public enum DirectoryChangeKind
+{
+    Created,
+    Deleted,
+    Changed,
+    Renamed,
+}
+
+public sealed record DirectoryChangeItemDto
+{
+    public DirectoryChangeKind Kind { get; init; }
+    public string Name { get; init; } = string.Empty;
+    public string Path { get; init; } = StoragePath.Root;
+    public string? OldName { get; init; }
+    public string? OldPath { get; init; }
+}
+
+public sealed record DirectoryChangedEventDto
+{
+    public string VolumeId { get; init; } = string.Empty;
+    public string Path { get; init; } = StoragePath.Root;
+    public string FolderId { get; init; } = string.Empty;
+    public IReadOnlyList<DirectoryChangeItemDto> Changes { get; init; } = Array.Empty<DirectoryChangeItemDto>();
+    public int RawEventCount { get; init; }
+    public bool Overflowed { get; init; }
+    public bool RequiresFullRefresh { get; init; }
+    public DateTimeOffset EmittedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+}
+
+public sealed record DirectoryWatchResultDto
+{
+    public bool Watching { get; init; }
+    public string WatchKey { get; init; } = string.Empty;
+    public string VolumeId { get; init; } = string.Empty;
+    public string Path { get; init; } = StoragePath.Root;
+    public string FolderId { get; init; } = string.Empty;
+}
+

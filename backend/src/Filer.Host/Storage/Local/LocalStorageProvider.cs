@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace Filer.Host.Storage.Local;
 
 /// <summary>
@@ -96,21 +98,25 @@ public sealed class LocalStorageProvider : IStorageProvider
         var normalizedPath = StoragePath.Normalize(path, VolumeId);
         var nativePath = ToNativePath(normalizedPath);
         var includeHidden = options?.IncludeHidden ?? true;
+        var resolveSymlinks = options?.ResolveSymlinks ?? true;
 
-        return Task.Run(() => ListDirectoryCore(normalizedPath, nativePath, includeHidden, cancellationToken), cancellationToken);
+        return Task.Run(
+            () => ListDirectoryCore(normalizedPath, nativePath, includeHidden, resolveSymlinks, cancellationToken),
+            cancellationToken);
     }
 
     private DirectoryListingDto ListDirectoryCore(
         string normalizedPath,
         string nativePath,
         bool includeHidden,
+        bool resolveSymlinks,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         if (!Directory.Exists(nativePath))
         {
-            if (File.Exists(nativePath))
+            if (File.Exists(nativePath) || IsBrokenSymlink(nativePath))
             {
                 throw new StorageException(
                     StorageErrorCode.NotADirectory,
@@ -128,41 +134,104 @@ public sealed class LocalStorageProvider : IStorageProvider
 
         var dirInfo = new DirectoryInfo(nativePath);
         var entries = new List<FileNodeDto>();
+        var enumOptions = new EnumerationOptions
+        {
+            IgnoreInaccessible = false,
+            AttributesToSkip = FileAttributes.None,
+            RecurseSubdirectories = false,
+            ReturnSpecialDirectories = false,
+        };
 
-        IEnumerable<FileSystemInfo> items;
+        IEnumerator<FileSystemInfo> enumerator;
         try
         {
-            items = dirInfo.EnumerateFileSystemInfos();
+            enumerator = dirInfo.EnumerateFileSystemInfos("*", enumOptions).GetEnumerator();
         }
-        catch (UnauthorizedAccessException ex)
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
         {
             throw new StorageException(
                 StorageErrorCode.PermissionDenied,
-                $"Access denied to directory '{normalizedPath}'.",
+                $"没有权限访问目录 '{normalizedPath}'。",
+                VolumeId,
+                normalizedPath,
+                innerException: ex);
+        }
+        catch (DirectoryNotFoundException ex)
+        {
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"Directory '{normalizedPath}' was not found.",
                 VolumeId,
                 normalizedPath,
                 innerException: ex);
         }
 
-        foreach (var item in items)
+        using (enumerator)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
+            var enumeratedAny = false;
+            while (true)
             {
-                var attrs = item.Attributes;
-                var isHidden = (attrs & FileAttributes.Hidden) != 0;
-                if (!includeHidden && isHidden)
+                cancellationToken.ThrowIfCancellationRequested();
+
+                bool moved;
+                try
                 {
-                    continue;
+                    moved = enumerator.MoveNext();
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    if (!enumeratedAny)
+                    {
+                        throw new StorageException(
+                            StorageErrorCode.PermissionDenied,
+                            $"没有权限访问目录 '{normalizedPath}'。",
+                            VolumeId,
+                            normalizedPath,
+                            innerException: ex);
+                    }
+
+                    // Stop gracefully if a subsequent entry cannot be enumerated.
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or PathTooLongException)
+                {
+                    if (!enumeratedAny)
+                    {
+                        throw StorageErrorMapper.FromException(ex, VolumeId, normalizedPath);
+                    }
+
+                    break;
                 }
 
-                var childPath = StoragePath.Combine(normalizedPath, item.Name);
-                entries.Add(BuildNodeDto(item, childPath, normalizedPath));
-            }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
-            {
-                // Skip inaccessible system entries so the rest of the directory remains browsable.
+                if (!moved)
+                {
+                    break;
+                }
+
+                enumeratedAny = true;
+                var item = enumerator.Current;
+
+                try
+                {
+                    var attrs = SafeGetAttributes(item);
+                    var isHidden = IsHiddenEntry(item.Name, attrs);
+                    if (!includeHidden && isHidden)
+                    {
+                        continue;
+                    }
+
+                    var childPath = StoragePath.Combine(normalizedPath, item.Name);
+                    entries.Add(BuildNodeDto(item, childPath, normalizedPath, resolveSymlinks, attrs, isHidden));
+                }
+                catch (Exception ex) when (
+                    ex is UnauthorizedAccessException
+                    or System.Security.SecurityException
+                    or IOException
+                    or PathTooLongException)
+                {
+                    // Skip inaccessible system special files (e.g., pagefile.sys, System Volume Information)
+                    // so the rest of the directory remains browsable.
+                }
             }
         }
 
@@ -186,32 +255,62 @@ public sealed class LocalStorageProvider : IStorageProvider
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (Directory.Exists(nativePath))
+            try
             {
-                var dirInfo = new DirectoryInfo(nativePath);
-                var parentPath = StoragePath.GetParentPath(normalizedPath);
-                var dto = BuildNodeDto(dirInfo, normalizedPath, parentPath);
-                if (normalizedPath == StoragePath.Root)
+                if (Directory.Exists(nativePath))
                 {
-                    var volumeName = FormatDisplayName(CurrentSnapshot);
-                    dto = dto with { Name = volumeName };
+                    var dirInfo = new DirectoryInfo(nativePath);
+                    var parentPath = StoragePath.GetParentPath(normalizedPath);
+                    var attrs = SafeGetAttributes(dirInfo);
+                    var dto = BuildNodeDto(
+                        dirInfo,
+                        normalizedPath,
+                        parentPath,
+                        resolveSymlinks: true,
+                        attrs,
+                        IsHiddenEntry(dirInfo.Name, attrs));
+                    if (normalizedPath == StoragePath.Root)
+                    {
+                        var volumeName = FormatDisplayName(CurrentSnapshot);
+                        dto = dto with { Name = volumeName };
+                    }
+
+                    return dto;
                 }
 
-                return dto;
-            }
+                if (File.Exists(nativePath) || IsBrokenSymlink(nativePath))
+                {
+                    var fileInfo = new FileInfo(nativePath);
+                    var parentPath = StoragePath.GetParentPath(normalizedPath);
+                    var attrs = SafeGetAttributes(fileInfo);
+                    return BuildNodeDto(
+                        fileInfo,
+                        normalizedPath,
+                        parentPath,
+                        resolveSymlinks: true,
+                        attrs,
+                        IsHiddenEntry(fileInfo.Name, attrs));
+                }
 
-            if (File.Exists(nativePath))
+                throw new StorageException(
+                    StorageErrorCode.PathNotFound,
+                    $"Path '{normalizedPath}' was not found.",
+                    VolumeId,
+                    normalizedPath);
+            }
+            catch (StorageException)
             {
-                var fileInfo = new FileInfo(nativePath);
-                var parentPath = StoragePath.GetParentPath(normalizedPath);
-                return BuildNodeDto(fileInfo, normalizedPath, parentPath);
+                throw;
             }
-
-            throw new StorageException(
-                StorageErrorCode.PathNotFound,
-                $"Path '{normalizedPath}' was not found.",
-                VolumeId,
-                normalizedPath);
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                throw new StorageException(
+                    StorageErrorCode.PermissionDenied,
+                    $"没有权限访问路径 '{normalizedPath}'。",
+                    VolumeId,
+                    normalizedPath,
+                    innerException: ex);
+            }
         }, cancellationToken);
     }
 
@@ -420,21 +519,52 @@ public sealed class LocalStorageProvider : IStorageProvider
         IsReadOnly = snapshot.IsReadOnly,
     };
 
-    private FileNodeDto BuildNodeDto(FileSystemInfo info, string virtualPath, string? parentPath)
+    private FileNodeDto BuildNodeDto(
+        FileSystemInfo info,
+        string virtualPath,
+        string? parentPath,
+        bool resolveSymlinks,
+        FileAttributes attrs,
+        bool isHidden)
     {
-        var attrs = info.Attributes;
-        var isSymlink = info.LinkTarget is not null || (attrs & FileAttributes.ReparsePoint) != 0;
-        var isDirectory = info is DirectoryInfo;
-        var extension = isDirectory
-            ? null
-            : info.Extension.TrimStart('.').ToLowerInvariant();
-        if (string.IsNullOrEmpty(extension))
+        var linkTarget = SafeGetLinkTarget(info);
+        var isReparsePoint = (attrs & FileAttributes.ReparsePoint) != 0;
+        var reparseTag = OperatingSystem.IsWindows() && isReparsePoint
+            ? TryGetWindowsReparseTag(info.FullName)
+            : 0u;
+
+        const uint IoReparseTagMountPoint = 0xA0000003;
+        const uint IoReparseTagSymlink = 0xA000000C;
+
+        var isJunction = reparseTag == IoReparseTagMountPoint;
+        var isSymlink = !isJunction && (linkTarget is not null || reparseTag == IoReparseTagSymlink);
+
+        FileSystemInfo? resolvedTarget = null;
+        if (resolveSymlinks && (isSymlink || isJunction))
         {
-            extension = null;
+            resolvedTarget = SafeResolveLinkTarget(info);
         }
 
-        var (kind, kindLabel) = ClassifyEntry(isDirectory, isSymlink, extension);
-        var sizeBytes = info is FileInfo fileInfo ? SafeGetLength(fileInfo) : 0;
+        var isDirectory = info is DirectoryInfo || resolvedTarget is DirectoryInfo;
+        var extension = isDirectory
+            ? null
+            : ExtractExtension(info.Name, info.Extension);
+
+        var (kind, kindLabel) = ClassifyEntry(info.Name, isDirectory, isSymlink, isJunction, extension);
+        var language = isDirectory ? null : DetectLanguage(info.Name, extension);
+
+        long sizeBytes = 0;
+        if (!isDirectory)
+        {
+            if (resolvedTarget is FileInfo resolvedFile)
+            {
+                sizeBytes = SafeGetLength(resolvedFile);
+            }
+            else if (info is FileInfo fileInfo)
+            {
+                sizeBytes = SafeGetLength(fileInfo);
+            }
+        }
 
         var address = StorageAddress.Create(VolumeId, virtualPath);
         var parentId = parentPath is null
@@ -455,11 +585,68 @@ public sealed class LocalStorageProvider : IStorageProvider
             SizeBytes = sizeBytes,
             ModifiedAt = SafeGetTimestamp(() => info.LastWriteTimeUtc),
             CreatedAt = SafeGetTimestamp(() => info.CreationTimeUtc),
-            IsHidden = (attrs & FileAttributes.Hidden) != 0,
+            IsHidden = isHidden,
             IsReadOnly = (attrs & FileAttributes.ReadOnly) != 0,
             IsSystem = (attrs & FileAttributes.System) != 0,
-            SymlinkTarget = info.LinkTarget,
+            Language = language,
+            SymlinkTarget = linkTarget,
+            IsSymlink = isSymlink ? true : null,
+            IsJunction = isJunction ? true : null,
         };
+    }
+
+    private static bool IsBrokenSymlink(string nativePath)
+    {
+        try
+        {
+            var info = new FileInfo(nativePath);
+            return info.LinkTarget is not null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static FileAttributes SafeGetAttributes(FileSystemInfo info)
+    {
+        try
+        {
+            var attrs = info.Attributes;
+            return attrs == (FileAttributes)(-1) ? FileAttributes.Normal : attrs;
+        }
+        catch
+        {
+            return FileAttributes.Normal;
+        }
+    }
+
+    private static bool IsHiddenEntry(string name, FileAttributes attrs) =>
+        (attrs & FileAttributes.Hidden) != 0 ||
+        (!OperatingSystem.IsWindows() && name.Length > 1 && name[0] == '.');
+
+    private static string? SafeGetLinkTarget(FileSystemInfo info)
+    {
+        try
+        {
+            return info.LinkTarget;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static FileSystemInfo? SafeResolveLinkTarget(FileSystemInfo info)
+    {
+        try
+        {
+            return info.ResolveLinkTarget(returnFinalTarget: true);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static long SafeGetLength(FileInfo fileInfo)
@@ -487,35 +674,185 @@ public sealed class LocalStorageProvider : IStorageProvider
         }
     }
 
-    private static (FileKind Kind, string Label) ClassifyEntry(bool isDirectory, bool isSymlink, string? ext)
+    private static string? ExtractExtension(string fileName, string rawExtension)
     {
-        if (isSymlink && !isDirectory)
+        var ext = rawExtension.TrimStart('.').ToLowerInvariant();
+        if (string.IsNullOrEmpty(ext))
+        {
+            return null;
+        }
+
+        // For dotfiles like ".gitignore", Path.GetExtension returns ".gitignore"; keep it as extension so config detection works.
+        return ext;
+    }
+
+    private static (FileKind Kind, string Label) ClassifyEntry(
+        string name,
+        bool isDirectory,
+        bool isSymlink,
+        bool isJunction,
+        string? ext)
+    {
+        if (isDirectory)
+        {
+            if (isJunction)
+            {
+                return (FileKind.Folder, "目录联接");
+            }
+
+            if (isSymlink)
+            {
+                return (FileKind.Folder, "符号链接文件夹");
+            }
+
+            return (FileKind.Folder, "文件夹");
+        }
+
+        if (isSymlink)
         {
             return (FileKind.Symlink, "符号链接");
         }
 
-        if (isDirectory)
+        var lowerName = name.ToLowerInvariant();
+        if (lowerName is "dockerfile" or "makefile" or "cmakelists.txt" or "rakefile" or "gemfile")
         {
-            return (FileKind.Folder, "文件夹");
+            return (FileKind.Code, "源代码");
+        }
+
+        if (lowerName is "license" or "readme" or "changelog" or "notice")
+        {
+            return (FileKind.Document, "文稿");
         }
 
         return ext switch
         {
-            "cs" or "ts" or "tsx" or "js" or "jsx" or "py" or "go" or "rs" or "cpp" or "c" or "h" or "java" or "sh" or "ps1"
+            "cs" or "csx" or "ts" or "tsx" or "js" or "jsx" or "mjs" or "cjs"
+                or "py" or "go" or "rs" or "cpp" or "cc" or "cxx" or "c" or "h" or "hpp"
+                or "java" or "kt" or "kts" or "swift" or "rb" or "php"
+                or "sh" or "bash" or "zsh" or "ps1" or "psm1" or "bat" or "cmd"
+                or "sql" or "html" or "htm" or "css" or "scss" or "less"
+                or "vue" or "svelte" or "xaml" or "razor" or "csproj" or "sln" or "props" or "targets"
                 => (FileKind.Code, "源代码"),
-            "png" or "jpg" or "jpeg" or "gif" or "webp" or "bmp" or "svg" or "ico" or "heic"
+            "png" or "jpg" or "jpeg" or "gif" or "webp" or "bmp" or "svg" or "ico"
+                or "heic" or "heif" or "tif" or "tiff" or "avif" or "psd" or "raw"
                 => (FileKind.Image, "图像"),
-            "md" or "txt" or "pdf" or "doc" or "docx" or "xls" or "xlsx" or "ppt" or "pptx" or "rtf" or "csv"
+            "md" or "markdown" or "txt" or "pdf" or "doc" or "docx" or "xls" or "xlsx"
+                or "ppt" or "pptx" or "rtf" or "csv" or "tsv" or "odt" or "ods" or "odp" or "epub" or "log"
                 => (FileKind.Document, "文稿"),
-            "zip" or "rar" or "7z" or "tar" or "gz" or "bz2" or "xz"
+            "zip" or "rar" or "7z" or "tar" or "gz" or "tgz" or "bz2" or "xz" or "zst"
+                or "cab" or "iso" or "dmg" or "msi" or "nupkg"
                 => (FileKind.Archive, "归档文件"),
-            "mp4" or "mkv" or "mov" or "avi" or "webm" or "wmv"
+            "mp4" or "mkv" or "mov" or "avi" or "webm" or "wmv" or "flv" or "m4v" or "mpeg" or "mpg"
                 => (FileKind.Video, "视频"),
-            "mp3" or "wav" or "flac" or "aac" or "ogg" or "m4a"
+            "mp3" or "wav" or "flac" or "aac" or "ogg" or "m4a" or "wma" or "opus" or "aiff"
                 => (FileKind.Audio, "音频"),
-            "json" or "yaml" or "yml" or "toml" or "xml" or "ini" or "conf" or "config" or "env"
+            "json" or "jsonc" or "yaml" or "yml" or "toml" or "xml" or "ini" or "conf" or "config"
+                or "cfg" or "env" or "properties" or "editorconfig" or "gitignore" or "gitattributes" or "dockerignore"
                 => (FileKind.Config, "配置文件"),
+            "exe" => (FileKind.Binary, "应用程序"),
+            "dll" => (FileKind.Binary, "动态链接库"),
             _ => (FileKind.Binary, ext is null ? "文件" : $"{ext.ToUpperInvariant()} 文件"),
         };
     }
+
+    private static string? DetectLanguage(string name, string? ext)
+    {
+        var lowerName = name.ToLowerInvariant();
+        if (lowerName == "dockerfile") return "dockerfile";
+        if (lowerName == "makefile") return "makefile";
+
+        return ext switch
+        {
+            "cs" or "csx" => "csharp",
+            "ts" or "tsx" => "typescript",
+            "js" or "jsx" or "mjs" or "cjs" => "javascript",
+            "py" => "python",
+            "go" => "go",
+            "rs" => "rust",
+            "c" or "h" => "c",
+            "cpp" or "cc" or "cxx" or "hpp" => "cpp",
+            "java" => "java",
+            "kt" or "kts" => "kotlin",
+            "swift" => "swift",
+            "rb" => "ruby",
+            "php" => "php",
+            "sh" or "bash" or "zsh" => "shell",
+            "ps1" or "psm1" => "powershell",
+            "bat" or "cmd" => "batch",
+            "sql" => "sql",
+            "html" or "htm" => "html",
+            "css" => "css",
+            "scss" => "scss",
+            "less" => "less",
+            "xml" or "xaml" or "csproj" or "props" or "targets" => "xml",
+            "json" or "jsonc" => "json",
+            "yaml" or "yml" => "yaml",
+            "toml" => "toml",
+            "ini" or "conf" or "cfg" or "env" or "properties" => "ini",
+            "md" or "markdown" => "markdown",
+            "txt" or "log" => "plaintext",
+            _ => null,
+        };
+    }
+
+    private static uint TryGetWindowsReparseTag(string nativePath)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return 0;
+        }
+
+        try
+        {
+            var handle = FindFirstFileW(nativePath, out var findData);
+            if (handle == IntPtr.Zero || handle == new IntPtr(-1))
+            {
+                return 0;
+            }
+
+            try
+            {
+                return findData.dwReserved0;
+            }
+            finally
+            {
+                FindClose(handle);
+            }
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Win32FileTime
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct Win32FindData
+    {
+        public uint dwFileAttributes;
+        public Win32FileTime ftCreationTime;
+        public Win32FileTime ftLastAccessTime;
+        public Win32FileTime ftLastWriteTime;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint dwReserved0;
+        public uint dwReserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string cFileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string cAlternateFileName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindFirstFileW(string lpFileName, out Win32FindData lpFindFileData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FindClose(IntPtr hFindFile);
 }

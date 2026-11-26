@@ -16,25 +16,32 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly StorageRegistry _storageRegistry;
     private readonly LocalVolumeManager? _localVolumeManager;
     private readonly ISystemFolderResolver? _systemFolderResolver;
+    private readonly LocalDirectoryWatcherManager _directoryWatcherManager;
+    private readonly bool _ownsDirectoryWatcherManager;
     private bool _disposed;
 
     public event Action<string>? EventPublished;
 
     public StorageRegistry StorageRegistry => _storageRegistry;
+    public LocalDirectoryWatcherManager DirectoryWatcherManager => _directoryWatcherManager;
 
     public BridgeDispatcher(
         IWindowController? windowController = null,
         StorageRegistry? storageRegistry = null,
         LocalVolumeManager? localVolumeManager = null,
-        ISystemFolderResolver? systemFolderResolver = null)
+        ISystemFolderResolver? systemFolderResolver = null,
+        LocalDirectoryWatcherManager? directoryWatcherManager = null)
     {
         _windowController = windowController ?? new NoOpWindowController();
         _storageRegistry = storageRegistry ?? new StorageRegistry();
         _localVolumeManager = localVolumeManager;
         _systemFolderResolver = systemFolderResolver
             ?? (localVolumeManager is not null ? new SystemFolderResolver(localVolumeManager) : null);
+        _ownsDirectoryWatcherManager = directoryWatcherManager is null;
+        _directoryWatcherManager = directoryWatcherManager ?? new LocalDirectoryWatcherManager(_storageRegistry);
         _windowController.StateChanged += OnWindowStateChanged;
         _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
+        _directoryWatcherManager.DirectoryChanged += OnDirectoryChanged;
 
         RegisterBuiltInHandlers();
     }
@@ -142,6 +149,7 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.registry",
                     "storage.local.volumes",
                     "storage.systemFolders",
+                    "storage.directoryWatch",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -284,6 +292,24 @@ public sealed class BridgeDispatcher : IDisposable
             await _storageRegistry.DeleteAsync(address, options, ct).ConfigureAwait(false);
             return new { deleted = true };
         });
+
+        Register("storage.watchDirectory", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<WatchDirectoryParams>(parameters, "storage.watchDirectory");
+            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var result = _directoryWatcherManager.WatchDirectory(address, request.WatchKey);
+            return Task.FromResult<object?>(result);
+        });
+
+        Register("storage.unwatchDirectory", (parameters, _) =>
+        {
+            var request = DeserializeOptionalParams<UnwatchDirectoryParams>(parameters);
+            var key = string.IsNullOrWhiteSpace(request?.WatchKey)
+                ? LocalDirectoryWatcherManager.DefaultWatchKey
+                : request.WatchKey.Trim();
+            var unwatched = _directoryWatcherManager.UnwatchDirectory(key);
+            return Task.FromResult<object?>(new { unwatched, watchKey = key });
+        });
     }
 
     private static T? DeserializeOptionalParams<T>(JsonElement? parameters) where T : class
@@ -326,6 +352,11 @@ public sealed class BridgeDispatcher : IDisposable
         PublishEvent("storage.volumesChanged", new { volumeId = e.VolumeId, action = e.Action });
     }
 
+    private void OnDirectoryChanged(object? sender, DirectoryChangedEventDto e)
+    {
+        PublishEvent("storage.directoryChanged", e);
+    }
+
     private static string SerializeResponse(RpcResponse response) =>
         JsonSerializer.Serialize(response, BridgeJsonOptions.Default);
 
@@ -339,6 +370,11 @@ public sealed class BridgeDispatcher : IDisposable
         _disposed = true;
         _windowController.StateChanged -= OnWindowStateChanged;
         _storageRegistry.VolumesChanged -= OnStorageVolumesChanged;
+        _directoryWatcherManager.DirectoryChanged -= OnDirectoryChanged;
+        if (_ownsDirectoryWatcherManager)
+        {
+            _directoryWatcherManager.Dispose();
+        }
     }
 
     private sealed record ListVolumesParams(StorageCategory? Category);
@@ -349,4 +385,6 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record CreateFileParams(string VolumeId, string? Path, bool? Overwrite, int? PosixMode);
     private sealed record MoveParams(StorageAddress? Source, StorageAddress? Destination, ConflictResolution? ConflictResolution);
     private sealed record DeleteParams(string VolumeId, string? Path, bool? Recursive, bool? UseRecycleBin);
+    private sealed record WatchDirectoryParams(string VolumeId, string? Path, string? WatchKey);
+    private sealed record UnwatchDirectoryParams(string? WatchKey);
 }

@@ -159,6 +159,49 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </dd>
                   </div>
                 )}
+                {singleNode.extension && (
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">扩展名</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200 font-mono text-right">
+                      .{singleNode.extension}
+                    </dd>
+                  </div>
+                )}
+                {singleNode.symlinkTarget && (
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">
+                      {singleNode.isJunction ? '联接目标' : '链接目标'}
+                    </dt>
+                    <dd
+                      title={singleNode.symlinkTarget}
+                      className="text-neutral-800 dark:text-neutral-200 font-mono text-[11px] text-right truncate max-w-[170px]"
+                    >
+                      {singleNode.symlinkTarget}
+                    </dd>
+                  </div>
+                )}
+                {(singleNode.isReadOnly || singleNode.isHidden || singleNode.isSystem) && (
+                  <div className="flex justify-between items-center gap-3">
+                    <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">文件属性</dt>
+                    <dd className="flex flex-wrap justify-end gap-1">
+                      {singleNode.isReadOnly && (
+                        <span className="px-1.5 py-0.5 rounded text-[10.5px] bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25">
+                          只读
+                        </span>
+                      )}
+                      {singleNode.isHidden && (
+                        <span className="px-1.5 py-0.5 rounded text-[10.5px] bg-neutral-500/12 text-neutral-600 dark:text-neutral-300 border border-neutral-500/25">
+                          隐藏
+                        </span>
+                      )}
+                      {singleNode.isSystem && (
+                        <span className="px-1.5 py-0.5 rounded text-[10.5px] bg-rose-500/12 text-rose-700 dark:text-rose-300 border border-rose-500/25">
+                          系统
+                        </span>
+                      )}
+                    </dd>
+                  </div>
+                )}
               </dl>
             </div>
 
