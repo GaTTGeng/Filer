@@ -9,9 +9,13 @@ import {
   Eye,
   CornerUpRight,
   Cloud,
+  ExternalLink,
+  RefreshCw,
+  Trash2,
 } from 'lucide-react';
 import {
   FileNode,
+  RecycleBinInfo,
   SortDirection,
   SortField,
   SpecialLocation,
@@ -48,6 +52,10 @@ interface FileViewsProps {
   onNewFolder: () => void;
   onRestoreFromTrash: (ids: string[]) => void;
   onEmptyTrash: () => void;
+  recycleBinInfo?: RecycleBinInfo | null;
+  onOpenSystemRecycleBin?: () => void;
+  onEmptySystemRecycleBin?: () => void;
+  onRefreshRecycleBin?: () => void;
   onQuickLook: (node: FileNode) => void;
   onDropOnFolder: (targetFolderId: string, draggedIds: string[]) => void;
   onDragStartIds: (ids: string[]) => void;
@@ -83,6 +91,10 @@ export const FileViews: React.FC<FileViewsProps> = ({
   onNewFolder,
   onRestoreFromTrash,
   onEmptyTrash,
+  recycleBinInfo,
+  onOpenSystemRecycleBin,
+  onEmptySystemRecycleBin,
+  onRefreshRecycleBin,
   onQuickLook,
   onDropOnFolder,
   onDragStartIds,
@@ -359,16 +371,63 @@ export const FileViews: React.FC<FileViewsProps> = ({
         }`}
       >
         <div className="w-14 h-14 rounded-2xl bg-neutral-100 dark:bg-white/[0.05] flex items-center justify-center mb-4 text-neutral-400 dark:text-neutral-500">
-          <FolderPlus className="w-6 h-6" strokeWidth={1.6} />
+          {isTrashView ? (
+            <Trash2 className="w-6 h-6" strokeWidth={1.6} />
+          ) : (
+            <FolderPlus className="w-6 h-6" strokeWidth={1.6} />
+          )}
         </div>
         <p className="text-[14px] font-medium text-neutral-800 dark:text-neutral-200">
-          {isTrashView ? '废纸篓是空的' : '当前位置暂无项目'}
-        </p>
-        <p className="mt-1 text-[12.5px] text-neutral-500 dark:text-neutral-400 max-w-xs">
           {isTrashView
-            ? '删除的文件会暂存于此，可随时还原至原本地磁盘、云盘或 NFS 共享目录。'
+            ? recycleBinInfo?.supported
+              ? recycleBinInfo.itemCount > 0
+                ? `Windows 系统回收站中有 ${recycleBinInfo.itemCount} 个项目`
+                : 'Windows 系统回收站是空的'
+              : '废纸篓是空的'
+            : '当前位置暂无项目'}
+        </p>
+        <p className="mt-1 text-[12.5px] text-neutral-500 dark:text-neutral-400 max-w-md">
+          {isTrashView
+            ? recycleBinInfo?.supported
+              ? recycleBinInfo.itemCount > 0
+                ? `共占用 ${formatBytes(recycleBinInfo.totalBytes)}。从本地磁盘删除的文件已安全移入 Windows 系统回收站，可直接打开系统回收站查看并还原。`
+                : '本地磁盘执行普通删除后，文件会安全移入 Windows 系统回收站并支持随时还原。'
+              : '删除的文件会暂存于此，可随时还原至原本地磁盘、云盘或 NFS 共享目录。'
             : '您可以新建文件夹，或将其他目录的文件直接拖拽到此空白区域。'}
         </p>
+        {isTrashView && recycleBinInfo?.supported && (
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            {onOpenSystemRecycleBin && (
+              <button
+                type="button"
+                onClick={onOpenSystemRecycleBin}
+                className="flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-[#007AFF] hover:bg-[#0066D6] text-white transition-colors cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>打开系统回收站</span>
+              </button>
+            )}
+            {onRefreshRecycleBin && (
+              <button
+                type="button"
+                onClick={onRefreshRecycleBin}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>刷新状态</span>
+              </button>
+            )}
+            {onEmptySystemRecycleBin && recycleBinInfo.itemCount > 0 && (
+              <button
+                type="button"
+                onClick={onEmptySystemRecycleBin}
+                className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-rose-600 hover:bg-rose-700 text-white transition-colors cursor-pointer"
+              >
+                清空系统回收站
+              </button>
+            )}
+          </div>
+        )}
         {!isTrashView && activeLocation.type === 'folder' && (
           <button
             type="button"
@@ -385,12 +444,35 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
   // Trash banner if in trash view
   const TrashBanner =
-    isTrashView && items.length > 0 ? (
-      <div className="shrink-0 px-4 py-2 bg-neutral-50 dark:bg-[#1A1B1E] border-b border-neutral-200/80 dark:border-white/[0.07] flex items-center justify-between gap-4 text-[12.5px]">
+    isTrashView && (items.length > 0 || recycleBinInfo?.supported) ? (
+      <div className="shrink-0 px-4 py-2 bg-neutral-50 dark:bg-[#1A1B1E] border-b border-neutral-200/80 dark:border-white/[0.07] flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
         <span className="text-neutral-600 dark:text-neutral-400">
-          废纸篓中包含 {items.length} 个项目，支持跨协议一键还原。
+          {recycleBinInfo?.supported
+            ? `Windows 系统回收站：${recycleBinInfo.itemCount} 个项目（${formatBytes(recycleBinInfo.totalBytes)}）${
+                items.length > 0 ? ` · 应用内虚拟废纸篓：${items.length} 个项目` : ''
+              }`
+            : `废纸篓中包含 ${items.length} 个项目，支持跨协议一键还原。`}
         </span>
         <div className="flex items-center gap-2 shrink-0">
+          {recycleBinInfo?.supported && onOpenSystemRecycleBin && (
+            <button
+              type="button"
+              onClick={onOpenSystemRecycleBin}
+              className="flex items-center gap-1.5 px-3 py-1 rounded-[6px] bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>打开系统回收站</span>
+            </button>
+          )}
+          {recycleBinInfo?.supported && onEmptySystemRecycleBin && recycleBinInfo.itemCount > 0 && (
+            <button
+              type="button"
+              onClick={onEmptySystemRecycleBin}
+              className="px-3 py-1 rounded-[6px] bg-rose-600 hover:bg-rose-700 text-white font-medium transition-colors cursor-pointer whitespace-nowrap"
+            >
+              清空系统回收站
+            </button>
+          )}
           {selectedIds.length > 0 && (
             <button
               type="button"
@@ -401,13 +483,15 @@ export const FileViews: React.FC<FileViewsProps> = ({
               <span>还原所选</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={onEmptyTrash}
-            className="px-3 py-1 rounded-[6px] bg-rose-600 hover:bg-rose-700 text-white font-medium transition-colors cursor-pointer whitespace-nowrap"
-          >
-            清倒废纸篓
-          </button>
+          {items.length > 0 && (
+            <button
+              type="button"
+              onClick={onEmptyTrash}
+              className="px-3 py-1 rounded-[6px] bg-rose-600 hover:bg-rose-700 text-white font-medium transition-colors cursor-pointer whitespace-nowrap"
+            >
+              清倒废纸篓
+            </button>
+          )}
         </div>
       </div>
     ) : null;

@@ -21,6 +21,7 @@ public sealed class LocalVolumeManager : IDisposable
 
     private readonly StorageRegistry _registry;
     private readonly ILocalDriveEnumerator _driveEnumerator;
+    private readonly ILocalShellFileOperations _shellOperations;
     private readonly object _syncLock = new();
     private readonly Dictionary<string, LocalStorageProvider> _managedProviders = new(StringComparer.Ordinal);
     private Timer? _debounceTimer;
@@ -28,10 +29,12 @@ public sealed class LocalVolumeManager : IDisposable
 
     public LocalVolumeManager(
         StorageRegistry registry,
-        ILocalDriveEnumerator? driveEnumerator = null)
+        ILocalDriveEnumerator? driveEnumerator = null,
+        ILocalShellFileOperations? shellOperations = null)
     {
         _registry = registry ?? throw new ArgumentNullException(nameof(registry));
         _driveEnumerator = driveEnumerator ?? new SystemLocalDriveEnumerator();
+        _shellOperations = shellOperations ?? WindowsShellFileOperations.Instance;
     }
 
     public LocalVolumeRefreshResult RefreshVolumes()
@@ -98,7 +101,8 @@ public sealed class LocalVolumeManager : IDisposable
                 {
                     var provider = new LocalStorageProvider(
                         snapshot,
-                        () => FindDriveSnapshot(volumeId));
+                        () => FindDriveSnapshot(volumeId),
+                        _shellOperations);
 
                     _managedProviders[volumeId] = provider;
                     _registry.Register(provider, replaceExisting: true);

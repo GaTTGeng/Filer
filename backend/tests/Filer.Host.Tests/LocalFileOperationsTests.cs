@@ -1,0 +1,443 @@
+using System.Text;
+using System.Text.Json;
+using Filer.Host.Bridge;
+using Filer.Host.Storage;
+using Filer.Host.Storage.Local;
+using Xunit;
+
+namespace Filer.Host.Tests;
+
+public sealed class LocalFileOperationsTests : IDisposable
+{
+    private readonly string _tempRoot;
+
+    public LocalFileOperationsTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"filer-fileops-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempRoot))
+            {
+                Directory.Delete(_tempRoot, recursive: true);
+            }
+        }
+        catch
+        {
+            // Ignore cleanup errors on locked temp files.
+        }
+    }
+
+    private LocalStorageProvider CreateProvider(
+        string volumeId = "vol-local-test",
+        bool isReadOnly = false,
+        ILocalShellFileOperations? shellOperations = null)
+    {
+        var snapshot = new LocalDriveSnapshot
+        {
+            VolumeId = volumeId,
+            RootNativePath = _tempRoot,
+            VolumeLabel = "TestDisk",
+            FileSystem = "NTFS",
+            DriveType = LocalDriveType.Fixed,
+            TotalBytes = 100L * 1024 * 1024 * 1024,
+            FreeBytes = 50L * 1024 * 1024 * 1024,
+            IsReady = true,
+            IsReadOnly = isReadOnly,
+        };
+
+        return new LocalStorageProvider(snapshot, shellOperations: shellOperations);
+    }
+
+    // ---- WindowsLongPath tests ----
+
+    [Fact]
+    public void WindowsLongPath_AddsExtendedPrefix_ForLongWindowsDriveAndUncPaths()
+    {
+        var longDrivePath = @"C:\" + new string('a', 260) + @"\file.txt";
+        var extendedDrive = WindowsLongPath.ToExtendedPath(longDrivePath, isWindows: true);
+        Assert.Equal(@"\\?\" + longDrivePath, extendedDrive);
+        Assert.Equal(longDrivePath, WindowsLongPath.StripExtendedPrefix(extendedDrive));
+
+        var longUncPath = @"\\fileserver\share\" + new string('b', 250) + @"\doc.md";
+        var extendedUnc = WindowsLongPath.ToExtendedPath(longUncPath, isWindows: true);
+        Assert.Equal(@"\\?\UNC\fileserver\share\" + new string('b', 250) + @"\doc.md", extendedUnc);
+        Assert.Equal(longUncPath, WindowsLongPath.StripExtendedPrefix(extendedUnc));
+
+        // Short paths and non-Windows hosts stay untouched.
+        var shortPath = @"C:\Users\Demo\file.txt";
+        Assert.Equal(shortPath, WindowsLongPath.ToExtendedPath(shortPath, isWindows: true));
+        Assert.Equal(longDrivePath, WindowsLongPath.ToExtendedPath(longDrivePath, isWindows: false));
+
+        // Already-prefixed paths are not double-prefixed.
+        Assert.Equal(extendedDrive, WindowsLongPath.ToExtendedPath(extendedDrive, isWindows: true));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(".")]
+    [InlineData("..")]
+    [InlineData("bad:name")]
+    [InlineData("bad*name")]
+    [InlineData("bad?name")]
+    [InlineData("trailing.")]
+    [InlineData("trailing ")]
+    [InlineData("CON")]
+    [InlineData("nul.txt")]
+    [InlineData("COM1")]
+    public void WindowsLongPath_ValidateEntryName_RejectsInvalidWindowsNames(string invalidName)
+    {
+        var ex = Assert.Throws<StorageException>(() =>
+            WindowsLongPath.ValidateEntryName(invalidName, isWindows: true, "vol-local-c", "/" + invalidName));
+        Assert.Equal(StorageErrorCode.InvalidPath, ex.ErrorCode);
+    }
+
+    // ---- CreateDirectory & CreateFile tests ----
+
+    [Fact]
+    public async Task CreateDirectoryAsync_CreatesFolderAndEnforcesParentAndConflictRules()
+    {
+        var provider = CreateProvider();
+
+        var created = await provider.CreateDirectoryAsync("/Projects");
+        Assert.Equal("Projects", created.Name);
+        Assert.Equal(FileKind.Folder, created.Kind);
+        Assert.Equal("/Projects", created.Path);
+        Assert.True(Directory.Exists(Path.Combine(_tempRoot, "Projects")));
+
+        // Duplicate throws AlreadyExists
+        var dupEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CreateDirectoryAsync("/Projects"));
+        Assert.Equal(StorageErrorCode.AlreadyExists, dupEx.ErrorCode);
+
+        // Missing parent with CreateParents = false throws PathNotFound
+        var missingParentEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CreateDirectoryAsync("/Missing/Child", new CreateDirectoryOptions { CreateParents = false }));
+        Assert.Equal(StorageErrorCode.PathNotFound, missingParentEx.ErrorCode);
+
+        // Missing parent with CreateParents = true succeeds
+        var nested = await provider.CreateDirectoryAsync(
+            "/Nested/A/B",
+            new CreateDirectoryOptions { CreateParents = true });
+        Assert.Equal("/Nested/A/B", nested.Path);
+        Assert.True(Directory.Exists(Path.Combine(_tempRoot, "Nested", "A", "B")));
+    }
+
+    [Fact]
+    public async Task CreateFileAsync_CreatesFileAndHandlesOverwriteAndDirectoryConflict()
+    {
+        var provider = CreateProvider();
+        await provider.CreateDirectoryAsync("/Docs");
+
+        var file = await provider.CreateFileAsync("/Docs/notes.txt");
+        Assert.Equal("notes.txt", file.Name);
+        Assert.Equal(FileKind.Document, file.Kind);
+        Assert.True(File.Exists(Path.Combine(_tempRoot, "Docs", "notes.txt")));
+
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "Docs", "notes.txt"), "hello world");
+
+        var existsEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CreateFileAsync("/Docs/notes.txt", new CreateFileOptions { Overwrite = false }));
+        Assert.Equal(StorageErrorCode.AlreadyExists, existsEx.ErrorCode);
+
+        var overwritten = await provider.CreateFileAsync(
+            "/Docs/notes.txt",
+            new CreateFileOptions { Overwrite = true });
+        Assert.Equal(0, overwritten.SizeBytes);
+
+        var dirEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CreateFileAsync("/Docs"));
+        Assert.Equal(StorageErrorCode.IsADirectory, dirEx.ErrorCode);
+    }
+
+    // ---- MoveAsync (Rename & Same-volume Move) tests ----
+
+    [Fact]
+    public async Task MoveAsync_RenamesAndMovesFilesAndDirectoriesWithConflictStrategies()
+    {
+        var provider = CreateProvider();
+        await provider.CreateDirectoryAsync("/Src");
+        await provider.CreateDirectoryAsync("/Dst");
+
+        var srcFile = Path.Combine(_tempRoot, "Src", "report.txt");
+        await File.WriteAllTextAsync(srcFile, "v1");
+
+        // Rename in place
+        var renamed = await provider.MoveAsync("/Src/report.txt", "/Src/report-final.txt");
+        Assert.Equal("/Src/report-final.txt", renamed.Path);
+        Assert.False(File.Exists(srcFile));
+        Assert.True(File.Exists(Path.Combine(_tempRoot, "Src", "report-final.txt")));
+
+        // Conflict: Fail
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "Dst", "report-final.txt"), "existing");
+        var failEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.MoveAsync("/Src/report-final.txt", "/Dst/report-final.txt", ConflictResolution.Fail));
+        Assert.Equal(StorageErrorCode.AlreadyExists, failEx.ErrorCode);
+
+        // Conflict: Skip keeps both untouched
+        var skipped = await provider.MoveAsync("/Src/report-final.txt", "/Dst/report-final.txt", ConflictResolution.Skip);
+        Assert.Equal("/Dst/report-final.txt", skipped.Path);
+        Assert.Equal("existing", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "Dst", "report-final.txt")));
+        Assert.True(File.Exists(Path.Combine(_tempRoot, "Src", "report-final.txt")));
+
+        // Conflict: KeepBoth creates "report-final (2).txt"
+        var kept = await provider.MoveAsync("/Src/report-final.txt", "/Dst/report-final.txt", ConflictResolution.KeepBoth);
+        Assert.Equal("/Dst/report-final (2).txt", kept.Path);
+        Assert.Equal("report-final (2).txt", kept.Name);
+        Assert.Equal("v1", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "Dst", "report-final (2).txt")));
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "Src", "report-final.txt")));
+
+        // Conflict: Overwrite replaces destination file
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "Src", "overwrite.txt"), "new-content");
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "Dst", "overwrite.txt"), "old-content");
+        var overwritten = await provider.MoveAsync("/Src/overwrite.txt", "/Dst/overwrite.txt", ConflictResolution.Overwrite);
+        Assert.Equal("/Dst/overwrite.txt", overwritten.Path);
+        Assert.Equal("new-content", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "Dst", "overwrite.txt")));
+    }
+
+    [Fact]
+    public async Task MoveAsync_RejectsMovingDirectoryIntoOwnDescendant()
+    {
+        var provider = CreateProvider();
+        await provider.CreateDirectoryAsync("/Parent/Child", new CreateDirectoryOptions { CreateParents = true });
+
+        var ex = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.MoveAsync("/Parent", "/Parent/Child/MovedParent"));
+        Assert.Equal(StorageErrorCode.InvalidOperation, ex.ErrorCode);
+    }
+
+    // ---- CopyAsync (Same-volume Copy) tests ----
+
+    [Fact]
+    public async Task CopyAsync_CopiesFilesAndDirectoriesRecursivelyAndSupportsKeepBothDuplicate()
+    {
+        var provider = CreateProvider();
+        await provider.CreateDirectoryAsync("/Folder/Sub", new CreateDirectoryOptions { CreateParents = true });
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "Folder", "a.txt"), "alpha");
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "Folder", "Sub", "b.txt"), "beta");
+
+        // Same-folder duplicate with KeepBoth
+        var dupFile = await provider.CopyAsync("/Folder/a.txt", "/Folder/a.txt", ConflictResolution.KeepBoth);
+        Assert.Equal("/Folder/a (2).txt", dupFile.Path);
+        Assert.Equal("alpha", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "Folder", "a (2).txt")));
+
+        // Recursive directory copy
+        var copiedDir = await provider.CopyAsync("/Folder", "/FolderCopy", ConflictResolution.Fail);
+        Assert.Equal("/FolderCopy", copiedDir.Path);
+        Assert.Equal("alpha", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "FolderCopy", "a.txt")));
+        Assert.Equal("beta", await File.ReadAllTextAsync(Path.Combine(_tempRoot, "FolderCopy", "Sub", "b.txt")));
+
+        // Directory copy with KeepBoth
+        var dupDir = await provider.CopyAsync("/Folder", "/Folder", ConflictResolution.KeepBoth);
+        Assert.Equal("/Folder (2)", dupDir.Path);
+        Assert.True(File.Exists(Path.Combine(_tempRoot, "Folder (2)", "Sub", "b.txt")));
+
+        // Reject copying directory into its own subdirectory
+        var invalidEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CopyAsync("/Folder", "/Folder/Sub/Loop"));
+        Assert.Equal(StorageErrorCode.InvalidOperation, invalidEx.ErrorCode);
+    }
+
+    // ---- DeleteAsync & Recycle Bin tests ----
+
+    [Fact]
+    public async Task DeleteAsync_PermanentDeleteHandlesFilesEmptyAndNonEmptyDirectories()
+    {
+        var provider = CreateProvider();
+        await provider.CreateDirectoryAsync("/Dir");
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "Dir", "item.txt"), "data");
+
+        // Non-recursive delete of non-empty directory fails with DirectoryNotEmpty
+        var notEmptyEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.DeleteAsync("/Dir", new DeleteOptions { Recursive = false, UseRecycleBin = false }));
+        Assert.Equal(StorageErrorCode.DirectoryNotEmpty, notEmptyEx.ErrorCode);
+
+        // Recursive permanent delete succeeds
+        await provider.DeleteAsync("/Dir", new DeleteOptions { Recursive = true, UseRecycleBin = false });
+        Assert.False(Directory.Exists(Path.Combine(_tempRoot, "Dir")));
+
+        // Missing path throws PathNotFound
+        var missingEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.DeleteAsync("/Dir", new DeleteOptions { Recursive = true, UseRecycleBin = false }));
+        Assert.Equal(StorageErrorCode.PathNotFound, missingEx.ErrorCode);
+    }
+
+    [Fact]
+    public async Task DeleteAsync_UseRecycleBinDelegatesToShellServiceAndRespectsCapability()
+    {
+        var fakeShell = new FakeLocalShellFileOperations(supportsRecycleBin: true);
+        var provider = CreateProvider(shellOperations: fakeShell);
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "trash-me.txt"), "recycle");
+
+        Assert.True(provider.Capabilities.SupportsRecycleBin);
+
+        await provider.DeleteAsync("/trash-me.txt", new DeleteOptions { Recursive = true, UseRecycleBin = true });
+        Assert.Single(fakeShell.RecycledPaths);
+        Assert.EndsWith("trash-me.txt", fakeShell.RecycledPaths[0], StringComparison.Ordinal);
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "trash-me.txt")));
+
+        // When SupportsRecycleBin is false, UseRecycleBin throws UnsupportedOperation
+        var unsupportedShell = new FakeLocalShellFileOperations(supportsRecycleBin: false);
+        var unsupportedProvider = CreateProvider(shellOperations: unsupportedShell);
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "stay.txt"), "keep");
+
+        var ex = await Assert.ThrowsAsync<StorageException>(() =>
+            unsupportedProvider.DeleteAsync("/stay.txt", new DeleteOptions { UseRecycleBin = true }));
+        Assert.Equal(StorageErrorCode.UnsupportedOperation, ex.ErrorCode);
+        Assert.True(File.Exists(Path.Combine(_tempRoot, "stay.txt")));
+    }
+
+    [Fact]
+    public async Task OpenWriteAndReadAsync_RoundTripsFileContents()
+    {
+        var provider = CreateProvider();
+        await using (var writeStream = await provider.OpenWriteAsync("/stream.txt", new WriteFileOptions { Overwrite = true }))
+        {
+            var payload = Encoding.UTF8.GetBytes("filer-stream-test");
+            await writeStream.WriteAsync(payload);
+        }
+
+        await using var readStream = await provider.OpenReadAsync("/stream.txt");
+        using var reader = new StreamReader(readStream, Encoding.UTF8);
+        var text = await reader.ReadToEndAsync();
+        Assert.Equal("filer-stream-test", text);
+    }
+
+    // ---- BridgeDispatcher RPC integration tests ----
+
+    [Fact]
+    public async Task BridgeDispatcher_ExposesCopyAndRecycleBinRpcMethods()
+    {
+        var fakeShell = new FakeLocalShellFileOperations(supportsRecycleBin: true);
+        var registry = new StorageRegistry();
+        var provider = CreateProvider("vol-local-c", shellOperations: fakeShell);
+        registry.Register(provider);
+
+        using var dispatcher = new BridgeDispatcher(
+            storageRegistry: registry,
+            shellFileOperations: fakeShell);
+
+        // 1. Create directory via RPC
+        var createRes = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Method = "storage.createDirectory",
+            Params = JsonSerializer.SerializeToElement(new { volumeId = "vol-local-c", path = "/Work" }),
+        });
+        Assert.Null(createRes.Error);
+
+        // 2. Create file & copy via RPC
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "Work", "demo.txt"), "rpc-copy");
+        var copyRes = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Method = "storage.copy",
+            Params = JsonSerializer.SerializeToElement(new
+            {
+                source = new { volumeId = "vol-local-c", path = "/Work/demo.txt" },
+                destination = new { volumeId = "vol-local-c", path = "/Work/demo.txt" },
+                conflictResolution = "keepBoth",
+            }),
+        });
+        Assert.Null(copyRes.Error);
+        var copiedNode = Assert.IsType<FileNodeDto>(copyRes.Result);
+        Assert.Equal("/Work/demo (2).txt", copiedNode.Path);
+
+        // 3. Delete to Recycle Bin via RPC
+        var delRes = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Method = "storage.delete",
+            Params = JsonSerializer.SerializeToElement(new
+            {
+                volumeId = "vol-local-c",
+                path = "/Work/demo (2).txt",
+                recursive = true,
+                useRecycleBin = true,
+            }),
+        });
+        Assert.Null(delRes.Error);
+        Assert.Single(fakeShell.RecycledPaths);
+
+        // 4. Query, open, and empty Recycle Bin via RPC
+        var infoRes = await dispatcher.DispatchAsync(new RpcRequest { Method = "storage.getRecycleBinInfo" });
+        Assert.Null(infoRes.Error);
+        var info = Assert.IsType<RecycleBinInfoDto>(infoRes.Result);
+        Assert.True(info.Supported);
+        Assert.Equal(1, info.ItemCount);
+
+        var openRes = await dispatcher.DispatchAsync(new RpcRequest { Method = "storage.openRecycleBin" });
+        Assert.Null(openRes.Error);
+        Assert.Equal(1, fakeShell.OpenRecycleBinCalls);
+
+        var emptyRes = await dispatcher.DispatchAsync(new RpcRequest { Method = "storage.emptyRecycleBin" });
+        Assert.Null(emptyRes.Error);
+        Assert.Equal(1, fakeShell.EmptyRecycleBinCalls);
+
+        var afterEmptyRes = await dispatcher.DispatchAsync(new RpcRequest { Method = "storage.getRecycleBinInfo" });
+        var afterEmpty = Assert.IsType<RecycleBinInfoDto>(afterEmptyRes.Result);
+        Assert.Equal(0, afterEmpty.ItemCount);
+    }
+
+    private sealed class FakeLocalShellFileOperations : ILocalShellFileOperations
+    {
+        public FakeLocalShellFileOperations(bool supportsRecycleBin)
+        {
+            SupportsRecycleBin = supportsRecycleBin;
+        }
+
+        public bool SupportsRecycleBin { get; }
+        public List<string> RecycledPaths { get; } = new();
+        public List<string> PermanentlyDeletedPaths { get; } = new();
+        public int OpenRecycleBinCalls { get; private set; }
+        public int EmptyRecycleBinCalls { get; private set; }
+        private long _recycledBytes;
+
+        public void MoveToRecycleBin(string nativePath)
+        {
+            if (!SupportsRecycleBin)
+            {
+                throw new StorageException(StorageErrorCode.UnsupportedOperation, "Recycle bin not supported.");
+            }
+
+            if (File.Exists(nativePath))
+            {
+                _recycledBytes += new FileInfo(nativePath).Length;
+                File.Delete(nativePath);
+            }
+            else if (Directory.Exists(nativePath))
+            {
+                Directory.Delete(nativePath, recursive: true);
+            }
+
+            RecycledPaths.Add(nativePath);
+        }
+
+        public void DeletePermanently(string nativePath, bool recursive)
+        {
+            WindowsShellFileOperations.Instance.DeletePermanently(nativePath, recursive);
+            PermanentlyDeletedPaths.Add(nativePath);
+        }
+
+        public RecycleBinInfoDto GetRecycleBinInfo() => new()
+        {
+            Supported = SupportsRecycleBin,
+            ItemCount = RecycledPaths.Count,
+            TotalBytes = _recycledBytes,
+        };
+
+        public void OpenRecycleBin()
+        {
+            OpenRecycleBinCalls += 1;
+        }
+
+        public void EmptyRecycleBin()
+        {
+            EmptyRecycleBinCalls += 1;
+            RecycledPaths.Clear();
+            _recycledBytes = 0;
+        }
+    }
+}

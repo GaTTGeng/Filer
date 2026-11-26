@@ -212,6 +212,12 @@ export interface DeleteOptions {
   useRecycleBin?: boolean;
 }
 
+export interface RecycleBinInfo {
+  supported: boolean;
+  itemCount: number;
+  totalBytes: number;
+}
+
 export type SpecialLocation =
   | { type: 'folder'; folderId: string }
   | { type: 'recents' }

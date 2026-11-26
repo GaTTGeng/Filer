@@ -247,6 +247,45 @@ public sealed class StorageRegistry
             () => provider.MoveAsync(normalizedSource.Path, normalizedDest.Path, conflictResolution, cancellationToken));
     }
 
+    public Task<FileNodeDto> CopyAsync(
+        StorageAddress source,
+        StorageAddress destination,
+        ConflictResolution conflictResolution = ConflictResolution.Fail,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(destination);
+
+        var normalizedSource = source.Normalize();
+        var normalizedDest = destination.Normalize();
+
+        if (!string.Equals(normalizedSource.VolumeId, normalizedDest.VolumeId, StringComparison.Ordinal))
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                $"Cross-volume copy from '{normalizedSource.VolumeId}' to '{normalizedDest.VolumeId}' must be handled by the transfer engine.",
+                normalizedSource.VolumeId,
+                normalizedSource.Path);
+        }
+
+        var provider = GetProvider(normalizedSource.VolumeId);
+        EnsureWritable(provider, normalizedDest.Path);
+
+        if (normalizedSource.IsRoot || normalizedDest.IsRoot)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "Cannot copy from or to the volume root path.",
+                normalizedSource.VolumeId,
+                normalizedSource.Path);
+        }
+
+        return ExecuteAsync(
+            normalizedSource.VolumeId,
+            normalizedSource.Path,
+            () => provider.CopyAsync(normalizedSource.Path, normalizedDest.Path, conflictResolution, cancellationToken));
+    }
+
     public Task DeleteAsync(
         StorageAddress address,
         DeleteOptions? options = null,

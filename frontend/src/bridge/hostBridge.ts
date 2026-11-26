@@ -8,6 +8,7 @@ import {
   DirectoryWatchResult,
   FileNode,
   ListDirectoryOptions,
+  RecycleBinInfo,
   StorageAddress,
   StorageCategory,
   StorageErrorPayload,
@@ -375,6 +376,16 @@ export class HostBridgeClient {
         destination,
         conflictResolution,
       }),
+    copy: (
+      source: StorageAddress,
+      destination: StorageAddress,
+      conflictResolution: ConflictResolution = 'fail'
+    ): Promise<FileNode> =>
+      this.call<FileNode>('storage.copy', {
+        source,
+        destination,
+        conflictResolution,
+      }),
     delete: (
       address: StorageAddress,
       options?: DeleteOptions
@@ -384,6 +395,12 @@ export class HostBridgeClient {
         path: address.path,
         ...options,
       }),
+    getRecycleBinInfo: (): Promise<RecycleBinInfo> =>
+      this.call<RecycleBinInfo>('storage.getRecycleBinInfo'),
+    openRecycleBin: (): Promise<{ opened: boolean }> =>
+      this.call<{ opened: boolean }>('storage.openRecycleBin'),
+    emptyRecycleBin: (): Promise<{ emptied: boolean }> =>
+      this.call<{ emptied: boolean }>('storage.emptyRecycleBin'),
     watchDirectory: (
       address: StorageAddress,
       watchKey?: string

@@ -262,3 +262,9 @@ public sealed record DirectoryWatchResultDto
     public string FolderId { get; init; } = string.Empty;
 }
 
+public sealed record RecycleBinInfoDto
+{
+    public bool Supported { get; init; }
+    public long ItemCount { get; init; }
+    public long TotalBytes { get; init; }
+}

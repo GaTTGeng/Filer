@@ -9,11 +9,13 @@ public sealed class LocalStorageProvider : IStorageProvider
 {
     private readonly object _snapshotLock = new();
     private readonly Func<LocalDriveSnapshot?>? _snapshotRefresher;
+    private readonly ILocalShellFileOperations _shellOperations;
     private LocalDriveSnapshot _snapshot;
 
     public LocalStorageProvider(
         LocalDriveSnapshot snapshot,
-        Func<LocalDriveSnapshot?>? snapshotRefresher = null)
+        Func<LocalDriveSnapshot?>? snapshotRefresher = null,
+        ILocalShellFileOperations? shellOperations = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
 
@@ -23,6 +25,7 @@ public sealed class LocalStorageProvider : IStorageProvider
 
         _snapshot = snapshot with { VolumeId = volumeId };
         _snapshotRefresher = snapshotRefresher;
+        _shellOperations = shellOperations ?? WindowsShellFileOperations.Instance;
         VolumeId = volumeId;
         RootNativePath = snapshot.RootNativePath;
     }
@@ -36,7 +39,7 @@ public sealed class LocalStorageProvider : IStorageProvider
         get
         {
             var current = CurrentSnapshot;
-            return BuildCapabilities(current);
+            return BuildCapabilities(current, _shellOperations.SupportsRecycleBin);
         }
     }
 
@@ -96,7 +99,7 @@ public sealed class LocalStorageProvider : IStorageProvider
     {
         cancellationToken.ThrowIfCancellationRequested();
         var normalizedPath = StoragePath.Normalize(path, VolumeId);
-        var nativePath = ToNativePath(normalizedPath);
+        var nativePath = WindowsLongPath.ToIoPath(ToNativePath(normalizedPath));
         var includeHidden = options?.IncludeHidden ?? true;
         var resolveSymlinks = options?.ResolveSymlinks ?? true;
 
@@ -249,130 +252,857 @@ public sealed class LocalStorageProvider : IStorageProvider
     {
         cancellationToken.ThrowIfCancellationRequested();
         var normalizedPath = StoragePath.Normalize(path, VolumeId);
-        var nativePath = ToNativePath(normalizedPath);
+        var nativePath = WindowsLongPath.ToIoPath(ToNativePath(normalizedPath));
 
-        return Task.Run(() =>
+        return Task.Run(() => GetNodeCore(normalizedPath, nativePath, cancellationToken), cancellationToken);
+    }
+
+    private FileNodeDto GetNodeCore(
+        string normalizedPath,
+        string ioPath,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
+            if (Directory.Exists(ioPath))
             {
-                if (Directory.Exists(nativePath))
-                {
-                    var dirInfo = new DirectoryInfo(nativePath);
-                    var parentPath = StoragePath.GetParentPath(normalizedPath);
-                    var attrs = SafeGetAttributes(dirInfo);
-                    var dto = BuildNodeDto(
-                        dirInfo,
-                        normalizedPath,
-                        parentPath,
-                        resolveSymlinks: true,
-                        attrs,
-                        IsHiddenEntry(dirInfo.Name, attrs));
-                    if (normalizedPath == StoragePath.Root)
-                    {
-                        var volumeName = FormatDisplayName(CurrentSnapshot);
-                        dto = dto with { Name = volumeName };
-                    }
-
-                    return dto;
-                }
-
-                if (File.Exists(nativePath) || IsBrokenSymlink(nativePath))
-                {
-                    var fileInfo = new FileInfo(nativePath);
-                    var parentPath = StoragePath.GetParentPath(normalizedPath);
-                    var attrs = SafeGetAttributes(fileInfo);
-                    return BuildNodeDto(
-                        fileInfo,
-                        normalizedPath,
-                        parentPath,
-                        resolveSymlinks: true,
-                        attrs,
-                        IsHiddenEntry(fileInfo.Name, attrs));
-                }
-
-                throw new StorageException(
-                    StorageErrorCode.PathNotFound,
-                    $"Path '{normalizedPath}' was not found.",
-                    VolumeId,
-                    normalizedPath);
-            }
-            catch (StorageException)
-            {
-                throw;
-            }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
-            {
-                throw new StorageException(
-                    StorageErrorCode.PermissionDenied,
-                    $"没有权限访问路径 '{normalizedPath}'。",
-                    VolumeId,
+                var dirInfo = new DirectoryInfo(ioPath);
+                var parentPath = StoragePath.GetParentPath(normalizedPath);
+                var attrs = SafeGetAttributes(dirInfo);
+                var dto = BuildNodeDto(
+                    dirInfo,
                     normalizedPath,
-                    innerException: ex);
+                    parentPath,
+                    resolveSymlinks: true,
+                    attrs,
+                    IsHiddenEntry(dirInfo.Name, attrs));
+                if (normalizedPath == StoragePath.Root)
+                {
+                    var volumeName = FormatDisplayName(CurrentSnapshot);
+                    dto = dto with { Name = volumeName };
+                }
+
+                return dto;
             }
-        }, cancellationToken);
+
+            if (File.Exists(ioPath) || IsBrokenSymlink(ioPath))
+            {
+                var fileInfo = new FileInfo(ioPath);
+                var parentPath = StoragePath.GetParentPath(normalizedPath);
+                var attrs = SafeGetAttributes(fileInfo);
+                return BuildNodeDto(
+                    fileInfo,
+                    normalizedPath,
+                    parentPath,
+                    resolveSymlinks: true,
+                    attrs,
+                    IsHiddenEntry(fileInfo.Name, attrs));
+            }
+
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"Path '{normalizedPath}' was not found.",
+                VolumeId,
+                normalizedPath);
+        }
+        catch (StorageException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            throw new StorageException(
+                StorageErrorCode.PermissionDenied,
+                $"没有权限访问路径 '{normalizedPath}'。",
+                VolumeId,
+                normalizedPath,
+                innerException: ex);
+        }
     }
 
     public Task<FileNodeDto> CreateDirectoryAsync(
         string path,
         CreateDirectoryOptions? options = null,
-        CancellationToken cancellationToken = default) =>
-        throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "Local directory creation is not yet implemented.",
-            VolumeId,
-            path);
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        EnsureWritableVolume(path);
+
+        var normalizedPath = StoragePath.Normalize(path, VolumeId);
+        if (normalizedPath == StoragePath.Root)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "Cannot create the volume root directory.",
+                VolumeId,
+                normalizedPath);
+        }
+
+        ValidateVirtualPathSegments(normalizedPath);
+        var createParents = options?.CreateParents ?? false;
+
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var ioPath = WindowsLongPath.ToIoPath(ToNativePath(normalizedPath));
+            if (EntryExists(ioPath))
+            {
+                throw new StorageException(
+                    StorageErrorCode.AlreadyExists,
+                    $"目标名称 '{StoragePath.GetFileName(normalizedPath)}' 已存在。",
+                    VolumeId,
+                    normalizedPath);
+            }
+
+            var parentPath = StoragePath.GetParentPath(normalizedPath) ?? StoragePath.Root;
+            var parentIoPath = WindowsLongPath.ToIoPath(ToNativePath(parentPath));
+            if (!createParents)
+            {
+                EnsureParentDirectoryExists(parentPath, parentIoPath);
+            }
+            else if (File.Exists(parentIoPath) || IsBrokenSymlink(parentIoPath))
+            {
+                throw new StorageException(
+                    StorageErrorCode.NotADirectory,
+                    $"Parent path '{parentPath}' is not a directory.",
+                    VolumeId,
+                    parentPath);
+            }
+
+            Directory.CreateDirectory(ioPath);
+            return GetNodeCore(normalizedPath, ioPath, cancellationToken);
+        }, cancellationToken);
+    }
 
     public Task<FileNodeDto> CreateFileAsync(
         string path,
         CreateFileOptions? options = null,
-        CancellationToken cancellationToken = default) =>
-        throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "Local file creation is not yet implemented.",
-            VolumeId,
-            path);
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        EnsureWritableVolume(path);
+
+        var normalizedPath = StoragePath.Normalize(path, VolumeId);
+        if (normalizedPath == StoragePath.Root)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "Cannot create a file at the volume root path.",
+                VolumeId,
+                normalizedPath);
+        }
+
+        ValidateVirtualPathSegments(normalizedPath);
+        var overwrite = options?.Overwrite ?? false;
+
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var ioPath = WindowsLongPath.ToIoPath(ToNativePath(normalizedPath));
+            if (Directory.Exists(ioPath))
+            {
+                throw new StorageException(
+                    StorageErrorCode.IsADirectory,
+                    $"Path '{normalizedPath}' is an existing directory.",
+                    VolumeId,
+                    normalizedPath);
+            }
+
+            var parentPath = StoragePath.GetParentPath(normalizedPath) ?? StoragePath.Root;
+            var parentIoPath = WindowsLongPath.ToIoPath(ToNativePath(parentPath));
+            EnsureParentDirectoryExists(parentPath, parentIoPath);
+
+            if (!overwrite && (File.Exists(ioPath) || IsBrokenSymlink(ioPath)))
+            {
+                throw new StorageException(
+                    StorageErrorCode.AlreadyExists,
+                    $"文件 '{StoragePath.GetFileName(normalizedPath)}' 已存在。",
+                    VolumeId,
+                    normalizedPath);
+            }
+
+            var mode = overwrite ? FileMode.Create : FileMode.CreateNew;
+            using (var _ = new FileStream(ioPath, mode, FileAccess.Write, FileShare.Read))
+            {
+                // Created empty file.
+            }
+
+            return GetNodeCore(normalizedPath, ioPath, cancellationToken);
+        }, cancellationToken);
+    }
 
     public Task<FileNodeDto> MoveAsync(
         string sourcePath,
         string destinationPath,
         ConflictResolution conflictResolution = ConflictResolution.Fail,
-        CancellationToken cancellationToken = default) =>
-        throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "Local move operation is not yet implemented.",
-            VolumeId,
-            sourcePath);
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        EnsureWritableVolume(destinationPath);
+
+        var normalizedSource = StoragePath.Normalize(sourcePath, VolumeId);
+        var normalizedDest = StoragePath.Normalize(destinationPath, VolumeId);
+        if (normalizedSource == StoragePath.Root || normalizedDest == StoragePath.Root)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "Cannot move from or to the volume root path.",
+                VolumeId,
+                normalizedSource);
+        }
+
+        ValidateVirtualPathSegments(normalizedDest);
+
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var sourceIoPath = WindowsLongPath.ToIoPath(ToNativePath(normalizedSource));
+            var sourceIsDir = Directory.Exists(sourceIoPath);
+            var sourceIsFile = !sourceIsDir && (File.Exists(sourceIoPath) || IsBrokenSymlink(sourceIoPath));
+            if (!sourceIsDir && !sourceIsFile)
+            {
+                throw new StorageException(
+                    StorageErrorCode.PathNotFound,
+                    $"源路径 '{normalizedSource}' 不存在。",
+                    VolumeId,
+                    normalizedSource);
+            }
+
+            if (sourceIsDir && IsSameOrDescendantPath(normalizedDest, normalizedSource, !Capabilities.SupportsCaseSensitiveNames))
+            {
+                // Moving a directory onto itself is a no-op if identical; moving into a descendant is invalid.
+                if (!string.Equals(normalizedSource, normalizedDest, StringComparison.Ordinal) &&
+                    !IsCaseOnlyRename(normalizedSource, normalizedDest))
+                {
+                    throw new StorageException(
+                        StorageErrorCode.InvalidOperation,
+                        $"无法将文件夹 '{StoragePath.GetFileName(normalizedSource)}' 移动到其自身或子目录中。",
+                        VolumeId,
+                        normalizedSource);
+                }
+            }
+
+            if (string.Equals(normalizedSource, normalizedDest, StringComparison.Ordinal))
+            {
+                return GetNodeCore(normalizedSource, sourceIoPath, cancellationToken);
+            }
+
+            var destParentPath = StoragePath.GetParentPath(normalizedDest) ?? StoragePath.Root;
+            var destParentIoPath = WindowsLongPath.ToIoPath(ToNativePath(destParentPath));
+            EnsureParentDirectoryExists(destParentPath, destParentIoPath);
+
+            var finalDestPath = normalizedDest;
+            var finalDestIoPath = WindowsLongPath.ToIoPath(ToNativePath(finalDestPath));
+
+            // Handle case-only rename on case-insensitive filesystems (e.g. Windows NTFS: /foo -> /Foo).
+            if (IsCaseOnlyRename(normalizedSource, normalizedDest))
+            {
+                MoveWithCaseOnlyTempHop(sourceIoPath, finalDestIoPath, sourceIsDir);
+                return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
+            }
+
+            if (EntryExists(finalDestIoPath))
+            {
+                switch (conflictResolution)
+                {
+                    case ConflictResolution.Fail:
+                        throw new StorageException(
+                            StorageErrorCode.AlreadyExists,
+                            $"目标位置已存在同名项目 '{StoragePath.GetFileName(finalDestPath)}'。",
+                            VolumeId,
+                            finalDestPath);
+
+                    case ConflictResolution.Skip:
+                        return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
+
+                    case ConflictResolution.KeepBoth:
+                        finalDestPath = GenerateUniqueSiblingPath(finalDestPath, isDirectory: sourceIsDir);
+                        finalDestIoPath = WindowsLongPath.ToIoPath(ToNativePath(finalDestPath));
+                        break;
+
+                    case ConflictResolution.Overwrite:
+                        var destIsDir = Directory.Exists(finalDestIoPath);
+                        if (sourceIsFile && destIsDir)
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.IsADirectory,
+                                $"无法用文件覆盖现有文件夹 '{StoragePath.GetFileName(finalDestPath)}'。",
+                                VolumeId,
+                                finalDestPath);
+                        }
+
+                        if (sourceIsDir && !destIsDir)
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.NotADirectory,
+                                $"无法用文件夹覆盖现有文件 '{StoragePath.GetFileName(finalDestPath)}'。",
+                                VolumeId,
+                                finalDestPath);
+                        }
+
+                        if (sourceIsFile)
+                        {
+                            File.Move(sourceIoPath, finalDestIoPath, overwrite: true);
+                            return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
+                        }
+
+                        MoveDirectoryWithOverwriteBackup(sourceIoPath, finalDestIoPath);
+                        return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
+
+                    default:
+                        throw new StorageException(
+                            StorageErrorCode.InvalidOperation,
+                            $"Unsupported conflict resolution '{conflictResolution}'.",
+                            VolumeId,
+                            finalDestPath);
+                }
+            }
+
+            if (sourceIsDir)
+            {
+                Directory.Move(sourceIoPath, finalDestIoPath);
+            }
+            else
+            {
+                File.Move(sourceIoPath, finalDestIoPath, overwrite: false);
+            }
+
+            return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
+        }, cancellationToken);
+    }
+
+    public Task<FileNodeDto> CopyAsync(
+        string sourcePath,
+        string destinationPath,
+        ConflictResolution conflictResolution = ConflictResolution.Fail,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        EnsureWritableVolume(destinationPath);
+
+        var normalizedSource = StoragePath.Normalize(sourcePath, VolumeId);
+        var normalizedDest = StoragePath.Normalize(destinationPath, VolumeId);
+        if (normalizedSource == StoragePath.Root || normalizedDest == StoragePath.Root)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "Cannot copy from or to the volume root path.",
+                VolumeId,
+                normalizedSource);
+        }
+
+        ValidateVirtualPathSegments(normalizedDest);
+
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var sourceIoPath = WindowsLongPath.ToIoPath(ToNativePath(normalizedSource));
+            var sourceIsDir = Directory.Exists(sourceIoPath);
+            var sourceIsFile = !sourceIsDir && (File.Exists(sourceIoPath) || IsBrokenSymlink(sourceIoPath));
+            if (!sourceIsDir && !sourceIsFile)
+            {
+                throw new StorageException(
+                    StorageErrorCode.PathNotFound,
+                    $"源路径 '{normalizedSource}' 不存在。",
+                    VolumeId,
+                    normalizedSource);
+            }
+
+            var ignoreCase = !Capabilities.SupportsCaseSensitiveNames;
+            var isSameEntry = string.Equals(
+                normalizedSource,
+                normalizedDest,
+                ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+            if (sourceIsDir && !isSameEntry && IsSameOrDescendantPath(normalizedDest, normalizedSource, ignoreCase))
+            {
+                throw new StorageException(
+                    StorageErrorCode.InvalidOperation,
+                    $"无法将文件夹 '{StoragePath.GetFileName(normalizedSource)}' 复制到其子目录中。",
+                    VolumeId,
+                    normalizedSource);
+            }
+
+            var destParentPath = StoragePath.GetParentPath(normalizedDest) ?? StoragePath.Root;
+            var destParentIoPath = WindowsLongPath.ToIoPath(ToNativePath(destParentPath));
+            EnsureParentDirectoryExists(destParentPath, destParentIoPath);
+
+            var finalDestPath = normalizedDest;
+            var finalDestIoPath = WindowsLongPath.ToIoPath(ToNativePath(finalDestPath));
+            var overwrite = false;
+
+            if (isSameEntry || EntryExists(finalDestIoPath))
+            {
+                switch (conflictResolution)
+                {
+                    case ConflictResolution.Fail:
+                        throw new StorageException(
+                            StorageErrorCode.AlreadyExists,
+                            $"目标位置已存在同名项目 '{StoragePath.GetFileName(finalDestPath)}'。",
+                            VolumeId,
+                            finalDestPath);
+
+                    case ConflictResolution.Skip:
+                        return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
+
+                    case ConflictResolution.KeepBoth:
+                        finalDestPath = GenerateUniqueSiblingPath(finalDestPath, isDirectory: sourceIsDir);
+                        finalDestIoPath = WindowsLongPath.ToIoPath(ToNativePath(finalDestPath));
+                        break;
+
+                    case ConflictResolution.Overwrite:
+                        if (isSameEntry)
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.InvalidOperation,
+                                $"无法将 '{StoragePath.GetFileName(normalizedSource)}' 覆盖复制到自身。",
+                                VolumeId,
+                                finalDestPath);
+                        }
+
+                        var destIsDir = Directory.Exists(finalDestIoPath);
+                        if (sourceIsFile && destIsDir)
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.IsADirectory,
+                                $"无法用文件覆盖现有文件夹 '{StoragePath.GetFileName(finalDestPath)}'。",
+                                VolumeId,
+                                finalDestPath);
+                        }
+
+                        if (sourceIsDir && !destIsDir)
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.NotADirectory,
+                                $"无法用文件夹覆盖现有文件 '{StoragePath.GetFileName(finalDestPath)}'。",
+                                VolumeId,
+                                finalDestPath);
+                        }
+
+                        overwrite = true;
+                        break;
+
+                    default:
+                        throw new StorageException(
+                            StorageErrorCode.InvalidOperation,
+                            $"Unsupported conflict resolution '{conflictResolution}'.",
+                            VolumeId,
+                            finalDestPath);
+                }
+            }
+
+            if (sourceIsDir)
+            {
+                CopyDirectoryRecursive(sourceIoPath, finalDestIoPath, overwrite, cancellationToken);
+            }
+            else
+            {
+                CopySingleFileOrSymlink(sourceIoPath, finalDestIoPath, overwrite);
+            }
+
+            return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
+        }, cancellationToken);
+    }
 
     public Task DeleteAsync(
         string path,
         DeleteOptions? options = null,
-        CancellationToken cancellationToken = default) =>
-        throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "Local delete operation is not yet implemented.",
-            VolumeId,
-            path);
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        EnsureWritableVolume(path);
+
+        var normalizedPath = StoragePath.Normalize(path, VolumeId);
+        if (normalizedPath == StoragePath.Root)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "Cannot delete the volume root directory.",
+                VolumeId,
+                normalizedPath);
+        }
+
+        var useRecycleBin = options?.UseRecycleBin ?? false;
+        var recursive = options?.Recursive ?? false;
+
+        if (useRecycleBin && !_shellOperations.SupportsRecycleBin)
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                $"Storage volume '{VolumeId}' does not support recycle bin deletion.",
+                VolumeId,
+                normalizedPath);
+        }
+
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var nativePath = ToNativePath(normalizedPath);
+            var ioPath = WindowsLongPath.ToIoPath(nativePath);
+            if (!EntryExists(ioPath))
+            {
+                throw new StorageException(
+                    StorageErrorCode.PathNotFound,
+                    $"路径 '{normalizedPath}' 不存在。",
+                    VolumeId,
+                    normalizedPath);
+            }
+
+            if (useRecycleBin)
+            {
+                _shellOperations.MoveToRecycleBin(nativePath);
+            }
+            else
+            {
+                _shellOperations.DeletePermanently(nativePath, recursive);
+            }
+        }, cancellationToken);
+    }
 
     public Task<Stream> OpenReadAsync(
         string path,
-        CancellationToken cancellationToken = default) =>
-        throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "Local streaming read is not yet implemented.",
-            VolumeId,
-            path);
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var normalizedPath = StoragePath.Normalize(path, VolumeId);
+        if (normalizedPath == StoragePath.Root)
+        {
+            throw new StorageException(
+                StorageErrorCode.IsADirectory,
+                "Cannot open the volume root directory as a file stream.",
+                VolumeId,
+                normalizedPath);
+        }
+
+        var ioPath = WindowsLongPath.ToIoPath(ToNativePath(normalizedPath));
+        if (Directory.Exists(ioPath))
+        {
+            throw new StorageException(
+                StorageErrorCode.IsADirectory,
+                $"Path '{normalizedPath}' is a directory.",
+                VolumeId,
+                normalizedPath);
+        }
+
+        if (!File.Exists(ioPath))
+        {
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"File '{normalizedPath}' was not found.",
+                VolumeId,
+                normalizedPath);
+        }
+
+        Stream stream = new FileStream(
+            ioPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 64 * 1024,
+            useAsync: true);
+        return Task.FromResult(stream);
+    }
 
     public Task<Stream> OpenWriteAsync(
         string path,
         WriteFileOptions? options = null,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        EnsureWritableVolume(path);
+
+        var normalizedPath = StoragePath.Normalize(path, VolumeId);
+        if (normalizedPath == StoragePath.Root)
+        {
+            throw new StorageException(
+                StorageErrorCode.IsADirectory,
+                "Cannot open the volume root directory as a writable file stream.",
+                VolumeId,
+                normalizedPath);
+        }
+
+        ValidateVirtualPathSegments(normalizedPath);
+        var ioPath = WindowsLongPath.ToIoPath(ToNativePath(normalizedPath));
+        if (Directory.Exists(ioPath))
+        {
+            throw new StorageException(
+                StorageErrorCode.IsADirectory,
+                $"Path '{normalizedPath}' is a directory.",
+                VolumeId,
+                normalizedPath);
+        }
+
+        var parentPath = StoragePath.GetParentPath(normalizedPath) ?? StoragePath.Root;
+        var parentIoPath = WindowsLongPath.ToIoPath(ToNativePath(parentPath));
+        EnsureParentDirectoryExists(parentPath, parentIoPath);
+
+        var overwrite = options?.Overwrite ?? true;
+        if (!overwrite && File.Exists(ioPath))
+        {
+            throw new StorageException(
+                StorageErrorCode.AlreadyExists,
+                $"File '{normalizedPath}' already exists.",
+                VolumeId,
+                normalizedPath);
+        }
+
+        var mode = overwrite ? FileMode.Create : FileMode.CreateNew;
+        Stream stream = new FileStream(
+            ioPath,
+            mode,
+            FileAccess.Write,
+            FileShare.Read,
+            bufferSize: 64 * 1024,
+            useAsync: true);
+        return Task.FromResult(stream);
+    }
+
+    private void EnsureWritableVolume(string path)
+    {
+        if (CurrentSnapshot.IsReadOnly)
+        {
+            throw new StorageException(
+                StorageErrorCode.ReadOnlyVolume,
+                $"Storage volume '{VolumeId}' is mounted read-only.",
+                VolumeId,
+                path);
+        }
+    }
+
+    private void ValidateVirtualPathSegments(string normalizedPath)
+    {
+        var segments = StoragePath.GetSegments(normalizedPath);
+        foreach (var segment in segments)
+        {
+            WindowsLongPath.ValidateEntryName(segment, VolumeId, normalizedPath);
+        }
+    }
+
+    private void EnsureParentDirectoryExists(string parentPath, string parentIoPath)
+    {
+        if (Directory.Exists(parentIoPath))
+        {
+            return;
+        }
+
+        if (File.Exists(parentIoPath) || IsBrokenSymlink(parentIoPath))
+        {
+            throw new StorageException(
+                StorageErrorCode.NotADirectory,
+                $"Parent path '{parentPath}' is not a directory.",
+                VolumeId,
+                parentPath);
+        }
+
         throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "Local streaming write is not yet implemented.",
+            StorageErrorCode.PathNotFound,
+            $"Parent directory '{parentPath}' was not found.",
             VolumeId,
-            path);
+            parentPath);
+    }
+
+    private static bool EntryExists(string ioPath) =>
+        Directory.Exists(ioPath) || File.Exists(ioPath) || IsBrokenSymlink(ioPath);
+
+    private bool IsCaseOnlyRename(string normalizedSource, string normalizedDest)
+    {
+        if (Capabilities.SupportsCaseSensitiveNames)
+        {
+            return false;
+        }
+
+        return !string.Equals(normalizedSource, normalizedDest, StringComparison.Ordinal) &&
+               string.Equals(normalizedSource, normalizedDest, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsSameOrDescendantPath(string candidate, string ancestor, bool ignoreCase)
+    {
+        var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (string.Equals(candidate, ancestor, comparison))
+        {
+            return true;
+        }
+
+        var prefix = ancestor == StoragePath.Root ? StoragePath.Root : ancestor + StoragePath.Separator;
+        return candidate.StartsWith(prefix, comparison);
+    }
+
+    private string GenerateUniqueSiblingPath(string desiredPath, bool isDirectory)
+    {
+        var parentPath = StoragePath.GetParentPath(desiredPath) ?? StoragePath.Root;
+        var fileName = StoragePath.GetFileName(desiredPath);
+
+        string stem;
+        string ext;
+        if (isDirectory)
+        {
+            stem = fileName;
+            ext = string.Empty;
+        }
+        else
+        {
+            var dotIdx = fileName.LastIndexOf('.');
+            if (dotIdx > 0)
+            {
+                stem = fileName[..dotIdx];
+                ext = fileName[dotIdx..];
+            }
+            else
+            {
+                stem = fileName;
+                ext = string.Empty;
+            }
+        }
+
+        for (var index = 2; index < 10_000; index++)
+        {
+            var candidateName = $"{stem} ({index}){ext}";
+            var candidatePath = StoragePath.Combine(parentPath, candidateName);
+            var candidateIoPath = WindowsLongPath.ToIoPath(ToNativePath(candidatePath));
+            if (!EntryExists(candidateIoPath))
+            {
+                return candidatePath;
+            }
+        }
+
+        var fallbackName = $"{stem} ({Guid.NewGuid():N}){ext}";
+        return StoragePath.Combine(parentPath, fallbackName);
+    }
+
+    private static void MoveWithCaseOnlyTempHop(string sourceIoPath, string destIoPath, bool isDirectory)
+    {
+        var parentDir = Path.GetDirectoryName(sourceIoPath) ?? string.Empty;
+        var tempPath = Path.Combine(parentDir, $".filer-rename-{Guid.NewGuid():N}");
+
+        if (isDirectory)
+        {
+            Directory.Move(sourceIoPath, tempPath);
+            try
+            {
+                Directory.Move(tempPath, destIoPath);
+            }
+            catch
+            {
+                try { Directory.Move(tempPath, sourceIoPath); } catch { /* Best-effort rollback */ }
+                throw;
+            }
+        }
+        else
+        {
+            File.Move(sourceIoPath, tempPath);
+            try
+            {
+                File.Move(tempPath, destIoPath);
+            }
+            catch
+            {
+                try { File.Move(tempPath, sourceIoPath); } catch { /* Best-effort rollback */ }
+                throw;
+            }
+        }
+    }
+
+    private static void MoveDirectoryWithOverwriteBackup(string sourceIoPath, string destIoPath)
+    {
+        var parentDir = Path.GetDirectoryName(destIoPath) ?? string.Empty;
+        var backupPath = Path.Combine(parentDir, $".filer-overwrite-{Guid.NewGuid():N}");
+
+        Directory.Move(destIoPath, backupPath);
+        try
+        {
+            Directory.Move(sourceIoPath, destIoPath);
+        }
+        catch
+        {
+            try { Directory.Move(backupPath, destIoPath); } catch { /* Best-effort rollback */ }
+            throw;
+        }
+
+        try
+        {
+            Directory.Delete(backupPath, recursive: true);
+        }
+        catch
+        {
+            // Ignore cleanup failure after successful move.
+        }
+    }
+
+    private static void CopySingleFileOrSymlink(string sourceIoPath, string destIoPath, bool overwrite)
+    {
+        var sourceInfo = new FileInfo(sourceIoPath);
+        if (sourceInfo.LinkTarget is not null)
+        {
+            if (overwrite && (File.Exists(destIoPath) || IsBrokenSymlink(destIoPath)))
+            {
+                File.Delete(destIoPath);
+            }
+
+            File.CreateSymbolicLink(destIoPath, sourceInfo.LinkTarget);
+            return;
+        }
+
+        File.Copy(sourceIoPath, destIoPath, overwrite);
+    }
+
+    private static void CopyDirectoryRecursive(
+        string sourceIoPath,
+        string destIoPath,
+        bool overwrite,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var sourceDir = new DirectoryInfo(sourceIoPath);
+        if (sourceDir.LinkTarget is not null)
+        {
+            if (overwrite && Directory.Exists(destIoPath))
+            {
+                Directory.Delete(destIoPath, recursive: false);
+            }
+
+            Directory.CreateSymbolicLink(destIoPath, sourceDir.LinkTarget);
+            return;
+        }
+
+        Directory.CreateDirectory(destIoPath);
+
+        foreach (var entry in sourceDir.EnumerateFileSystemInfos("*", new EnumerationOptions
+        {
+            IgnoreInaccessible = false,
+            AttributesToSkip = FileAttributes.None,
+            RecurseSubdirectories = false,
+            ReturnSpecialDirectories = false,
+        }))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var childDestIoPath = WindowsLongPath.ToIoPath(
+                Path.Combine(WindowsLongPath.StripExtendedPrefix(destIoPath), entry.Name));
+
+            if (entry is DirectoryInfo subDir)
+            {
+                CopyDirectoryRecursive(
+                    WindowsLongPath.ToIoPath(subDir.FullName),
+                    childDestIoPath,
+                    overwrite,
+                    cancellationToken);
+            }
+            else
+            {
+                CopySingleFileOrSymlink(
+                    WindowsLongPath.ToIoPath(entry.FullName),
+                    childDestIoPath,
+                    overwrite);
+            }
+        }
+    }
 
     public string ToNativePath(string virtualPath)
     {
@@ -507,10 +1237,12 @@ public sealed class LocalStorageProvider : IStorageProvider
             : $"{typeLabel} · {snapshot.FileSystem}";
     }
 
-    private static StorageCapabilities BuildCapabilities(LocalDriveSnapshot snapshot) => new()
+    private static StorageCapabilities BuildCapabilities(
+        LocalDriveSnapshot snapshot,
+        bool? supportsRecycleBin = null) => new()
     {
         SupportsPosixMode = !OperatingSystem.IsWindows(),
-        SupportsRecycleBin = OperatingSystem.IsWindows(),
+        SupportsRecycleBin = supportsRecycleBin ?? OperatingSystem.IsWindows(),
         SupportsSymlinks = true,
         SupportsDirectoryWatch = true,
         SupportsStreamingRead = true,
