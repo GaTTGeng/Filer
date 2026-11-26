@@ -383,6 +383,40 @@ public sealed class LocalFileOperationsTests : IDisposable
     }
 
     [Fact]
+    public async Task CopyAndMoveAsync_RejectOverwritingAncestorOfSource()
+    {
+        var provider = CreateProvider();
+        await provider.CreateDirectoryAsync("/Tree/Tree/Tree", new CreateDirectoryOptions { CreateParents = true });
+        var sourceFile = Path.Combine(_tempRoot, "Tree", "Tree", "report.txt");
+        var nestedFile = Path.Combine(_tempRoot, "Tree", "Tree", "Tree", "report.txt");
+        await File.WriteAllTextAsync(sourceFile, "original-source");
+        await File.WriteAllTextAsync(nestedFile, "nested-other");
+
+        // Copying /Tree/Tree over its ancestor /Tree with Overwrite must be rejected without modifying source files.
+        var copyEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CopyAsync("/Tree/Tree", "/Tree", ConflictResolution.Overwrite));
+        Assert.Equal(StorageErrorCode.InvalidOperation, copyEx.ErrorCode);
+        Assert.Equal("original-source", await File.ReadAllTextAsync(sourceFile));
+        Assert.Equal("nested-other", await File.ReadAllTextAsync(nestedFile));
+
+        // Moving /Tree/Tree over its ancestor /Tree with Overwrite must also be rejected.
+        var moveEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.MoveAsync("/Tree/Tree", "/Tree", ConflictResolution.Overwrite));
+        Assert.Equal(StorageErrorCode.InvalidOperation, moveEx.ErrorCode);
+        Assert.Equal("original-source", await File.ReadAllTextAsync(sourceFile));
+
+        // Physical ancestor overlap through a directory link must also be rejected.
+        var aliasPath = Path.Combine(_tempRoot, "TreeAlias");
+        if (TryCreateDirectoryLink(aliasPath, Path.Combine(_tempRoot, "Tree")))
+        {
+            var aliasCopyEx = await Assert.ThrowsAsync<StorageException>(() =>
+                provider.CopyAsync("/TreeAlias/Tree", "/Tree", ConflictResolution.Overwrite));
+            Assert.Equal(StorageErrorCode.InvalidOperation, aliasCopyEx.ErrorCode);
+            Assert.Equal("original-source", await File.ReadAllTextAsync(sourceFile));
+        }
+    }
+
+    [Fact]
     public async Task OverwriteMoveAndCopy_SucceedsWithReadOnlyTargetsAndLeavesNoBackupDirs()
     {
         var provider = CreateProvider();

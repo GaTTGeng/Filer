@@ -584,6 +584,20 @@ public sealed class LocalStorageProvider : IStorageProvider
                                 !Capabilities.SupportsCaseSensitiveNames);
                         }
 
+                        if (IsSourceInsideOverwriteDestination(
+                            normalizedSource,
+                            sourceIoPath,
+                            finalDestPath,
+                            finalDestIoPath,
+                            !Capabilities.SupportsCaseSensitiveNames))
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.InvalidOperation,
+                                $"无法将文件夹 '{StoragePath.GetFileName(normalizedSource)}' 覆盖移动到其祖先目录 '{StoragePath.GetFileName(finalDestPath)}'。",
+                                VolumeId,
+                                finalDestPath);
+                        }
+
                         MoveDirectoryWithOverwriteBackup(sourceIoPath, finalDestIoPath);
                         return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
 
@@ -728,6 +742,20 @@ public sealed class LocalStorageProvider : IStorageProvider
                             throw new StorageException(
                                 StorageErrorCode.NotADirectory,
                                 $"无法用文件夹覆盖现有文件 '{StoragePath.GetFileName(finalDestPath)}'。",
+                                VolumeId,
+                                finalDestPath);
+                        }
+
+                        if (sourceIsDir && IsSourceInsideOverwriteDestination(
+                            normalizedSource,
+                            sourceIoPath,
+                            finalDestPath,
+                            finalDestIoPath,
+                            ignoreCase))
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.InvalidOperation,
+                                $"无法将文件夹 '{StoragePath.GetFileName(normalizedSource)}' 覆盖复制到其祖先目录 '{StoragePath.GetFileName(finalDestPath)}'。",
                                 VolumeId,
                                 finalDestPath);
                         }
@@ -1124,6 +1152,44 @@ public sealed class LocalStorageProvider : IStorageProvider
         var physicalDest = ResolvePhysicalPath(destIoPath);
         var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         return string.Equals(physicalSource, physicalDest, comparison);
+    }
+
+    private static bool IsSourceInsideOverwriteDestination(
+        string normalizedSource,
+        string sourceIoPath,
+        string normalizedDest,
+        string destIoPath,
+        bool ignoreCase)
+    {
+        if (IsSameOrDescendantPath(normalizedSource, normalizedDest, ignoreCase))
+        {
+            return true;
+        }
+
+        if (!Directory.Exists(destIoPath))
+        {
+            return false;
+        }
+
+        var destDirInfo = new DirectoryInfo(destIoPath);
+        if (IsLinkOrReparsePoint(destDirInfo))
+        {
+            return false;
+        }
+
+        var physicalSource = ResolvePhysicalPath(sourceIoPath);
+        var physicalDest = ResolvePhysicalDirectoryPath(destIoPath);
+        var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        if (string.Equals(physicalSource, physicalDest, comparison))
+        {
+            return true;
+        }
+
+        var destPrefix = physicalDest.EndsWith(Path.DirectorySeparatorChar)
+            ? physicalDest
+            : physicalDest + Path.DirectorySeparatorChar;
+        return physicalSource.StartsWith(destPrefix, comparison);
     }
 
     private static string BuildSiblingTempIoPath(string ioPath, string prefix)
