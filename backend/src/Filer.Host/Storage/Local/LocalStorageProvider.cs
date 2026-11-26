@@ -1035,9 +1035,38 @@ public sealed class LocalStorageProvider : IStorageProvider
         }
     }
 
+    private static bool IsLinkOrReparsePoint(FileSystemInfo info) =>
+        SafeGetLinkTarget(info) is not null || (SafeGetAttributes(info) & FileAttributes.ReparsePoint) != 0;
+
     private static void CopySingleFileOrSymlink(string sourceIoPath, string destIoPath, bool overwrite)
     {
         var sourceInfo = new FileInfo(sourceIoPath);
+        var destExistsAsDir = Directory.Exists(destIoPath);
+        if (destExistsAsDir)
+        {
+            var destDirInfo = new DirectoryInfo(destIoPath);
+            if (overwrite && IsLinkOrReparsePoint(destDirInfo))
+            {
+                Directory.Delete(destIoPath, recursive: false);
+            }
+            else
+            {
+                throw new StorageException(
+                    StorageErrorCode.IsADirectory,
+                    $"无法用文件覆盖现有文件夹 '{destDirInfo.Name}'。");
+            }
+        }
+
+        if (overwrite && (File.Exists(destIoPath) || IsBrokenSymlink(destIoPath)))
+        {
+            var destFileInfo = new FileInfo(destIoPath);
+            if (IsLinkOrReparsePoint(destFileInfo))
+            {
+                // Always replace the symlink itself rather than writing through to its target.
+                File.Delete(destIoPath);
+            }
+        }
+
         if (sourceInfo.LinkTarget is not null)
         {
             if (overwrite && (File.Exists(destIoPath) || IsBrokenSymlink(destIoPath)))
@@ -1061,11 +1090,42 @@ public sealed class LocalStorageProvider : IStorageProvider
         cancellationToken.ThrowIfCancellationRequested();
 
         var sourceDir = new DirectoryInfo(sourceIoPath);
+        if (Directory.Exists(destIoPath))
+        {
+            var existingDestDir = new DirectoryInfo(destIoPath);
+            if (IsLinkOrReparsePoint(existingDestDir))
+            {
+                if (!overwrite)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.AlreadyExists,
+                        $"目标位置已存在同名链接 '{existingDestDir.Name}'。");
+                }
+
+                // Replace the directory symlink/junction itself instead of descending into its target.
+                Directory.Delete(destIoPath, recursive: false);
+            }
+        }
+        else if (File.Exists(destIoPath) || IsBrokenSymlink(destIoPath))
+        {
+            var existingDestFile = new FileInfo(destIoPath);
+            if (overwrite && IsLinkOrReparsePoint(existingDestFile))
+            {
+                File.Delete(destIoPath);
+            }
+            else
+            {
+                throw new StorageException(
+                    StorageErrorCode.NotADirectory,
+                    $"无法用文件夹覆盖现有文件 '{existingDestFile.Name}'。");
+            }
+        }
+
         if (sourceDir.LinkTarget is not null)
         {
             if (overwrite && Directory.Exists(destIoPath))
             {
-                Directory.Delete(destIoPath, recursive: false);
+                Directory.Delete(destIoPath, recursive: true);
             }
 
             Directory.CreateSymbolicLink(destIoPath, sourceDir.LinkTarget);

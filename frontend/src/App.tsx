@@ -1092,10 +1092,75 @@ export const App: React.FC = () => {
         void (async () => {
           try {
             const renamed = await hostBridge.storage.move(sourceAddr, destAddr, 'fail');
+            const oldId = target.id;
+            const newId = renamed.id;
+            const oldIdPrefix = `${oldId}/`;
+            const oldPath = sourceAddr.path;
+            const newPath = renamed.path ?? destAddr.path;
+            const oldPathPrefix = oldPath === '/' ? '/' : `${oldPath}/`;
+
+            const remapId = (candidateId: string): string => {
+              if (candidateId === oldId) return newId;
+              if (candidateId.startsWith(oldIdPrefix)) {
+                return `${newId}${candidateId.slice(oldId.length)}`;
+              }
+              return candidateId;
+            };
+
+            const remapLocation = (loc: SpecialLocation): SpecialLocation =>
+              loc.type === 'folder' ? { type: 'folder', folderId: remapId(loc.folderId) } : loc;
+
             setFiles((prev) =>
-              prev.map((f) => (f.id === target.id ? { ...renamed, starred: f.starred } : f))
+              prev.map((f) => {
+                if (f.id === oldId) {
+                  return { ...renamed, starred: f.starred };
+                }
+                if (f.id.startsWith(oldIdPrefix)) {
+                  const nextId = remapId(f.id);
+                  const nextParentId = f.parentId ? remapId(f.parentId) : f.parentId;
+                  const nextPath =
+                    f.path && f.path.startsWith(oldPathPrefix)
+                      ? `${newPath}${f.path.slice(oldPath.length)}`
+                      : f.path;
+                  const nextParentPath =
+                    f.parentPath === oldPath
+                      ? newPath
+                      : f.parentPath && f.parentPath.startsWith(oldPathPrefix)
+                        ? `${newPath}${f.parentPath.slice(oldPath.length)}`
+                        : f.parentPath;
+                  return {
+                    ...f,
+                    id: nextId,
+                    parentId: nextParentId,
+                    path: nextPath,
+                    parentPath: nextParentPath,
+                  };
+                }
+                return f;
+              })
             );
-            handleSelectIds([renamed.id]);
+
+            setTabs((prev) =>
+              prev.map((tab) => ({
+                ...tab,
+                location: remapLocation(tab.location),
+                history: tab.history.map(remapLocation),
+                selectedIds:
+                  tab.id === activeTab.id
+                    ? [newId]
+                    : tab.selectedIds.map(remapId),
+              }))
+            );
+
+            setClipboard((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    itemIds: prev.itemIds.map(remapId),
+                  }
+                : prev
+            );
+
             await refreshActiveLocalIfMatching([target.parentId]);
           } catch (err: unknown) {
             const message = err instanceof Error ? err.message : '重命名失败';
@@ -1113,7 +1178,7 @@ export const App: React.FC = () => {
         )
       );
     },
-    [files, isRealLocalVolume, handleSelectIds, refreshActiveLocalIfMatching, showToast]
+    [activeTab.id, files, isRealLocalVolume, refreshActiveLocalIfMatching, showToast]
   );
 
   const handleCopy = useCallback(() => {
@@ -1220,21 +1285,24 @@ export const App: React.FC = () => {
 
             const initialResolution: ConflictResolution = isSameFolderDuplicate
               ? 'keepBoth'
-              : (applyAllResolution ?? 'fail');
+              : applyAllResolution && applyAllResolution !== 'skip'
+                ? applyAllResolution
+                : 'fail';
 
             try {
               const result = await executeOp(initialResolution);
-              if (initialResolution === 'skip') {
-                skippedCount += 1;
-              } else {
-                succeededCount += 1;
-                movedIds.push(result.id);
-              }
+              succeededCount += 1;
+              movedIds.push(result.id);
             } catch (err: unknown) {
               if (
                 err instanceof BridgeRpcError &&
                 err.storageError?.errorCode === 'ALREADY_EXISTS'
               ) {
+                if (applyAllResolution === 'skip') {
+                  skippedCount += 1;
+                  continue;
+                }
+
                 const choice = await askConflictResolution(
                   mode,
                   src.name,

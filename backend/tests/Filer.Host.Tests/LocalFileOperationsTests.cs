@@ -243,6 +243,41 @@ public sealed class LocalFileOperationsTests : IDisposable
         Assert.Equal(StorageErrorCode.InvalidOperation, invalidEx.ErrorCode);
     }
 
+    [Fact]
+    public async Task CopyAsync_OverwriteReplacesDestinationSymlinksWithoutModifyingLinkTargets()
+    {
+        var provider = CreateProvider();
+        await provider.CreateDirectoryAsync("/SrcDir");
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "SrcDir", "payload.txt"), "new-payload");
+
+        await provider.CreateDirectoryAsync("/ExternalTarget");
+        var externalFile = Path.Combine(_tempRoot, "ExternalTarget", "payload.txt");
+        await File.WriteAllTextAsync(externalFile, "untouched-original");
+
+        var destDirLink = Path.Combine(_tempRoot, "DestLink");
+        Directory.CreateSymbolicLink(destDirLink, Path.Combine(_tempRoot, "ExternalTarget"));
+
+        var copiedDir = await provider.CopyAsync("/SrcDir", "/DestLink", ConflictResolution.Overwrite);
+        Assert.Equal("/DestLink", copiedDir.Path);
+        Assert.Null(new DirectoryInfo(destDirLink).LinkTarget);
+        Assert.Equal("new-payload", await File.ReadAllTextAsync(Path.Combine(destDirLink, "payload.txt")));
+        Assert.Equal("untouched-original", await File.ReadAllTextAsync(externalFile));
+
+        // File symlink overwrite should also replace the link itself without modifying its target.
+        var srcFile = Path.Combine(_tempRoot, "fresh.txt");
+        await File.WriteAllTextAsync(srcFile, "fresh-content");
+        var externalTargetFile = Path.Combine(_tempRoot, "external-file.txt");
+        await File.WriteAllTextAsync(externalTargetFile, "original-file");
+        var destFileLink = Path.Combine(_tempRoot, "dest-file-link.txt");
+        File.CreateSymbolicLink(destFileLink, externalTargetFile);
+
+        var copiedFile = await provider.CopyAsync("/fresh.txt", "/dest-file-link.txt", ConflictResolution.Overwrite);
+        Assert.Equal("/dest-file-link.txt", copiedFile.Path);
+        Assert.Null(new FileInfo(destFileLink).LinkTarget);
+        Assert.Equal("fresh-content", await File.ReadAllTextAsync(destFileLink));
+        Assert.Equal("original-file", await File.ReadAllTextAsync(externalTargetFile));
+    }
+
     // ---- DeleteAsync & Recycle Bin tests ----
 
     [Fact]
