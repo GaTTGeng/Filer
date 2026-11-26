@@ -983,6 +983,95 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const reconcileMovedLocalSubtree = useCallback(
+    (
+      oldId: string,
+      oldPath: string,
+      movedNode: FileNode,
+      options?: { selectInActiveTabId?: string }
+    ) => {
+      const newId = movedNode.id;
+      const newPath = movedNode.path ?? parseStorageNodeId(newId)?.path ?? oldPath;
+      const oldIdPrefix = `${oldId}/`;
+      const newIdPrefix = `${newId}/`;
+      const oldPathPrefix = oldPath === '/' ? '/' : `${oldPath}/`;
+
+      const remapId = (candidateId: string): string => {
+        if (candidateId === oldId) return newId;
+        if (candidateId.startsWith(oldIdPrefix)) {
+          return `${newId}${candidateId.slice(oldId.length)}`;
+        }
+        return candidateId;
+      };
+
+      const remapLocation = (loc: SpecialLocation): SpecialLocation =>
+        loc.type === 'folder' ? { type: 'folder', folderId: remapId(loc.folderId) } : loc;
+
+      setFiles((prev) => {
+        const withoutOverwrittenDest = prev.filter(
+          (f) =>
+            f.id === oldId ||
+            f.id.startsWith(oldIdPrefix) ||
+            (f.id !== newId && !f.id.startsWith(newIdPrefix))
+        );
+
+        let replacedRoot = false;
+        const remapped = withoutOverwrittenDest.map((f) => {
+          if (f.id === oldId) {
+            replacedRoot = true;
+            return { ...movedNode, starred: f.starred };
+          }
+          if (f.id.startsWith(oldIdPrefix)) {
+            const nextId = remapId(f.id);
+            const nextParentId = f.parentId ? remapId(f.parentId) : f.parentId;
+            const nextPath =
+              f.path && f.path.startsWith(oldPathPrefix)
+                ? `${newPath}${f.path.slice(oldPath.length)}`
+                : f.path;
+            const nextParentPath =
+              f.parentPath === oldPath
+                ? newPath
+                : f.parentPath && f.parentPath.startsWith(oldPathPrefix)
+                  ? `${newPath}${f.parentPath.slice(oldPath.length)}`
+                  : f.parentPath;
+            return {
+              ...f,
+              id: nextId,
+              parentId: nextParentId,
+              path: nextPath,
+              parentPath: nextParentPath,
+            };
+          }
+          return f;
+        });
+
+        return replacedRoot ? remapped : [...remapped, movedNode];
+      });
+
+      setTabs((prev) =>
+        prev.map((tab) => ({
+          ...tab,
+          location: remapLocation(tab.location),
+          history: tab.history.map(remapLocation),
+          selectedIds:
+            options?.selectInActiveTabId && tab.id === options.selectInActiveTabId
+              ? [newId]
+              : tab.selectedIds.map(remapId),
+        }))
+      );
+
+      setClipboard((prev) =>
+        prev
+          ? {
+              ...prev,
+              itemIds: prev.itemIds.map(remapId),
+            }
+          : prev
+      );
+    },
+    []
+  );
+
   // File Operations
   const handleNewFolder = useCallback(() => {
     if (activeTab.location.type !== 'folder') {
@@ -1116,75 +1205,9 @@ export const App: React.FC = () => {
         void (async () => {
           try {
             const renamed = await hostBridge.storage.move(sourceAddr, destAddr, 'fail');
-            const oldId = target.id;
-            const newId = renamed.id;
-            const oldIdPrefix = `${oldId}/`;
-            const oldPath = sourceAddr.path;
-            const newPath = renamed.path ?? destAddr.path;
-            const oldPathPrefix = oldPath === '/' ? '/' : `${oldPath}/`;
-
-            const remapId = (candidateId: string): string => {
-              if (candidateId === oldId) return newId;
-              if (candidateId.startsWith(oldIdPrefix)) {
-                return `${newId}${candidateId.slice(oldId.length)}`;
-              }
-              return candidateId;
-            };
-
-            const remapLocation = (loc: SpecialLocation): SpecialLocation =>
-              loc.type === 'folder' ? { type: 'folder', folderId: remapId(loc.folderId) } : loc;
-
-            setFiles((prev) =>
-              prev.map((f) => {
-                if (f.id === oldId) {
-                  return { ...renamed, starred: f.starred };
-                }
-                if (f.id.startsWith(oldIdPrefix)) {
-                  const nextId = remapId(f.id);
-                  const nextParentId = f.parentId ? remapId(f.parentId) : f.parentId;
-                  const nextPath =
-                    f.path && f.path.startsWith(oldPathPrefix)
-                      ? `${newPath}${f.path.slice(oldPath.length)}`
-                      : f.path;
-                  const nextParentPath =
-                    f.parentPath === oldPath
-                      ? newPath
-                      : f.parentPath && f.parentPath.startsWith(oldPathPrefix)
-                        ? `${newPath}${f.parentPath.slice(oldPath.length)}`
-                        : f.parentPath;
-                  return {
-                    ...f,
-                    id: nextId,
-                    parentId: nextParentId,
-                    path: nextPath,
-                    parentPath: nextParentPath,
-                  };
-                }
-                return f;
-              })
-            );
-
-            setTabs((prev) =>
-              prev.map((tab) => ({
-                ...tab,
-                location: remapLocation(tab.location),
-                history: tab.history.map(remapLocation),
-                selectedIds:
-                  tab.id === activeTab.id
-                    ? [newId]
-                    : tab.selectedIds.map(remapId),
-              }))
-            );
-
-            setClipboard((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    itemIds: prev.itemIds.map(remapId),
-                  }
-                : prev
-            );
-
+            reconcileMovedLocalSubtree(target.id, sourceAddr.path, renamed, {
+              selectInActiveTabId: activeTab.id,
+            });
             await refreshActiveLocalIfMatching([target.parentId]);
           } catch (err: unknown) {
             const message = err instanceof Error ? err.message : '重命名失败';
@@ -1202,7 +1225,14 @@ export const App: React.FC = () => {
         )
       );
     },
-    [activeTab.id, files, isRealLocalVolume, refreshActiveLocalIfMatching, showToast]
+    [
+      activeTab.id,
+      files,
+      isRealLocalVolume,
+      reconcileMovedLocalSubtree,
+      refreshActiveLocalIfMatching,
+      showToast,
+    ]
   );
 
   const handleCopy = useCallback(() => {
@@ -1315,6 +1345,9 @@ export const App: React.FC = () => {
 
             try {
               const result = await executeOp(initialResolution);
+              if (mode === 'cut') {
+                reconcileMovedLocalSubtree(src.id, sourceAddr.path, result);
+              }
               succeededCount += 1;
               movedIds.push(result.id);
             } catch (err: unknown) {
@@ -1346,6 +1379,9 @@ export const App: React.FC = () => {
                 }
                 try {
                   const retried = await executeOp(choice.resolution);
+                  if (mode === 'cut') {
+                    reconcileMovedLocalSubtree(src.id, sourceAddr.path, retried);
+                  }
                   succeededCount += 1;
                   movedIds.push(retried.id);
                 } catch (retryErr: unknown) {
@@ -1449,6 +1485,7 @@ export const App: React.FC = () => {
       volumes,
       isRealLocalVolume,
       askConflictResolution,
+      reconcileMovedLocalSubtree,
       refreshActiveLocalIfMatching,
       enqueueTransfer,
       showToast,
