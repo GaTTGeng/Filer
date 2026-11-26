@@ -1072,36 +1072,50 @@ export const App: React.FC = () => {
     []
   );
 
-  const reconcileCopiedLocalOverwrite = useCallback((copiedNode: FileNode) => {
-    const destId = copiedNode.id;
-    const destPrefix = `${destId}/`;
+  const reconcileCopiedLocalOverwrite = useCallback(
+    (copiedNode: FileNode) => {
+      const destId = copiedNode.id;
+      const destPrefix = `${destId}/`;
+      const isRegularCopiedDir =
+        copiedNode.kind === 'folder' && !copiedNode.isSymlink && !copiedNode.isJunction;
+      const currentDest = files.find((f) => f.id === destId);
+      const wasLinkDest = Boolean(currentDest?.isSymlink || currentDest?.isJunction);
+      const evictDescendants = !isRegularCopiedDir || wasLinkDest;
 
-    setFiles((prev) => {
-      const previousDest = prev.find((f) => f.id === destId);
-      const filtered = prev.filter((f) => f.id !== destId && !f.id.startsWith(destPrefix));
-      const updatedNode =
-        previousDest?.starred !== undefined && copiedNode.starred === undefined
-          ? { ...copiedNode, starred: previousDest.starred }
-          : copiedNode;
-      return [...filtered, updatedNode];
-    });
+      setFiles((prev) => {
+        const previousDest = prev.find((f) => f.id === destId);
+        const shouldEvict =
+          !isRegularCopiedDir || Boolean(previousDest?.isSymlink || previousDest?.isJunction);
+        const filtered = prev.filter(
+          (f) => f.id !== destId && (!shouldEvict || !f.id.startsWith(destPrefix))
+        );
+        const updatedNode =
+          previousDest?.starred !== undefined && copiedNode.starred === undefined
+            ? { ...copiedNode, starred: previousDest.starred }
+            : copiedNode;
+        return [...filtered, updatedNode];
+      });
 
-    setTabs((prev) =>
-      prev.map((tab) => {
-        if (tab.selectedIds.length === 0) return tab;
-        const remaining = tab.selectedIds.filter((id) => !id.startsWith(destPrefix));
-        return remaining.length === tab.selectedIds.length
-          ? tab
-          : { ...tab, selectedIds: remaining };
-      })
-    );
+      if (evictDescendants) {
+        setTabs((prev) =>
+          prev.map((tab) => {
+            if (tab.selectedIds.length === 0) return tab;
+            const remaining = tab.selectedIds.filter((id) => !id.startsWith(destPrefix));
+            return remaining.length === tab.selectedIds.length
+              ? tab
+              : { ...tab, selectedIds: remaining };
+          })
+        );
 
-    setClipboard((prev) => {
-      if (!prev) return prev;
-      const remaining = prev.itemIds.filter((id) => !id.startsWith(destPrefix));
-      return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
-    });
-  }, []);
+        setClipboard((prev) => {
+          if (!prev) return prev;
+          const remaining = prev.itemIds.filter((id) => !id.startsWith(destPrefix));
+          return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
+        });
+      }
+    },
+    [files]
+  );
 
   // File Operations
   const handleNewFolder = useCallback(() => {
