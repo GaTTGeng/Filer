@@ -145,6 +145,8 @@ export interface FileNode {
   textContent?: string;
   language?: string;
   symlinkTarget?: string;
+  isSymlink?: boolean;
+  isJunction?: boolean;
   // Protocol metadata
   posixMode?: number; // e.g. 0o755, 0o644
   uid?: number;
@@ -159,6 +161,35 @@ export interface DirectoryListing {
   address: StorageAddress;
   entries: FileNode[];
   listedAtUtc: string;
+}
+
+export type DirectoryChangeKind = 'created' | 'deleted' | 'changed' | 'renamed';
+
+export interface DirectoryChangeItem {
+  kind: DirectoryChangeKind;
+  name: string;
+  path: string;
+  oldName?: string;
+  oldPath?: string;
+}
+
+export interface DirectoryChangedEvent {
+  volumeId: string;
+  path: string;
+  folderId: string;
+  changes: DirectoryChangeItem[];
+  rawEventCount: number;
+  overflowed: boolean;
+  requiresFullRefresh: boolean;
+  emittedAtUtc: string;
+}
+
+export interface DirectoryWatchResult {
+  watching: boolean;
+  watchKey: string;
+  volumeId: string;
+  path: string;
+  folderId: string;
 }
 
 export interface ListDirectoryOptions {

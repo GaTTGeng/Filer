@@ -26,6 +26,7 @@ import { ContextMenu } from './components/ContextMenu';
 import { TransferPopover } from './components/TransferPopover';
 import { PathStatusBar } from './components/PathStatusBar';
 import {
+  DirectoryChangedEvent,
   hostBridge,
   StorageVolumesChangedEvent,
   WindowStateSnapshot,
@@ -416,23 +417,29 @@ export const App: React.FC = () => {
     [tabs, activeTabId]
   );
 
-  useEffect(() => {
-    if (!isDesktopHost || activeTab.location.type !== 'folder') return;
-    const folderId = activeTab.location.folderId;
-    const parsed = parseStorageNodeId(folderId);
-    if (!parsed || !realLocalVolumeIds.has(parsed.volumeId)) return;
+  const volumesRef = useRef<StorageVolume[]>(volumes);
+  volumesRef.current = volumes;
 
-    let cancelled = false;
-    hostBridge.storage
-      .listDirectory(parsed)
-      .then((listing) => {
-        if (cancelled) return;
-        const targetVol = volumes.find((v) => v.id === parsed.volumeId);
+  const localListingSeqRef = useRef(0);
+  const activeLocalTargetRef = useRef<{ folderId: string; address: StorageAddress } | null>(null);
+
+  const refreshLocalDirectory = useCallback(
+    async (
+      parsed: StorageAddress,
+      folderId: string,
+      options?: { silentError?: boolean }
+    ) => {
+      const requestSeq = ++localListingSeqRef.current;
+      try {
+        const listing = await hostBridge.storage.listDirectory(parsed);
+        if (localListingSeqRef.current !== requestSeq) return;
+
+        const targetVol = volumesRef.current.find((v) => v.id === parsed.volumeId);
         const ancestors = buildAncestorFolderNodes(parsed, targetVol);
+        const nextEntryIds = new Set(listing.entries.map((entry) => entry.id));
 
         setFiles((prev) => {
           const previousById = new Map(prev.map((n) => [n.id, n]));
-          const nextEntryIds = new Set(listing.entries.map((entry) => entry.id));
 
           // Evict removed direct children AND all of their cached descendants so deleted subtrees
           // do not linger in global search, Recents, or Favorites.
@@ -494,17 +501,76 @@ export const App: React.FC = () => {
           }
           return Array.from(byId.values());
         });
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        const message = err instanceof Error ? err.message : '无法读取本地目录';
-        showToast(message);
-      });
+
+        // Drop deleted items from selection in tabs currently viewing this folder.
+        setTabs((prev) =>
+          prev.map((tab) => {
+            if (tab.location.type !== 'folder' || tab.location.folderId !== folderId) {
+              return tab;
+            }
+            if (tab.selectedIds.length === 0) return tab;
+            const remaining = tab.selectedIds.filter((id) => nextEntryIds.has(id));
+            return remaining.length === tab.selectedIds.length
+              ? tab
+              : { ...tab, selectedIds: remaining };
+          })
+        );
+      } catch (err: unknown) {
+        if (localListingSeqRef.current !== requestSeq) return;
+        if (!options?.silentError) {
+          const message = err instanceof Error ? err.message : '无法读取本地目录';
+          showToast(message);
+        }
+      }
+    },
+    [showToast]
+  );
+
+  // Subscribe to debounced FileSystemWatcher directory change events from the desktop host.
+  useEffect(() => {
+    if (!isDesktopHost) return;
+
+    const unsubscribe = hostBridge.onEvent<DirectoryChangedEvent>(
+      'storage.directoryChanged',
+      (evt) => {
+        const target = activeLocalTargetRef.current;
+        if (!target || evt.folderId !== target.folderId) {
+          return;
+        }
+        void refreshLocalDirectory(target.address, target.folderId, { silentError: true });
+      }
+    );
 
     return () => {
-      cancelled = true;
+      unsubscribe();
+      void hostBridge.storage.unwatchDirectory('active').catch(() => {});
     };
-  }, [isDesktopHost, activeTab.location, realLocalVolumeIds, volumes, showToast]);
+  }, [isDesktopHost, refreshLocalDirectory]);
+
+  // Load directory contents and manage active FileSystemWatcher handle for the current local folder.
+  useEffect(() => {
+    if (!isDesktopHost) return;
+
+    if (activeTab.location.type !== 'folder') {
+      activeLocalTargetRef.current = null;
+      void hostBridge.storage.unwatchDirectory('active').catch(() => {});
+      return;
+    }
+
+    const folderId = activeTab.location.folderId;
+    const parsed = parseStorageNodeId(folderId);
+    if (!parsed || !realLocalVolumeIds.has(parsed.volumeId)) {
+      activeLocalTargetRef.current = null;
+      void hostBridge.storage.unwatchDirectory('active').catch(() => {});
+      return;
+    }
+
+    activeLocalTargetRef.current = { folderId, address: parsed };
+    void refreshLocalDirectory(parsed, folderId, { silentError: false });
+    void hostBridge.storage.watchDirectory(parsed, 'active').catch(() => {
+      // Directory listing already reports permission/not-found errors to the user.
+    });
+  }, [isDesktopHost, activeTab.location, realLocalVolumeIds, refreshLocalDirectory]);
 
   const updateActiveTab = useCallback(
     (updater: (tab: FinderTab) => FinderTab) => {
@@ -674,7 +740,11 @@ export const App: React.FC = () => {
       if (sortField === 'name') {
         cmp = a.name.localeCompare(b.name, 'zh-CN');
       } else if (sortField === 'modifiedAt') {
-        cmp = a.modifiedAt.localeCompare(b.modifiedAt);
+        const ta = Date.parse(a.modifiedAt);
+        const tb = Date.parse(b.modifiedAt);
+        cmp = Number.isNaN(ta) || Number.isNaN(tb)
+          ? a.modifiedAt.localeCompare(b.modifiedAt)
+          : ta - tb;
       } else if (sortField === 'size') {
         cmp = a.sizeBytes - b.sizeBytes;
       } else if (sortField === 'kind') {
