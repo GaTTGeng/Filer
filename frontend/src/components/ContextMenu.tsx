@@ -29,6 +29,7 @@ interface ContextMenuProps {
   onCut: () => void;
   onPaste: () => void;
   onDelete: () => void;
+  onPermanentDelete: () => void;
   onRestore: () => void;
   onShowInfo: () => void;
   onNewFolder: () => void;
@@ -49,6 +50,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onCut,
   onPaste,
   onDelete,
+  onPermanentDelete,
   onRestore,
   onShowInfo,
   onNewFolder,
@@ -216,21 +218,53 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 </span>
                 <span className="text-[11px] opacity-70">Del</span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onPermanentDelete();
+                  onClose();
+                }}
+                className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>永久删除…</span>
+                </span>
+                <span className="text-[11px] opacity-70">Shift+Del</span>
+              </button>
             </>
           ) : (
-            <button
-              type="button"
-              onClick={() => {
-                onRestore();
-                onClose();
-              }}
-              className={itemCls}
-            >
-              <span className="flex items-center gap-2">
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>放回原处</span>
-              </span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  onRestore();
+                  onClose();
+                }}
+                className={itemCls}
+              >
+                <span className="flex items-center gap-2">
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>放回原处</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onPermanentDelete();
+                  onClose();
+                }}
+                className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>永久删除…</span>
+                </span>
+                <span className="text-[11px] opacity-70">Shift+Del</span>
+              </button>
+            </>
           )}
         </>
       ) : (

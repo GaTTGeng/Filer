@@ -17,6 +17,7 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly LocalVolumeManager? _localVolumeManager;
     private readonly ISystemFolderResolver? _systemFolderResolver;
     private readonly LocalDirectoryWatcherManager _directoryWatcherManager;
+    private readonly ILocalShellFileOperations _shellFileOperations;
     private readonly bool _ownsDirectoryWatcherManager;
     private bool _disposed;
 
@@ -30,7 +31,8 @@ public sealed class BridgeDispatcher : IDisposable
         StorageRegistry? storageRegistry = null,
         LocalVolumeManager? localVolumeManager = null,
         ISystemFolderResolver? systemFolderResolver = null,
-        LocalDirectoryWatcherManager? directoryWatcherManager = null)
+        LocalDirectoryWatcherManager? directoryWatcherManager = null,
+        ILocalShellFileOperations? shellFileOperations = null)
     {
         _windowController = windowController ?? new NoOpWindowController();
         _storageRegistry = storageRegistry ?? new StorageRegistry();
@@ -39,6 +41,7 @@ public sealed class BridgeDispatcher : IDisposable
             ?? (localVolumeManager is not null ? new SystemFolderResolver(localVolumeManager) : null);
         _ownsDirectoryWatcherManager = directoryWatcherManager is null;
         _directoryWatcherManager = directoryWatcherManager ?? new LocalDirectoryWatcherManager(_storageRegistry);
+        _shellFileOperations = shellFileOperations ?? WindowsShellFileOperations.Instance;
         _windowController.StateChanged += OnWindowStateChanged;
         _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
         _directoryWatcherManager.DirectoryChanged += OnDirectoryChanged;
@@ -150,6 +153,8 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.local.volumes",
                     "storage.systemFolders",
                     "storage.directoryWatch",
+                    "storage.local.fileOps",
+                    "storage.recycleBin",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -280,6 +285,22 @@ public sealed class BridgeDispatcher : IDisposable
             return await _storageRegistry.MoveAsync(source, destination, conflict, ct).ConfigureAwait(false);
         });
 
+        Register("storage.copy", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<MoveParams>(parameters, "storage.copy");
+            if (request.Source is null || request.Destination is null)
+            {
+                throw new BridgeException(
+                    RpcErrorCodes.InvalidParams,
+                    "Both 'source' and 'destination' addresses are required for 'storage.copy'.");
+            }
+
+            var source = StorageAddress.Create(request.Source.VolumeId, request.Source.Path);
+            var destination = StorageAddress.Create(request.Destination.VolumeId, request.Destination.Path);
+            var conflict = request.ConflictResolution ?? ConflictResolution.Fail;
+            return await _storageRegistry.CopyAsync(source, destination, conflict, ct).ConfigureAwait(false);
+        });
+
         Register("storage.delete", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<DeleteParams>(parameters, "storage.delete");
@@ -292,6 +313,29 @@ public sealed class BridgeDispatcher : IDisposable
             await _storageRegistry.DeleteAsync(address, options, ct).ConfigureAwait(false);
             return new { deleted = true };
         });
+
+        Register("storage.getRecycleBinInfo", (_, ct) =>
+            Task.Run<object?>(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                return _shellFileOperations.GetRecycleBinInfo();
+            }, ct));
+
+        Register("storage.openRecycleBin", (_, ct) =>
+            Task.Run<object?>(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                _shellFileOperations.OpenRecycleBin();
+                return new { opened = true };
+            }, ct));
+
+        Register("storage.emptyRecycleBin", (_, ct) =>
+            Task.Run<object?>(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                _shellFileOperations.EmptyRecycleBin();
+                return new { emptied = true };
+            }, ct));
 
         Register("storage.watchDirectory", (parameters, _) =>
         {

@@ -37,6 +37,17 @@ public interface IStorageProvider
         ConflictResolution conflictResolution = ConflictResolution.Fail,
         CancellationToken cancellationToken = default);
 
+    Task<FileNodeDto> CopyAsync(
+        string sourcePath,
+        string destinationPath,
+        ConflictResolution conflictResolution = ConflictResolution.Fail,
+        CancellationToken cancellationToken = default) =>
+        throw new StorageException(
+            StorageErrorCode.UnsupportedOperation,
+            $"Storage volume '{VolumeId}' does not support same-volume copy.",
+            VolumeId,
+            sourcePath);
+
     Task DeleteAsync(
         string path,
         DeleteOptions? options = null,

@@ -2,10 +2,12 @@ import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react'
 import {
   ClipboardState,
   CloudMountConfig,
+  ConflictResolution,
   ContextMenuState,
   FileNode,
   FinderTab,
   NfsMountConfig,
+  RecycleBinInfo,
   SortDirection,
   SortField,
   SpecialLocation,
@@ -25,13 +27,18 @@ import { MountModal } from './components/MountModal';
 import { ContextMenu } from './components/ContextMenu';
 import { TransferPopover } from './components/TransferPopover';
 import { PathStatusBar } from './components/PathStatusBar';
+import { ConfirmDialog } from './components/ConfirmDialog';
+import { ConflictDialog } from './components/ConflictDialog';
 import {
+  BridgeRpcError,
   DirectoryChangedEvent,
   hostBridge,
   StorageVolumesChangedEvent,
   WindowStateSnapshot,
 } from './bridge/hostBridge';
 import {
+  combineStoragePath,
+  getParentStoragePath,
   getStoragePathSegments,
   normalizeStoragePath,
   toStorageNodeId,
@@ -219,10 +226,39 @@ export const App: React.FC = () => {
   const [transfers, setTransfers] = useState<TransferTask[]>([]);
   const [transferPopoverOpen, setTransferPopoverOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [recycleBinInfo, setRecycleBinInfo] = useState<RecycleBinInfo | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    description: string;
+    details?: string[];
+    confirmLabel: string;
+    destructive?: boolean;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [conflictPrompt, setConflictPrompt] = useState<{
+    mode: 'copy' | 'cut';
+    itemName: string;
+    targetFolderName: string;
+    remainingCount: number;
+    resolve: (
+      choice: { resolution: Exclude<ConflictResolution, 'fail'>; applyToAll: boolean } | null
+    ) => void;
+  } | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
   }, []);
+
+  const refreshRecycleBinInfo = useCallback(async () => {
+    if (!isDesktopHost) return;
+    try {
+      const info = await hostBridge.storage.getRecycleBinInfo();
+      setRecycleBinInfo(info);
+    } catch {
+      // Ignore transient errors querying system Recycle Bin.
+    }
+  }, [isDesktopHost]);
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -365,13 +401,14 @@ export const App: React.FC = () => {
     });
 
     void syncLocalVolumes(true);
+    void refreshRecycleBinInfo();
 
     return () => {
       active = false;
       unsubscribeWindow();
       unsubscribeVolumes();
     };
-  }, [isDesktopHost, syncLocalVolumes]);
+  }, [isDesktopHost, syncLocalVolumes, refreshRecycleBinInfo]);
 
   const handleMinimizeWindow = useCallback(() => {
     if (isDesktopHost) {
@@ -601,6 +638,9 @@ export const App: React.FC = () => {
     if (activeTab.location.type !== 'folder') {
       activeLocalTargetRef.current = null;
       void hostBridge.storage.unwatchDirectory('active').catch(() => {});
+      if (activeTab.location.type === 'trash') {
+        void refreshRecycleBinInfo();
+      }
       return;
     }
 
@@ -813,7 +853,12 @@ export const App: React.FC = () => {
     [files, activeTab.selectedIds]
   );
 
-  const trashCount = useMemo(() => files.filter((f) => f.trashed).length, [files]);
+  const trashCount = useMemo(
+    () =>
+      files.filter((f) => f.trashed).length +
+      (recycleBinInfo?.supported ? recycleBinInfo.itemCount : 0),
+    [files, recycleBinInfo]
+  );
 
   // Trigger simulated smooth cross-storage transfer progress
   const enqueueTransfer = useCallback(
@@ -881,6 +926,309 @@ export const App: React.FC = () => {
     [realLocalVolumeIds]
   );
 
+  const askConflictResolution = useCallback(
+    (
+      mode: 'copy' | 'cut',
+      itemName: string,
+      targetFolderName: string,
+      remainingCount: number
+    ): Promise<{ resolution: Exclude<ConflictResolution, 'fail'>; applyToAll: boolean } | null> =>
+      new Promise((resolve) => {
+        setConflictPrompt({
+          mode,
+          itemName,
+          targetFolderName,
+          remainingCount,
+          resolve: (choice) => {
+            setConflictPrompt(null);
+            resolve(choice);
+          },
+        });
+      }),
+    []
+  );
+
+  const refreshActiveLocalIfMatching = useCallback(
+    async (folderIds: Array<string | null | undefined>) => {
+      const target = activeLocalTargetRef.current;
+      if (!target) return;
+      if (folderIds.length === 0 || folderIds.includes(target.folderId)) {
+        await refreshLocalDirectory(target.address, target.folderId, { silentError: true });
+      }
+    },
+    [refreshLocalDirectory]
+  );
+
+  const evictLocalNodesFromState = useCallback((deletedIds: string[]) => {
+    if (deletedIds.length === 0) return;
+    const deletedSet = new Set(deletedIds);
+    const prefixes = deletedIds.map((id) => `${id}/`);
+    const isDeletedOrDescendant = (candidateId: string): boolean =>
+      deletedSet.has(candidateId) || prefixes.some((prefix) => candidateId.startsWith(prefix));
+
+    setFiles((prev) => prev.filter((node) => !isDeletedOrDescendant(node.id)));
+    setTabs((prev) =>
+      prev.map((tab) => {
+        if (tab.selectedIds.length === 0) return tab;
+        const remaining = tab.selectedIds.filter((id) => !isDeletedOrDescendant(id));
+        return remaining.length === tab.selectedIds.length
+          ? tab
+          : { ...tab, selectedIds: remaining };
+      })
+    );
+    setClipboard((prev) => {
+      if (!prev) return prev;
+      const remaining = prev.itemIds.filter((id) => !isDeletedOrDescendant(id));
+      return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
+    });
+  }, []);
+
+  const reconcileMovedLocalSubtree = useCallback(
+    (
+      oldId: string,
+      oldPath: string,
+      movedNode: FileNode,
+      options?: { selectInActiveTabId?: string }
+    ) => {
+      const newId = movedNode.id;
+      const newPath = movedNode.path ?? parseStorageNodeId(newId)?.path ?? oldPath;
+      const oldIdPrefix = `${oldId}/`;
+      const newIdPrefix = `${newId}/`;
+      const oldPathPrefix = oldPath === '/' ? '/' : `${oldPath}/`;
+
+      const remapId = (candidateId: string): string => {
+        if (candidateId === oldId) return newId;
+        if (candidateId.startsWith(oldIdPrefix)) {
+          return `${newId}${candidateId.slice(oldId.length)}`;
+        }
+        return candidateId;
+      };
+
+      const remapLocation = (loc: SpecialLocation): SpecialLocation =>
+        loc.type === 'folder' ? { type: 'folder', folderId: remapId(loc.folderId) } : loc;
+
+      setFiles((prev) => {
+        const withoutOverwrittenDest = prev.filter(
+          (f) =>
+            f.id === oldId ||
+            f.id.startsWith(oldIdPrefix) ||
+            (f.id !== newId && !f.id.startsWith(newIdPrefix))
+        );
+
+        let replacedRoot = false;
+        const remapped = withoutOverwrittenDest.map((f) => {
+          if (f.id === oldId) {
+            replacedRoot = true;
+            return { ...movedNode, starred: f.starred };
+          }
+          if (f.id.startsWith(oldIdPrefix)) {
+            const nextId = remapId(f.id);
+            const nextParentId = f.parentId ? remapId(f.parentId) : f.parentId;
+            const nextPath =
+              f.path && f.path.startsWith(oldPathPrefix)
+                ? `${newPath}${f.path.slice(oldPath.length)}`
+                : f.path;
+            const nextParentPath =
+              f.parentPath === oldPath
+                ? newPath
+                : f.parentPath && f.parentPath.startsWith(oldPathPrefix)
+                  ? `${newPath}${f.parentPath.slice(oldPath.length)}`
+                  : f.parentPath;
+            return {
+              ...f,
+              id: nextId,
+              parentId: nextParentId,
+              path: nextPath,
+              parentPath: nextParentPath,
+            };
+          }
+          return f;
+        });
+
+        return replacedRoot ? remapped : [...remapped, movedNode];
+      });
+
+      setTabs((prev) =>
+        prev.map((tab) => ({
+          ...tab,
+          location: remapLocation(tab.location),
+          history: tab.history.map(remapLocation),
+          selectedIds:
+            options?.selectInActiveTabId && tab.id === options.selectInActiveTabId
+              ? [newId]
+              : tab.selectedIds.map(remapId),
+        }))
+      );
+
+      setClipboard((prev) =>
+        prev
+          ? {
+              ...prev,
+              itemIds: prev.itemIds.map(remapId),
+            }
+          : prev
+      );
+    },
+    []
+  );
+
+  const reconcileCopiedLocalOverwrite = useCallback(
+    (copiedNode: FileNode) => {
+      const destId = copiedNode.id;
+      const destPrefix = `${destId}/`;
+      const isRegularCopiedDir =
+        copiedNode.kind === 'folder' && !copiedNode.isSymlink && !copiedNode.isJunction;
+      const currentDest = files.find((f) => f.id === destId);
+      const wasLinkDest = Boolean(currentDest?.isSymlink || currentDest?.isJunction);
+      const evictDescendants = !isRegularCopiedDir || wasLinkDest;
+
+      const cachedDescendants = evictDescendants
+        ? []
+        : files.filter((f) => f.id.startsWith(destPrefix));
+
+      setFiles((prev) => {
+        const previousDest = prev.find((f) => f.id === destId);
+        const shouldEvict =
+          !isRegularCopiedDir || Boolean(previousDest?.isSymlink || previousDest?.isJunction);
+        const filtered = prev.filter(
+          (f) => f.id !== destId && (!shouldEvict || !f.id.startsWith(destPrefix))
+        );
+        const updatedNode =
+          previousDest?.starred !== undefined && copiedNode.starred === undefined
+            ? { ...copiedNode, starred: previousDest.starred }
+            : copiedNode;
+        return [...filtered, updatedNode];
+      });
+
+      if (evictDescendants) {
+        setTabs((prev) =>
+          prev.map((tab) => {
+            if (tab.selectedIds.length === 0) return tab;
+            const remaining = tab.selectedIds.filter((id) => !id.startsWith(destPrefix));
+            return remaining.length === tab.selectedIds.length
+              ? tab
+              : { ...tab, selectedIds: remaining };
+          })
+        );
+
+        setClipboard((prev) => {
+          if (!prev) return prev;
+          const remaining = prev.itemIds.filter((id) => !id.startsWith(destPrefix));
+          return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
+        });
+        return;
+      }
+
+      if (cachedDescendants.length === 0) {
+        return;
+      }
+
+      // Reconcile previously browsed folders inside the merged destination tree so any
+      // nested directory replaced by a symlink/file has its stale descendants evicted while
+      // surviving files keep their starred metadata.
+      const cachedParentIds = Array.from(
+        new Set(
+          cachedDescendants
+            .map((node) => node.parentId)
+            .filter((parentId): parentId is string =>
+              Boolean(parentId && (parentId === destId || parentId.startsWith(destPrefix)))
+            )
+        )
+      ).sort((a, b) => a.length - b.length);
+
+      const previousByIdSnapshot = new Map(files.map((node) => [node.id, node]));
+
+      void (async () => {
+        const invalidatedSubtreePrefixes: string[] = [];
+        const isUnderInvalidated = (candidateId: string): boolean =>
+          invalidatedSubtreePrefixes.some(
+            (prefix) => candidateId === prefix.slice(0, -1) || candidateId.startsWith(prefix)
+          );
+
+        for (const parentId of cachedParentIds) {
+          if (isUnderInvalidated(parentId)) {
+            continue;
+          }
+
+          const parentAddr = parseStorageNodeId(parentId);
+          if (!parentAddr) continue;
+
+          try {
+            const listing = await hostBridge.storage.listDirectory(parentAddr);
+            const nextEntryIds = new Set(listing.entries.map((entry) => entry.id));
+            const replacedLinkSubtreeIds: string[] = [];
+
+            for (const entry of listing.entries) {
+              const prevEntry = previousByIdSnapshot.get(entry.id);
+              const becameLink = Boolean(entry.isSymlink || entry.isJunction);
+              const wasLink = Boolean(prevEntry?.isSymlink || prevEntry?.isJunction);
+              if (becameLink && !wasLink) {
+                replacedLinkSubtreeIds.push(entry.id);
+                invalidatedSubtreePrefixes.push(`${entry.id}/`);
+              }
+            }
+
+            const removedDirectChildIds = cachedDescendants
+              .filter((node) => node.parentId === parentId && !nextEntryIds.has(node.id))
+              .map((node) => node.id);
+
+            for (const removedId of removedDirectChildIds) {
+              invalidatedSubtreePrefixes.push(`${removedId}/`);
+            }
+
+            const removedSet = new Set(removedDirectChildIds);
+            const evictedPrefixes = [
+              ...removedDirectChildIds.map((id) => `${id}/`),
+              ...replacedLinkSubtreeIds.map((id) => `${id}/`),
+            ];
+            const isEvictedDescendant = (candidateId: string): boolean =>
+              removedSet.has(candidateId) ||
+              evictedPrefixes.some((prefix) => candidateId.startsWith(prefix));
+
+            setFiles((prev) => {
+              const prevMap = new Map(prev.map((n) => [n.id, n]));
+              const kept = prev.filter(
+                (n) => n.parentId !== parentId && !isEvictedDescendant(n.id)
+              );
+              const merged = new Map(kept.map((n) => [n.id, n]));
+              for (const entry of listing.entries) {
+                const prevEntry = prevMap.get(entry.id);
+                merged.set(
+                  entry.id,
+                  prevEntry?.starred !== undefined && entry.starred === undefined
+                    ? { ...entry, starred: prevEntry.starred }
+                    : entry
+                );
+              }
+              return Array.from(merged.values());
+            });
+
+            if (removedDirectChildIds.length > 0 || replacedLinkSubtreeIds.length > 0) {
+              setTabs((prev) =>
+                prev.map((tab) => {
+                  if (tab.selectedIds.length === 0) return tab;
+                  const remaining = tab.selectedIds.filter((id) => !isEvictedDescendant(id));
+                  return remaining.length === tab.selectedIds.length
+                    ? tab
+                    : { ...tab, selectedIds: remaining };
+                })
+              );
+              setClipboard((prev) => {
+                if (!prev) return prev;
+                const remaining = prev.itemIds.filter((id) => !isEvictedDescendant(id));
+                return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
+              });
+            }
+          } catch {
+            invalidatedSubtreePrefixes.push(`${parentId}/`);
+            evictLocalNodesFromState([parentId]);
+          }
+        }
+      })();
+    },
+    [files, evictLocalNodesFromState]
+  );
+
   // File Operations
   const handleNewFolder = useCallback(() => {
     if (activeTab.location.type !== 'folder') {
@@ -890,13 +1238,9 @@ export const App: React.FC = () => {
     const parentId = activeTab.location.folderId;
     const parentNode = files.find((f) => f.id === parentId);
     if (!parentNode) return;
-    if (isRealLocalVolume(parentNode.volumeId)) {
-      showToast('本地磁盘写操作将在后续版本接入真实文件系统，当前暂不支持新建文件夹');
-      return;
-    }
     const vol = volumes.find((v) => v.id === parentNode.volumeId);
-    if (vol?.nfsConfig?.readOnly) {
-      showToast('当前 NFS 共享卷为只读挂载，无法创建文件夹');
+    if (vol?.readOnly || vol?.nfsConfig?.readOnly) {
+      showToast('当前卷为只读挂载，无法创建文件夹');
       return;
     }
 
@@ -907,6 +1251,43 @@ export const App: React.FC = () => {
     let idx = 2;
     while (existingNames.has(baseName)) {
       baseName = `未命名文件夹 ${idx++}`;
+    }
+
+    if (isRealLocalVolume(parentNode.volumeId)) {
+      const parentAddr = parseStorageNodeId(parentId);
+      if (!parentAddr) return;
+
+      void (async () => {
+        let candidateName = baseName;
+        let attemptIdx = idx;
+        for (let attempt = 0; attempt < 20; attempt++) {
+          const targetAddress: StorageAddress = {
+            volumeId: parentAddr.volumeId,
+            path: combineStoragePath(parentAddr.path, candidateName),
+          };
+          try {
+            const created = await hostBridge.storage.createDirectory(targetAddress);
+            setFiles((prev) => {
+              const filtered = prev.filter((n) => n.id !== created.id);
+              return [...filtered, created];
+            });
+            handleSelectIds([created.id]);
+            setRenamingId(created.id);
+            void refreshActiveLocalIfMatching([parentId]);
+            return;
+          } catch (err: unknown) {
+            if (err instanceof BridgeRpcError && err.storageError?.errorCode === 'ALREADY_EXISTS') {
+              candidateName = `未命名文件夹 ${attemptIdx++}`;
+              continue;
+            }
+            const message = err instanceof Error ? err.message : '新建文件夹失败';
+            showToast(message);
+            return;
+          }
+        }
+        showToast('新建文件夹失败：未能找到可用的文件夹名称');
+      })();
+      return;
     }
 
     const now = new Date().toISOString();
@@ -931,83 +1312,135 @@ export const App: React.FC = () => {
     setFiles((prev) => [...prev, newFolder]);
     handleSelectIds([newId]);
     setRenamingId(newId);
-  }, [activeTab.location, files, volumes, isRealLocalVolume, handleSelectIds, showToast]);
+  }, [
+    activeTab.location,
+    files,
+    volumes,
+    isRealLocalVolume,
+    handleSelectIds,
+    refreshActiveLocalIfMatching,
+    showToast,
+  ]);
 
   const handleStartRename = useCallback(
     (id: string) => {
       const target = files.find((f) => f.id === id);
-      if (isRealLocalVolume(target?.volumeId)) {
-        showToast('本地磁盘写操作将在后续版本接入真实文件系统，当前暂不支持重命名');
+      if (!target) return;
+      const vol = volumes.find((v) => v.id === target.volumeId);
+      if (vol?.readOnly || vol?.nfsConfig?.readOnly) {
+        showToast('当前卷为只读挂载，无法重命名');
         return;
       }
       setRenamingId(id);
     },
-    [files, isRealLocalVolume, showToast]
+    [files, volumes, showToast]
   );
 
   const handleCommitRename = useCallback(
     (id: string, newName: string) => {
       const target = files.find((f) => f.id === id);
-      if (isRealLocalVolume(target?.volumeId)) {
-        setRenamingId(null);
-        showToast('本地磁盘写操作将在后续版本接入真实文件系统，当前暂不支持重命名');
+      const trimmed = newName.trim();
+      setRenamingId(null);
+
+      if (!target || !trimmed || trimmed === target.name) {
         return;
       }
+
+      if (
+        trimmed === '.' ||
+        trimmed === '..' ||
+        trimmed.includes('/') ||
+        trimmed.includes('\\') ||
+        trimmed.includes('\0')
+      ) {
+        showToast('名称不能包含路径分隔符（/、\\）或为保留路径（. / ..）');
+        return;
+      }
+
+      if (isRealLocalVolume(target.volumeId)) {
+        const sourceAddr = parseStorageNodeId(target.id);
+        if (!sourceAddr) return;
+        const parentPath = getParentStoragePath(sourceAddr.path);
+        if (parentPath === null) {
+          showToast('无法重命名磁盘根目录');
+          return;
+        }
+        const destAddr: StorageAddress = {
+          volumeId: sourceAddr.volumeId,
+          path: combineStoragePath(parentPath, trimmed),
+        };
+
+        void (async () => {
+          try {
+            const renamed = await hostBridge.storage.move(sourceAddr, destAddr, 'fail');
+            reconcileMovedLocalSubtree(target.id, sourceAddr.path, renamed, {
+              selectInActiveTabId: activeTab.id,
+            });
+            await refreshActiveLocalIfMatching([target.parentId]);
+          } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : '重命名失败';
+            showToast(message);
+          }
+        })();
+        return;
+      }
+
       setFiles((prev) =>
         prev.map((f) =>
           f.id === id
-            ? { ...f, name: newName, modifiedAt: new Date().toISOString() }
+            ? { ...f, name: trimmed, modifiedAt: new Date().toISOString() }
             : f
         )
       );
-      setRenamingId(null);
     },
-    [files, isRealLocalVolume, showToast]
+    [
+      activeTab.id,
+      files,
+      isRealLocalVolume,
+      reconcileMovedLocalSubtree,
+      refreshActiveLocalIfMatching,
+      showToast,
+    ]
   );
 
   const handleCopy = useCallback(() => {
     if (activeTab.selectedIds.length === 0) return;
     const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
-    if (selected.some((f) => isRealLocalVolume(f.volumeId))) {
-      showToast('本地磁盘文件复制将在后续版本接入真实传输引擎，当前暂不支持');
-      return;
-    }
+    if (selected.length === 0) return;
     const first = selected[0];
     setClipboard({
       mode: 'copy',
-      itemIds: activeTab.selectedIds,
-      sourceVolumeId: first?.volumeId ?? '',
+      itemIds: selected.map((f) => f.id),
+      sourceVolumeId: first.volumeId,
     });
-    showToast(`已拷贝 ${activeTab.selectedIds.length} 个项目`);
-  }, [activeTab.selectedIds, files, isRealLocalVolume, showToast]);
+    showToast(`已拷贝 ${selected.length} 个项目`);
+  }, [activeTab.selectedIds, files, showToast]);
 
   const handleCut = useCallback(() => {
     if (activeTab.selectedIds.length === 0) return;
     const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
-    if (selected.some((f) => isRealLocalVolume(f.volumeId))) {
-      showToast('本地磁盘文件移动将在后续版本接入真实文件系统，当前暂不支持');
+    if (selected.length === 0) return;
+    const first = selected[0];
+    const vol = volumes.find((v) => v.id === first.volumeId);
+    if (vol?.readOnly || vol?.nfsConfig?.readOnly) {
+      showToast('当前卷为只读挂载，无法剪切');
       return;
     }
-    const first = selected[0];
     setClipboard({
       mode: 'cut',
-      itemIds: activeTab.selectedIds,
-      sourceVolumeId: first?.volumeId ?? '',
+      itemIds: selected.map((f) => f.id),
+      sourceVolumeId: first.volumeId,
     });
-    showToast(`已剪切 ${activeTab.selectedIds.length} 个项目`);
-  }, [activeTab.selectedIds, files, isRealLocalVolume, showToast]);
+    showToast(`已剪切 ${selected.length} 个项目`);
+  }, [activeTab.selectedIds, files, volumes, showToast]);
 
   const performTransferToFolder = useCallback(
     (itemIds: string[], targetFolderId: string, mode: 'copy' | 'cut') => {
       const targetFolder = files.find((f) => f.id === targetFolderId);
       if (!targetFolder) return;
       const targetVol = volumes.find((v) => v.id === targetFolder.volumeId);
-      if (isRealLocalVolume(targetFolder.volumeId)) {
-        showToast('本地磁盘文件写入将在后续版本接入真实传输引擎，当前暂不支持');
-        return;
-      }
-      if (targetVol?.nfsConfig?.readOnly) {
-        showToast('目标 NFS 共享卷为只读挂载，操作已取消');
+      if (targetVol?.readOnly || targetVol?.nfsConfig?.readOnly) {
+        showToast('目标卷为只读挂载，操作已取消');
         return;
       }
 
@@ -1030,8 +1463,144 @@ export const App: React.FC = () => {
           !(mode === 'cut' && f.parentId === targetFolderId)
       );
       if (sourceNodes.length === 0) return;
-      if (sourceNodes.some((n) => isRealLocalVolume(n.volumeId))) {
-        showToast('本地磁盘文件传输将在后续版本接入真实传输引擎，当前暂不支持');
+
+      const targetIsRealLocal = isRealLocalVolume(targetFolder.volumeId);
+      const anySourceIsRealLocal = sourceNodes.some((n) => isRealLocalVolume(n.volumeId));
+
+      if (targetIsRealLocal || anySourceIsRealLocal) {
+        const allSameLocalVolume =
+          targetIsRealLocal &&
+          sourceNodes.every((n) => n.volumeId === targetFolder.volumeId);
+
+        if (!allSameLocalVolume) {
+          showToast('跨卷传输将在后续版本（M4 异步传输引擎）接入，当前支持同卷移动与复制');
+          return;
+        }
+
+        const targetAddr = parseStorageNodeId(targetFolderId);
+        if (!targetAddr) return;
+
+        void (async () => {
+          let applyAllResolution: Exclude<ConflictResolution, 'fail'> | null = null;
+          let succeededCount = 0;
+          let skippedCount = 0;
+          const touchedParentIds = new Set<string>([targetFolderId]);
+          const movedIds: string[] = [];
+          const movedClipboardIds = new Set<string>();
+
+          for (let i = 0; i < sourceNodes.length; i++) {
+            const src = sourceNodes[i];
+            const sourceAddr = parseStorageNodeId(src.id);
+            if (!sourceAddr) continue;
+            if (src.parentId) touchedParentIds.add(src.parentId);
+
+            const destAddr: StorageAddress = {
+              volumeId: targetAddr.volumeId,
+              path: combineStoragePath(targetAddr.path, src.name),
+            };
+            const isSameFolderDuplicate =
+              mode === 'copy' && src.parentId === targetFolderId;
+
+            const executeOp = (resolution: ConflictResolution) =>
+              mode === 'cut'
+                ? hostBridge.storage.move(sourceAddr, destAddr, resolution)
+                : hostBridge.storage.copy(sourceAddr, destAddr, resolution);
+
+            const initialResolution: ConflictResolution = isSameFolderDuplicate
+              ? 'keepBoth'
+              : applyAllResolution && applyAllResolution !== 'skip'
+                ? applyAllResolution
+                : 'fail';
+
+            try {
+              const result = await executeOp(initialResolution);
+              if (mode === 'cut') {
+                reconcileMovedLocalSubtree(src.id, sourceAddr.path, result);
+                movedClipboardIds.add(src.id);
+                movedClipboardIds.add(result.id);
+              } else if (initialResolution === 'overwrite') {
+                reconcileCopiedLocalOverwrite(result);
+              }
+              succeededCount += 1;
+              movedIds.push(result.id);
+            } catch (err: unknown) {
+              if (
+                err instanceof BridgeRpcError &&
+                err.storageError?.errorCode === 'ALREADY_EXISTS'
+              ) {
+                if (applyAllResolution === 'skip') {
+                  skippedCount += 1;
+                  continue;
+                }
+
+                const choice = await askConflictResolution(
+                  mode,
+                  src.name,
+                  targetFolder.name,
+                  sourceNodes.length - i - 1
+                );
+                if (!choice) {
+                  showToast('已取消剩余操作');
+                  break;
+                }
+                if (choice.applyToAll) {
+                  applyAllResolution = choice.resolution;
+                }
+                if (choice.resolution === 'skip') {
+                  skippedCount += 1;
+                  continue;
+                }
+                try {
+                  const retried = await executeOp(choice.resolution);
+                  if (mode === 'cut') {
+                    reconcileMovedLocalSubtree(src.id, sourceAddr.path, retried);
+                    movedClipboardIds.add(src.id);
+                    movedClipboardIds.add(retried.id);
+                  } else if (choice.resolution === 'overwrite') {
+                    reconcileCopiedLocalOverwrite(retried);
+                  }
+                  succeededCount += 1;
+                  movedIds.push(retried.id);
+                } catch (retryErr: unknown) {
+                  const message = retryErr instanceof Error ? retryErr.message : '操作失败';
+                  showToast(message);
+                }
+              } else {
+                const message = err instanceof Error ? err.message : '文件操作失败';
+                showToast(message);
+              }
+            }
+          }
+
+          await refreshActiveLocalIfMatching(Array.from(touchedParentIds));
+          if (mode === 'cut' && succeededCount > 0) {
+            handleSelectIds(
+              activeTab.location.type === 'folder' && activeTab.location.folderId === targetFolderId
+                ? movedIds
+                : []
+            );
+            setClipboard((prev) => {
+              if (!prev || prev.mode !== 'cut') return prev;
+              const remaining = prev.itemIds.filter((id) => !movedClipboardIds.has(id));
+              return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
+            });
+          } else if (mode === 'copy' && succeededCount > 0) {
+            if (
+              activeTab.location.type === 'folder' &&
+              activeTab.location.folderId === targetFolderId
+            ) {
+              handleSelectIds(movedIds);
+            }
+          }
+
+          if (succeededCount > 0) {
+            const verb = mode === 'cut' ? '移动' : '复制';
+            const skipNote = skippedCount > 0 ? `，已跳过 ${skippedCount} 项` : '';
+            showToast(`已${verb} ${succeededCount} 个项目到「${targetFolder.name}」${skipNote}`);
+          } else if (skippedCount > 0) {
+            showToast(`已跳过 ${skippedCount} 个同名项目`);
+          }
+        })();
         return;
       }
 
@@ -1091,7 +1660,19 @@ export const App: React.FC = () => {
 
       if (mode === 'cut') setClipboard(null);
     },
-    [files, volumes, isRealLocalVolume, enqueueTransfer, showToast, handleSelectIds]
+    [
+      activeTab.location,
+      files,
+      volumes,
+      isRealLocalVolume,
+      askConflictResolution,
+      reconcileMovedLocalSubtree,
+      reconcileCopiedLocalOverwrite,
+      refreshActiveLocalIfMatching,
+      enqueueTransfer,
+      showToast,
+      handleSelectIds,
+    ]
   );
 
   const handlePaste = useCallback(() => {
@@ -1099,17 +1680,143 @@ export const App: React.FC = () => {
     performTransferToFolder(clipboard.itemIds, activeTab.location.folderId, clipboard.mode);
   }, [clipboard, activeTab.location, performTransferToFolder]);
 
+  const executePermanentDelete = useCallback(
+    async (targets: FileNode[]) => {
+      const localTargets = targets.filter((f) => isRealLocalVolume(f.volumeId));
+      const mockTargets = targets.filter((f) => !isRealLocalVolume(f.volumeId));
+
+      let deletedCount = 0;
+      const deletedLocalIds: string[] = [];
+      const touchedParentIds = new Set<string>();
+
+      for (const node of localTargets) {
+        const addr = parseStorageNodeId(node.id);
+        if (!addr) continue;
+        if (node.parentId) touchedParentIds.add(node.parentId);
+        try {
+          await hostBridge.storage.delete(addr, { recursive: true, useRecycleBin: false });
+          deletedLocalIds.push(node.id);
+          deletedCount += 1;
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : `永久删除「${node.name}」失败`;
+          showToast(message);
+        }
+      }
+
+      if (deletedLocalIds.length > 0) {
+        evictLocalNodesFromState(deletedLocalIds);
+      }
+
+      if (mockTargets.length > 0) {
+        const mockIds = new Set(mockTargets.map((f) => f.id));
+        setFiles((prev) => prev.filter((f) => !mockIds.has(f.id)));
+        deletedCount += mockTargets.length;
+      }
+
+      if (localTargets.length > 0) {
+        await refreshActiveLocalIfMatching(Array.from(touchedParentIds));
+      }
+
+      if (deletedCount > 0) {
+        handleSelectIds([]);
+        showToast(`已永久删除 ${deletedCount} 个项目`);
+      }
+    },
+    [
+      isRealLocalVolume,
+      evictLocalNodesFromState,
+      refreshActiveLocalIfMatching,
+      handleSelectIds,
+      showToast,
+    ]
+  );
+
+  const handlePermanentDeleteSelected = useCallback(() => {
+    if (activeTab.selectedIds.length === 0) return;
+    const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
+    if (selected.length === 0) return;
+
+    const names = selected.map((f) => f.name);
+    const title =
+      selected.length === 1
+        ? `永久删除「${selected[0].name}」？`
+        : `永久删除所选的 ${selected.length} 个项目？`;
+
+    setConfirmDialog({
+      title,
+      description: '永久删除将跳过回收站且无法撤销，请确认是否继续。',
+      details: names,
+      confirmLabel: '永久删除',
+      destructive: true,
+      onConfirm: async () => {
+        await executePermanentDelete(selected);
+      },
+    });
+  }, [activeTab.selectedIds, files, executePermanentDelete]);
+
   const handleDeleteSelected = useCallback(() => {
     if (activeTab.selectedIds.length === 0) return;
     const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
-    if (selected.some((f) => isRealLocalVolume(f.volumeId))) {
-      showToast('本地磁盘删除与回收站集成将在后续版本接入，当前暂不支持');
+    if (selected.length === 0) return;
+
+    if (activeTab.location.type === 'trash') {
+      handlePermanentDeleteSelected();
       return;
     }
-    if (activeTab.location.type === 'trash') {
-      setFiles((prev) => prev.filter((f) => !activeTab.selectedIds.includes(f.id)));
-      handleSelectIds([]);
-      showToast('已永久删除所选项目');
+
+    const localTargets = selected.filter((f) => isRealLocalVolume(f.volumeId));
+    const mockTargets = selected.filter((f) => !isRealLocalVolume(f.volumeId));
+
+    if (localTargets.length > 0) {
+      const targetVol = volumes.find((v) => v.id === localTargets[0].volumeId);
+      if (targetVol?.capabilities && !targetVol.capabilities.supportsRecycleBin) {
+        // On non-Windows hosts where Recycle Bin is unavailable, ask before permanent deletion.
+        handlePermanentDeleteSelected();
+        return;
+      }
+
+      void (async () => {
+        let recycledCount = 0;
+        const recycledLocalIds: string[] = [];
+        const touchedParentIds = new Set<string>();
+
+        for (const node of localTargets) {
+          const addr = parseStorageNodeId(node.id);
+          if (!addr) continue;
+          if (node.parentId) touchedParentIds.add(node.parentId);
+          try {
+            await hostBridge.storage.delete(addr, { recursive: true, useRecycleBin: true });
+            recycledLocalIds.push(node.id);
+            recycledCount += 1;
+          } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : `移至回收站失败：${node.name}`;
+            showToast(message);
+          }
+        }
+
+        if (recycledLocalIds.length > 0) {
+          evictLocalNodesFromState(recycledLocalIds);
+        }
+
+        if (mockTargets.length > 0) {
+          const mockIds = new Set(mockTargets.map((f) => f.id));
+          setFiles((prev) =>
+            prev.map((f) =>
+              mockIds.has(f.id)
+                ? { ...f, trashed: true, originalParentId: f.parentId }
+                : f
+            )
+          );
+        }
+
+        await refreshActiveLocalIfMatching(Array.from(touchedParentIds));
+        void refreshRecycleBinInfo();
+
+        if (recycledCount > 0) {
+          handleSelectIds([]);
+          showToast(`已将 ${recycledCount} 个项目移至系统回收站`);
+        }
+      })();
       return;
     }
 
@@ -1122,7 +1829,19 @@ export const App: React.FC = () => {
     );
     handleSelectIds([]);
     showToast(`已将 ${activeTab.selectedIds.length} 个项目移到废纸篓`);
-  }, [activeTab.selectedIds, activeTab.location.type, files, isRealLocalVolume, handleSelectIds, showToast]);
+  }, [
+    activeTab.selectedIds,
+    activeTab.location.type,
+    files,
+    volumes,
+    isRealLocalVolume,
+    evictLocalNodesFromState,
+    handlePermanentDeleteSelected,
+    refreshActiveLocalIfMatching,
+    refreshRecycleBinInfo,
+    handleSelectIds,
+    showToast,
+  ]);
 
   const handleRestoreFromTrash = useCallback(
     (ids: string[]) => {
@@ -1140,10 +1859,52 @@ export const App: React.FC = () => {
   );
 
   const handleEmptyTrash = useCallback(() => {
-    setFiles((prev) => prev.filter((f) => !f.trashed));
-    handleSelectIds([]);
-    showToast('已清倒废纸篓');
-  }, [handleSelectIds, showToast]);
+    const trashedCount = files.filter((f) => f.trashed).length;
+    if (trashedCount === 0) return;
+    setConfirmDialog({
+      title: `清倒废纸篓中的 ${trashedCount} 个项目？`,
+      description: '清倒后这些项目将被永久删除且无法恢复。',
+      confirmLabel: '清倒废纸篓',
+      destructive: true,
+      onConfirm: () => {
+        setFiles((prev) => prev.filter((f) => !f.trashed));
+        handleSelectIds([]);
+        showToast('已清倒废纸篓');
+      },
+    });
+  }, [files, handleSelectIds, showToast]);
+
+  const handleOpenSystemRecycleBin = useCallback(() => {
+    void hostBridge.storage
+      .openRecycleBin()
+      .catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : '无法打开 Windows 系统回收站';
+        showToast(message);
+      });
+  }, [showToast]);
+
+  const handleEmptySystemRecycleBin = useCallback(() => {
+    const count = recycleBinInfo?.itemCount ?? 0;
+    setConfirmDialog({
+      title: '清空 Windows 系统回收站？',
+      description:
+        count > 0
+          ? `即将永久清空 Windows 系统回收站中的 ${count} 个项目，此操作无法撤销。`
+          : '即将永久清空 Windows 系统回收站中的所有项目，此操作无法撤销。',
+      confirmLabel: '清空系统回收站',
+      destructive: true,
+      onConfirm: async () => {
+        try {
+          await hostBridge.storage.emptyRecycleBin();
+          await refreshRecycleBinInfo();
+          showToast('已清空 Windows 系统回收站');
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : '清空系统回收站失败';
+          showToast(message);
+        }
+      },
+    });
+  }, [recycleBinInfo, refreshRecycleBinInfo, showToast]);
 
   const handleOpenNode = useCallback(
     (node: FileNode) => {
@@ -1463,7 +2224,7 @@ export const App: React.FC = () => {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
-      if (inInput || mountModal.open) return;
+      if (inInput || mountModal.open || confirmDialog || conflictPrompt) return;
 
       if (e.key === ' ' && !quickLookId) {
         if (activeTab.selectedIds.length > 0) {
@@ -1475,7 +2236,11 @@ export const App: React.FC = () => {
         handleStartRename(activeTab.selectedIds[0]);
       } else if (e.key === 'Delete' && activeTab.selectedIds.length > 0) {
         e.preventDefault();
-        handleDeleteSelected();
+        if (e.shiftKey) {
+          handlePermanentDeleteSelected();
+        } else {
+          handleDeleteSelected();
+        }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') {
         e.preventDefault();
         setInspectorOpen((v) => !v);
@@ -1509,12 +2274,15 @@ export const App: React.FC = () => {
     activeTab.selectedIds,
     quickLookId,
     mountModal.open,
+    confirmDialog,
+    conflictPrompt,
     clipboard,
     handleCopy,
     handleCut,
     handlePaste,
     handleStartRename,
     handleDeleteSelected,
+    handlePermanentDeleteSelected,
     handleNewTab,
   ]);
 
@@ -1644,6 +2412,10 @@ export const App: React.FC = () => {
               onNewFolder={handleNewFolder}
               onRestoreFromTrash={handleRestoreFromTrash}
               onEmptyTrash={handleEmptyTrash}
+              recycleBinInfo={recycleBinInfo}
+              onOpenSystemRecycleBin={handleOpenSystemRecycleBin}
+              onEmptySystemRecycleBin={handleEmptySystemRecycleBin}
+              onRefreshRecycleBin={() => void refreshRecycleBinInfo()}
               onQuickLook={(node) => setQuickLookId(node.id)}
               onDropOnFolder={(targetFolderId, draggedIds) =>
                 performTransferToFolder(draggedIds, targetFolderId, 'cut')
@@ -1722,12 +2494,16 @@ export const App: React.FC = () => {
         canPaste={
           !!clipboard &&
           activeTab.location.type === 'folder' &&
-          !isRealLocalVolume(locationInfo.volume?.id)
+          !locationInfo.volume?.readOnly &&
+          !locationInfo.volume?.nfsConfig?.readOnly &&
+          (!isRealLocalVolume(locationInfo.volume?.id) ||
+            clipboard.sourceVolumeId === locationInfo.volume?.id)
         }
         isTrashView={activeTab.location.type === 'trash'}
         canCreateFolder={
           activeTab.location.type === 'folder' &&
-          !isRealLocalVolume(locationInfo.volume?.id)
+          !locationInfo.volume?.readOnly &&
+          !locationInfo.volume?.nfsConfig?.readOnly
         }
         onClose={() => setContextMenu(null)}
         onOpen={handleOpenNode}
@@ -1738,9 +2514,46 @@ export const App: React.FC = () => {
         onCut={handleCut}
         onPaste={handlePaste}
         onDelete={handleDeleteSelected}
+        onPermanentDelete={handlePermanentDeleteSelected}
         onRestore={() => handleRestoreFromTrash(activeTab.selectedIds)}
         onShowInfo={() => setInspectorOpen(true)}
         onNewFolder={handleNewFolder}
+      />
+
+      <ConfirmDialog
+        open={Boolean(confirmDialog)}
+        title={confirmDialog?.title ?? ''}
+        description={confirmDialog?.description ?? ''}
+        details={confirmDialog?.details}
+        confirmLabel={confirmDialog?.confirmLabel}
+        destructive={confirmDialog?.destructive ?? true}
+        busy={confirmBusy}
+        onCancel={() => {
+          if (!confirmBusy) setConfirmDialog(null);
+        }}
+        onConfirm={() => {
+          if (!confirmDialog || confirmBusy) return;
+          const action = confirmDialog.onConfirm;
+          setConfirmBusy(true);
+          void Promise.resolve(action()).finally(() => {
+            setConfirmBusy(false);
+            setConfirmDialog(null);
+          });
+        }}
+      />
+
+      <ConflictDialog
+        open={Boolean(conflictPrompt)}
+        mode={conflictPrompt?.mode ?? 'copy'}
+        itemName={conflictPrompt?.itemName ?? ''}
+        targetFolderName={conflictPrompt?.targetFolderName ?? ''}
+        remainingCount={conflictPrompt?.remainingCount ?? 0}
+        onResolve={(resolution, applyToAll) => {
+          conflictPrompt?.resolve({ resolution, applyToAll });
+        }}
+        onCancel={() => {
+          conflictPrompt?.resolve(null);
+        }}
       />
 
       <TransferPopover

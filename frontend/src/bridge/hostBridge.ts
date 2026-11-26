@@ -8,6 +8,7 @@ import {
   DirectoryWatchResult,
   FileNode,
   ListDirectoryOptions,
+  RecycleBinInfo,
   StorageAddress,
   StorageCategory,
   StorageErrorPayload,
@@ -121,10 +122,11 @@ type EventHandler<T = unknown> = (payload: T) => void;
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
-  timer: number;
+  timer?: number;
 }
 
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
+const LONG_RUNNING_RPC_TIMEOUT_MS = 0; // Disable premature timeout for large local copy/move/delete/recycle-bin operations.
 
 export class HostBridgeClient {
   private nextRequestId = 1;
@@ -209,7 +211,9 @@ export class HostBridgeClient {
       }
 
       this.pending.delete(key);
-      window.clearTimeout(pending.timer);
+      if (pending.timer !== undefined) {
+        window.clearTimeout(pending.timer);
+      }
 
       if (envelope.error) {
         pending.reject(new BridgeRpcError(envelope.error));
@@ -237,10 +241,13 @@ export class HostBridgeClient {
     const wv = this.webView;
     if (wv) {
       return new Promise<TResult>((resolve, reject) => {
-        const timer = window.setTimeout(() => {
-          this.pending.delete(id);
-          reject(new Error(`RPC call '${method}' timed out after ${timeoutMs}ms.`));
-        }, timeoutMs);
+        const timer =
+          Number.isFinite(timeoutMs) && timeoutMs > 0
+            ? window.setTimeout(() => {
+                this.pending.delete(id);
+                reject(new Error(`RPC call '${method}' timed out after ${timeoutMs}ms.`));
+              }, timeoutMs)
+            : undefined;
 
         this.pending.set(id, {
           resolve: resolve as (value: unknown) => void,
@@ -370,20 +377,52 @@ export class HostBridgeClient {
       destination: StorageAddress,
       conflictResolution: ConflictResolution = 'fail'
     ): Promise<FileNode> =>
-      this.call<FileNode>('storage.move', {
-        source,
-        destination,
-        conflictResolution,
-      }),
+      this.call<FileNode>(
+        'storage.move',
+        {
+          source,
+          destination,
+          conflictResolution,
+        },
+        LONG_RUNNING_RPC_TIMEOUT_MS
+      ),
+    copy: (
+      source: StorageAddress,
+      destination: StorageAddress,
+      conflictResolution: ConflictResolution = 'fail'
+    ): Promise<FileNode> =>
+      this.call<FileNode>(
+        'storage.copy',
+        {
+          source,
+          destination,
+          conflictResolution,
+        },
+        LONG_RUNNING_RPC_TIMEOUT_MS
+      ),
     delete: (
       address: StorageAddress,
       options?: DeleteOptions
     ): Promise<{ deleted: boolean }> =>
-      this.call<{ deleted: boolean }>('storage.delete', {
-        volumeId: address.volumeId,
-        path: address.path,
-        ...options,
-      }),
+      this.call<{ deleted: boolean }>(
+        'storage.delete',
+        {
+          volumeId: address.volumeId,
+          path: address.path,
+          ...options,
+        },
+        LONG_RUNNING_RPC_TIMEOUT_MS
+      ),
+    getRecycleBinInfo: (): Promise<RecycleBinInfo> =>
+      this.call<RecycleBinInfo>('storage.getRecycleBinInfo'),
+    openRecycleBin: (): Promise<{ opened: boolean }> =>
+      this.call<{ opened: boolean }>('storage.openRecycleBin'),
+    emptyRecycleBin: (): Promise<{ emptied: boolean }> =>
+      this.call<{ emptied: boolean }>(
+        'storage.emptyRecycleBin',
+        undefined,
+        LONG_RUNNING_RPC_TIMEOUT_MS
+      ),
     watchDirectory: (
       address: StorageAddress,
       watchKey?: string
