@@ -272,6 +272,73 @@ public sealed class NfsVolumeLifecycleTests
     }
 
     [Fact]
+    public async Task NonDefaultNfsPort_IsExplicitlyRejected_WhilePortmapPortIsHonored()
+    {
+        var factory = new FakeNfsClientFactory(_ => new FakeNfsClientSession
+        {
+            Exports = [new NfsExport("/srv/data", ["*"])],
+        });
+
+        var registry = new StorageRegistry();
+        await using var manager = new NfsVolumeManager(registry, factory);
+
+        var discoverEx = await Assert.ThrowsAsync<StorageException>(() =>
+            manager.DiscoverExportsAsync(new NfsDiscoverExportsRequest
+            {
+                Host = "nas.internal",
+                Port = 2050,
+            }));
+        Assert.Equal(StorageErrorCode.UnsupportedOperation, discoverEx.ErrorCode);
+
+        var mountEx = await Assert.ThrowsAsync<StorageException>(() =>
+            manager.MountAsync(new NfsMountRequest
+            {
+                Config = new NfsMountConfigDto
+                {
+                    Host = "nas.internal",
+                    Port = 2050,
+                    ExportPath = "/srv/data",
+                },
+            }));
+        Assert.Equal(StorageErrorCode.UnsupportedOperation, mountEx.ErrorCode);
+        Assert.Empty(factory.CreatedSessions);
+
+        // Non-default PortmapPort is honored and passed through to the client factory.
+        var result = await manager.DiscoverExportsAsync(new NfsDiscoverExportsRequest
+        {
+            Host = "nas.internal",
+            Port = 2049,
+            PortmapPort = 1111,
+        });
+        Assert.Single(result.Exports);
+        var captured = Assert.Single(factory.CapturedConfigs);
+        Assert.Equal(1111, captured.PortmapPort);
+    }
+
+    [Fact]
+    public async Task UnmountAndDisposeAsync_StillDisposesSession_WhenCancellationTokenAlreadyCancelled()
+    {
+        var session = new FakeNfsClientSession();
+        await session.ConnectAsync("10.0.0.8");
+        await session.MountDeviceAsync("/srv/data");
+
+        var provider = new NfsStorageProvider(
+            "vol-nfs-cancel-test",
+            "Cancel Test",
+            new NfsMountConfigDto { Host = "10.0.0.8", ExportPath = "/srv/data" },
+            session);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            provider.UnmountAndDisposeAsync(cts.Token));
+
+        Assert.Equal(1, session.DisposeCount);
+        Assert.False(provider.IsMounted);
+    }
+
+    [Fact]
     public async Task BridgeDispatcher_NfsRpcHandlers_RoundTripDiscoverMountStatUnmount()
     {
         var factory = new FakeNfsClientFactory(_ => new FakeNfsClientSession

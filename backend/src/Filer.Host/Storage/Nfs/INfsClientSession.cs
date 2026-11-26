@@ -139,6 +139,15 @@ public static class NfsConfigValidator
                 volumeId: volumeId);
         }
 
+        if (port != DefaultNfsPort)
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                $"当前 NFSv3 客户端通过 Portmap（默认端口 111）自动发现 mountd/nfsd 端口，暂不支持自定义直连 NFS TCP 端口（收到 {port}，请保持默认 {DefaultNfsPort}，或通过 portmapPort 指定 Portmap 端口）。",
+                volumeId: volumeId,
+                details: $"UnsupportedNfsPortOverride={port}");
+        }
+
         var portmapPort = config.PortmapPort == 0 ? DefaultPortmapPort : config.PortmapPort;
         if (portmapPort is < 1 or > 65535)
         {

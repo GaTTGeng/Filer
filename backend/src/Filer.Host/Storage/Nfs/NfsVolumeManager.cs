@@ -141,7 +141,7 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
 
             var duplicateTarget = _sessions.Values.FirstOrDefault(p =>
                 string.Equals(p.Config.Host, normalizedConfig.Host, StringComparison.OrdinalIgnoreCase) &&
-                p.Config.Port == normalizedConfig.Port &&
+                p.Config.PortmapPort == normalizedConfig.PortmapPort &&
                 string.Equals(p.Config.ExportPath, normalizedConfig.ExportPath, StringComparison.Ordinal));
 
             if (duplicateTarget is not null)
@@ -355,7 +355,7 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
             hostSlug = hostSlug[..24].TrimEnd('-', '.');
         }
 
-        var fingerprintInput = $"{config.Host.Trim().ToLowerInvariant()}|{config.Port}|{config.ExportPath}";
+        var fingerprintInput = $"{config.Host.Trim().ToLowerInvariant()}|{config.PortmapPort}|{config.ExportPath}";
         var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(fingerprintInput));
         var shortHash = Convert.ToHexString(hashBytes[..4]).ToLowerInvariant();
         return $"vol-nfs-{hostSlug}-{shortHash}";

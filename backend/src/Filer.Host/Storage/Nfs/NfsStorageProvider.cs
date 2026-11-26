@@ -69,26 +69,31 @@ public sealed class NfsStorageProvider : IStorageProvider, IAsyncDisposable
         }
     }
 
+    private static readonly TimeSpan VolumeInfoStatTimeout = TimeSpan.FromSeconds(3);
+
     public async Task<StorageVolumeDto> GetVolumeInfoAsync(CancellationToken cancellationToken = default)
     {
         var stat = Volatile.Read(ref _lastKnownStat);
         if (IsMounted)
         {
+            using var statCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            statCts.CancelAfter(VolumeInfoStatTimeout);
+
             try
             {
-                stat = await GetVolumeStatAsync(cancellationToken).ConfigureAwait(false);
+                stat = await GetVolumeStatAsync(statCts.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
-            catch (StorageException ex) when (ex.ErrorCode == StorageErrorCode.Cancelled)
+            catch (StorageException ex) when (ex.ErrorCode == StorageErrorCode.Cancelled && cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
             catch
             {
-                // Preserve last known capacity if FSSTAT fails transiently so volume listing remains resilient.
+                // Preserve last known capacity if FSSTAT times out or fails transiently so volume listing remains resilient.
             }
         }
 
@@ -243,7 +248,9 @@ public sealed class NfsStorageProvider : IStorageProvider, IAsyncDisposable
             return;
         }
 
-        await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // Never cancel waiting for the lifecycle gate once teardown has been claimed,
+        // otherwise the session would be leaked while _unmounted is already set.
+        await _lifecycleGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
             try

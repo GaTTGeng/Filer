@@ -295,41 +295,24 @@ export const App: React.FC = () => {
 
   const syncLocalVolumes = useCallback(async (isInitialLoad: boolean) => {
     try {
-      const [localVolumes, nfsVolumes, folders] = await Promise.all([
+      const [localVolumes, folders] = await Promise.all([
         hostBridge.storage.listVolumes('local'),
-        hostBridge.storage.listVolumes('nfs'),
         hostBridge.storage.listSystemFolders(),
       ]);
 
       const nextLocalIds = new Set(localVolumes.map((v) => v.id));
-      const nextMountedNfsIds = new Set(nfsVolumes.map((v) => v.id));
       const volumeById = new Map(localVolumes.map((v) => [v.id, v]));
 
       setRealLocalVolumeIds(nextLocalIds);
-      setRealNfsVolumeIds((prev) => {
-        const merged = new Set(prev);
-        for (const id of nextMountedNfsIds) {
-          merged.add(id);
-        }
-        return merged;
-      });
       setSystemFolders(folders);
-      setVolumes((prev) => {
-        const nonLocalNonMountedNfs = prev.filter((v) => {
-          if (v.category === 'local') return false;
-          if (v.category === 'nfs' && nextMountedNfsIds.has(v.id)) return false;
-          return true;
-        });
-        return [...localVolumes, ...nonLocalNonMountedNfs, ...nfsVolumes];
-      });
+      setVolumes((prev) => [
+        ...localVolumes,
+        ...prev.filter((v) => v.category !== 'local'),
+      ]);
 
       const structuralNodes = new Map<string, FileNode>();
       for (const vol of localVolumes) {
         const rootNode = buildLocalVolumeRootNode(vol);
-        structuralNodes.set(rootNode.id, rootNode);
-      }
-      for (const vol of nfsVolumes) {
-        const rootNode = buildNfsVolumeRootNode(vol);
         structuralNodes.set(rootNode.id, rootNode);
       }
       for (const folder of folders) {
@@ -405,6 +388,42 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const syncNfsVolumes = useCallback(async () => {
+    try {
+      const nfsVolumes = await hostBridge.storage.listVolumes('nfs');
+      const nextMountedNfsIds = new Set(nfsVolumes.map((v) => v.id));
+
+      setRealNfsVolumeIds((prev) => {
+        const merged = new Set(prev);
+        for (const id of nextMountedNfsIds) {
+          merged.add(id);
+        }
+        return merged;
+      });
+
+      setVolumes((prev) => {
+        const preserved = prev.filter(
+          (v) => !(v.category === 'nfs' && nextMountedNfsIds.has(v.id))
+        );
+        return [...preserved, ...nfsVolumes];
+      });
+
+      if (nfsVolumes.length > 0) {
+        setFiles((prev) => {
+          const byId = new Map(prev.map((n) => [n.id, n]));
+          for (const vol of nfsVolumes) {
+            const rootNode = buildNfsVolumeRootNode(vol);
+            const existing = byId.get(rootNode.id);
+            byId.set(rootNode.id, existing ? { ...existing, name: rootNode.name } : rootNode);
+          }
+          return Array.from(byId.values());
+        });
+      }
+    } catch {
+      // Isolate NFS query timeouts/errors so local volume synchronization is never affected.
+    }
+  }, []);
+
   useEffect(() => {
     if (!isDesktopHost) return;
 
@@ -420,9 +439,16 @@ export const App: React.FC = () => {
 
     const unsubscribeVolumes = hostBridge.onEvent<StorageVolumesChangedEvent>(
       'storage.volumesChanged',
-      () => {
-        if (active) {
+      (evt) => {
+        if (!active) return;
+        const volumeId = evt?.volumeId ?? '';
+        if (volumeId.startsWith('vol-local-')) {
           void syncLocalVolumes(false);
+        } else if (volumeId.startsWith('vol-nfs-')) {
+          void syncNfsVolumes();
+        } else {
+          void syncLocalVolumes(false);
+          void syncNfsVolumes();
         }
       }
     );
@@ -441,6 +467,7 @@ export const App: React.FC = () => {
     });
 
     void syncLocalVolumes(true);
+    void syncNfsVolumes();
     void refreshRecycleBinInfo();
 
     return () => {
@@ -448,7 +475,7 @@ export const App: React.FC = () => {
       unsubscribeWindow();
       unsubscribeVolumes();
     };
-  }, [isDesktopHost, syncLocalVolumes, refreshRecycleBinInfo]);
+  }, [isDesktopHost, syncLocalVolumes, syncNfsVolumes, refreshRecycleBinInfo]);
 
   const handleMinimizeWindow = useCallback(() => {
     if (isDesktopHost) {
