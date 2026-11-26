@@ -1189,6 +1189,17 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (
+        trimmed === '.' ||
+        trimmed === '..' ||
+        trimmed.includes('/') ||
+        trimmed.includes('\\') ||
+        trimmed.includes('\0')
+      ) {
+        showToast('名称不能包含路径分隔符（/、\\）或为保留路径（. / ..）');
+        return;
+      }
+
       if (isRealLocalVolume(target.volumeId)) {
         const sourceAddr = parseStorageNodeId(target.id);
         if (!sourceAddr) return;
@@ -1318,6 +1329,7 @@ export const App: React.FC = () => {
           let skippedCount = 0;
           const touchedParentIds = new Set<string>([targetFolderId]);
           const movedIds: string[] = [];
+          const movedClipboardIds = new Set<string>();
 
           for (let i = 0; i < sourceNodes.length; i++) {
             const src = sourceNodes[i];
@@ -1347,6 +1359,8 @@ export const App: React.FC = () => {
               const result = await executeOp(initialResolution);
               if (mode === 'cut') {
                 reconcileMovedLocalSubtree(src.id, sourceAddr.path, result);
+                movedClipboardIds.add(src.id);
+                movedClipboardIds.add(result.id);
               }
               succeededCount += 1;
               movedIds.push(result.id);
@@ -1381,6 +1395,8 @@ export const App: React.FC = () => {
                   const retried = await executeOp(choice.resolution);
                   if (mode === 'cut') {
                     reconcileMovedLocalSubtree(src.id, sourceAddr.path, retried);
+                    movedClipboardIds.add(src.id);
+                    movedClipboardIds.add(retried.id);
                   }
                   succeededCount += 1;
                   movedIds.push(retried.id);
@@ -1402,7 +1418,11 @@ export const App: React.FC = () => {
                 ? movedIds
                 : []
             );
-            setClipboard(null);
+            setClipboard((prev) => {
+              if (!prev || prev.mode !== 'cut') return prev;
+              const remaining = prev.itemIds.filter((id) => !movedClipboardIds.has(id));
+              return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
+            });
           } else if (mode === 'copy' && succeededCount > 0) {
             if (
               activeTab.location.type === 'folder' &&
