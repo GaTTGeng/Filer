@@ -302,6 +302,42 @@ public sealed class LocalFileOperationsTests : IDisposable
         Assert.Equal(StorageErrorCode.InvalidOperation, moveEx.ErrorCode);
     }
 
+    [Fact]
+    public async Task CopyAndMoveAsync_RejectOverwritingDirectoryWithSymlinkToTargetOrAncestor()
+    {
+        var provider = CreateProvider();
+        await provider.CreateDirectoryAsync("/Reports/Q4", new CreateDirectoryOptions { CreateParents = true });
+        var reportFile = Path.Combine(_tempRoot, "Reports", "Q4", "summary.txt");
+        await File.WriteAllTextAsync(reportFile, "important-data");
+
+        await provider.CreateDirectoryAsync("/Shortcuts");
+        Directory.CreateSymbolicLink(
+            Path.Combine(_tempRoot, "Shortcuts", "Reports"),
+            Path.Combine(_tempRoot, "Reports"));
+        Directory.CreateSymbolicLink(
+            Path.Combine(_tempRoot, "Shortcuts", "ReportsAncestor"),
+            Path.Combine(_tempRoot, "Reports", "Q4"));
+
+        // Copying a symlink over its own target directory must fail without deleting /Reports
+        var copyTargetEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CopyAsync("/Shortcuts/Reports", "/Reports", ConflictResolution.Overwrite));
+        Assert.Equal(StorageErrorCode.InvalidOperation, copyTargetEx.ErrorCode);
+        Assert.Null(new DirectoryInfo(Path.Combine(_tempRoot, "Reports")).LinkTarget);
+        Assert.Equal("important-data", await File.ReadAllTextAsync(reportFile));
+
+        // Copying a symlink over an ancestor of its target directory must also fail
+        var copyAncestorEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.CopyAsync("/Shortcuts/ReportsAncestor", "/Reports", ConflictResolution.Overwrite));
+        Assert.Equal(StorageErrorCode.InvalidOperation, copyAncestorEx.ErrorCode);
+        Assert.Equal("important-data", await File.ReadAllTextAsync(reportFile));
+
+        // Moving a symlink over its own target directory with Overwrite must also fail
+        var moveTargetEx = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.MoveAsync("/Shortcuts/Reports", "/Reports", ConflictResolution.Overwrite));
+        Assert.Equal(StorageErrorCode.InvalidOperation, moveTargetEx.ErrorCode);
+        Assert.Equal("important-data", await File.ReadAllTextAsync(reportFile));
+    }
+
     // ---- DeleteAsync & Recycle Bin tests ----
 
     [Fact]

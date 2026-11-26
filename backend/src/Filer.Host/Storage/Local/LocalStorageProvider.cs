@@ -556,8 +556,26 @@ public sealed class LocalStorageProvider : IStorageProvider
 
                         if (sourceIsFile)
                         {
+                            var sourceFileInfo = new FileInfo(sourceIoPath);
+                            if (sourceFileInfo.LinkTarget is not null)
+                            {
+                                EnsureSymlinkDoesNotOverwriteOwnTarget(
+                                    sourceFileInfo,
+                                    finalDestIoPath,
+                                    !Capabilities.SupportsCaseSensitiveNames);
+                            }
+
                             File.Move(sourceIoPath, finalDestIoPath, overwrite: true);
                             return GetNodeCore(finalDestPath, finalDestIoPath, cancellationToken);
+                        }
+
+                        var sourceDirInfo = new DirectoryInfo(sourceIoPath);
+                        if (sourceDirInfo.LinkTarget is not null)
+                        {
+                            EnsureSymlinkDoesNotOverwriteOwnTarget(
+                                sourceDirInfo,
+                                finalDestIoPath,
+                                !Capabilities.SupportsCaseSensitiveNames);
                         }
 
                         MoveDirectoryWithOverwriteBackup(sourceIoPath, finalDestIoPath);
@@ -1157,6 +1175,10 @@ public sealed class LocalStorageProvider : IStorageProvider
         {
             if (overwrite && (File.Exists(destIoPath) || IsBrokenSymlink(destIoPath)))
             {
+                EnsureSymlinkDoesNotOverwriteOwnTarget(
+                    sourceInfo,
+                    destIoPath,
+                    ignoreCase: OperatingSystem.IsWindows());
                 File.Delete(destIoPath);
             }
 
@@ -1165,6 +1187,53 @@ public sealed class LocalStorageProvider : IStorageProvider
         }
 
         File.Copy(sourceIoPath, destIoPath, overwrite);
+    }
+
+    private static void EnsureSymlinkDoesNotOverwriteOwnTarget(
+        FileSystemInfo sourceLink,
+        string destIoPath,
+        bool ignoreCase)
+    {
+        var resolvedTarget = SafeResolveLinkTarget(sourceLink);
+        if (resolvedTarget is null)
+        {
+            return;
+        }
+
+        var physicalTarget = ResolvePhysicalPath(resolvedTarget.FullName);
+        var physicalDest = ResolvePhysicalPath(destIoPath);
+        var comparison = ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        var destPrefix = physicalDest.EndsWith(Path.DirectorySeparatorChar)
+            ? physicalDest
+            : physicalDest + Path.DirectorySeparatorChar;
+
+        if (string.Equals(physicalTarget, physicalDest, comparison) ||
+            physicalTarget.StartsWith(destPrefix, comparison))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                $"无法用符号链接 '{sourceLink.Name}' 覆盖其指向的目标路径。");
+        }
+    }
+
+    private static string ResolvePhysicalPath(string ioPath)
+    {
+        if (Directory.Exists(ioPath))
+        {
+            return ResolvePhysicalDirectoryPath(ioPath);
+        }
+
+        var stripped = WindowsLongPath.StripExtendedPrefix(Path.GetFullPath(ioPath));
+        var parentDir = Path.GetDirectoryName(stripped);
+        var fileName = Path.GetFileName(stripped);
+        if (string.IsNullOrEmpty(parentDir) || string.IsNullOrEmpty(fileName))
+        {
+            return Path.TrimEndingDirectorySeparator(stripped);
+        }
+
+        var resolvedParent = ResolvePhysicalDirectoryPath(WindowsLongPath.ToIoPath(parentDir));
+        return Path.Combine(resolvedParent, fileName);
     }
 
     private static void CopyDirectoryRecursive(
@@ -1211,6 +1280,10 @@ public sealed class LocalStorageProvider : IStorageProvider
         {
             if (overwrite && Directory.Exists(destIoPath))
             {
+                EnsureSymlinkDoesNotOverwriteOwnTarget(
+                    sourceDir,
+                    destIoPath,
+                    ignoreCase: OperatingSystem.IsWindows());
                 Directory.Delete(destIoPath, recursive: true);
             }
 
