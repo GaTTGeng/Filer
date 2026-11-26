@@ -37,6 +37,7 @@ import {
   WindowStateSnapshot,
 } from './bridge/hostBridge';
 import {
+  STORAGE_ROOT_PATH,
   combineStoragePath,
   getParentStoragePath,
   getStoragePathSegments,
@@ -1906,6 +1907,51 @@ export const App: React.FC = () => {
     });
   }, [recycleBinInfo, refreshRecycleBinInfo, showToast]);
 
+  const copyTextToClipboard = useCallback(async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fall through to execCommand fallback.
+    }
+
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return copied;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const handleOpenExternal = useCallback(
+    async (node: FileNode) => {
+      if (!isRealLocalVolume(node.volumeId) || !hostBridge.isDesktopHost) {
+        setQuickLookId(node.id);
+        return;
+      }
+
+      try {
+        await hostBridge.storage.openWithDefaultApp({
+          volumeId: node.volumeId,
+          path: node.path ?? STORAGE_ROOT_PATH,
+        });
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : '无法调用系统默认程序打开此文件';
+        showToast(message);
+      }
+    },
+    [isRealLocalVolume, showToast]
+  );
+
   const handleOpenNode = useCallback(
     (node: FileNode) => {
       if (node.trashed) {
@@ -1916,11 +1962,106 @@ export const App: React.FC = () => {
         navigateTo({ type: 'folder', folderId: node.id });
       } else if (node.kind === 'symlink' && node.id === 'nfs-media-symlink') {
         navigateTo({ type: 'folder', folderId: 'nfs-media-photos' });
+      } else if (isRealLocalVolume(node.volumeId) && hostBridge.isDesktopHost) {
+        void handleOpenExternal(node);
       } else {
         setQuickLookId(node.id);
       }
     },
-    [navigateTo]
+    [handleOpenExternal, isRealLocalVolume, navigateTo]
+  );
+
+  const resolveContextTargetAddress = useCallback(
+    (targetNode: FileNode | null): { volumeId: string; path: string; volume?: StorageVolume } | null => {
+      if (targetNode) {
+        const volume = volumes.find((v) => v.id === targetNode.volumeId);
+        return {
+          volumeId: targetNode.volumeId,
+          path: targetNode.path ?? STORAGE_ROOT_PATH,
+          volume,
+        };
+      }
+
+      if (activeTab.location.type === 'folder') {
+        const currentFolderId = activeTab.location.folderId;
+        const folderNode = files.find((f) => f.id === currentFolderId);
+        if (folderNode) {
+          const volume = volumes.find((v) => v.id === folderNode.volumeId);
+          return {
+            volumeId: folderNode.volumeId,
+            path: folderNode.path ?? STORAGE_ROOT_PATH,
+            volume,
+          };
+        }
+      }
+
+      return null;
+    },
+    [activeTab.location, files, volumes]
+  );
+
+  const handleRevealInExplorer = useCallback(
+    async (targetNode: FileNode | null) => {
+      const target = resolveContextTargetAddress(targetNode);
+      if (!target || !isRealLocalVolume(target.volumeId) || !hostBridge.isDesktopHost) {
+        showToast('仅支持在本地磁盘中打开 Windows 资源管理器');
+        return;
+      }
+
+      try {
+        await hostBridge.storage.revealInExplorer({
+          volumeId: target.volumeId,
+          path: target.path,
+        });
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : '在资源管理器中显示失败';
+        showToast(message);
+      }
+    },
+    [isRealLocalVolume, resolveContextTargetAddress, showToast]
+  );
+
+  const handleCopyFullPath = useCallback(
+    async (targetNode: FileNode | null) => {
+      const target = resolveContextTargetAddress(targetNode);
+      if (!target) {
+        return;
+      }
+
+      let fullPath: string | null = null;
+      if (isRealLocalVolume(target.volumeId) && hostBridge.isDesktopHost) {
+        try {
+          const resolved = await hostBridge.storage.resolveNativePath({
+            volumeId: target.volumeId,
+            path: target.path,
+          });
+          fullPath = resolved.nativePath;
+        } catch {
+          // Fall back to client-side path formatting below.
+        }
+      }
+
+      if (!fullPath) {
+        const vol = target.volume;
+        const normalizedPath = target.path || STORAGE_ROOT_PATH;
+        if (vol?.driveLetter) {
+          const driveRoot = vol.driveLetter.endsWith('\\') ? vol.driveLetter : `${vol.driveLetter}\\`;
+          const relative = normalizedPath === STORAGE_ROOT_PATH
+            ? ''
+            : normalizedPath.replace(/^\/+/, '').replace(/\//g, '\\');
+          fullPath = `${driveRoot}${relative}`;
+        } else if (vol?.nfsConfig) {
+          const exportRoot = vol.nfsConfig.exportPath.replace(/\/+$/, '');
+          fullPath = `${vol.nfsConfig.host}:${exportRoot}${normalizedPath === STORAGE_ROOT_PATH ? '' : normalizedPath}`;
+        } else {
+          fullPath = `${target.volumeId}:${normalizedPath}`;
+        }
+      }
+
+      const copied = await copyTextToClipboard(fullPath);
+      showToast(copied ? `已复制路径：${fullPath}` : '复制路径失败，请检查剪贴板权限');
+    },
+    [copyTextToClipboard, isRealLocalVolume, resolveContextTargetAddress, showToast]
   );
 
   const handleToggleStar = useCallback((nodeId: string) => {
@@ -2460,6 +2601,7 @@ export const App: React.FC = () => {
             ? volumes.find((v) => v.id === quickLookNode.volumeId)
             : undefined
         }
+        isRealLocal={Boolean(quickLookNode && isRealLocalVolume(quickLookNode.volumeId))}
         canPrev={quickLookIndex > 0}
         canNext={quickLookIndex !== -1 && quickLookIndex < displayedItems.length - 1}
         onClose={() => setQuickLookId(null)}
@@ -2478,6 +2620,9 @@ export const App: React.FC = () => {
           }
         }}
         onOpenNode={handleOpenNode}
+        onOpenExternal={(node) => {
+          void handleOpenExternal(node);
+        }}
       />
 
       <MountModal
@@ -2505,10 +2650,26 @@ export const App: React.FC = () => {
           !locationInfo.volume?.readOnly &&
           !locationInfo.volume?.nfsConfig?.readOnly
         }
+        canRevealInExplorer={Boolean(
+          isDesktopHost &&
+          (contextMenuTargetNode
+            ? isRealLocalVolume(contextMenuTargetNode.volumeId)
+            : activeTab.location.type === 'folder' &&
+              isRealLocalVolume(locationInfo.volume?.id))
+        )}
+        canCopyPath={Boolean(
+          contextMenuTargetNode || activeTab.location.type === 'folder'
+        )}
         onClose={() => setContextMenu(null)}
         onOpen={handleOpenNode}
         onOpenInNewTab={(folderId) => handleNewTab({ type: 'folder', folderId })}
         onQuickLook={(node) => setQuickLookId(node.id)}
+        onRevealInExplorer={() => {
+          void handleRevealInExplorer(contextMenuTargetNode);
+        }}
+        onCopyFullPath={() => {
+          void handleCopyFullPath(contextMenuTargetNode);
+        }}
         onStartRename={handleStartRename}
         onCopy={handleCopy}
         onCut={handleCut}

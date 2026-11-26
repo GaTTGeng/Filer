@@ -36,7 +36,7 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
         string? authToken = null)
     {
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
-        _streamRegistry = streamRegistry ?? new StreamContentRegistry();
+        _streamRegistry = streamRegistry ?? _dispatcher.StreamRegistry;
 
         Port = port > 0 ? port : AllocateEphemeralPort();
         BaseUri = new Uri($"http://127.0.0.1:{Port}/");
@@ -137,10 +137,12 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
             }
 
             if (path.StartsWith("/stream/", StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(context.Request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+                (string.Equals(context.Request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(context.Request.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase)))
             {
                 var streamId = Uri.UnescapeDataString(path["/stream/".Length..]);
-                await HandleStreamGetAsync(context, streamId, cancellationToken).ConfigureAwait(false);
+                var isHead = string.Equals(context.Request.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
+                await HandleStreamGetAsync(context, streamId, isHead, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -237,7 +239,7 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
         }
     }
 
-    private async Task HandleStreamGetAsync(HttpListenerContext context, string streamId, CancellationToken cancellationToken)
+    private async Task HandleStreamGetAsync(HttpListenerContext context, string streamId, bool isHead, CancellationToken cancellationToken)
     {
         if (!_streamRegistry.TryGet(streamId, out var descriptor) || descriptor is null)
         {
@@ -252,11 +254,12 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
         context.Response.ContentType = string.IsNullOrWhiteSpace(descriptor.ContentType)
             ? "application/octet-stream"
             : descriptor.ContentType;
+        context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        context.Response.Headers["Cache-Control"] = "private, no-store";
 
         if (!string.IsNullOrWhiteSpace(descriptor.FileName))
         {
-            context.Response.Headers["Content-Disposition"] =
-                $"inline; filename=\"{descriptor.FileName.Replace("\"", "_")}\"";
+            context.Response.Headers["Content-Disposition"] = BuildInlineContentDisposition(descriptor.FileName);
         }
 
         if (totalLength.HasValue && sourceStream.CanSeek)
@@ -279,8 +282,12 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
                 context.Response.Headers["Content-Range"] = $"bytes {start}-{end}/{totalLength.Value}";
                 context.Response.ContentLength64 = rangeLength;
 
-                sourceStream.Seek(start, SeekOrigin.Begin);
-                await CopyRangeAsync(sourceStream, context.Response.OutputStream, rangeLength, cancellationToken).ConfigureAwait(false);
+                if (!isHead)
+                {
+                    sourceStream.Seek(start, SeekOrigin.Begin);
+                    await CopyRangeAsync(sourceStream, context.Response.OutputStream, rangeLength, cancellationToken).ConfigureAwait(false);
+                }
+
                 context.Response.Close();
                 return;
             }
@@ -289,8 +296,31 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
         }
 
         context.Response.StatusCode = (int)HttpStatusCode.OK;
-        await sourceStream.CopyToAsync(context.Response.OutputStream, StreamCopyBufferSize, cancellationToken).ConfigureAwait(false);
+        if (!isHead)
+        {
+            await sourceStream.CopyToAsync(context.Response.OutputStream, StreamCopyBufferSize, cancellationToken).ConfigureAwait(false);
+        }
         context.Response.Close();
+    }
+
+    private static string BuildInlineContentDisposition(string fileName)
+    {
+        var asciiBuilder = new StringBuilder(fileName.Length);
+        foreach (var ch in fileName)
+        {
+            if (ch >= 0x20 && ch <= 0x7E && ch is not '"' and not '\\' and not ';')
+            {
+                asciiBuilder.Append(ch);
+            }
+            else
+            {
+                asciiBuilder.Append('_');
+            }
+        }
+
+        var asciiName = asciiBuilder.Length == 0 ? "file" : asciiBuilder.ToString();
+        var encodedName = Uri.EscapeDataString(fileName);
+        return $"inline; filename=\"{asciiName}\"; filename*=UTF-8''{encodedName}";
     }
 
     private void OnDispatcherEventPublished(string eventJson)

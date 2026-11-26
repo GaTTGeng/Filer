@@ -218,6 +218,21 @@ export interface RecycleBinInfo {
   totalBytes: number;
 }
 
+export type FilePreviewKind = 'text' | 'image' | 'video' | 'audio' | 'unsupported';
+
+export interface FilePreview {
+  kind: FilePreviewKind;
+  mimeType: string;
+  sizeBytes: number;
+  textContent?: string;
+  encoding?: string;
+  truncated: boolean;
+  bytesRead: number;
+  language?: string;
+  streamId?: string;
+  reason?: string;
+}
+
 export type SpecialLocation =
   | { type: 'folder'; folderId: string }
   | { type: 'recents' }

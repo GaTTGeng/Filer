@@ -7,6 +7,7 @@ import {
   DirectoryListing,
   DirectoryWatchResult,
   FileNode,
+  FilePreview,
   ListDirectoryOptions,
   RecycleBinInfo,
   StorageAddress,
@@ -439,6 +440,38 @@ export class HostBridgeClient {
         'storage.unwatchDirectory',
         watchKey ? { watchKey } : undefined
       ),
+    getPreview: (
+      address: StorageAddress,
+      maxTextBytes?: number
+    ): Promise<FilePreview> =>
+      this.call<FilePreview>('storage.getPreview', {
+        volumeId: address.volumeId,
+        path: address.path,
+        ...(maxTextBytes !== undefined ? { maxTextBytes } : {}),
+      }),
+    releasePreview: (streamId: string): Promise<{ released: boolean }> =>
+      this.call<{ released: boolean }>('storage.releasePreview', { streamId }),
+    openWithDefaultApp: (
+      address: StorageAddress
+    ): Promise<{ opened: boolean; nativePath: string }> =>
+      this.call<{ opened: boolean; nativePath: string }>('storage.openWithDefaultApp', {
+        volumeId: address.volumeId,
+        path: address.path,
+      }),
+    revealInExplorer: (
+      address: StorageAddress
+    ): Promise<{ revealed: boolean; nativePath: string }> =>
+      this.call<{ revealed: boolean; nativePath: string }>('storage.revealInExplorer', {
+        volumeId: address.volumeId,
+        path: address.path,
+      }),
+    resolveNativePath: (
+      address: StorageAddress
+    ): Promise<{ nativePath: string }> =>
+      this.call<{ nativePath: string }>('storage.resolveNativePath', {
+        volumeId: address.volumeId,
+        path: address.path,
+      }),
   };
 }
 

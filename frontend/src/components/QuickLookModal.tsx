@@ -1,6 +1,18 @@
-import React, { useEffect } from 'react';
-import { X, ChevronLeft, ChevronRight, FolderOpen, Copy, Check } from 'lucide-react';
-import { FileNode, StorageVolume } from '../types';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  X,
+  ChevronLeft,
+  ChevronRight,
+  FolderOpen,
+  Copy,
+  Check,
+  ExternalLink,
+  Loader2,
+  AlertCircle,
+  RotateCw,
+} from 'lucide-react';
+import { FileNode, FilePreview, StorageVolume } from '../types';
+import { hostBridge } from '../bridge/hostBridge';
 import { formatBytes, formatDateTime, formatPosixMode } from '../utils/format';
 import { FileIcon } from './FileIcon';
 import { Tooltip } from './Tooltip';
@@ -8,25 +20,101 @@ import { Tooltip } from './Tooltip';
 interface QuickLookModalProps {
   node: FileNode | null;
   volume?: StorageVolume;
+  isRealLocal?: boolean;
   canPrev: boolean;
   canNext: boolean;
   onClose: () => void;
   onPrev: () => void;
   onNext: () => void;
   onOpenNode: (node: FileNode) => void;
+  onOpenExternal?: (node: FileNode) => void;
 }
 
 export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   node,
   volume,
+  isRealLocal = false,
   canPrev,
   canNext,
   onClose,
   onPrev,
   onNext,
   onOpenNode,
+  onOpenExternal,
 }) => {
-  const [copied, setCopied] = React.useState(false);
+  const [copied, setCopied] = useState(false);
+  const [preview, setPreview] = useState<FilePreview | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [naturalDimensions, setNaturalDimensions] = useState<string | null>(null);
+  const activeStreamIdRef = useRef<string | null>(null);
+
+  const releaseActiveStream = () => {
+    const streamId = activeStreamIdRef.current;
+    if (!streamId) return;
+    activeStreamIdRef.current = null;
+    if (hostBridge.isDesktopHost) {
+      void hostBridge.storage.releasePreview(streamId).catch(() => {
+        // Ignore cleanup failures if host closed or stream already evicted.
+      });
+    }
+  };
+
+  useEffect(() => {
+    setCopied(false);
+    setNaturalDimensions(null);
+    setError(null);
+    setPreview(null);
+    releaseActiveStream();
+
+    if (!node) {
+      setLoading(false);
+      return;
+    }
+
+    const shouldLoadFromHost =
+      isRealLocal &&
+      node.kind !== 'folder' &&
+      !node.trashed &&
+      hostBridge.isDesktopHost;
+
+    if (!shouldLoadFromHost) {
+      setLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoading(true);
+
+    hostBridge.storage
+      .getPreview({
+        volumeId: node.volumeId,
+        path: node.path ?? '/',
+      })
+      .then((result) => {
+        if (cancelled) {
+          if (result.streamId) {
+            void hostBridge.storage.releasePreview(result.streamId).catch(() => {});
+          }
+          return;
+        }
+        activeStreamIdRef.current = result.streamId ?? null;
+        setPreview(result);
+        setLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        const message = err instanceof Error ? err.message : '加载预览失败';
+        setError(message);
+        setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      releaseActiveStream();
+    };
+  }, [node?.id, node?.modifiedAt, node?.sizeBytes, isRealLocal, reloadNonce]);
 
   useEffect(() => {
     if (!node) return;
@@ -48,9 +136,23 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
 
   if (!node) return null;
 
+  const streamUrl =
+    preview?.streamId ? hostBridge.getStreamUrl(preview.streamId) : null;
+  const effectiveImageUrl =
+    preview?.kind === 'image' ? streamUrl : node.imageUrl ?? null;
+  const effectiveVideoUrl = preview?.kind === 'video' ? streamUrl : null;
+  const effectiveAudioUrl = preview?.kind === 'audio' ? streamUrl : null;
+  const effectiveTextContent =
+    preview?.kind === 'text' ? preview.textContent ?? '' : node.textContent;
+  const isTextPreview =
+    preview?.kind === 'text' || (!preview && node.textContent !== undefined);
+  const canOpenInDefaultApp =
+    Boolean(onOpenExternal) && isRealLocal && node.kind !== 'folder' && !node.trashed;
+  const displayedDimensions = naturalDimensions ?? node.imageDimensions;
+
   const handleCopyText = () => {
-    if (!node.textContent) return;
-    navigator.clipboard?.writeText(node.textContent);
+    if (effectiveTextContent === undefined) return;
+    void navigator.clipboard?.writeText(effectiveTextContent);
     setCopied(true);
     setTimeout(() => setCopied(false), 1600);
   };
@@ -104,7 +206,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {node.textContent && (
+            {isTextPreview && effectiveTextContent !== undefined && effectiveTextContent.length > 0 && (
               <button
                 type="button"
                 onClick={handleCopyText}
@@ -112,6 +214,16 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
               >
                 {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
                 <span>{copied ? '已复制' : '复制内容'}</span>
+              </button>
+            )}
+            {canOpenInDefaultApp && onOpenExternal && (
+              <button
+                type="button"
+                onClick={() => onOpenExternal(node)}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-[12px] font-medium bg-[#007AFF] hover:bg-[#0066D6] text-white transition-colors cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>默认程序打开</span>
               </button>
             )}
             {node.kind === 'folder' && (
@@ -132,21 +244,108 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
 
         {/* Content body */}
         <div className="flex-1 min-h-[300px] overflow-auto bg-[#F8F9FA] dark:bg-[#131417] flex items-center justify-center p-6">
-          {node.imageUrl ? (
+          {loading ? (
+            <div className="flex flex-col items-center gap-2.5 text-neutral-500 dark:text-neutral-400">
+              <Loader2 className="w-6 h-6 animate-spin text-[#007AFF]" />
+              <span className="text-[12.5px]">正在加载预览…</span>
+            </div>
+          ) : error ? (
+            <div className="flex flex-col items-center text-center py-8 max-w-md">
+              <AlertCircle className="w-9 h-9 text-amber-500" />
+              <p className="mt-3 text-[14px] font-semibold text-neutral-900 dark:text-white">
+                无法预览此文件
+              </p>
+              <p className="mt-1 text-[12.5px] text-neutral-500 dark:text-neutral-400 break-words">
+                {error}
+              </p>
+              <div className="mt-4 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReloadNonce((n) => n + 1)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium bg-black/[0.06] dark:bg-white/[0.09] text-neutral-800 dark:text-neutral-100 hover:bg-black/[0.1] dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  <span>重试</span>
+                </button>
+                {canOpenInDefaultApp && onOpenExternal && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenExternal(node)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium bg-[#007AFF] hover:bg-[#0066D6] text-white transition-colors cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>使用默认程序打开</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : effectiveImageUrl ? (
             <img
-              src={node.imageUrl}
+              src={effectiveImageUrl}
               alt={node.name}
               referrerPolicy="no-referrer"
+              onLoad={(e) => {
+                const { naturalWidth, naturalHeight } = e.currentTarget;
+                if (naturalWidth > 0 && naturalHeight > 0) {
+                  setNaturalDimensions(`${naturalWidth} × ${naturalHeight}`);
+                }
+              }}
+              onError={() => setError('图片解码或流式加载失败。')}
               className="max-h-[60vh] max-w-full rounded-lg shadow-sm object-contain"
             />
-          ) : node.textContent ? (
-            <pre className="w-full h-full max-h-[60vh] overflow-auto p-5 rounded-xl bg-white dark:bg-[#1A1B1F] border border-neutral-200/80 dark:border-white/[0.08] text-[12.5px] leading-relaxed font-mono text-neutral-800 dark:text-neutral-200 whitespace-pre-wrap">
-              {node.textContent}
-            </pre>
+          ) : effectiveVideoUrl ? (
+            <video
+              key={effectiveVideoUrl}
+              src={effectiveVideoUrl}
+              controls
+              preload="metadata"
+              onError={() => setError('视频流加载或编码不受当前 WebView 支持。')}
+              className="max-h-[60vh] max-w-full rounded-lg shadow-sm bg-black"
+            />
+          ) : effectiveAudioUrl ? (
+            <div className="w-full max-w-md flex flex-col items-center text-center py-6">
+              <FileIcon node={node} size="xl" showThumbnail={false} />
+              <p className="mt-4 text-[15px] font-semibold text-neutral-900 dark:text-white break-all">
+                {node.name}
+              </p>
+              <p className="mt-1 text-[12.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+                {node.kindLabel} · {formatBytes(node.sizeBytes)}
+              </p>
+              <audio
+                key={effectiveAudioUrl}
+                src={effectiveAudioUrl}
+                controls
+                preload="metadata"
+                onError={() => setError('音频流加载或编码不受当前 WebView 支持。')}
+                className="w-full mt-5"
+              />
+            </div>
+          ) : isTextPreview ? (
+            <div className="w-full h-full flex flex-col gap-2.5 max-h-[60vh]">
+              {preview?.truncated && (
+                <div className="px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11.5px] text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2 shrink-0">
+                  <span>
+                    文件较大，已安全截取前 {formatBytes(preview.bytesRead)} 预览（共 {formatBytes(node.sizeBytes)}）
+                  </span>
+                  {preview.encoding && (
+                    <span className="font-mono opacity-80">{preview.encoding}</span>
+                  )}
+                </div>
+              )}
+              {effectiveTextContent && effectiveTextContent.length > 0 ? (
+                <pre className="w-full flex-1 min-h-0 overflow-auto p-5 rounded-xl bg-white dark:bg-[#1A1B1F] border border-neutral-200/80 dark:border-white/[0.08] text-[12.5px] leading-relaxed font-mono text-neutral-800 dark:text-neutral-200 whitespace-pre-wrap break-words">
+                  {effectiveTextContent}
+                </pre>
+              ) : (
+                <div className="flex-1 flex items-center justify-center rounded-xl bg-white dark:bg-[#1A1B1F] border border-neutral-200/80 dark:border-white/[0.08] text-[12.5px] text-neutral-400">
+                  （空文本文件）
+                </div>
+              )}
+            </div>
           ) : (
             <div className="flex flex-col items-center text-center py-8">
               <FileIcon node={node} size="xl" showThumbnail={false} />
-              <p className="mt-4 text-[15px] font-semibold text-neutral-900 dark:text-white">
+              <p className="mt-4 text-[15px] font-semibold text-neutral-900 dark:text-white break-all">
                 {node.name}
               </p>
               <p className="mt-1 text-[12.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
@@ -156,6 +355,21 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                 <p className="mt-2 text-[12px] font-mono text-neutral-600 dark:text-neutral-300">
                   符号链接目标：{node.symlinkTarget}
                 </p>
+              )}
+              {preview?.reason && (
+                <p className="mt-2 text-[12px] text-neutral-500 dark:text-neutral-400 max-w-md">
+                  {preview.reason}
+                </p>
+              )}
+              {canOpenInDefaultApp && onOpenExternal && (
+                <button
+                  type="button"
+                  onClick={() => onOpenExternal(node)}
+                  className="mt-4 flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-[#007AFF] hover:bg-[#0066D6] text-white transition-colors cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>使用默认程序打开</span>
+                </button>
               )}
             </div>
           )}
@@ -169,10 +383,16 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
             <span>{node.kindLabel}</span>
             <span aria-hidden="true">·</span>
             <span>{formatBytes(node.sizeBytes)}</span>
-            {node.imageDimensions && (
+            {displayedDimensions && (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="font-mono">{node.imageDimensions}</span>
+                <span className="font-mono">{displayedDimensions}</span>
+              </>
+            )}
+            {preview?.encoding && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono">{preview.encoding}</span>
               </>
             )}
           </div>

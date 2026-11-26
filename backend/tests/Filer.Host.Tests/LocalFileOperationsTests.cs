@@ -728,5 +728,13 @@ public sealed class LocalFileOperationsTests : IDisposable
             RecycledPaths.Clear();
             _recycledBytes = 0;
         }
+
+        public void OpenWithDefaultApp(string nativePath)
+        {
+        }
+
+        public void RevealInExplorer(string nativePath)
+        {
+        }
     }
 }

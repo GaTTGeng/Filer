@@ -268,3 +268,27 @@ public sealed record RecycleBinInfoDto
     public long ItemCount { get; init; }
     public long TotalBytes { get; init; }
 }
+
+[JsonConverter(typeof(CamelCaseEnumJsonConverter<FilePreviewKind>))]
+public enum FilePreviewKind
+{
+    Text,
+    Image,
+    Video,
+    Audio,
+    Unsupported,
+}
+
+public sealed record FilePreviewDto
+{
+    public FilePreviewKind Kind { get; init; }
+    public string MimeType { get; init; } = "application/octet-stream";
+    public long SizeBytes { get; init; }
+    public string? TextContent { get; init; }
+    public string? Encoding { get; init; }
+    public bool Truncated { get; init; }
+    public long BytesRead { get; init; }
+    public string? Language { get; init; }
+    public string? StreamId { get; init; }
+    public string? Reason { get; init; }
+}
