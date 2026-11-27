@@ -135,8 +135,8 @@ public sealed class StorageRegistry
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(address);
-        var normalized = address.Normalize();
-        var provider = GetProvider(normalized.VolumeId);
+        var provider = GetProvider(address.VolumeId);
+        var normalized = NormalizeForProvider(provider, address);
 
         return ExecuteAsync(
             normalized.VolumeId,
@@ -149,14 +149,19 @@ public sealed class StorageRegistry
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(address);
-        var normalized = address.Normalize();
-        var provider = GetProvider(normalized.VolumeId);
+        var provider = GetProvider(address.VolumeId);
+        var normalized = NormalizeForProvider(provider, address);
 
         return ExecuteAsync(
             normalized.VolumeId,
             normalized.Path,
             () => provider.GetNodeAsync(normalized.Path, cancellationToken));
     }
+
+    private static StorageAddress NormalizeForProvider(IStorageProvider provider, StorageAddress address) =>
+        provider.Category == StorageCategory.Nfs
+            ? StorageAddress.CreatePosix(provider.VolumeId, address.Path)
+            : StorageAddress.Create(provider.VolumeId, address.Path);
 
     public Task<FileNodeDto> CreateDirectoryAsync(
         StorageAddress address,

@@ -249,7 +249,7 @@ public sealed class BridgeDispatcher : IDisposable
         Register("storage.listDirectory", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<ListDirectoryParams>(parameters, "storage.listDirectory");
-            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var address = CreateAddressForVolume(request.VolumeId, request.Path);
             var options = new ListDirectoryOptions
             {
                 IncludeHidden = request.IncludeHidden ?? true,
@@ -261,7 +261,7 @@ public sealed class BridgeDispatcher : IDisposable
         Register("storage.getNode", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<StorageAddressParams>(parameters, "storage.getNode");
-            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var address = CreateAddressForVolume(request.VolumeId, request.Path);
             return await _storageRegistry.GetNodeAsync(address, ct).ConfigureAwait(false);
         });
 
@@ -464,9 +464,21 @@ public sealed class BridgeDispatcher : IDisposable
         Register("nfs.resolveSymlink", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<StorageAddressParams>(parameters, "nfs.resolveSymlink");
-            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var address = StorageAddress.CreatePosix(request.VolumeId, request.Path);
             return await _nfsVolumeManager.ResolveSymlinkAsync(address.VolumeId, address.Path, ct).ConfigureAwait(false);
         });
+    }
+
+    private StorageAddress CreateAddressForVolume(string volumeId, string? path)
+    {
+        var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
+        if (_storageRegistry.TryGetProvider(validVolumeId, out var provider) &&
+            provider?.Category == StorageCategory.Nfs)
+        {
+            return StorageAddress.CreatePosix(validVolumeId, path);
+        }
+
+        return StorageAddress.Create(validVolumeId, path);
     }
 
     private string ResolveLocalNativePath(StorageAddress address)

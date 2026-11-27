@@ -121,6 +121,8 @@ public sealed class NfsBrowseAndPosixTests
     public async Task ResolveSymlinkAsync_ResolvesRelativeAbsoluteAndChainedTargets_WithinExport()
     {
         var session = new InMemoryNfsSession();
+        session.Attributes["photos"] = CreateAttr(NfsType.Dir, 4096, 0x1ED, 1000, 1000, 300);
+        session.Attributes["models"] = CreateAttr(NfsType.Dir, 4096, 0x1ED, 1000, 1000, 309);
         session.Attributes["links/to-dir"] = CreateAttr(NfsType.Lnk, 10, 0x1FF, 1000, 1000, 301);
         session.Symlinks["links/to-dir"] = "../photos/2026";
         session.Attributes["photos/2026"] = CreateAttr(NfsType.Dir, 4096, 0x1ED, 1000, 1000, 302);
@@ -162,6 +164,90 @@ public sealed class NfsBrowseAndPosixTests
         Assert.Equal("../ report ", resolvedSpace.RawTarget);
         Assert.Equal(" report ", resolvedSpace.TargetNode.Name);
         Assert.Equal(308UL, resolvedSpace.TargetNode.Inode);
+    }
+
+    [Fact]
+    public async Task ResolveSymlinkAsync_ExpandsIntermediateSymlinkBeforeCollapsingParentSegment()
+    {
+        var session = new InMemoryNfsSession();
+        // /alias -> sub/dir, /link -> alias/../file should resolve to /sub/file (NOT /file)
+        session.Attributes["alias"] = CreateAttr(NfsType.Lnk, 7, 0x1FF, 1000, 1000, 350);
+        session.Symlinks["alias"] = "sub/dir";
+        session.Attributes["sub"] = CreateAttr(NfsType.Dir, 4096, 0x1ED, 1000, 1000, 351);
+        session.Attributes["sub/dir"] = CreateAttr(NfsType.Dir, 4096, 0x1ED, 1000, 1000, 352);
+        session.Attributes["sub/file"] = CreateAttr(NfsType.Reg, 222, 0x1A4, 1000, 1000, 353);
+        session.Attributes["file"] = CreateAttr(NfsType.Reg, 999, 0x1A4, 1000, 1000, 354);
+        session.Attributes["link"] = CreateAttr(NfsType.Lnk, 13, 0x1FF, 1000, 1000, 355);
+        session.Symlinks["link"] = "alias/../file";
+
+        var provider = await MountProviderAsync(session, readOnly: false, exportPath: "/srv/datasets");
+
+        var resolved = await provider.ResolveSymlinkAsync("/link");
+        Assert.Equal("/sub/file", resolved.TargetPath);
+        Assert.Equal("file", resolved.TargetNode.Name);
+        Assert.Equal(222, resolved.TargetNode.SizeBytes);
+        Assert.Equal(353UL, resolved.TargetNode.Inode);
+    }
+
+    [Fact]
+    public async Task ListDirectoryAndSetPosixMode_PreserveLiteralBackslashesInPosixNames()
+    {
+        var session = new InMemoryNfsSession();
+        session.Directories["."] =
+        [
+            new NfsEntryPlus(@"a\b", 801, CreateAttr(NfsType.Reg, 111, 0x1A4, 1000, 1000, 801), null),
+            new NfsEntryPlus(@"c\d", 802, null, null),
+        ];
+        session.Attributes[@"a\b"] = CreateAttr(NfsType.Reg, 111, 0x1A4, 1000, 1000, 801);
+        session.Attributes[@"c\d"] = CreateAttr(NfsType.Reg, 222, 0x1A4, 1000, 1000, 802);
+        session.Attributes["a/b"] = CreateAttr(NfsType.Reg, 999, 0x1A4, 1000, 1000, 803);
+
+        var factory = new SingleSessionFactory(session);
+        var registry = new StorageRegistry();
+        await using var manager = new NfsVolumeManager(registry, factory);
+        using var dispatcher = new BridgeDispatcher(storageRegistry: registry, nfsVolumeManager: manager);
+
+        var mounted = await manager.MountAsync(new NfsMountRequest
+        {
+            DisplayName = "POSIX Backslash Test",
+            Config = new NfsMountConfigDto
+            {
+                Host = "192.168.10.88",
+                ExportPath = "/srv/posix",
+                Uid = 1000,
+                Gid = 1000,
+                ReadOnly = false,
+            },
+        });
+
+        var listing = await registry.ListDirectoryAsync(StorageAddress.CreatePosix(mounted.Id, "/"));
+        var abEntry = Assert.Single(listing.Entries, e => e.Name == @"a\b");
+        Assert.Equal(@"/a\b", abEntry.Path);
+        Assert.Equal($@"{mounted.Id}:/a\b", abEntry.Id);
+
+        var cdEntry = Assert.Single(listing.Entries, e => e.Name == @"c\d");
+        Assert.Equal(@"/c\d", cdEntry.Path);
+        Assert.Equal(222, cdEntry.SizeBytes);
+
+        // Chmod via JSON-RPC must target literal "a\b", never "a/b".
+        var chmodJson = await dispatcher.DispatchJsonAsync(
+            JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = "bs1",
+                method = "nfs.setPosixMode",
+                @params = new { volumeId = mounted.Id, path = @"/a\b", posixMode = 0x1ED },
+            }));
+        using (var doc = JsonDocument.Parse(chmodJson))
+        {
+            var result = doc.RootElement.GetProperty("result");
+            Assert.Equal(@"/a\b", result.GetProperty("path").GetString());
+            Assert.Equal(0x1ED, result.GetProperty("posixMode").GetInt32());
+        }
+
+        Assert.Single(session.ChmodCalls);
+        Assert.Equal((@"a\b", 0x1EDu), session.ChmodCalls[0]);
+        Assert.Equal(0x1A4u, session.Attributes["a/b"].Mode);
     }
 
     [Fact]

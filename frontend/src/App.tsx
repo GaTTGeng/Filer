@@ -122,10 +122,11 @@ function parseStorageNodeId(nodeId: string): StorageAddress | null {
   if (idx <= 0) return null;
   const volumeId = nodeId.slice(0, idx);
   const rawPath = nodeId.slice(idx + 1);
+  const preserveBackslashes = volumeId.startsWith('vol-nfs-');
   try {
     return {
       volumeId,
-      path: normalizeStoragePath(rawPath),
+      path: normalizeStoragePath(rawPath, preserveBackslashes),
     };
   } catch {
     return null;
@@ -174,7 +175,8 @@ function buildAncestorFolderNodes(
   address: StorageAddress,
   vol: StorageVolume | undefined
 ): FileNode[] {
-  const segments = getStoragePathSegments(address.path);
+  const preserveBackslashes = vol?.category === 'nfs' || address.volumeId.startsWith('vol-nfs-');
+  const segments = getStoragePathSegments(address.path, preserveBackslashes);
   const nodes: FileNode[] = [];
   const now = new Date().toISOString();
 
@@ -188,8 +190,14 @@ function buildAncestorFolderNodes(
   for (const segment of segments) {
     const parentPath = currentPath;
     currentPath = currentPath === '/' ? `/${segment}` : `${currentPath}/${segment}`;
-    const nodeId = toStorageNodeId({ volumeId: address.volumeId, path: currentPath });
-    const parentId = toStorageNodeId({ volumeId: address.volumeId, path: parentPath });
+    const nodeId = toStorageNodeId(
+      { volumeId: address.volumeId, path: currentPath },
+      preserveBackslashes
+    );
+    const parentId = toStorageNodeId(
+      { volumeId: address.volumeId, path: parentPath },
+      preserveBackslashes
+    );
 
     nodes.push({
       id: nodeId,
