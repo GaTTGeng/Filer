@@ -8,6 +8,7 @@ using Filer.Host.Host;
 using Filer.Host.Server;
 using Filer.Host.Storage;
 using Filer.Host.Storage.Local;
+using Filer.Host.Storage.Nfs;
 using Microsoft.Web.WebView2.Core;
 
 namespace Filer.Desktop;
@@ -18,6 +19,7 @@ public partial class MainWindow : Window
     private readonly WpfWindowController _windowController;
     private readonly StorageRegistry _storageRegistry;
     private readonly LocalVolumeManager _localVolumeManager;
+    private readonly NfsVolumeManager _nfsVolumeManager;
     private readonly SystemFolderResolver _systemFolderResolver;
     private readonly DeviceChangeMonitor _deviceChangeMonitor;
     private readonly BridgeDispatcher _dispatcher;
@@ -37,6 +39,7 @@ public partial class MainWindow : Window
         _storageRegistry = new StorageRegistry();
         _localVolumeManager = new LocalVolumeManager(_storageRegistry);
         _localVolumeManager.RefreshVolumes();
+        _nfsVolumeManager = new NfsVolumeManager(_storageRegistry);
         _systemFolderResolver = new SystemFolderResolver(_localVolumeManager);
 
         _streamRegistry = new StreamContentRegistry();
@@ -45,7 +48,8 @@ public partial class MainWindow : Window
             _storageRegistry,
             _localVolumeManager,
             _systemFolderResolver,
-            streamRegistry: _streamRegistry);
+            streamRegistry: _streamRegistry,
+            nfsVolumeManager: _nfsVolumeManager);
         _deviceChangeMonitor = new DeviceChangeMonitor(this, () => _localVolumeManager.ScheduleRefresh());
         _loopbackServer = new LoopbackBridgeServer(_dispatcher, _streamRegistry);
 
@@ -252,6 +256,7 @@ public partial class MainWindow : Window
 
         _deviceChangeMonitor.Dispose();
         _localVolumeManager.Dispose();
+        _nfsVolumeManager.Dispose();
         _loopbackServer.Dispose();
         _dispatcher.Dispose();
         _windowController.Dispose();

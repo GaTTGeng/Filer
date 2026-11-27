@@ -1,0 +1,274 @@
+using NfsSharp.Client;
+using NfsSharp.Protocol;
+
+namespace Filer.Host.Storage.Nfs;
+
+/// <summary>
+/// Abstraction over <see cref="NfsClient"/> enabling deterministic unit testing of NFS discovery,
+/// mount/unmount lifecycle, and FSSTAT capacity queries without requiring a live NFS server.
+/// </summary>
+public interface INfsClientSession : IAsyncDisposable
+{
+    bool IsConnected { get; }
+    bool IsMounted { get; }
+
+    Task ConnectAsync(string server, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<NfsExport>> GetExportedDevicesAsync(CancellationToken cancellationToken = default);
+
+    Task MountDeviceAsync(string exportPath, CancellationToken cancellationToken = default);
+
+    Task UnMountDeviceAsync(CancellationToken cancellationToken = default);
+
+    Task<NfsFileSystemStat> GetFileSystemStatAsync(string path = ".", CancellationToken cancellationToken = default);
+}
+
+public interface INfsClientFactory
+{
+    INfsClientSession CreateSession(NfsMountConfigDto config);
+}
+
+/// <summary>
+/// Default <see cref="INfsClientSession"/> backed by <see cref="NfsSharp.Client.NfsClient"/>.
+/// </summary>
+public sealed class NfsSharpClientSession : INfsClientSession
+{
+    private readonly NfsClient _client;
+    private int _disposed;
+
+    public NfsSharpClientSession(NfsClient client)
+    {
+        _client = client ?? throw new ArgumentNullException(nameof(client));
+    }
+
+    public NfsClient InnerClient => _client;
+
+    public bool IsConnected => Volatile.Read(ref _disposed) == 0 && _client.IsConnected;
+
+    public bool IsMounted => Volatile.Read(ref _disposed) == 0 && _client.IsMounted;
+
+    public Task ConnectAsync(string server, CancellationToken cancellationToken = default) =>
+        _client.ConnectAsync(server, cancellationToken);
+
+    public Task<IReadOnlyList<NfsExport>> GetExportedDevicesAsync(CancellationToken cancellationToken = default) =>
+        _client.GetExportedDevicesAsync(cancellationToken);
+
+    public Task MountDeviceAsync(string exportPath, CancellationToken cancellationToken = default) =>
+        _client.MountDeviceAsync(exportPath, cancellationToken);
+
+    public Task UnMountDeviceAsync(CancellationToken cancellationToken = default) =>
+        _client.UnMountDeviceAsync(cancellationToken);
+
+    public Task<NfsFileSystemStat> GetFileSystemStatAsync(string path = ".", CancellationToken cancellationToken = default) =>
+        _client.GetFileSystemStatAsync(path, cancellationToken);
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        await _client.DisposeAsync().ConfigureAwait(false);
+    }
+}
+
+/// <summary>
+/// Creates configured <see cref="NfsClient"/> instances using <see cref="NfsClientBuilder"/>.
+/// </summary>
+public sealed class NfsSharpClientFactory : INfsClientFactory
+{
+    public static readonly TimeSpan DefaultCommandTimeout = TimeSpan.FromSeconds(20);
+
+    private readonly TimeSpan _commandTimeout;
+
+    public NfsSharpClientFactory(TimeSpan? commandTimeout = null)
+    {
+        _commandTimeout = commandTimeout ?? DefaultCommandTimeout;
+    }
+
+    public INfsClientSession CreateSession(NfsMountConfigDto config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var normalized = NfsConfigValidator.NormalizeAndValidate(config, requireExportPath: false);
+
+        var builder = new NfsClientBuilder()
+            .WithVersion(NfsVersion.V3)
+            .WithCredentials((uint)normalized.Uid, (uint)normalized.Gid)
+            .WithPrivilegedSourcePort(normalized.PrivilegedSourcePort)
+            .WithPortmapPort(normalized.PortmapPort)
+            .WithDirectoryCache(normalized.DirectoryCache)
+            .WithCommandTimeout(_commandTimeout);
+
+        return new NfsSharpClientSession(builder.Build());
+    }
+}
+
+/// <summary>
+/// Validates and normalizes NFS connection/mount parameters and enforces the v1.0 protocol boundary:
+/// NFSv3 (TCP) is the primary supported protocol; NFSv4.1 (experimental in NfsSharp) is isolated.
+/// </summary>
+public static class NfsConfigValidator
+{
+    public const string DefaultProtocol = "NFSv3 (TCP)";
+    public const int DefaultNfsPort = 2049;
+    public const int DefaultPortmapPort = 111;
+
+    public static NfsMountConfigDto NormalizeAndValidate(
+        NfsMountConfigDto config,
+        bool requireExportPath,
+        string? volumeId = null)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        var host = config.Host?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                "NFS 服务端主机名或 IP 不能为空。",
+                volumeId: volumeId);
+        }
+
+        var port = config.Port == 0 ? DefaultNfsPort : config.Port;
+        if (port is < 1 or > 65535)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                $"NFS TCP 端口无效：{port}（有效范围 1-65535）。",
+                volumeId: volumeId);
+        }
+
+        if (port != DefaultNfsPort)
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                $"当前 NFSv3 客户端通过 Portmap（默认端口 111）自动发现 mountd/nfsd 端口，暂不支持自定义直连 NFS TCP 端口（收到 {port}，请保持默认 {DefaultNfsPort}，或通过 portmapPort 指定 Portmap 端口）。",
+                volumeId: volumeId,
+                details: $"UnsupportedNfsPortOverride={port}");
+        }
+
+        var portmapPort = config.PortmapPort == 0 ? DefaultPortmapPort : config.PortmapPort;
+        if (portmapPort is < 1 or > 65535)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                $"Portmap 端口无效：{portmapPort}（有效范围 1-65535）。",
+                volumeId: volumeId);
+        }
+
+        if (config.Uid < 0 || config.Gid < 0)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                "AUTH_SYS 的 UID 与 GID 必须为非负整数。",
+                volumeId: volumeId);
+        }
+
+        var normalizedProtocol = ValidateProtocol(config.Protocol, volumeId);
+        var normalizedAuthMode = ValidateAuthMode(config.AuthMode, volumeId);
+
+        var exportPath = StoragePath.Root;
+        if (requireExportPath)
+        {
+            var rawExport = config.ExportPath?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(rawExport))
+            {
+                throw new StorageException(
+                    StorageErrorCode.InvalidPath,
+                    "NFS 导出路径（Export Path）不能为空。",
+                    volumeId: volumeId);
+            }
+
+            exportPath = NormalizeExportPath(rawExport, volumeId);
+        }
+        else if (!string.IsNullOrWhiteSpace(config.ExportPath))
+        {
+            exportPath = NormalizeExportPath(config.ExportPath.Trim(), volumeId);
+        }
+
+        return config with
+        {
+            Host = host,
+            Port = port,
+            PortmapPort = portmapPort,
+            ExportPath = exportPath,
+            Protocol = normalizedProtocol,
+            AuthMode = normalizedAuthMode,
+            DriveLetter = string.IsNullOrWhiteSpace(config.DriveLetter) ? null : config.DriveLetter.Trim(),
+        };
+    }
+
+    public static string ValidateProtocol(string? protocol, string? volumeId = null)
+    {
+        if (string.IsNullOrWhiteSpace(protocol))
+        {
+            return DefaultProtocol;
+        }
+
+        var trimmed = protocol.Trim();
+        if (trimmed.Equals("NFSv3 (TCP)", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("NFSv3", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("v3", StringComparison.OrdinalIgnoreCase))
+        {
+            return DefaultProtocol;
+        }
+
+        if (trimmed.StartsWith("NFSv4", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("v4", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                "当前版本仅正式支持 NFSv3 (TCP)。NfsSharp 的 NFSv4.1 仍处于实验阶段（仅提供底层 COMPOUND 原语，暂未支持 mountd 导出探测与完整文件系统语义），请切换为 NFSv3 (TCP)。",
+                volumeId: volumeId,
+                details: $"UnsupportedProtocol={trimmed}");
+        }
+
+        throw new StorageException(
+            StorageErrorCode.UnsupportedOperation,
+            $"不支持的 NFS 协议版本 '{trimmed}'，请使用 NFSv3 (TCP)。",
+            volumeId: volumeId,
+            details: $"UnsupportedProtocol={trimmed}");
+    }
+
+    public static string ValidateAuthMode(string? authMode, string? volumeId = null)
+    {
+        if (string.IsNullOrWhiteSpace(authMode) ||
+            authMode.Trim().Equals("AUTH_SYS", StringComparison.OrdinalIgnoreCase))
+        {
+            return "AUTH_SYS";
+        }
+
+        var trimmed = authMode.Trim();
+        throw new StorageException(
+            StorageErrorCode.UnsupportedOperation,
+            $"当前版本仅支持 AUTH_SYS 身份认证（NfsSharp 的 RPCSEC_GSS/Kerberos 仅支持 Linux MIT GSSAPI，暂不支持 Windows 桌面端），收到：{trimmed}。",
+            volumeId: volumeId,
+            details: $"UnsupportedAuthMode={trimmed}");
+    }
+
+    public static string NormalizeExportPath(string rawExportPath, string? volumeId = null)
+    {
+        if (rawExportPath.Contains('\0'))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                "NFS 导出路径包含非法空字符。",
+                volumeId: volumeId,
+                path: rawExportPath);
+        }
+
+        var unified = rawExportPath.Replace('\\', '/').Trim();
+        if (!unified.StartsWith('/'))
+        {
+            unified = "/" + unified;
+        }
+
+        while (unified.Length > 1 && unified.EndsWith('/'))
+        {
+            unified = unified[..^1];
+        }
+
+        return unified;
+    }
+}
