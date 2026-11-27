@@ -689,6 +689,11 @@ public sealed class TransferManager : IDisposable
 
                 try
                 {
+                    if (allowOverwrite && File.Exists(destIoPath))
+                    {
+                        WindowsShellFileOperations.ClearReadOnlyAttribute(destIoPath);
+                    }
+
                     File.Move(tempIoPath, destIoPath, overwrite: allowOverwrite);
                 }
                 catch (IOException ex) when (!allowOverwrite && File.Exists(destIoPath))
