@@ -114,6 +114,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
 
         var includeHidden = options?.IncludeHidden ?? true;
         var resolveSymlinks = options?.ResolveSymlinks ?? true;
+        var strictAttributes = options?.StrictAttributes ?? false;
         var nfsPath = ToNfsRelativePath(normalized);
 
         try
@@ -152,6 +153,11 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                     }
                     catch
                     {
+                        if (strictAttributes)
+                        {
+                            throw;
+                        }
+
                         // Skip individual entries whose attributes cannot be queried so the directory remains browsable.
                         continue;
                     }

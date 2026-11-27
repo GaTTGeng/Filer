@@ -739,14 +739,17 @@ public sealed class TransferManager : IDisposable
 
             var listing = await sourceProvider.ListDirectoryAsync(
                 currentSrcDir,
-                new ListDirectoryOptions { IncludeHidden = true, ResolveSymlinks = false },
+                new ListDirectoryOptions
+                {
+                    IncludeHidden = true,
+                    ResolveSymlinks = false,
+                    StrictAttributes = true,
+                },
                 ct).ConfigureAwait(false);
 
             foreach (var entry in listing.Entries)
             {
                 ct.ThrowIfCancellationRequested();
-                var childSrcPath = CombinePath(sourceProvider, currentSrcDir, entry.Name);
-                var childDstPath = CombinePath(destProvider, currentDstDir, entry.Name);
 
                 // Never recurse into symlinks or junctions to prevent directory cycles, and record
                 // that entries were skipped so cross-volume Move preserves the source tree.
@@ -755,6 +758,13 @@ public sealed class TransferManager : IDisposable
                     hasSkippedEntries = true;
                     continue;
                 }
+
+                var childSrcPath = CombinePath(sourceProvider, currentSrcDir, entry.Name);
+                var childDstPath = ValidateAndCombineChildDestinationPath(
+                    destProvider,
+                    currentDstDir,
+                    destRootPath,
+                    entry.Name);
 
                 if (entry.Kind == FileKind.Folder)
                 {
@@ -771,6 +781,54 @@ public sealed class TransferManager : IDisposable
         }
 
         return new TransferPlan(directories, files, totalBytes, hasSkippedEntries);
+    }
+
+    private static string ValidateAndCombineChildDestinationPath(
+        IStorageProvider destProvider,
+        string parentDestPath,
+        string destRootPath,
+        string entryName)
+    {
+        if (string.IsNullOrEmpty(entryName) ||
+            entryName is "." or ".." ||
+            entryName.Contains('\0') ||
+            entryName.Contains('/'))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                $"条目名称 '{entryName}' 不是合法的单级路径组件。",
+                destProvider.VolumeId,
+                parentDestPath);
+        }
+
+        if (destProvider.Category != StorageCategory.Nfs &&
+            (entryName.Contains('\\') || entryName.Contains(':')))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                $"条目名称 '{entryName}' 包含本地存储不允许的路径分隔符或非法字符，无法安全映射到目标目录。",
+                destProvider.VolumeId,
+                parentDestPath);
+        }
+
+        var childDstPath = CombinePath(destProvider, parentDestPath, entryName);
+        var comparison = destProvider.Capabilities.SupportsCaseSensitiveNames
+            ? StringComparison.Ordinal
+            : StringComparison.OrdinalIgnoreCase;
+
+        var actualParent = GetParentPath(destProvider, childDstPath);
+        var requiredRootPrefix = destRootPath == StoragePath.Root ? StoragePath.Root : destRootPath + "/";
+        if (!string.Equals(actualParent, parentDestPath, comparison) ||
+            !childDstPath.StartsWith(requiredRootPrefix, comparison))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                $"条目名称 '{entryName}' 解析后超出目标目录范围，已拦截。",
+                destProvider.VolumeId,
+                childDstPath);
+        }
+
+        return childDstPath;
     }
 
     private async Task<TopLevelDestinationResolution> ResolveAndReserveTopLevelDestinationAsync(

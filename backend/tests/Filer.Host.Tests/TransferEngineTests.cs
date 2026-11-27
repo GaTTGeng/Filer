@@ -626,6 +626,72 @@ public sealed class TransferEngineTests : IDisposable
         Assert.Equal(0x16Du, nfsDst.GetMode("readonly-dir/nested"));
     }
 
+    [Fact]
+    public async Task NfsToLocal_BackslashTraversalEntryName_IsRejectedWithoutTouchingOutsideFile()
+    {
+        var localRoot = CreateSubdir("local-traversal");
+        var victimPath = Path.Combine(localRoot, "victim.txt");
+        await File.WriteAllTextAsync(victimPath, "UNRELATED-VICTIM-FILE");
+
+        var nfsSrc = new TransferFakeNfsSession();
+        nfsSrc.SeedDirectory("tree");
+        nfsSrc.SeedFile(@"tree/..\victim.txt", Encoding.UTF8.GetBytes("OVERWRITTEN-BY-TRAVERSAL"));
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local-dest", localRoot));
+        registry.Register(CreateNfsProvider("nfs-src", nfsSrc));
+
+        using var manager = new TransferManager(registry);
+
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/tree"),
+            Destination = StorageAddress.Create("local-dest", "/tree"),
+            Operation = TransferOperationKind.Copy,
+            ConflictResolution = ConflictResolution.Overwrite,
+        });
+
+        var final = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Failed, final.Status);
+        Assert.Equal(StorageErrorCode.InvalidPath, final.Error?.ErrorCode);
+        Assert.Equal("UNRELATED-VICTIM-FILE", await File.ReadAllTextAsync(victimPath));
+    }
+
+    [Fact]
+    public async Task NfsToLocalMove_TransientAttributeLookupFailure_FailsPlanAndPreservesSourceDirectory()
+    {
+        var localRoot = CreateSubdir("local-strict-list");
+        var nfsSrc = new TransferFakeNfsSession
+        {
+            OmitAttrInReadDirPlusForPaths = ["pkg/secret.bin"],
+            FailGetAttributesForPaths = ["pkg/secret.bin"],
+        };
+        nfsSrc.SeedDirectory("pkg");
+        nfsSrc.SeedFile("pkg/ok.txt", Encoding.UTF8.GetBytes("ok"));
+        nfsSrc.SeedFile("pkg/secret.bin", Encoding.UTF8.GetBytes("must-not-be-lost"));
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local-dest", localRoot));
+        registry.Register(CreateNfsProvider("nfs-src", nfsSrc));
+
+        using var manager = new TransferManager(registry);
+
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/pkg"),
+            Destination = StorageAddress.Create("local-dest", "/pkg"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.Fail,
+        });
+
+        var final = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Failed, final.Status);
+
+        // Source directory and omitted file must NOT be deleted when listing failed transiently.
+        Assert.True(nfsSrc.Exists("pkg"));
+        Assert.True(nfsSrc.Exists("pkg/secret.bin"));
+    }
+
     private string CreateSubdir(string name)
     {
         var path = Path.Combine(_tempRoot, name);
@@ -706,6 +772,8 @@ public sealed class TransferEngineTests : IDisposable
         public int ChunkDelayMs { get; set; }
         public int FailNextWriteCount { get; set; }
         public bool EnforceParentWritePermissions { get; set; }
+        public HashSet<string> OmitAttrInReadDirPlusForPaths { get; init; } = new(StringComparer.Ordinal);
+        public HashSet<string> FailGetAttributesForPaths { get; init; } = new(StringComparer.Ordinal);
         public int WriteSafelyCallCount { get; private set; }
         public int WriteAsyncCallCount { get; private set; }
         public int CommitCallCount { get; private set; }
@@ -804,10 +872,11 @@ public sealed class TransferEngineTests : IDisposable
                         continue;
                     }
 
+                    var attr = OmitAttrInReadDirPlusForPaths.Contains(key) ? null : ToFattr(node);
                     list.Add(new NfsEntryPlus(
                         rest,
                         node.FileId,
-                        ToFattr(node),
+                        attr,
                         Encoding.UTF8.GetBytes(key)));
                 }
 
@@ -823,6 +892,11 @@ public sealed class TransferEngineTests : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             lock (_lock)
             {
+                if (FailGetAttributesForPaths.Contains(path))
+                {
+                    throw new IOException($"Simulated transient GETATTR failure for '{path}'.");
+                }
+
                 if (!_nodes.TryGetValue(path, out var node))
                 {
                     throw new NfsException($"Path '{path}' not found.", NfsV3Status.NoEnt);

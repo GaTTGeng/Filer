@@ -285,6 +285,7 @@ public sealed record ListDirectoryOptions
 {
     public bool IncludeHidden { get; init; } = true;
     public bool ResolveSymlinks { get; init; } = true;
+    public bool StrictAttributes { get; init; }
 }
 
 public sealed record CreateDirectoryOptions
