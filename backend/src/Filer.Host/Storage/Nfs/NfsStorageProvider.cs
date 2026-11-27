@@ -4,14 +4,13 @@ namespace Filer.Host.Storage.Nfs;
 
 /// <summary>
 /// <see cref="IStorageProvider"/> backed by a mounted <see cref="INfsClientSession"/> (NfsSharp NFSv3).
-/// Issue #9 implements mount lifecycle, FSSTAT volume capacity querying, and safe teardown;
-/// directory traversal, POSIX mutations, and remote streaming will extend this provider in subsequent M3 issues.
+/// Supports mount lifecycle, FSSTAT capacity queries, READDIRPLUS/READDIR directory browsing,
+/// READLINK symlink resolution, and CHMOD/guarded SETATTR POSIX permission updates.
 /// </summary>
 public sealed class NfsStorageProvider : IStorageProvider, IAsyncDisposable
 {
     private readonly INfsClientSession _session;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
-    private readonly DateTimeOffset _mountedAtUtc;
     private NfsVolumeStatDto? _lastKnownStat;
     private int _unmounted;
 
@@ -29,7 +28,6 @@ public sealed class NfsStorageProvider : IStorageProvider, IAsyncDisposable
             : displayName.Trim();
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _lastKnownStat = initialStat;
-        _mountedAtUtc = DateTimeOffset.UtcNow;
 
         Capabilities = new StorageCapabilities
         {
@@ -103,55 +101,578 @@ public sealed class NfsStorageProvider : IStorageProvider, IAsyncDisposable
     public StorageVolumeDto ToVolumeDtoSnapshot() =>
         BuildVolumeDto(Volatile.Read(ref _lastKnownStat));
 
-    public Task<DirectoryListingDto> ListDirectoryAsync(
+    private const int MaxSymlinkHops = 8;
+
+    public async Task<DirectoryListingDto> ListDirectoryAsync(
         string path,
         ListDirectoryOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        var normalized = StoragePath.Normalize(path, VolumeId);
+        var normalized = StoragePath.NormalizePosix(path, VolumeId);
         EnsureMounted(normalized);
-        throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "NFS 远程目录浏览能力将在后续 M3 任务 (#10) 中接入。",
-            VolumeId,
-            normalized);
+
+        var includeHidden = options?.IncludeHidden ?? true;
+        var resolveSymlinks = options?.ResolveSymlinks ?? true;
+        var nfsPath = ToNfsRelativePath(normalized);
+
+        try
+        {
+            var rawEntries = await ReadDirectoryEntriesAsync(nfsPath, normalized, cancellationToken).ConfigureAwait(false);
+            var entries = new List<FileNodeDto>(rawEntries.Count);
+
+            foreach (var raw in rawEntries)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (string.IsNullOrEmpty(raw.Name) || raw.Name is "." or ".." || raw.Name.Contains('/'))
+                {
+                    continue;
+                }
+
+                var isHidden = IsHiddenPosixName(raw.Name);
+                if (!includeHidden && isHidden)
+                {
+                    continue;
+                }
+
+                var childVirtualPath = StoragePath.CombinePosix(normalized, raw.Name);
+                var childNfsPath = ToNfsRelativePath(childVirtualPath);
+
+                var attr = raw.Attr;
+                if (attr is null)
+                {
+                    try
+                    {
+                        attr = await _session.GetItemAttributesAsync(childNfsPath, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Skip individual entries whose attributes cannot be queried so the directory remains browsable.
+                        continue;
+                    }
+                }
+
+                string? symlinkTarget = null;
+                if (resolveSymlinks && attr.Type == NfsType.Lnk)
+                {
+                    symlinkTarget = await SafeReadLinkAsync(childNfsPath, cancellationToken).ConfigureAwait(false);
+                }
+
+                entries.Add(MapNfsFattrToFileNode(
+                    name: raw.Name,
+                    virtualPath: childVirtualPath,
+                    parentPath: normalized,
+                    attr: attr,
+                    fallbackFileId: raw.FileId,
+                    symlinkTarget: symlinkTarget,
+                    isRoot: false));
+            }
+
+            return new DirectoryListingDto
+            {
+                Address = StorageAddress.CreatePosix(VolumeId, normalized),
+                Entries = entries,
+                ListedAtUtc = DateTimeOffset.UtcNow,
+            };
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+        }
     }
 
-    public Task<FileNodeDto> GetNodeAsync(
+    public async Task<FileNodeDto> GetNodeAsync(
         string path,
         CancellationToken cancellationToken = default)
     {
-        var normalized = StoragePath.Normalize(path, VolumeId);
+        var normalized = StoragePath.NormalizePosix(path, VolumeId);
         EnsureMounted(normalized);
 
-        if (StoragePath.IsRoot(normalized))
+        var isRoot = StoragePath.IsRootPosix(normalized);
+        var nfsPath = ToNfsRelativePath(normalized);
+
+        try
         {
-            return Task.FromResult(new FileNodeDto
+            var attr = await _session.GetItemAttributesAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+            string? symlinkTarget = null;
+            if (!isRoot && attr.Type == NfsType.Lnk)
             {
-                Id = StorageAddress.Root(VolumeId).ToNodeId(),
-                ParentId = null,
-                VolumeId = VolumeId,
-                Path = StoragePath.Root,
-                ParentPath = null,
-                Name = DisplayName,
-                Kind = FileKind.Folder,
-                KindLabel = "NFSv3 挂载点",
-                SizeBytes = 0,
-                ModifiedAt = _mountedAtUtc,
-                CreatedAt = _mountedAtUtc,
-                IsReadOnly = Config.ReadOnly,
-                PosixMode = 0x1ED, // 0755
-                Uid = Config.Uid,
-                Gid = Config.Gid,
-            });
+                symlinkTarget = await SafeReadLinkAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+            }
+
+            return MapNfsFattrToFileNode(
+                name: isRoot ? DisplayName : StoragePath.GetFileNamePosix(normalized),
+                virtualPath: normalized,
+                parentPath: StoragePath.GetParentPathPosix(normalized),
+                attr: attr,
+                fallbackFileId: attr.FileId,
+                symlinkTarget: symlinkTarget,
+                isRoot: isRoot);
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+        }
+    }
+
+    /// <summary>
+    /// Resolves an NFS symbolic link via <c>READLINK</c> using POSIX component-by-component traversal
+    /// (expanding intermediate symlinks before collapsing <c>..</c> segments, up to 8 expansions)
+    /// and returns the resolved target path and <see cref="FileNodeDto"/> within the mounted export.
+    /// </summary>
+    public async Task<NfsResolvedSymlinkDto> ResolveSymlinkAsync(
+        string path,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedLinkPath = StoragePath.NormalizePosix(path, VolumeId);
+        EnsureMounted(normalizedLinkPath);
+
+        if (StoragePath.IsRootPosix(normalizedLinkPath))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "NFS 挂载点根目录不是符号链接。",
+                VolumeId,
+                normalizedLinkPath);
         }
 
-        throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "NFS 远程节点元数据查询能力将在后续 M3 任务 (#10) 中接入。",
-            VolumeId,
-            normalized);
+        try
+        {
+            var linkNfsPath = ToNfsRelativePath(normalizedLinkPath);
+            var linkAttr = await _session.GetItemAttributesAsync(linkNfsPath, cancellationToken).ConfigureAwait(false);
+            if (linkAttr.Type != NfsType.Lnk)
+            {
+                throw new StorageException(
+                    StorageErrorCode.InvalidOperation,
+                    $"路径 '{normalizedLinkPath}' 不是符号链接。",
+                    VolumeId,
+                    normalizedLinkPath);
+            }
+
+            var firstRawTarget = await _session.ReadLinkAsync(linkNfsPath, cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(firstRawTarget))
+            {
+                throw new StorageException(
+                    StorageErrorCode.InvalidPath,
+                    $"符号链接 '{normalizedLinkPath}' 的目标路径为空。",
+                    VolumeId,
+                    normalizedLinkPath);
+            }
+
+            var parentPath = StoragePath.GetParentPathPosix(normalizedLinkPath) ?? StoragePath.Root;
+            var resolvedStack = parentPath == StoragePath.Root
+                ? new List<string>()
+                : parentPath[1..].Split('/', StringSplitOptions.RemoveEmptyEntries).ToList();
+
+            var pendingSegments = new LinkedList<string>();
+            var seenStates = new HashSet<(string SymlinkPath, string Remaining)>();
+            seenStates.Add((normalizedLinkPath, string.Empty));
+            var symlinkExpansions = 1;
+
+            EnqueueSymlinkTarget(
+                resolvedStack,
+                pendingSegments,
+                firstRawTarget,
+                normalizedLinkPath,
+                Config.ExportPath,
+                VolumeId);
+
+            NfsFattr? lastAttr = null;
+
+            while (pendingSegments.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var segment = pendingSegments.First!.Value;
+                pendingSegments.RemoveFirst();
+
+                if (segment == ".")
+                {
+                    continue;
+                }
+
+                if (segment == "..")
+                {
+                    if (resolvedStack.Count == 0)
+                    {
+                        throw new StorageException(
+                            StorageErrorCode.InvalidPath,
+                            $"符号链接目标 '{firstRawTarget}' 试图越过当前 NFS 导出根目录。",
+                            VolumeId,
+                            normalizedLinkPath);
+                    }
+
+                    resolvedStack.RemoveAt(resolvedStack.Count - 1);
+                    lastAttr = null;
+                    continue;
+                }
+
+                resolvedStack.Add(segment);
+                var candidatePath = "/" + string.Join('/', resolvedStack);
+                var candidateNfsPath = ToNfsRelativePath(candidatePath);
+                var candidateAttr = await _session.GetItemAttributesAsync(candidateNfsPath, cancellationToken).ConfigureAwait(false);
+
+                if (candidateAttr.Type == NfsType.Lnk)
+                {
+                    var remainingKey = pendingSegments.Count == 0
+                        ? string.Empty
+                        : string.Join('/', pendingSegments);
+
+                    if (!seenStates.Add((candidatePath, remainingKey)))
+                    {
+                        throw new StorageException(
+                            StorageErrorCode.InvalidOperation,
+                            $"检测到循环符号链接：'{normalizedLinkPath}' -> '{candidatePath}'。",
+                            VolumeId,
+                            normalizedLinkPath);
+                    }
+
+                    if (symlinkExpansions >= MaxSymlinkHops)
+                    {
+                        throw new StorageException(
+                            StorageErrorCode.InvalidOperation,
+                            $"符号链接 '{normalizedLinkPath}' 嵌套层级超过上限（{MaxSymlinkHops} 层）。",
+                            VolumeId,
+                            normalizedLinkPath);
+                    }
+
+                    symlinkExpansions++;
+                    // Step back to the symlink's parent directory before expanding its target.
+                    resolvedStack.RemoveAt(resolvedStack.Count - 1);
+
+                    var nextRawTarget = await _session.ReadLinkAsync(candidateNfsPath, cancellationToken).ConfigureAwait(false);
+                    EnqueueSymlinkTarget(
+                        resolvedStack,
+                        pendingSegments,
+                        nextRawTarget,
+                        candidatePath,
+                        Config.ExportPath,
+                        VolumeId);
+
+                    lastAttr = null;
+                    continue;
+                }
+
+                if (pendingSegments.Count > 0 && candidateAttr.Type != NfsType.Dir)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.NotADirectory,
+                        $"符号链接路径中的 '{candidatePath}' 不是目录。",
+                        VolumeId,
+                        candidatePath);
+                }
+
+                lastAttr = candidateAttr;
+            }
+
+            var finalVirtualPath = resolvedStack.Count == 0
+                ? StoragePath.Root
+                : "/" + string.Join('/', resolvedStack);
+
+            var finalAttr = lastAttr
+                ?? await _session.GetItemAttributesAsync(ToNfsRelativePath(finalVirtualPath), cancellationToken).ConfigureAwait(false);
+
+            var targetIsRoot = StoragePath.IsRootPosix(finalVirtualPath);
+            var targetNode = MapNfsFattrToFileNode(
+                name: targetIsRoot ? DisplayName : StoragePath.GetFileNamePosix(finalVirtualPath),
+                virtualPath: finalVirtualPath,
+                parentPath: StoragePath.GetParentPathPosix(finalVirtualPath),
+                attr: finalAttr,
+                fallbackFileId: finalAttr.FileId,
+                symlinkTarget: null,
+                isRoot: targetIsRoot);
+
+            return new NfsResolvedSymlinkDto
+            {
+                VolumeId = VolumeId,
+                LinkPath = normalizedLinkPath,
+                RawTarget = firstRawTarget,
+                TargetPath = finalVirtualPath,
+                TargetNode = targetNode,
+            };
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalizedLinkPath);
+        }
     }
+
+    /// <summary>
+    /// Updates POSIX permission bits via NFSv3 <c>SETATTR</c> (<c>ChmodAsync</c> or <c>SetAttributesGuardedAsync</c>)
+    /// and returns the refreshed server-side <see cref="FileNodeDto"/>.
+    /// Blocked on read-only mounts before issuing any network RPC.
+    /// </summary>
+    public async Task<FileNodeDto> SetPosixModeAsync(
+        string path,
+        int posixMode,
+        NfsTimestamp? guardCtime = null,
+        CancellationToken cancellationToken = default)
+    {
+        var normalized = StoragePath.NormalizePosix(path, VolumeId);
+        EnsureMounted(normalized);
+
+        if (Config.ReadOnly || Capabilities.IsReadOnly)
+        {
+            throw new StorageException(
+                StorageErrorCode.ReadOnlyVolume,
+                $"NFS 存储卷 '{DisplayName}' 以只读模式挂载，禁止修改 POSIX 权限。",
+                VolumeId,
+                normalized);
+        }
+
+        if (posixMode is < 0 or > 0xFFF)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                $"无效的 POSIX 权限位：{posixMode}（有效范围 0000-7777）。",
+                VolumeId,
+                normalized);
+        }
+
+        var nfsPath = ToNfsRelativePath(normalized);
+        var modeBits = (uint)posixMode;
+
+        try
+        {
+            if (guardCtime.HasValue)
+            {
+                var setAttrs = new NfsSetAttributes { Mode = modeBits };
+                await _session.SetAttributesGuardedAsync(nfsPath, setAttrs, guardCtime.Value, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await _session.ChmodAsync(nfsPath, modeBits, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+        }
+
+        return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<(string Name, ulong FileId, NfsFattr? Attr)>> ReadDirectoryEntriesAsync(
+        string nfsPath,
+        string virtualPath,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var plusEntries = await _session.ReadDirPlusAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+            return plusEntries
+                .Select(e => (e.Name, e.FileId, (NfsFattr?)e.Attr))
+                .ToArray();
+        }
+        catch (NfsException nfsEx) when (nfsEx.Status == NfsV3Status.NotSupp)
+        {
+            // Fall back to READDIR + GETATTR when the server disables READDIRPLUS.
+        }
+        catch (NotSupportedException)
+        {
+            // Fall back to READDIR + GETATTR when READDIRPLUS is unsupported.
+        }
+
+        var basicEntries = await _session.GetItemListAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+        return basicEntries
+            .Select(e => (e.Name, e.FileId, (NfsFattr?)null))
+            .ToArray();
+    }
+
+    private async Task<string?> SafeReadLinkAsync(string nfsPath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var target = await _session.ReadLinkAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+            return string.IsNullOrEmpty(target) ? null : target;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private FileNodeDto MapNfsFattrToFileNode(
+        string name,
+        string virtualPath,
+        string? parentPath,
+        NfsFattr attr,
+        ulong fallbackFileId,
+        string? symlinkTarget,
+        bool isRoot)
+    {
+        var isDirectory = isRoot || attr.Type == NfsType.Dir;
+        var isSymlink = !isRoot && attr.Type == NfsType.Lnk;
+        var extension = isDirectory || isSymlink
+            ? null
+            : FileNodeClassification.ExtractExtension(name);
+
+        var (kind, kindLabel) = isRoot
+            ? (FileKind.Folder, "NFSv3 挂载点")
+            : ClassifyNfsEntry(name, attr.Type, extension);
+
+        var language = isDirectory || isSymlink
+            ? null
+            : FileNodeClassification.DetectLanguage(name, extension);
+
+        var modifiedAt = ExtractTimestamp(attr.MtimeTimestamp, attr.Mtime) ?? DateTimeOffset.UnixEpoch;
+        var accessedAt = ExtractTimestamp(attr.AtimeTimestamp, attr.Atime);
+        var changedAt = ExtractTimestamp(attr.CtimeTimestamp, attr.Ctime);
+        var createdAt = changedAt ?? modifiedAt;
+
+        var posixMode = (int)(attr.Mode & 0xFFFu);
+        var uid = attr.Uid > int.MaxValue ? int.MaxValue : (int)attr.Uid;
+        var gid = attr.Gid > int.MaxValue ? int.MaxValue : (int)attr.Gid;
+        var inode = attr.FileId != 0 ? attr.FileId : fallbackFileId;
+        var sizeBytes = isDirectory ? 0 : Math.Max(0, attr.Size);
+
+        var address = StorageAddress.CreatePosix(VolumeId, virtualPath);
+        var parentId = parentPath is null
+            ? null
+            : StorageAddress.CreatePosix(VolumeId, parentPath).ToPosixNodeId();
+
+        return new FileNodeDto
+        {
+            Id = address.ToPosixNodeId(),
+            ParentId = parentId,
+            VolumeId = VolumeId,
+            Path = virtualPath,
+            ParentPath = parentPath,
+            Name = name,
+            Kind = kind,
+            KindLabel = kindLabel,
+            Extension = extension,
+            SizeBytes = sizeBytes,
+            ModifiedAt = modifiedAt,
+            CreatedAt = createdAt,
+            AccessedAt = accessedAt,
+            ChangedAt = changedAt,
+            IsHidden = !isRoot && IsHiddenPosixName(name),
+            IsReadOnly = Config.ReadOnly,
+            Language = language,
+            SymlinkTarget = symlinkTarget,
+            IsSymlink = isSymlink ? true : null,
+            PosixMode = posixMode,
+            Uid = uid,
+            Gid = gid,
+            Inode = inode != 0 ? inode : null,
+        };
+    }
+
+    internal static string ToNfsRelativePath(string canonicalPath)
+    {
+        if (string.IsNullOrEmpty(canonicalPath) || canonicalPath == StoragePath.Root)
+        {
+            return ".";
+        }
+
+        return canonicalPath.TrimStart('/');
+    }
+
+    private static void EnqueueSymlinkTarget(
+        List<string> resolvedStack,
+        LinkedList<string> pendingSegments,
+        string rawTarget,
+        string linkVirtualPath,
+        string exportPath,
+        string volumeId)
+    {
+        if (string.IsNullOrEmpty(rawTarget) || rawTarget.Contains('\0'))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                $"符号链接目标路径无效：'{rawTarget}'。",
+                volumeId,
+                linkVirtualPath);
+        }
+
+        var normalizedExport = NfsConfigValidator.NormalizeExportPath(exportPath, volumeId);
+        string fragmentToPrepend;
+
+        if (rawTarget.StartsWith('/'))
+        {
+            if (normalizedExport == StoragePath.Root)
+            {
+                fragmentToPrepend = rawTarget;
+            }
+            else if (string.Equals(rawTarget, normalizedExport, StringComparison.Ordinal))
+            {
+                fragmentToPrepend = string.Empty;
+            }
+            else if (rawTarget.StartsWith(normalizedExport + "/", StringComparison.Ordinal))
+            {
+                fragmentToPrepend = rawTarget[(normalizedExport.Length + 1)..];
+            }
+            else
+            {
+                throw new StorageException(
+                    StorageErrorCode.InvalidPath,
+                    $"符号链接目标 '{rawTarget}' 超出当前 NFS 导出目录 '{normalizedExport}' 的访问范围。",
+                    volumeId,
+                    linkVirtualPath);
+            }
+
+            resolvedStack.Clear();
+        }
+        else
+        {
+            fragmentToPrepend = rawTarget;
+        }
+
+        var segments = fragmentToPrepend.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = segments.Length - 1; i >= 0; i--)
+        {
+            pendingSegments.AddFirst(segments[i]);
+        }
+    }
+
+    private static (FileKind Kind, string Label) ClassifyNfsEntry(
+        string name,
+        NfsType nfsType,
+        string? ext) => nfsType switch
+    {
+        NfsType.Dir => (FileKind.Folder, "文件夹"),
+        NfsType.Lnk => (FileKind.Symlink, "符号链接"),
+        NfsType.Blk => (FileKind.Binary, "块设备"),
+        NfsType.Chr => (FileKind.Binary, "字符设备"),
+        NfsType.Sock => (FileKind.Binary, "Unix 套接字"),
+        NfsType.Fifo => (FileKind.Binary, "命名管道 (FIFO)"),
+        _ => FileNodeClassification.ClassifyEntry(name, isDirectory: false, isSymlink: false, isJunction: false, ext),
+    };
+
+    private static DateTimeOffset? ExtractTimestamp(NfsTimestamp? rawTimestamp, DateTime? fallbackDateTime)
+    {
+        if (rawTimestamp.HasValue)
+        {
+            try
+            {
+                var utc = rawTimestamp.Value.ToDateTimeUtc();
+                return new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc));
+            }
+            catch
+            {
+                // Fall back to DateTime property if raw timestamp is out of DateTime range.
+            }
+        }
+
+        if (fallbackDateTime.HasValue)
+        {
+            return new DateTimeOffset(DateTime.SpecifyKind(fallbackDateTime.Value, DateTimeKind.Utc));
+        }
+
+        return null;
+    }
+
+    private static bool IsHiddenPosixName(string name) =>
+        name.Length > 1 && name[0] == '.';
 
     public Task<FileNodeDto> CreateDirectoryAsync(
         string path,

@@ -18,7 +18,10 @@ export function validateVolumeId(volumeId: string): string {
   return trimmed;
 }
 
-export function normalizeStoragePath(path?: string | null): string {
+export function normalizeStoragePath(
+  path?: string | null,
+  preserveBackslashes = false
+): string {
   if (!path) {
     return STORAGE_ROOT_PATH;
   }
@@ -27,7 +30,7 @@ export function normalizeStoragePath(path?: string | null): string {
     throw new Error('Path must not contain null characters.');
   }
 
-  const unified = path.replace(/\\/g, '/');
+  const unified = preserveBackslashes ? path : path.replace(/\\/g, '/');
   if (!unified || unified === STORAGE_ROOT_PATH) {
     return STORAGE_ROOT_PATH;
   }
@@ -56,8 +59,11 @@ export function isRootStoragePath(path?: string | null): boolean {
   return normalizeStoragePath(path) === STORAGE_ROOT_PATH;
 }
 
-export function getStoragePathSegments(path?: string | null): string[] {
-  const normalized = normalizeStoragePath(path);
+export function getStoragePathSegments(
+  path?: string | null,
+  preserveBackslashes = false
+): string[] {
+  const normalized = normalizeStoragePath(path, preserveBackslashes);
   return normalized === STORAGE_ROOT_PATH ? [] : normalized.slice(1).split('/');
 }
 
@@ -91,14 +97,21 @@ export function combineStoragePath(basePath: string | null | undefined, ...segme
   return current;
 }
 
-export function createStorageAddress(volumeId: string, path: string = STORAGE_ROOT_PATH): StorageAddress {
+export function createStorageAddress(
+  volumeId: string,
+  path: string = STORAGE_ROOT_PATH,
+  preserveBackslashes = false
+): StorageAddress {
   return {
     volumeId: validateVolumeId(volumeId),
-    path: normalizeStoragePath(path),
+    path: normalizeStoragePath(path, preserveBackslashes),
   };
 }
 
-export function toStorageNodeId(address: StorageAddress): string {
-  const normalized = createStorageAddress(address.volumeId, address.path);
+export function toStorageNodeId(
+  address: StorageAddress,
+  preserveBackslashes = false
+): string {
+  const normalized = createStorageAddress(address.volumeId, address.path, preserveBackslashes);
   return `${normalized.volumeId}:${normalized.path}`;
 }

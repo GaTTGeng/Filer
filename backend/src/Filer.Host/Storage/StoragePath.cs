@@ -31,7 +31,17 @@ public static class StoragePath
         return trimmed;
     }
 
-    public static bool TryNormalize(string? path, out string normalized, out string? error)
+    public static bool TryNormalize(string? path, out string normalized, out string? error) =>
+        TryNormalizeCore(path, replaceBackslashes: true, out normalized, out error);
+
+    public static bool TryNormalizePosix(string? path, out string normalized, out string? error) =>
+        TryNormalizeCore(path, replaceBackslashes: false, out normalized, out error);
+
+    private static bool TryNormalizeCore(
+        string? path,
+        bool replaceBackslashes,
+        out string normalized,
+        out string? error)
     {
         if (string.IsNullOrEmpty(path))
         {
@@ -47,7 +57,7 @@ public static class StoragePath
             return false;
         }
 
-        var unified = path.Replace('\\', Separator);
+        var unified = replaceBackslashes ? path.Replace('\\', Separator) : path;
         if (unified.Length == 0 || unified == Root)
         {
             normalized = Root;
@@ -102,8 +112,25 @@ public static class StoragePath
         return normalized;
     }
 
+    public static string NormalizePosix(string? path, string? volumeId = null)
+    {
+        if (!TryNormalizePosix(path, out var normalized, out var error))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                error ?? $"Path '{path}' is invalid.",
+                volumeId: volumeId,
+                path: path);
+        }
+
+        return normalized;
+    }
+
     public static bool IsRoot(string? path) =>
         string.Equals(Normalize(path), Root, StringComparison.Ordinal);
+
+    public static bool IsRootPosix(string? path) =>
+        string.Equals(NormalizePosix(path), Root, StringComparison.Ordinal);
 
     public static IReadOnlyList<string> GetSegments(string? path)
     {
@@ -128,9 +155,33 @@ public static class StoragePath
         return lastSlash <= 0 ? Root : normalized[..lastSlash];
     }
 
+    public static string? GetParentPathPosix(string? path)
+    {
+        var normalized = NormalizePosix(path);
+        if (normalized == Root)
+        {
+            return null;
+        }
+
+        var lastSlash = normalized.LastIndexOf(Separator);
+        return lastSlash <= 0 ? Root : normalized[..lastSlash];
+    }
+
     public static string GetFileName(string? path)
     {
         var normalized = Normalize(path);
+        if (normalized == Root)
+        {
+            return string.Empty;
+        }
+
+        var lastSlash = normalized.LastIndexOf(Separator);
+        return lastSlash < 0 ? normalized : normalized[(lastSlash + 1)..];
+    }
+
+    public static string GetFileNamePosix(string? path)
+    {
+        var normalized = NormalizePosix(path);
         if (normalized == Root)
         {
             return string.Empty;
@@ -161,6 +212,32 @@ public static class StoragePath
                 ? Separator + cleaned.TrimStart(Separator)
                 : combined + Separator + cleaned.TrimStart(Separator);
             combined = Normalize(combined);
+        }
+
+        return combined;
+    }
+
+    public static string CombinePosix(string? basePath, params string[] segments)
+    {
+        var current = NormalizePosix(basePath);
+        if (segments is null || segments.Length == 0)
+        {
+            return current;
+        }
+
+        var combined = current;
+        foreach (var segment in segments)
+        {
+            if (string.IsNullOrEmpty(segment))
+            {
+                continue;
+            }
+
+            var cleaned = segment.TrimStart(Separator);
+            combined = combined == Root
+                ? Separator + cleaned
+                : combined + Separator + cleaned;
+            combined = NormalizePosix(combined);
         }
 
         return combined;
@@ -223,9 +300,22 @@ public sealed record StorageAddress
         };
     }
 
+    public static StorageAddress CreatePosix(string volumeId, string? path = StoragePath.Root)
+    {
+        var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
+        var normalizedPath = StoragePath.NormalizePosix(path, validVolumeId);
+        return new StorageAddress
+        {
+            VolumeId = validVolumeId,
+            Path = normalizedPath,
+        };
+    }
+
     public static StorageAddress Root(string volumeId) => Create(volumeId, StoragePath.Root);
 
     public StorageAddress Normalize() => Create(VolumeId, Path);
+
+    public StorageAddress NormalizePosix() => CreatePosix(VolumeId, Path);
 
     public StorageAddress Combine(params string[] segments) =>
         Create(VolumeId, StoragePath.Combine(Path, segments));
@@ -233,6 +323,12 @@ public sealed record StorageAddress
     public string ToNodeId()
     {
         var normalized = Normalize();
+        return $"{normalized.VolumeId}:{normalized.Path}";
+    }
+
+    public string ToPosixNodeId()
+    {
+        var normalized = NormalizePosix();
         return $"{normalized.VolumeId}:{normalized.Path}";
     }
 

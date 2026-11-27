@@ -125,6 +125,24 @@ public sealed record NfsVolumeStatDto
     public long AvailableFiles { get; init; }
 }
 
+public sealed record NfsSetPosixModeRequest
+{
+    public string VolumeId { get; init; } = string.Empty;
+    public string Path { get; init; } = StoragePath.Root;
+    public int PosixMode { get; init; }
+    public uint? GuardCtimeSeconds { get; init; }
+    public uint? GuardCtimeNanoseconds { get; init; }
+}
+
+public sealed record NfsResolvedSymlinkDto
+{
+    public string VolumeId { get; init; } = string.Empty;
+    public string LinkPath { get; init; } = StoragePath.Root;
+    public string RawTarget { get; init; } = string.Empty;
+    public string TargetPath { get; init; } = StoragePath.Root;
+    public FileNodeDto TargetNode { get; init; } = new();
+}
+
 public sealed record CloudMountConfigDto
 {
     public string Provider { get; init; } = string.Empty;
@@ -186,6 +204,8 @@ public sealed record FileNodeDto
     public long SizeBytes { get; init; }
     public DateTimeOffset ModifiedAt { get; init; }
     public DateTimeOffset CreatedAt { get; init; }
+    public DateTimeOffset? AccessedAt { get; init; }
+    public DateTimeOffset? ChangedAt { get; init; }
     public bool? Starred { get; init; }
     public bool? Trashed { get; init; }
     public string? OriginalParentId { get; init; }

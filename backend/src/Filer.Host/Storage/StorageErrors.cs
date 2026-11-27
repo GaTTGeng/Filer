@@ -297,6 +297,7 @@ public static class StorageErrorMapper
                 NfsV3Status.NotDir => StorageErrorCode.NotADirectory,            // NFS3ERR_NOTDIR
                 NfsV3Status.IsDir => StorageErrorCode.IsADirectory,              // NFS3ERR_ISDIR
                 NfsV3Status.Inval or 63u => StorageErrorCode.InvalidPath,        // NFS3ERR_INVAL / NFS3ERR_NAMETOOLONG
+                25u => StorageErrorCode.InvalidOperation,                        // NFS3ERR_NOT_SYNC (guarded SETATTR ctime mismatch)
                 NfsV3Status.NoSpc or 69u => StorageErrorCode.InsufficientSpace,  // NFS3ERR_NOSPC / NFS3ERR_DQUOT
                 NfsV3Status.RoFs => StorageErrorCode.ReadOnlyVolume,             // NFS3ERR_ROFS
                 NfsV3Status.NotEmpty => StorageErrorCode.DirectoryNotEmpty,      // NFS3ERR_NOTEMPTY
