@@ -339,6 +339,70 @@ public sealed class NfsVolumeLifecycleTests
     }
 
     [Fact]
+    public async Task MountAsync_RejectsVolumeIdOwnedByAnotherProvider_WithoutReplacingRegistryEntry()
+    {
+        var registry = new StorageRegistry();
+        var existingLocal = new StubLocalProvider("vol-local-c");
+        registry.Register(existingLocal);
+
+        var factory = new FakeNfsClientFactory(_ => new FakeNfsClientSession());
+        await using var manager = new NfsVolumeManager(registry, factory);
+
+        var ex = await Assert.ThrowsAsync<StorageException>(() =>
+            manager.MountAsync(new NfsMountRequest
+            {
+                VolumeId = "vol-local-c",
+                DisplayName = "Colliding NFS",
+                Config = new NfsMountConfigDto { Host = "10.0.0.5", ExportPath = "/srv/data" },
+            }));
+
+        Assert.Equal(StorageErrorCode.VolumeAlreadyRegistered, ex.ErrorCode);
+        Assert.Same(existingLocal, registry.GetProvider("vol-local-c"));
+        Assert.Equal(0, manager.ActiveSessionCount);
+        Assert.Empty(factory.CreatedSessions);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_SerializesWithInFlightMount_AndLeavesNoLeakedSessionOrRegistryEntry()
+    {
+        var mountEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowMountFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var factory = new FakeNfsClientFactory(_ => new FakeNfsClientSession
+        {
+            OnMountAsync = async _ =>
+            {
+                mountEntered.TrySetResult();
+                await allowMountFinish.Task;
+            },
+        });
+
+        var registry = new StorageRegistry();
+        var manager = new NfsVolumeManager(registry, factory);
+
+        var mountTask = manager.MountAsync(new NfsMountRequest
+        {
+            DisplayName = "In-Flight Mount",
+            Config = new NfsMountConfigDto { Host = "10.0.0.9", ExportPath = "/srv/data" },
+        });
+
+        await mountEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var disposeTask = manager.DisposeAsync().AsTask();
+        Assert.False(disposeTask.IsCompleted);
+
+        allowMountFinish.TrySetResult();
+
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAnyAsync<Exception>(() => mountTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(0, manager.ActiveSessionCount);
+        Assert.Equal(0, registry.Count);
+        var session = Assert.Single(factory.CreatedSessions);
+        Assert.Equal(1, session.DisposeCount);
+    }
+
+    [Fact]
     public async Task BridgeDispatcher_NfsRpcHandlers_RoundTripDiscoverMountStatUnmount()
     {
         var factory = new FakeNfsClientFactory(_ => new FakeNfsClientSession
@@ -478,6 +542,7 @@ public sealed class NfsVolumeLifecycleTests
         public Exception? MountException { get; init; }
         public Exception? UnmountException { get; init; }
         public Exception? StatException { get; init; }
+        public Func<CancellationToken, Task>? OnMountAsync { get; init; }
 
         public Task ConnectAsync(string server, CancellationToken cancellationToken = default)
         {
@@ -503,9 +568,14 @@ public sealed class NfsVolumeLifecycleTests
             return Task.FromResult(Exports);
         }
 
-        public Task MountDeviceAsync(string exportPath, CancellationToken cancellationToken = default)
+        public async Task MountDeviceAsync(string exportPath, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (OnMountAsync is not null)
+            {
+                await OnMountAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             if (MountException is not null)
             {
                 throw MountException;
@@ -513,7 +583,6 @@ public sealed class NfsVolumeLifecycleTests
 
             MountedExportPath = exportPath;
             IsMounted = true;
-            return Task.CompletedTask;
         }
 
         public Task UnMountDeviceAsync(CancellationToken cancellationToken = default)
@@ -547,5 +616,33 @@ public sealed class NfsVolumeLifecycleTests
             IsConnected = false;
             return ValueTask.CompletedTask;
         }
+    }
+
+    private sealed class StubLocalProvider : IStorageProvider
+    {
+        public StubLocalProvider(string volumeId) => VolumeId = volumeId;
+        public string VolumeId { get; }
+        public StorageCategory Category => StorageCategory.Local;
+        public StorageCapabilities Capabilities { get; } = new();
+
+        public Task<StorageVolumeDto> GetVolumeInfoAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new StorageVolumeDto { Id = VolumeId, Category = StorageCategory.Local, Mounted = true });
+
+        public Task<DirectoryListingDto> ListDirectoryAsync(string path, ListDirectoryOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task<FileNodeDto> GetNodeAsync(string path, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task<FileNodeDto> CreateDirectoryAsync(string path, CreateDirectoryOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task<FileNodeDto> CreateFileAsync(string path, CreateFileOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task<FileNodeDto> MoveAsync(string sourcePath, string destinationPath, ConflictResolution conflictResolution = ConflictResolution.Fail, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task DeleteAsync(string path, DeleteOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task<Stream> OpenReadAsync(string path, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task<Stream> OpenWriteAsync(string path, WriteFileOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
     }
 }

@@ -14,6 +14,7 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
     private readonly INfsClientFactory _clientFactory;
     private readonly ConcurrentDictionary<string, NfsStorageProvider> _sessions = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _poolGate = new(1, 1);
+    private readonly CancellationTokenSource _disposeCts = new();
     private int _disposed;
 
     public NfsVolumeManager(
@@ -126,16 +127,19 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
             ? $"{normalizedConfig.Host}:{normalizedConfig.ExportPath}"
             : request.DisplayName.Trim();
 
-        await _poolGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        var effectiveToken = linkedCts.Token;
+
+        await _poolGate.WaitAsync(effectiveToken).ConfigureAwait(false);
         try
         {
             ThrowIfDisposed();
 
-            if (_sessions.ContainsKey(volumeId))
+            if (_sessions.ContainsKey(volumeId) || _registry.TryGetProvider(volumeId, out _))
             {
                 throw new StorageException(
                     StorageErrorCode.VolumeAlreadyRegistered,
-                    $"NFS 存储卷 '{volumeId}' 已处于挂载状态。",
+                    $"存储卷 ID '{volumeId}' 已被其他存储提供者占用。",
                     volumeId: volumeId);
             }
 
@@ -156,13 +160,13 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
             try
             {
                 session = _clientFactory.CreateSession(normalizedConfig);
-                await session.ConnectAsync(normalizedConfig.Host, cancellationToken).ConfigureAwait(false);
-                await session.MountDeviceAsync(normalizedConfig.ExportPath, cancellationToken).ConfigureAwait(false);
+                await session.ConnectAsync(normalizedConfig.Host, effectiveToken).ConfigureAwait(false);
+                await session.MountDeviceAsync(normalizedConfig.ExportPath, effectiveToken).ConfigureAwait(false);
 
                 NfsVolumeStatDto? initialStat = null;
                 try
                 {
-                    var rawStat = await session.GetFileSystemStatAsync(".", cancellationToken).ConfigureAwait(false);
+                    var rawStat = await session.GetFileSystemStatAsync(".", effectiveToken).ConfigureAwait(false);
                     initialStat = NfsStorageProvider.ConvertFileSystemStat(volumeId, rawStat);
                 }
                 catch (OperationCanceledException)
@@ -174,6 +178,8 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                     // Allow mount to succeed even if the remote server rejects or omits FSSTAT.
                 }
 
+                ThrowIfDisposed();
+
                 var provider = new NfsStorageProvider(
                     volumeId,
                     displayName,
@@ -181,8 +187,10 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                     session,
                     initialStat);
 
+                // Register with replaceExisting: false first so a concurrent collision in the shared
+                // registry never overwrites an unrelated provider or leaves an orphan session in _sessions.
+                _registry.Register(provider, replaceExisting: false);
                 _sessions[volumeId] = provider;
-                _registry.Register(provider, replaceExisting: true);
                 session = null; // Ownership transferred to provider.
 
                 return provider.ToVolumeDtoSnapshot();
@@ -194,7 +202,7 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                     await SafeTeardownSessionAsync(session).ConfigureAwait(false);
                 }
 
-                if (ex is StorageException)
+                if (ex is StorageException or ObjectDisposedException)
                 {
                     throw;
                 }
@@ -279,16 +287,38 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
             return;
         }
 
-        var providers = _sessions.Values.ToArray();
-        _sessions.Clear();
+        try
+        {
+            _disposeCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Ignore if already disposed.
+        }
+
+        NfsStorageProvider[] providers;
+        await _poolGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            providers = _sessions.Values.ToArray();
+            _sessions.Clear();
+
+            foreach (var provider in providers)
+            {
+                _registry.Unregister(provider.VolumeId);
+            }
+        }
+        finally
+        {
+            _poolGate.Release();
+        }
 
         foreach (var provider in providers)
         {
-            _registry.Unregister(provider.VolumeId);
             await provider.DisposeAsync().ConfigureAwait(false);
         }
 
-        _poolGate.Dispose();
+        _disposeCts.Dispose();
     }
 
     public void Dispose()
