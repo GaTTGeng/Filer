@@ -10,6 +10,9 @@ namespace Filer.Host.Storage.Nfs;
 /// </summary>
 public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
 {
+    private static readonly TimeSpan MountLifecycleTimeout = TimeSpan.FromSeconds(25);
+    private static readonly TimeSpan InitialStatTimeout = TimeSpan.FromSeconds(3);
+
     private readonly StorageRegistry _registry;
     private readonly INfsClientFactory _clientFactory;
     private readonly ConcurrentDictionary<string, NfsStorageProvider> _sessions = new(StringComparer.Ordinal);
@@ -128,6 +131,7 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
             : request.DisplayName.Trim();
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        linkedCts.CancelAfter(MountLifecycleTimeout);
         var effectiveToken = linkedCts.Token;
 
         await _poolGate.WaitAsync(effectiveToken).ConfigureAwait(false);
@@ -164,18 +168,22 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                 await session.MountDeviceAsync(normalizedConfig.ExportPath, effectiveToken).ConfigureAwait(false);
 
                 NfsVolumeStatDto? initialStat = null;
-                try
+                using (var statCts = CancellationTokenSource.CreateLinkedTokenSource(effectiveToken))
                 {
-                    var rawStat = await session.GetFileSystemStatAsync(".", effectiveToken).ConfigureAwait(false);
-                    initialStat = NfsStorageProvider.ConvertFileSystemStat(volumeId, rawStat);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch
-                {
-                    // Allow mount to succeed even if the remote server rejects or omits FSSTAT.
+                    statCts.CancelAfter(InitialStatTimeout);
+                    try
+                    {
+                        var rawStat = await session.GetFileSystemStatAsync(".", statCts.Token).ConfigureAwait(false);
+                        initialStat = NfsStorageProvider.ConvertFileSystemStat(volumeId, rawStat);
+                    }
+                    catch (OperationCanceledException) when (effectiveToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Allow mount to succeed even if the remote server rejects, omits, or is slow on FSSTAT.
+                    }
                 }
 
                 ThrowIfDisposed();
@@ -200,6 +208,18 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                 if (session is not null)
                 {
                     await SafeTeardownSessionAsync(session).ConfigureAwait(false);
+                }
+
+                if (ex is OperationCanceledException &&
+                    !cancellationToken.IsCancellationRequested &&
+                    !_disposeCts.IsCancellationRequested)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.NetworkTimeout,
+                        $"挂载 NFS 导出 {normalizedConfig.Host}:{normalizedConfig.ExportPath} 超时（超过 {(int)MountLifecycleTimeout.TotalSeconds} 秒）。",
+                        volumeId,
+                        normalizedConfig.ExportPath,
+                        innerException: ex);
                 }
 
                 if (ex is StorageException or ObjectDisposedException)

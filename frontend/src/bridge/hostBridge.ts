@@ -482,13 +482,21 @@ export class HostBridgeClient {
     discoverExports: (
       request: NfsDiscoverExportsRequest
     ): Promise<NfsDiscoverExportsResult> =>
-      this.call<NfsDiscoverExportsResult>('nfs.discoverExports', request, 25_000),
+      this.call<NfsDiscoverExportsResult>(
+        'nfs.discoverExports',
+        request,
+        LONG_RUNNING_RPC_TIMEOUT_MS
+      ),
     mount: (request: NfsMountRequest): Promise<StorageVolume> =>
-      this.call<StorageVolume>('nfs.mount', request, 30_000),
+      this.call<StorageVolume>('nfs.mount', request, LONG_RUNNING_RPC_TIMEOUT_MS),
     unmount: (
       volumeId: string
     ): Promise<{ unmounted: boolean; volumeId: string }> =>
-      this.call<{ unmounted: boolean; volumeId: string }>('nfs.unmount', { volumeId }, 30_000),
+      this.call<{ unmounted: boolean; volumeId: string }>(
+        'nfs.unmount',
+        { volumeId },
+        LONG_RUNNING_RPC_TIMEOUT_MS
+      ),
     getVolumeStat: (volumeId: string): Promise<NfsVolumeStat> =>
       this.call<NfsVolumeStat>('nfs.getVolumeStat', { volumeId }),
   };
