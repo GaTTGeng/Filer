@@ -241,15 +241,15 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
 
     private async Task HandleStreamGetAsync(HttpListenerContext context, string streamId, bool isHead, CancellationToken cancellationToken)
     {
-        if (!_streamRegistry.TryGet(streamId, out var descriptor) || descriptor is null)
+        if (!_streamRegistry.TryGet(streamId, out var descriptor, out var streamToken) || descriptor is null)
         {
             context.Response.StatusCode = (int)HttpStatusCode.NotFound;
             context.Response.Close();
             return;
         }
 
-        await using var sourceStream = await descriptor.OpenStreamAsync(cancellationToken).ConfigureAwait(false);
-        var totalLength = descriptor.Length ?? (sourceStream.CanSeek ? sourceStream.Length : (long?)null);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, streamToken);
+        var linkedToken = linkedCts.Token;
 
         context.Response.ContentType = string.IsNullOrWhiteSpace(descriptor.ContentType)
             ? "application/octet-stream"
@@ -262,45 +262,96 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
             context.Response.Headers["Content-Disposition"] = BuildInlineContentDisposition(descriptor.FileName);
         }
 
-        if (totalLength.HasValue && sourceStream.CanSeek)
-        {
-            context.Response.Headers["Accept-Ranges"] = "bytes";
-            var rangeHeader = context.Request.Headers["Range"];
+        var rangeHeader = context.Request.Headers["Range"];
 
-            if (!string.IsNullOrWhiteSpace(rangeHeader))
+        try
+        {
+            // Fast path: when no Range is requested and the descriptor supports direct push forwarding
+            // (e.g., NFSv3 ReadAsync), stream directly to the HTTP output stream with zero full-file buffering.
+            if (string.IsNullOrWhiteSpace(rangeHeader) && descriptor.CopyToStreamAsync is not null)
             {
-                if (!TryParseSingleByteRange(rangeHeader, totalLength.Value, out var start, out var end))
+                if (descriptor.Length.HasValue)
                 {
-                    context.Response.StatusCode = (int)HttpStatusCode.RequestedRangeNotSatisfiable;
-                    context.Response.Headers["Content-Range"] = $"bytes */{totalLength.Value}";
-                    context.Response.Close();
-                    return;
+                    context.Response.Headers["Accept-Ranges"] = "bytes";
+                    context.Response.ContentLength64 = descriptor.Length.Value;
                 }
 
-                var rangeLength = end - start + 1;
-                context.Response.StatusCode = (int)HttpStatusCode.PartialContent;
-                context.Response.Headers["Content-Range"] = $"bytes {start}-{end}/{totalLength.Value}";
-                context.Response.ContentLength64 = rangeLength;
-
+                context.Response.StatusCode = (int)HttpStatusCode.OK;
                 if (!isHead)
                 {
-                    sourceStream.Seek(start, SeekOrigin.Begin);
-                    await CopyRangeAsync(sourceStream, context.Response.OutputStream, rangeLength, cancellationToken).ConfigureAwait(false);
+                    await descriptor.CopyToStreamAsync(context.Response.OutputStream, linkedToken).ConfigureAwait(false);
                 }
 
                 context.Response.Close();
                 return;
             }
 
-            context.Response.ContentLength64 = totalLength.Value;
-        }
+            await using var sourceStream = await descriptor.OpenStreamAsync(linkedToken).ConfigureAwait(false);
+            var totalLength = descriptor.Length ?? (sourceStream.CanSeek ? sourceStream.Length : (long?)null);
 
-        context.Response.StatusCode = (int)HttpStatusCode.OK;
-        if (!isHead)
-        {
-            await sourceStream.CopyToAsync(context.Response.OutputStream, StreamCopyBufferSize, cancellationToken).ConfigureAwait(false);
+            if (totalLength.HasValue && sourceStream.CanSeek)
+            {
+                context.Response.Headers["Accept-Ranges"] = "bytes";
+
+                if (!string.IsNullOrWhiteSpace(rangeHeader))
+                {
+                    if (!TryParseSingleByteRange(rangeHeader, totalLength.Value, out var start, out var end))
+                    {
+                        context.Response.StatusCode = (int)HttpStatusCode.RequestedRangeNotSatisfiable;
+                        context.Response.Headers["Content-Range"] = $"bytes */{totalLength.Value}";
+                        context.Response.Close();
+                        return;
+                    }
+
+                    var rangeLength = end - start + 1;
+                    context.Response.StatusCode = (int)HttpStatusCode.PartialContent;
+                    context.Response.Headers["Content-Range"] = $"bytes {start}-{end}/{totalLength.Value}";
+                    context.Response.ContentLength64 = rangeLength;
+
+                    if (!isHead)
+                    {
+                        sourceStream.Seek(start, SeekOrigin.Begin);
+                        await CopyRangeAsync(sourceStream, context.Response.OutputStream, rangeLength, linkedToken).ConfigureAwait(false);
+                    }
+
+                    context.Response.Close();
+                    return;
+                }
+
+                context.Response.ContentLength64 = totalLength.Value;
+            }
+
+            context.Response.StatusCode = (int)HttpStatusCode.OK;
+            if (!isHead)
+            {
+                await sourceStream.CopyToAsync(context.Response.OutputStream, StreamCopyBufferSize, linkedToken).ConfigureAwait(false);
+            }
+            context.Response.Close();
         }
-        context.Response.Close();
+        catch (OperationCanceledException)
+        {
+            AbortQuietly(context.Response);
+        }
+        catch (HttpListenerException)
+        {
+            AbortQuietly(context.Response);
+        }
+        catch (IOException)
+        {
+            AbortQuietly(context.Response);
+        }
+    }
+
+    private static void AbortQuietly(HttpListenerResponse response)
+    {
+        try
+        {
+            response.Abort();
+        }
+        catch
+        {
+            // Ignore cleanup failures on already-closed connections.
+        }
     }
 
     private static string BuildInlineContentDisposition(string fileName)

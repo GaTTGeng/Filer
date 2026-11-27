@@ -41,7 +41,10 @@ public sealed class FilePreviewService
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(address);
-        var normalized = address.Normalize();
+        var provider = _storageRegistry.GetProvider(address.VolumeId);
+        var normalized = provider.Category == StorageCategory.Nfs
+            ? StorageAddress.CreatePosix(provider.VolumeId, address.Path)
+            : StorageAddress.Create(provider.VolumeId, address.Path);
         var node = await _storageRegistry.GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
 
         if (node.Kind == FileKind.Folder)
@@ -55,16 +58,34 @@ public sealed class FilePreviewService
             };
         }
 
+        if (node.Kind == FileKind.Symlink)
+        {
+            return new FilePreviewDto
+            {
+                Kind = FilePreviewKind.Unsupported,
+                MimeType = "inode/symlink",
+                SizeBytes = node.SizeBytes,
+                Reason = string.IsNullOrWhiteSpace(node.SymlinkTarget)
+                    ? "符号链接不支持直接预览。"
+                    : $"符号链接指向 {node.SymlinkTarget}，可跳转至目标位置查看。",
+            };
+        }
+
         var ext = ResolveExtension(node);
         var (category, mimeType) = ClassifyPreviewTarget(node.Name, ext);
 
         if (category is FilePreviewKind.Image or FilePreviewKind.Video or FilePreviewKind.Audio)
         {
+            Func<Stream, CancellationToken, Task>? copyToStream = provider is IStreamForwardStorageProvider streamForwarder
+                ? (dest, ct) => streamForwarder.CopyToStreamAsync(normalized.Path, dest, ct)
+                : null;
+
             var streamId = _streamRegistry.Register(new StreamContentDescriptor(
                 ContentType: mimeType,
                 Length: node.SizeBytes >= 0 ? node.SizeBytes : null,
                 FileName: node.Name,
-                OpenStreamAsync: ct => _storageRegistry.OpenReadAsync(normalized, ct)));
+                OpenStreamAsync: ct => _storageRegistry.OpenReadAsync(normalized, ct),
+                CopyToStreamAsync: copyToStream));
 
             return new FilePreviewDto
             {
@@ -82,12 +103,14 @@ public sealed class FilePreviewService
                 Kind = FilePreviewKind.Unsupported,
                 MimeType = mimeType,
                 SizeBytes = node.SizeBytes,
-                Reason = "当前文件类型不支持内嵌预览，可使用系统默认程序打开。",
+                Reason = provider.Category == StorageCategory.Local
+                    ? "当前文件类型不支持内嵌预览，可使用系统默认程序打开。"
+                    : "当前远程文件类型不支持内嵌预览。",
             };
         }
 
         var byteLimit = ClampTextLimit(maxTextBytes);
-        var (buffer, totalRead, truncated) = await ReadBoundedAsync(normalized, byteLimit, cancellationToken)
+        var (buffer, totalRead, truncated) = await ReadBoundedAsync(provider, normalized, byteLimit, cancellationToken)
             .ConfigureAwait(false);
 
         if (!TryDecodeText(buffer, totalRead, truncated, out var textContent, out var encodingName))
@@ -120,10 +143,17 @@ public sealed class FilePreviewService
     }
 
     private async Task<(byte[] Buffer, int BytesRead, bool Truncated)> ReadBoundedAsync(
+        IStorageProvider provider,
         StorageAddress address,
         int byteLimit,
         CancellationToken cancellationToken)
     {
+        if (provider is IBoundedReadStorageProvider boundedProvider)
+        {
+            return await boundedProvider.ReadBoundedAsync(address.Path, byteLimit, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         await using var stream = await _storageRegistry.OpenReadAsync(address, cancellationToken).ConfigureAwait(false);
         var buffer = new byte[byteLimit + 1];
         var totalRead = 0;
