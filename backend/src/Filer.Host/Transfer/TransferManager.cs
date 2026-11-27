@@ -139,7 +139,7 @@ public sealed class TransferManager : IDisposable
         _tasks[id] = managed;
         var initialDto = managed.CreateSnapshot();
         EmitTaskUpdated(initialDto);
-        StartExecution(managed);
+        StartExecution(managed, attemptGeneration: 1);
         return initialDto;
     }
 
@@ -200,9 +200,9 @@ public sealed class TransferManager : IDisposable
                 $"未找到传输任务 '{taskId}'。");
         }
 
-        var snapshot = managed.PrepareRetry(overrideConflictResolution);
+        var (snapshot, nextGeneration) = managed.PrepareRetry(overrideConflictResolution);
         EmitTaskUpdated(snapshot);
-        StartExecution(managed);
+        StartExecution(managed, nextGeneration);
         return Task.FromResult(snapshot);
     }
 
@@ -225,25 +225,25 @@ public sealed class TransferManager : IDisposable
         return removed;
     }
 
-    private void StartExecution(ManagedTransferTask task)
+    private void StartExecution(ManagedTransferTask task, int attemptGeneration)
     {
-        _ = Task.Run(() => ExecuteTaskAsync(task), CancellationToken.None);
+        _ = Task.Run(() => ExecuteTaskAsync(task, attemptGeneration), CancellationToken.None);
     }
 
-    private async Task ExecuteTaskAsync(ManagedTransferTask task)
+    private async Task ExecuteTaskAsync(ManagedTransferTask task, int attemptGeneration)
     {
         var acquired = false;
         CancellationToken ct;
         try
         {
-            ct = task.GetToken();
+            ct = task.GetToken(attemptGeneration);
             await _concurrencyGate.WaitAsync(ct).ConfigureAwait(false);
             acquired = true;
             ct.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException)
         {
-            var cancelled = task.MarkCancelled();
+            var cancelled = task.MarkCancelled(attemptGeneration);
             if (cancelled is not null)
             {
                 EmitTaskUpdated(cancelled);
@@ -252,7 +252,7 @@ public sealed class TransferManager : IDisposable
         }
         catch (ObjectDisposedException)
         {
-            var cancelled = task.MarkCancelled();
+            var cancelled = task.MarkCancelled(attemptGeneration);
             if (cancelled is not null)
             {
                 EmitTaskUpdated(cancelled);
@@ -262,7 +262,7 @@ public sealed class TransferManager : IDisposable
 
         try
         {
-            var running = task.MarkRunning();
+            var running = task.MarkRunning(attemptGeneration);
             if (running is null)
             {
                 return;
@@ -271,7 +271,7 @@ public sealed class TransferManager : IDisposable
             EmitTaskUpdated(running);
             await RunTransferCoreAsync(task, ct).ConfigureAwait(false);
 
-            var completed = task.MarkCompleted();
+            var completed = task.MarkCompleted(attemptGeneration);
             if (completed is not null)
             {
                 EmitTaskUpdated(completed);
@@ -279,7 +279,7 @@ public sealed class TransferManager : IDisposable
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested || _disposed)
         {
-            var cancelled = task.MarkCancelled();
+            var cancelled = task.MarkCancelled(attemptGeneration);
             if (cancelled is not null)
             {
                 EmitTaskUpdated(cancelled);
@@ -287,7 +287,7 @@ public sealed class TransferManager : IDisposable
         }
         catch (StorageException ex) when (ex.ErrorCode == StorageErrorCode.Cancelled && (ct.IsCancellationRequested || _disposed))
         {
-            var cancelled = task.MarkCancelled();
+            var cancelled = task.MarkCancelled(attemptGeneration);
             if (cancelled is not null)
             {
                 EmitTaskUpdated(cancelled);
@@ -295,7 +295,7 @@ public sealed class TransferManager : IDisposable
         }
         catch (StorageException ex)
         {
-            var failed = task.MarkFailed(ex.ToErrorPayload());
+            var failed = task.MarkFailed(attemptGeneration, ex.ToErrorPayload());
             if (failed is not null)
             {
                 EmitTaskUpdated(failed);
@@ -304,7 +304,7 @@ public sealed class TransferManager : IDisposable
         catch (Exception ex)
         {
             var storageEx = StorageErrorMapper.FromException(ex, task.Source.VolumeId, task.Source.Path);
-            var failed = task.MarkFailed(storageEx.ToErrorPayload());
+            var failed = task.MarkFailed(attemptGeneration, storageEx.ToErrorPayload());
             if (failed is not null)
             {
                 EmitTaskUpdated(failed);
@@ -449,6 +449,7 @@ public sealed class TransferManager : IDisposable
 
             // Preserve source tree if planning skipped any symlinks/junctions or if any child was skipped.
             var hadSkippedChild = plan.HasSkippedEntries;
+            var copiedSourceFiles = new List<string>(plan.Files.Count);
             var effectiveChildConflict = reusingPartialRetryDir
                 ? ConflictResolution.Overwrite
                 : conflictResolution;
@@ -522,6 +523,7 @@ public sealed class TransferManager : IDisposable
                     },
                     ct).ConfigureAwait(false);
 
+                copiedSourceFiles.Add(file.SourcePath);
                 task.RecordItemCompleted();
             }
 
@@ -537,15 +539,52 @@ public sealed class TransferManager : IDisposable
                 }
             }
 
-            // Cross-volume Move: delete source only after all destination files are safely written and committed
-            // and no entries (including symlinks/junctions) were skipped.
-            if (task.Operation == TransferOperationKind.Move && !hadSkippedChild)
+            // Cross-volume Move: delete ONLY the source files that were actually transferred and remove
+            // source directories non-recursively (deepest-first), so skipped links or files added to the
+            // source tree after planning are never deleted.
+            if (task.Operation == TransferOperationKind.Move)
             {
-                ct.ThrowIfCancellationRequested();
-                await sourceProvider.DeleteAsync(
-                    sourcePath,
-                    new DeleteOptions { Recursive = true, UseRecycleBin = false },
-                    ct).ConfigureAwait(false);
+                if (!sourceIsDir)
+                {
+                    if (!hadSkippedChild && copiedSourceFiles.Count == 1)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        await sourceProvider.DeleteAsync(
+                            sourcePath,
+                            new DeleteOptions { Recursive = false, UseRecycleBin = false },
+                            ct).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    foreach (var copiedFile in copiedSourceFiles)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        await sourceProvider.DeleteAsync(
+                            copiedFile,
+                            new DeleteOptions { Recursive = false, UseRecycleBin = false },
+                            ct).ConfigureAwait(false);
+                    }
+
+                    // Remove directories deepest-first non-recursively; retain any directory that still
+                    // contains skipped links, skipped files, or newly created files added after planning.
+                    for (var i = plan.Directories.Count - 1; i >= 0; i--)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var srcDirPath = plan.Directories[i].SourcePath;
+                        try
+                        {
+                            await sourceProvider.DeleteAsync(
+                                srcDirPath,
+                                new DeleteOptions { Recursive = false, UseRecycleBin = false },
+                                ct).ConfigureAwait(false);
+                        }
+                        catch (StorageException ex) when (ex.ErrorCode == StorageErrorCode.DirectoryNotEmpty)
+                        {
+                            // Expected when directory still contains skipped links or concurrently added files.
+                        }
+                    }
+                }
             }
         }
         finally
@@ -773,7 +812,7 @@ public sealed class TransferManager : IDisposable
             return new TransferPlan(directories, files, size, HasSkippedEntries: false);
         }
 
-        directories.Add(new PlannedDirectory(destRootPath, sourceNode.PosixMode));
+        directories.Add(new PlannedDirectory(sourceRootPath, destRootPath, sourceNode.PosixMode));
         plannedDestPaths.Add(destRootPath);
 
         var stack = new Stack<(string SrcDir, string DstDir, int Depth)>();
@@ -832,7 +871,7 @@ public sealed class TransferManager : IDisposable
 
                 if (entry.Kind == FileKind.Folder)
                 {
-                    directories.Add(new PlannedDirectory(childDstPath, entry.PosixMode));
+                    directories.Add(new PlannedDirectory(childSrcPath, childDstPath, entry.PosixMode));
                     stack.Push((childSrcPath, childDstPath, depth + 1));
                 }
                 else
@@ -1387,7 +1426,7 @@ public sealed class TransferManager : IDisposable
         bool ReusingPartialRetryDir,
         string? ReservationKey);
 
-    private sealed record PlannedDirectory(string DestPath, int? PosixMode);
+    private sealed record PlannedDirectory(string SourcePath, string DestPath, int? PosixMode);
     private sealed record PlannedFile(string SourcePath, string DestPath, long SizeBytes, int? PosixMode);
     private sealed record TransferPlan(
         IReadOnlyList<PlannedDirectory> Directories,
@@ -1399,6 +1438,7 @@ public sealed class TransferManager : IDisposable
     {
         private readonly object _sync = new();
         private CancellationTokenSource _cts = new();
+        private int _attemptGeneration = 1;
         private StorageAddress _target;
         private ConflictResolution _conflictResolution;
         private string? _createdDestinationDirKey;
@@ -1471,10 +1511,15 @@ public sealed class TransferManager : IDisposable
             }
         }
 
-        public CancellationToken GetToken()
+        public CancellationToken GetToken(int attemptGeneration)
         {
             lock (_sync)
             {
+                if (_disposed || _attemptGeneration != attemptGeneration)
+                {
+                    return new CancellationToken(canceled: true);
+                }
+
                 return _cts.Token;
             }
         }
@@ -1503,11 +1548,13 @@ public sealed class TransferManager : IDisposable
             }
         }
 
-        public TransferTaskDto? MarkRunning()
+        public TransferTaskDto? MarkRunning(int attemptGeneration)
         {
             lock (_sync)
             {
-                if (_status != TransferTaskStatus.Pending || _cts.IsCancellationRequested)
+                if (_attemptGeneration != attemptGeneration ||
+                    _status != TransferTaskStatus.Pending ||
+                    _cts.IsCancellationRequested)
                 {
                     return null;
                 }
@@ -1613,11 +1660,12 @@ public sealed class TransferManager : IDisposable
             }
         }
 
-        public TransferTaskDto? MarkCompleted()
+        public TransferTaskDto? MarkCompleted(int attemptGeneration)
         {
             lock (_sync)
             {
-                if (_status is TransferTaskStatus.Cancelled or TransferTaskStatus.Failed)
+                if (_attemptGeneration != attemptGeneration ||
+                    _status is TransferTaskStatus.Cancelled or TransferTaskStatus.Failed)
                 {
                     return null;
                 }
@@ -1655,11 +1703,11 @@ public sealed class TransferManager : IDisposable
             }
         }
 
-        public TransferTaskDto? MarkCancelled()
+        public TransferTaskDto? MarkCancelled(int attemptGeneration)
         {
             lock (_sync)
             {
-                if (_status == TransferTaskStatus.Completed)
+                if (_attemptGeneration != attemptGeneration || _status == TransferTaskStatus.Completed)
                 {
                     return null;
                 }
@@ -1674,11 +1722,11 @@ public sealed class TransferManager : IDisposable
             }
         }
 
-        public TransferTaskDto? MarkFailed(StorageErrorPayload error)
+        public TransferTaskDto? MarkFailed(int attemptGeneration, StorageErrorPayload error)
         {
             lock (_sync)
             {
-                if (_status == TransferTaskStatus.Cancelled)
+                if (_attemptGeneration != attemptGeneration || _status == TransferTaskStatus.Cancelled)
                 {
                     return null;
                 }
@@ -1739,10 +1787,11 @@ public sealed class TransferManager : IDisposable
             return (snapshot, shouldEmit);
         }
 
-        public TransferTaskDto PrepareRetry(ConflictResolution? overrideConflictResolution)
+        public (TransferTaskDto Snapshot, int Generation) PrepareRetry(ConflictResolution? overrideConflictResolution)
         {
             CancellationTokenSource? oldCts;
             TransferTaskDto snapshot;
+            int nextGeneration;
 
             lock (_sync)
             {
@@ -1755,6 +1804,8 @@ public sealed class TransferManager : IDisposable
 
                 oldCts = _cts;
                 _cts = new CancellationTokenSource();
+                _attemptGeneration++;
+                nextGeneration = _attemptGeneration;
                 _target = OriginalDestination;
                 if (overrideConflictResolution.HasValue)
                 {
@@ -1779,7 +1830,7 @@ public sealed class TransferManager : IDisposable
             }
 
             oldCts.Dispose();
-            return snapshot;
+            return (snapshot, nextGeneration);
         }
 
         private TransferTaskDto CreateSnapshotNoLock() =>

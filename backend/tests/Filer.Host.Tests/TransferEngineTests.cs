@@ -840,6 +840,106 @@ public sealed class TransferEngineTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task CrossVolumeMove_FileAddedToSourceAfterPlanning_IsPreservedInsteadOfDeleted()
+    {
+        var localRoot = CreateSubdir("local-concurrent-add");
+        var nfsSrc = new TransferFakeNfsSession();
+        nfsSrc.SeedDirectory("folder");
+        nfsSrc.SeedFile("folder/original.txt", Encoding.UTF8.GetBytes("original-data"));
+        nfsSrc.CustomReadAsyncHandler = async (path, destination, ct) =>
+        {
+            // Simulate another client adding a new file into the source directory AFTER planning.
+            nfsSrc.SeedFile("folder/added-mid-move.txt", Encoding.UTF8.GetBytes("must-survive"));
+            await destination.WriteAsync(Encoding.UTF8.GetBytes("original-data"), ct);
+        };
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local-dest", localRoot));
+        registry.Register(CreateNfsProvider("nfs-src", nfsSrc));
+
+        using var manager = new TransferManager(registry);
+
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/folder"),
+            Destination = StorageAddress.Create("local-dest", "/folder"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.Fail,
+        });
+
+        var done = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Completed, done.Status);
+
+        // Copied file was moved to destination and removed from source.
+        Assert.Equal("original-data", await File.ReadAllTextAsync(Path.Combine(localRoot, "folder", "original.txt")));
+        Assert.False(nfsSrc.Exists("folder/original.txt"));
+
+        // Newly added file and its parent directory MUST be retained on source!
+        Assert.True(nfsSrc.Exists("folder"));
+        Assert.True(nfsSrc.Exists("folder/added-mid-move.txt"));
+    }
+
+    [Fact]
+    public async Task CancelPendingTaskAndRetryImmediately_OldWorkerDoesNotCancelRetriedAttempt()
+    {
+        var localRoot = CreateSubdir("local-pending-retry");
+        var blockerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseBlocker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var nfsSrc = new TransferFakeNfsSession
+        {
+            CustomReadAsyncHandler = async (path, destination, ct) =>
+            {
+                if (path == "blocker.bin")
+                {
+                    blockerStarted.TrySetResult();
+                    await releaseBlocker.Task.WaitAsync(ct);
+                }
+
+                await destination.WriteAsync(Encoding.UTF8.GetBytes($"data:{path}"), ct);
+            },
+        };
+        nfsSrc.SeedFile("blocker.bin", Encoding.UTF8.GetBytes("data:blocker.bin"));
+        nfsSrc.SeedFile("queued.bin", Encoding.UTF8.GetBytes("data:queued.bin"));
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local-dest", localRoot));
+        registry.Register(CreateNfsProvider("nfs-src", nfsSrc));
+
+        // Concurrency = 1 so queued.bin waits in Pending while blocker.bin holds the slot.
+        using var manager = new TransferManager(registry, maxConcurrency: 1);
+
+        var blocker = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/blocker.bin"),
+            Destination = StorageAddress.Create("local-dest", "/blocker.bin"),
+            Operation = TransferOperationKind.Copy,
+            ConflictResolution = ConflictResolution.Fail,
+        });
+        await blockerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var queued = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/queued.bin"),
+            Destination = StorageAddress.Create("local-dest", "/queued.bin"),
+            Operation = TransferOperationKind.Copy,
+            ConflictResolution = ConflictResolution.Fail,
+        });
+
+        // Cancel while Pending and immediately retry before the old worker finishes unwinding.
+        manager.Cancel(queued.Id);
+        await manager.RetryAsync(queued.Id);
+
+        releaseBlocker.TrySetResult();
+        var blockerDone = await WaitForTerminalStateAsync(manager, blocker.Id);
+        var queuedDone = await WaitForTerminalStateAsync(manager, queued.Id);
+
+        Assert.Equal(TransferTaskStatus.Completed, blockerDone.Status);
+        Assert.Equal(TransferTaskStatus.Completed, queuedDone.Status);
+        Assert.Equal("data:queued.bin", await File.ReadAllTextAsync(Path.Combine(localRoot, "queued.bin")));
+    }
+
     private sealed class CaseInsensitiveDestinationWrapper(IStorageProvider inner) : IStorageProvider
     {
         public string VolumeId => inner.VolumeId;
