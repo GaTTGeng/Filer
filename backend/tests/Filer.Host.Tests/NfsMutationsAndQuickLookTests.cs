@@ -126,6 +126,74 @@ public sealed class NfsMutationsAndQuickLookTests
     }
 
     [Fact]
+    public async Task MoveAsync_DirectoryOverwrite_RestoresDestinationOnSourceMoveFailure()
+    {
+        var session = new MutableInMemoryNfsSession();
+        session.AddDirectory("src");
+        session.AddFile("src/new.txt", "new-content"u8.ToArray());
+        session.AddDirectory("dst");
+        session.AddFile("dst/precious.txt", "original-content"u8.ToArray());
+
+        // Fail moving the source directory into place (e.g. source parent lacks unlink permission),
+        // while allowing the destination rename to backup and rollback.
+        session.MoveInterceptor = (src, _) =>
+        {
+            if (src == "src")
+            {
+                throw new NfsException("NFS3ERR_ACCES", 13u);
+            }
+        };
+
+        var provider = await MountProviderAsync(session, readOnly: false);
+
+        var ex = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.MoveAsync("/src", "/dst", ConflictResolution.Overwrite));
+
+        Assert.Equal(StorageErrorCode.PermissionDenied, ex.ErrorCode);
+        // Original destination directory and its files must be fully restored!
+        Assert.True(session.HasEntry("dst"));
+        Assert.True(session.HasEntry("dst/precious.txt"));
+        Assert.Equal("original-content"u8.ToArray(), session.GetFileBytes("dst/precious.txt"));
+        Assert.True(session.HasEntry("src/new.txt"));
+    }
+
+    [Fact]
+    public async Task StorageRegistry_AllowsPosixBackslashEntryNames_WithoutMisclassifyingAsRoot()
+    {
+        var session = new MutableInMemoryNfsSession();
+        var registry = new StorageRegistry();
+        var manager = new NfsVolumeManager(registry, new SingleSessionFactory(session));
+        await manager.MountAsync(new NfsMountRequest
+        {
+            VolumeId = "nfs-posix",
+            DisplayName = "POSIX Share",
+            Config = new NfsMountConfigDto { Host = "10.0.0.40", ExportPath = "/exports/posix", ReadOnly = false },
+        });
+
+        // Root-level literal backslash and "a\.." are valid POSIX names and must not be treated as "/".
+        var createdDir = await registry.CreateDirectoryAsync(StorageAddress.CreatePosix("nfs-posix", "/\\"));
+        Assert.Equal("/\\", createdDir.Path);
+        Assert.True(session.HasEntry("\\"));
+
+        var createdFile = await registry.CreateFileAsync(StorageAddress.CreatePosix("nfs-posix", "/a\\.."));
+        Assert.Equal("/a\\..", createdFile.Path);
+        Assert.True(session.HasEntry("a\\.."));
+
+        var moved = await registry.MoveAsync(
+            StorageAddress.CreatePosix("nfs-posix", "/a\\.."),
+            StorageAddress.CreatePosix("nfs-posix", "/b\\.."),
+            ConflictResolution.Fail);
+        Assert.Equal("/b\\..", moved.Path);
+        Assert.True(session.HasEntry("b\\.."));
+
+        await registry.DeleteAsync(StorageAddress.CreatePosix("nfs-posix", "/b\\.."));
+        Assert.False(session.HasEntry("b\\.."));
+
+        await registry.DeleteAsync(StorageAddress.CreatePosix("nfs-posix", "/\\"));
+        Assert.False(session.HasEntry("\\"));
+    }
+
+    [Fact]
     public async Task DeleteAsync_DeletesFilesAndRecursivelyDeletesNonEmptyDirectory_WithoutFollowingSymlinks()
     {
         var session = new MutableInMemoryNfsSession();
@@ -399,6 +467,7 @@ public sealed class NfsMutationsAndQuickLookTests
         public bool IsConnected { get; private set; }
         public bool IsMounted { get; private set; }
         public Exception? MutationException { get; set; }
+        public Action<string, string>? MoveInterceptor { get; set; }
         public Func<string, Stream, CancellationToken, Task>? CustomReadAsyncHandler { get; set; }
 
         public List<string> CreatedDirectories { get; } = new();
@@ -562,6 +631,7 @@ public sealed class NfsMutationsAndQuickLookTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (MutationException is not null) throw MutationException;
+            MoveInterceptor?.Invoke(sourcePath, targetPath);
             if (!_nodes.TryGetValue(sourcePath, out var entry))
             {
                 throw new NfsException($"Source '{sourcePath}' not found.", NfsV3Status.NoEnt);

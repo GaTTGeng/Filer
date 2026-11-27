@@ -163,6 +163,9 @@ public sealed class StorageRegistry
             ? StorageAddress.CreatePosix(provider.VolumeId, address.Path)
             : StorageAddress.Create(provider.VolumeId, address.Path);
 
+    private static bool IsNormalizedRoot(StorageAddress normalized) =>
+        string.Equals(normalized.Path, StoragePath.Root, StringComparison.Ordinal);
+
     public Task<FileNodeDto> CreateDirectoryAsync(
         StorageAddress address,
         CreateDirectoryOptions? options = null,
@@ -173,7 +176,7 @@ public sealed class StorageRegistry
         var normalized = NormalizeForProvider(provider, address);
         EnsureWritable(provider, normalized.Path);
 
-        if (normalized.IsRoot)
+        if (IsNormalizedRoot(normalized))
         {
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
@@ -198,7 +201,7 @@ public sealed class StorageRegistry
         var normalized = NormalizeForProvider(provider, address);
         EnsureWritable(provider, normalized.Path);
 
-        if (normalized.IsRoot)
+        if (IsNormalizedRoot(normalized))
         {
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
@@ -239,7 +242,7 @@ public sealed class StorageRegistry
         var normalizedDest = NormalizeForProvider(provider, destination);
         EnsureWritable(provider, normalizedDest.Path);
 
-        if (normalizedSource.IsRoot || normalizedDest.IsRoot)
+        if (IsNormalizedRoot(normalizedSource) || IsNormalizedRoot(normalizedDest))
         {
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
@@ -280,7 +283,7 @@ public sealed class StorageRegistry
         var normalizedDest = NormalizeForProvider(provider, destination);
         EnsureWritable(provider, normalizedDest.Path);
 
-        if (normalizedSource.IsRoot || normalizedDest.IsRoot)
+        if (IsNormalizedRoot(normalizedSource) || IsNormalizedRoot(normalizedDest))
         {
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
@@ -305,7 +308,7 @@ public sealed class StorageRegistry
         var normalized = NormalizeForProvider(provider, address);
         EnsureWritable(provider, normalized.Path);
 
-        if (normalized.IsRoot)
+        if (IsNormalizedRoot(normalized))
         {
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
@@ -350,7 +353,7 @@ public sealed class StorageRegistry
                 normalized.Path);
         }
 
-        if (normalized.IsRoot)
+        if (IsNormalizedRoot(normalized))
         {
             throw new StorageException(
                 StorageErrorCode.IsADirectory,
@@ -384,7 +387,7 @@ public sealed class StorageRegistry
                 normalized.Path);
         }
 
-        if (normalized.IsRoot)
+        if (IsNormalizedRoot(normalized))
         {
             throw new StorageException(
                 StorageErrorCode.IsADirectory,

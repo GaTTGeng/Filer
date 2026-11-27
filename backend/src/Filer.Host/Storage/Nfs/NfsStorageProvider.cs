@@ -921,9 +921,14 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
 
                         if (destIsDir)
                         {
-                            // NFSv3 RENAME cannot replace a non-empty directory; clear target directory first.
-                            await DeleteDirectoryRecursiveAsync(finalDestPath, finalDestNfsPath, 0, cancellationToken)
-                                .ConfigureAwait(false);
+                            // NFSv3 RENAME cannot replace a non-empty directory; stage the existing
+                            // destination at a temporary sibling so we can restore it if moving the source fails.
+                            await MoveDirectoryWithOverwriteBackupAsync(
+                                sourceNfsPath,
+                                finalDestPath,
+                                finalDestNfsPath,
+                                cancellationToken).ConfigureAwait(false);
+                            return await GetNodeAsync(finalDestPath, cancellationToken).ConfigureAwait(false);
                         }
                         break;
 
@@ -1294,6 +1299,71 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             $"无法为 '{fileName}' 生成可用的唯一名称。",
             VolumeId,
             desiredVirtualPath);
+    }
+
+    private async Task MoveDirectoryWithOverwriteBackupAsync(
+        string sourceNfsPath,
+        string destVirtualPath,
+        string destNfsPath,
+        CancellationToken cancellationToken)
+    {
+        var destParentPath = StoragePath.GetParentPathPosix(destVirtualPath) ?? StoragePath.Root;
+        string? backupVirtualPath = null;
+        string? backupNfsPath = null;
+
+        for (var attempt = 0; attempt < 16; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var candidateName = $".filer-move-backup-{Guid.NewGuid():N}";
+            var candidateVirtual = StoragePath.CombinePosix(destParentPath, candidateName);
+            var candidateNfs = ToNfsRelativePath(candidateVirtual);
+            if (await TryGetAttributesAsync(candidateNfs, cancellationToken).ConfigureAwait(false) is null)
+            {
+                backupVirtualPath = candidateVirtual;
+                backupNfsPath = candidateNfs;
+                break;
+            }
+        }
+
+        if (backupVirtualPath is null || backupNfsPath is null)
+        {
+            throw new StorageException(
+                StorageErrorCode.IoError,
+                $"无法为目标文件夹 '{StoragePath.GetFileNamePosix(destVirtualPath)}' 创建临时备份路径。",
+                VolumeId,
+                destVirtualPath);
+        }
+
+        await _session.MoveAsync(destNfsPath, backupNfsPath, cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            await _session.MoveAsync(sourceNfsPath, destNfsPath, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            try
+            {
+                // Best-effort rollback so the original destination directory is never lost on move failure.
+                await _session.MoveAsync(backupNfsPath, destNfsPath, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Preserve the primary move exception.
+            }
+
+            throw;
+        }
+
+        try
+        {
+            await DeleteDirectoryRecursiveAsync(backupVirtualPath, backupNfsPath, 0, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // Source move has already succeeded; ignore best-effort backup cleanup failures.
+        }
     }
 
     private async Task DeleteDirectoryRecursiveAsync(
