@@ -264,7 +264,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IAsyncDisposable
                 }
 
                 var rawTarget = await _session.ReadLinkAsync(currentNfsPath, cancellationToken).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(rawTarget))
+                if (string.IsNullOrEmpty(rawTarget))
                 {
                     throw new StorageException(
                         StorageErrorCode.InvalidPath,
@@ -412,7 +412,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IAsyncDisposable
         try
         {
             var target = await _session.ReadLinkAsync(nfsPath, cancellationToken).ConfigureAwait(false);
-            return string.IsNullOrWhiteSpace(target) ? null : target;
+            return string.IsNullOrEmpty(target) ? null : target;
         }
         catch (OperationCanceledException)
         {
@@ -507,7 +507,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IAsyncDisposable
         string exportPath,
         string volumeId)
     {
-        var unified = rawTarget.Replace('\\', '/').Trim();
+        var unified = rawTarget.Replace('\\', '/');
         if (string.IsNullOrEmpty(unified) || unified.Contains('\0'))
         {
             throw new StorageException(

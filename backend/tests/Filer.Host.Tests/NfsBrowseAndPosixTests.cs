@@ -134,6 +134,10 @@ public sealed class NfsBrowseAndPosixTests
         session.Attributes["links/chain-b"] = CreateAttr(NfsType.Lnk, 18, 0x1FF, 1000, 1000, 306);
         session.Symlinks["links/chain-b"] = "../models/v1.bin";
 
+        session.Attributes["links/space-link"] = CreateAttr(NfsType.Lnk, 12, 0x1FF, 1000, 1000, 307);
+        session.Symlinks["links/space-link"] = "../ report ";
+        session.Attributes[" report "] = CreateAttr(NfsType.Reg, 64, 0x1A4, 1000, 1000, 308);
+
         var provider = await MountProviderAsync(session, readOnly: false, exportPath: "/srv/datasets");
 
         var resolvedDir = await provider.ResolveSymlinkAsync("/links/to-dir");
@@ -152,6 +156,12 @@ public sealed class NfsBrowseAndPosixTests
         Assert.Equal("/models/v1.bin", resolvedChain.TargetPath);
         Assert.Equal("chain-b", resolvedChain.RawTarget);
         Assert.Equal(304UL, resolvedChain.TargetNode.Inode);
+
+        var resolvedSpace = await provider.ResolveSymlinkAsync("/links/space-link");
+        Assert.Equal("/ report ", resolvedSpace.TargetPath);
+        Assert.Equal("../ report ", resolvedSpace.RawTarget);
+        Assert.Equal(" report ", resolvedSpace.TargetNode.Name);
+        Assert.Equal(308UL, resolvedSpace.TargetNode.Inode);
     }
 
     [Fact]

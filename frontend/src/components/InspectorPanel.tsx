@@ -200,7 +200,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       >
                         {singleNode.symlinkTarget}
                       </span>
-                      {onFollowSymlink && singleNode.kind === 'symlink' && (
+                      {onFollowSymlink &&
+                        singleNode.kind === 'symlink' &&
+                        nodeVolume?.category === 'nfs' && (
                         <button
                           type="button"
                           onClick={() => onFollowSymlink(singleNode)}

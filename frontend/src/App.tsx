@@ -2181,7 +2181,11 @@ export const App: React.FC = () => {
       }
       if (node.kind === 'folder') {
         navigateTo({ type: 'folder', folderId: node.id });
-      } else if (node.kind === 'symlink') {
+      } else if (
+        node.kind === 'symlink' &&
+        ((isRealNfsVolume(node.volumeId) && hostBridge.isDesktopHost) ||
+          node.id === 'nfs-media-symlink')
+      ) {
         void handleFollowSymlink(node);
       } else if (isRealLocalVolume(node.volumeId) && hostBridge.isDesktopHost) {
         void handleOpenExternal(node);
@@ -2189,7 +2193,7 @@ export const App: React.FC = () => {
         setQuickLookId(node.id);
       }
     },
-    [handleFollowSymlink, handleOpenExternal, isRealLocalVolume, navigateTo]
+    [handleFollowSymlink, handleOpenExternal, isRealLocalVolume, isRealNfsVolume, navigateTo]
   );
 
   const resolveContextTargetAddress = useCallback(
