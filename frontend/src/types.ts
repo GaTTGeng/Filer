@@ -107,6 +107,22 @@ export interface NfsVolumeStat {
   availableFiles: number;
 }
 
+export interface NfsSetPosixModeRequest {
+  volumeId: string;
+  path: string;
+  posixMode: number;
+  guardCtimeSeconds?: number;
+  guardCtimeNanoseconds?: number;
+}
+
+export interface NfsResolvedSymlink {
+  volumeId: string;
+  linkPath: string;
+  rawTarget: string;
+  targetPath: string;
+  targetNode: FileNode;
+}
+
 export interface CloudMountConfig {
   provider: 'OneDrive' | 'AliyunDrive' | 'S3' | 'WebDAV';
   endpoint: string;
@@ -172,6 +188,8 @@ export interface FileNode {
   sizeBytes: number;
   modifiedAt: string; // ISO string
   createdAt: string;
+  accessedAt?: string;
+  changedAt?: string;
   starred?: boolean;
   trashed?: boolean;
   originalParentId?: string | null;

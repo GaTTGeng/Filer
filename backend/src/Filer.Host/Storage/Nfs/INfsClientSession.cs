@@ -21,6 +21,20 @@ public interface INfsClientSession : IAsyncDisposable
     Task UnMountDeviceAsync(CancellationToken cancellationToken = default);
 
     Task<NfsFileSystemStat> GetFileSystemStatAsync(string path = ".", CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<NfsEntryPlus>> ReadDirPlusAsync(string path, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<NfsEntry>> GetItemListAsync(string path, CancellationToken cancellationToken = default);
+
+    Task<NfsFattr> GetItemAttributesAsync(string path, CancellationToken cancellationToken = default);
+
+    Task<string> ReadLinkAsync(string path, CancellationToken cancellationToken = default);
+
+    Task ChmodAsync(string path, uint mode, CancellationToken cancellationToken = default);
+
+    Task SetAttributesAsync(string path, NfsSetAttributes attributes, CancellationToken cancellationToken = default);
+
+    Task SetAttributesGuardedAsync(string path, NfsSetAttributes attributes, NfsTimestamp guardCtime, CancellationToken cancellationToken = default);
 }
 
 public interface INfsClientFactory
@@ -61,6 +75,27 @@ public sealed class NfsSharpClientSession : INfsClientSession
 
     public Task<NfsFileSystemStat> GetFileSystemStatAsync(string path = ".", CancellationToken cancellationToken = default) =>
         _client.GetFileSystemStatAsync(path, cancellationToken);
+
+    public async Task<IReadOnlyList<NfsEntryPlus>> ReadDirPlusAsync(string path, CancellationToken cancellationToken = default) =>
+        await _client.ReadDirPlusAsync(path, cancellationToken).ConfigureAwait(false);
+
+    public async Task<IReadOnlyList<NfsEntry>> GetItemListAsync(string path, CancellationToken cancellationToken = default) =>
+        await _client.GetItemListAsync(path, cancellationToken).ConfigureAwait(false);
+
+    public Task<NfsFattr> GetItemAttributesAsync(string path, CancellationToken cancellationToken = default) =>
+        _client.GetItemAttributesAsync(path, cancellationToken);
+
+    public Task<string> ReadLinkAsync(string path, CancellationToken cancellationToken = default) =>
+        _client.ReadLinkAsync(path, cancellationToken);
+
+    public Task ChmodAsync(string path, uint mode, CancellationToken cancellationToken = default) =>
+        _client.ChmodAsync(path, mode, cancellationToken);
+
+    public Task SetAttributesAsync(string path, NfsSetAttributes attributes, CancellationToken cancellationToken = default) =>
+        _client.SetAttributesAsync(path, attributes, cancellationToken);
+
+    public Task SetAttributesGuardedAsync(string path, NfsSetAttributes attributes, NfsTimestamp guardCtime, CancellationToken cancellationToken = default) =>
+        _client.SetAttributesGuardedAsync(path, attributes, guardCtime, cancellationToken);
 
     public async ValueTask DisposeAsync()
     {

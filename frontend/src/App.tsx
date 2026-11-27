@@ -179,7 +179,9 @@ function buildAncestorFolderNodes(
   const now = new Date().toISOString();
 
   if (vol) {
-    nodes.push(buildLocalVolumeRootNode(vol));
+    nodes.push(
+      vol.category === 'nfs' ? buildNfsVolumeRootNode(vol) : buildLocalVolumeRootNode(vol)
+    );
   }
 
   let currentPath = '/';
@@ -220,6 +222,7 @@ export const App: React.FC = () => {
   const [realNfsVolumeIds, setRealNfsVolumeIds] = useState<Set<string>>(() => new Set());
   const realNfsVolumeIdsRef = useRef<Set<string>>(realNfsVolumeIds);
   realNfsVolumeIdsRef.current = realNfsVolumeIds;
+  const [posixUpdatingNodeId, setPosixUpdatingNodeId] = useState<string | null>(null);
   const [files, setFiles] = useState<FileNode[]>(INITIAL_FILES);
   const [tabs, setTabs] = useState<FinderTab[]>(INITIAL_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tab-1');
@@ -667,7 +670,7 @@ export const App: React.FC = () => {
             return;
           }
           if (!currentTarget.silentError) {
-            const message = err instanceof Error ? err.message : '无法读取本地目录';
+            const message = err instanceof Error ? err.message : '无法读取目录内容';
             showToast(message);
           }
         }
@@ -712,7 +715,7 @@ export const App: React.FC = () => {
     };
   }, [isDesktopHost, refreshLocalDirectory]);
 
-  // Load directory contents and manage active FileSystemWatcher handle for the current local folder.
+  // Load directory contents for mounted Local & NFS volumes and manage FileSystemWatcher for local folders.
   useEffect(() => {
     if (!isDesktopHost) return;
 
@@ -730,23 +733,40 @@ export const App: React.FC = () => {
 
     const folderId = activeTab.location.folderId;
     const parsed = parseStorageNodeId(folderId);
-    if (!parsed || !realLocalVolumeIds.has(parsed.volumeId)) {
+    const isRealLocal = Boolean(parsed && realLocalVolumeIds.has(parsed.volumeId));
+    const isRealNfs = Boolean(parsed && realNfsVolumeIds.has(parsed.volumeId));
+
+    if (!parsed || (!isRealLocal && !isRealNfs)) {
       activeLocalTargetRef.current = null;
       void hostBridge.storage.unwatchDirectory('active').catch(() => {});
       return;
     }
 
-    activeLocalTargetRef.current = { folderId, address: parsed };
-    void refreshLocalDirectory(parsed, folderId, { silentError: false });
-    void hostBridge.storage.watchDirectory(parsed, 'active').catch(() => {
-      // Directory listing already reports permission/not-found errors to the user.
-    });
+    if (isRealLocal) {
+      activeLocalTargetRef.current = { folderId, address: parsed };
+      void refreshLocalDirectory(parsed, folderId, { silentError: false });
+      void hostBridge.storage.watchDirectory(parsed, 'active').catch(() => {
+        // Directory listing already reports permission/not-found errors to the user.
+      });
+    } else {
+      // NFSv3 does not push directory watch events; unwatch any previous local handle and list remotely.
+      activeLocalTargetRef.current = null;
+      void hostBridge.storage.unwatchDirectory('active').catch(() => {});
+      void refreshLocalDirectory(parsed, folderId, { silentError: false });
+    }
 
     return () => {
       localNavGenerationRef.current += 1;
       pendingLocalRefreshRef.current = null;
     };
-  }, [isDesktopHost, activeTab.location, realLocalVolumeIds, refreshLocalDirectory]);
+  }, [
+    isDesktopHost,
+    activeTab.location,
+    realLocalVolumeIds,
+    realNfsVolumeIds,
+    refreshLocalDirectory,
+    refreshRecycleBinInfo,
+  ]);
 
   const updateActiveTab = useCallback(
     (updater: (tab: FinderTab) => FinderTab) => {
@@ -2077,6 +2097,82 @@ export const App: React.FC = () => {
     [isRealLocalVolume, showToast]
   );
 
+  const handleFollowSymlink = useCallback(
+    async (node: FileNode) => {
+      if (isRealNfsVolume(node.volumeId) && hostBridge.isDesktopHost) {
+        try {
+          const resolved = await hostBridge.nfs.resolveSymlink({
+            volumeId: node.volumeId,
+            path: node.path ?? STORAGE_ROOT_PATH,
+          });
+          const targetVol = volumesRef.current.find((v) => v.id === resolved.volumeId);
+          const targetNode = resolved.targetNode;
+          const ancestorAddress: StorageAddress = {
+            volumeId: resolved.volumeId,
+            path:
+              targetNode.kind === 'folder'
+                ? resolved.targetPath
+                : targetNode.parentPath ?? STORAGE_ROOT_PATH,
+          };
+          const ancestors = buildAncestorFolderNodes(ancestorAddress, targetVol);
+
+          setFiles((prev) => {
+            const byId = new Map(prev.map((n) => [n.id, n]));
+            for (const ancestor of ancestors) {
+              if (!byId.has(ancestor.id)) {
+                byId.set(ancestor.id, ancestor);
+              }
+            }
+            const existingTarget = byId.get(targetNode.id);
+            byId.set(
+              targetNode.id,
+              existingTarget?.starred !== undefined && targetNode.starred === undefined
+                ? { ...targetNode, starred: existingTarget.starred }
+                : targetNode
+            );
+            return Array.from(byId.values());
+          });
+
+          if (targetNode.kind === 'folder') {
+            navigateTo({ type: 'folder', folderId: targetNode.id });
+            showToast(`已跳转到符号链接目录：${resolved.targetPath}`);
+          } else {
+            const parentFolderId =
+              targetNode.parentId ??
+              toStorageNodeId({ volumeId: resolved.volumeId, path: STORAGE_ROOT_PATH });
+            const parentLoc: SpecialLocation = { type: 'folder', folderId: parentFolderId };
+            setSearchQuery('');
+            setSearchOpen(false);
+            setRenamingId(null);
+            updateActiveTab((tab) => {
+              if (locationsEqual(tab.location, parentLoc)) {
+                return { ...tab, selectedIds: [targetNode.id] };
+              }
+              const sliced = tab.history.slice(0, tab.historyIndex + 1);
+              return {
+                ...tab,
+                location: parentLoc,
+                history: [...sliced, parentLoc],
+                historyIndex: sliced.length,
+                selectedIds: [targetNode.id],
+              };
+            });
+            showToast(`已跳转到符号链接目标：${resolved.targetPath}`);
+          }
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : '无法解析符号链接目标';
+          showToast(message);
+        }
+        return;
+      }
+
+      if (node.id === 'nfs-media-symlink') {
+        navigateTo({ type: 'folder', folderId: 'nfs-media-photos' });
+      }
+    },
+    [isRealNfsVolume, navigateTo, showToast, updateActiveTab]
+  );
+
   const handleOpenNode = useCallback(
     (node: FileNode) => {
       if (node.trashed) {
@@ -2085,15 +2181,15 @@ export const App: React.FC = () => {
       }
       if (node.kind === 'folder') {
         navigateTo({ type: 'folder', folderId: node.id });
-      } else if (node.kind === 'symlink' && node.id === 'nfs-media-symlink') {
-        navigateTo({ type: 'folder', folderId: 'nfs-media-photos' });
+      } else if (node.kind === 'symlink') {
+        void handleFollowSymlink(node);
       } else if (isRealLocalVolume(node.volumeId) && hostBridge.isDesktopHost) {
         void handleOpenExternal(node);
       } else {
         setQuickLookId(node.id);
       }
     },
-    [handleOpenExternal, isRealLocalVolume, navigateTo]
+    [handleFollowSymlink, handleOpenExternal, isRealLocalVolume, navigateTo]
   );
 
   const resolveContextTargetAddress = useCallback(
@@ -2195,22 +2291,69 @@ export const App: React.FC = () => {
     );
   }, []);
 
-  const handleUpdatePosixBit = useCallback((nodeId: string, bitMask: number) => {
-    const targetNode = files.find((f) => f.id === nodeId);
-    if (targetNode && isRealNfsVolume(targetNode.volumeId)) {
-      showToast('NFS 真实 POSIX 权限修改（SETATTR）将在后续 M3 任务 (#10) 中接入');
-      return;
-    }
+  const handleUpdatePosixBit = useCallback(
+    async (nodeId: string, bitMask: number) => {
+      const targetNode = files.find((f) => f.id === nodeId);
+      if (!targetNode) {
+        return;
+      }
 
-    setFiles((prev) =>
-      prev.map((f) => {
-        if (f.id !== nodeId) return f;
-        const current = f.posixMode ?? 0o644;
-        return { ...f, posixMode: current ^ bitMask };
-      })
-    );
-    showToast('已通过 NFS SETATTR 更新 POSIX 权限');
-  }, [files, isRealNfsVolume, showToast]);
+      const targetVol = volumesRef.current.find((v) => v.id === targetNode.volumeId);
+      if (targetVol?.readOnly || targetVol?.nfsConfig?.readOnly) {
+        showToast('当前 NFS 存储卷以只读模式挂载，无法修改 POSIX 权限');
+        return;
+      }
+
+      const currentMode = targetNode.posixMode ?? 0o644;
+      const nextMode = (currentMode ^ bitMask) & 0o7777;
+
+      if (isRealNfsVolume(targetNode.volumeId) && hostBridge.isDesktopHost) {
+        if (posixUpdatingNodeId === nodeId) {
+          return;
+        }
+
+        setPosixUpdatingNodeId(nodeId);
+        try {
+          const updatedNode = await hostBridge.nfs.setPosixMode({
+            volumeId: targetNode.volumeId,
+            path: targetNode.path ?? STORAGE_ROOT_PATH,
+            posixMode: nextMode,
+          });
+
+          setFiles((prev) =>
+            prev.map((f) =>
+              f.id === nodeId
+                ? {
+                    ...updatedNode,
+                    starred: f.starred,
+                  }
+                : f
+            )
+          );
+
+          const appliedOctal =
+            '0' + ((updatedNode.posixMode ?? nextMode) & 0o777).toString(8).padStart(3, '0');
+          showToast(`已通过 NFS SETATTR 更新权限为 ${appliedOctal}`);
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : 'NFS POSIX 权限修改失败';
+          showToast(message);
+        } finally {
+          setPosixUpdatingNodeId((prev) => (prev === nodeId ? null : prev));
+        }
+        return;
+      }
+
+      setFiles((prev) =>
+        prev.map((f) => {
+          if (f.id !== nodeId) return f;
+          const current = f.posixMode ?? 0o644;
+          return { ...f, posixMode: (current ^ bitMask) & 0o7777 };
+        })
+      );
+      showToast('已通过 NFS SETATTR 更新 POSIX 权限');
+    },
+    [files, isRealNfsVolume, posixUpdatingNodeId, showToast]
+  );
 
   const handleToggleCloudShare = useCallback(
     (nodeId: string) => {
@@ -2815,11 +2958,15 @@ export const App: React.FC = () => {
                 selectedNodes={selectedNodes}
                 currentVolume={locationInfo.volume}
                 allVolumes={volumes}
+                posixUpdating={Boolean(
+                  selectedNodes.length === 1 && posixUpdatingNodeId === selectedNodes[0].id
+                )}
                 onClose={() => setInspectorOpen(false)}
                 onToggleStar={handleToggleStar}
                 onUpdatePosixBit={handleUpdatePosixBit}
                 onToggleCloudShare={handleToggleCloudShare}
                 onQuickLook={(node) => setQuickLookId(node.id)}
+                onFollowSymlink={(node) => void handleFollowSymlink(node)}
               />
             )}
           </div>

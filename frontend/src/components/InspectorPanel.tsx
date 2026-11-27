@@ -8,6 +8,7 @@ import {
   HardDrive,
   Share2,
   ShieldCheck,
+  ArrowUpRight,
 } from 'lucide-react';
 import { FileNode, StorageVolume } from '../types';
 import {
@@ -24,22 +25,26 @@ interface InspectorPanelProps {
   selectedNodes: FileNode[];
   currentVolume?: StorageVolume;
   allVolumes: StorageVolume[];
+  posixUpdating?: boolean;
   onClose: () => void;
   onToggleStar: (nodeId: string) => void;
   onUpdatePosixBit: (nodeId: string, bitMask: number) => void;
   onToggleCloudShare: (nodeId: string) => void;
   onQuickLook: (node: FileNode) => void;
+  onFollowSymlink?: (node: FileNode) => void;
 }
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   selectedNodes,
   currentVolume,
   allVolumes,
+  posixUpdating = false,
   onClose,
   onToggleStar,
   onUpdatePosixBit,
   onToggleCloudShare,
   onQuickLook,
+  onFollowSymlink,
 }) => {
   const singleNode = selectedNodes.length === 1 ? selectedNodes[0] : null;
   const nodeVolume = singleNode
@@ -151,6 +156,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     {formatDateTime(singleNode.createdAt)}
                   </dd>
                 </div>
+                {singleNode.accessedAt && (
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">访问时间</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
+                      {formatDateTime(singleNode.accessedAt)}
+                    </dd>
+                  </div>
+                )}
+                {singleNode.changedAt && (
+                  <div className="flex justify-between gap-3">
+                    <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">状态变更</dt>
+                    <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
+                      {formatDateTime(singleNode.changedAt)}
+                    </dd>
+                  </div>
+                )}
                 {singleNode.imageDimensions && (
                   <div className="flex justify-between gap-3">
                     <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">尺寸</dt>
@@ -168,15 +189,27 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </div>
                 )}
                 {singleNode.symlinkTarget && (
-                  <div className="flex justify-between gap-3">
+                  <div className="flex justify-between items-center gap-2">
                     <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">
                       {singleNode.isJunction ? '联接目标' : '链接目标'}
                     </dt>
-                    <dd
-                      title={singleNode.symlinkTarget}
-                      className="text-neutral-800 dark:text-neutral-200 font-mono text-[11px] text-right truncate max-w-[170px]"
-                    >
-                      {singleNode.symlinkTarget}
+                    <dd className="flex items-center justify-end gap-1 min-w-0">
+                      <span
+                        title={singleNode.symlinkTarget}
+                        className="text-neutral-800 dark:text-neutral-200 font-mono text-[11px] text-right truncate max-w-[140px]"
+                      >
+                        {singleNode.symlinkTarget}
+                      </span>
+                      {onFollowSymlink && singleNode.kind === 'symlink' && (
+                        <button
+                          type="button"
+                          onClick={() => onFollowSymlink(singleNode)}
+                          title="跳转到符号链接目标"
+                          className="shrink-0 p-0.5 rounded text-[#007AFF] dark:text-[#409CFF] hover:bg-[#007AFF]/10 transition-colors cursor-pointer"
+                        >
+                          <ArrowUpRight className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </dd>
                   </div>
                 )}
@@ -206,98 +239,114 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {/* Protocol-Specific Details: NFS (NfsSharp) */}
-            {nodeVolume?.category === 'nfs' && (
-              <div className="pt-4 border-t border-neutral-200/80 dark:border-white/[0.07]">
-                <div className="flex items-center justify-between mb-2.5">
-                  <h4 className="text-[11.5px] font-semibold text-neutral-500 dark:text-neutral-400 flex items-center gap-1.5">
-                    <Server className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
-                    <span>NFS 协议属性 (NfsSharp)</span>
-                  </h4>
-                  <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
-                    {formatPosixOctal(singleNode.posixMode ?? 0o644)}
-                  </span>
-                </div>
+            {nodeVolume?.category === 'nfs' && (() => {
+              const isNfsReadOnly = Boolean(
+                nodeVolume.readOnly || nodeVolume.nfsConfig?.readOnly
+              );
+              return (
+                <div className="pt-4 border-t border-neutral-200/80 dark:border-white/[0.07]">
+                  <div className="flex items-center justify-between mb-2.5">
+                    <h4 className="text-[11.5px] font-semibold text-neutral-500 dark:text-neutral-400 flex items-center gap-1.5">
+                      <Server className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
+                      <span>NFS 协议属性 (NfsSharp)</span>
+                    </h4>
+                    <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
+                      {formatPosixOctal(singleNode.posixMode ?? 0o644)}
+                    </span>
+                  </div>
 
-                <dl className="space-y-1.5 text-[12px] mb-3.5">
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-neutral-500 dark:text-neutral-400">导出路径</dt>
-                    <dd className="font-mono text-neutral-800 dark:text-neutral-200 truncate">
-                      {nodeVolume.nfsConfig?.exportPath}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-neutral-500 dark:text-neutral-400">协议版本</dt>
-                    <dd className="font-mono text-neutral-800 dark:text-neutral-200">
-                      {nodeVolume.nfsConfig?.protocol}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <dt className="text-neutral-500 dark:text-neutral-400">AUTH_SYS UID:GID</dt>
-                    <dd className="font-mono-tabular text-neutral-800 dark:text-neutral-200">
-                      {singleNode.uid ?? 1000}:{singleNode.gid ?? 1000}
-                    </dd>
-                  </div>
-                  {singleNode.inode && (
+                  <dl className="space-y-1.5 text-[12px] mb-3.5">
                     <div className="flex justify-between gap-2">
-                      <dt className="text-neutral-500 dark:text-neutral-400">FileId / Inode</dt>
-                      <dd className="font-mono-tabular text-neutral-800 dark:text-neutral-200">
-                        #{singleNode.inode}
+                      <dt className="text-neutral-500 dark:text-neutral-400">导出路径</dt>
+                      <dd className="font-mono text-neutral-800 dark:text-neutral-200 truncate">
+                        {nodeVolume.nfsConfig?.exportPath}
                       </dd>
                     </div>
-                  )}
-                </dl>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-neutral-500 dark:text-neutral-400">协议版本</dt>
+                      <dd className="font-mono text-neutral-800 dark:text-neutral-200">
+                        {nodeVolume.nfsConfig?.protocol}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-neutral-500 dark:text-neutral-400">AUTH_SYS UID:GID</dt>
+                      <dd className="font-mono-tabular text-neutral-800 dark:text-neutral-200">
+                        {singleNode.uid ?? 1000}:{singleNode.gid ?? 1000}
+                      </dd>
+                    </div>
+                    {singleNode.inode !== undefined && (
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-neutral-500 dark:text-neutral-400">FileId / Inode</dt>
+                        <dd className="font-mono-tabular text-neutral-800 dark:text-neutral-200">
+                          #{singleNode.inode}
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
 
-                {/* Interactive POSIX Permission Matrix */}
-                <div className="rounded-lg bg-white dark:bg-[#131417] border border-neutral-200/85 dark:border-white/[0.08] p-2.5">
-                  <div className="flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400 mb-2">
-                    <span className="flex items-center gap-1">
-                      <ShieldCheck className="w-3 h-3 text-[#007AFF] dark:text-[#409CFF]" />
-                      POSIX 权限 (SETATTR)
-                    </span>
-                    <span className="font-mono text-neutral-800 dark:text-neutral-200">
-                      {formatPosixMode(
-                        singleNode.posixMode ?? 0o644,
-                        singleNode.kind === 'folder',
-                        singleNode.kind === 'symlink'
-                      )}
-                    </span>
-                  </div>
+                  {/* Interactive POSIX Permission Matrix */}
+                  <div className="rounded-lg bg-white dark:bg-[#131417] border border-neutral-200/85 dark:border-white/[0.08] p-2.5">
+                    <div className="flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400 mb-2">
+                      <span className="flex items-center gap-1">
+                        <ShieldCheck className="w-3 h-3 text-[#007AFF] dark:text-[#409CFF]" />
+                        POSIX 权限 (SETATTR)
+                      </span>
+                      <span className="font-mono text-neutral-800 dark:text-neutral-200">
+                        {formatPosixMode(
+                          singleNode.posixMode ?? 0o644,
+                          singleNode.kind === 'folder',
+                          singleNode.kind === 'symlink'
+                        )}
+                      </span>
+                    </div>
 
-                  <div className="grid grid-cols-4 gap-1 text-[11px] text-center items-center">
-                    <div className="text-left text-neutral-400">角色</div>
-                    <div className="text-neutral-400">读 (r)</div>
-                    <div className="text-neutral-400">写 (w)</div>
-                    <div className="text-neutral-400">执行 (x)</div>
+                    <div className="grid grid-cols-4 gap-1 text-[11px] text-center items-center">
+                      <div className="text-left text-neutral-400">角色</div>
+                      <div className="text-neutral-400">读 (r)</div>
+                      <div className="text-neutral-400">写 (w)</div>
+                      <div className="text-neutral-400">执行 (x)</div>
 
-                    {[
-                      { label: '所有者', bits: [0o400, 0o200, 0o100] },
-                      { label: '所属组', bits: [0o040, 0o020, 0o010] },
-                      { label: '其他', bits: [0o004, 0o002, 0o001] },
-                    ].map((row) => (
-                      <React.Fragment key={row.label}>
-                        <div className="text-left text-neutral-700 dark:text-neutral-300 py-0.5">
-                          {row.label}
-                        </div>
-                        {row.bits.map((mask) => {
-                          const checked = ((singleNode.posixMode ?? 0o644) & mask) !== 0;
-                          return (
-                            <div key={mask} className="flex justify-center">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                disabled={nodeVolume.nfsConfig?.readOnly}
-                                onChange={() => onUpdatePosixBit(singleNode.id, mask)}
-                                className="w-3.5 h-3.5 accent-[#007AFF] rounded cursor-pointer disabled:opacity-40"
-                              />
-                            </div>
-                          );
-                        })}
-                      </React.Fragment>
-                    ))}
+                      {[
+                        { label: '所有者', bits: [0o400, 0o200, 0o100] },
+                        { label: '所属组', bits: [0o040, 0o020, 0o010] },
+                        { label: '其他', bits: [0o004, 0o002, 0o001] },
+                      ].map((row) => (
+                        <React.Fragment key={row.label}>
+                          <div className="text-left text-neutral-700 dark:text-neutral-300 py-0.5">
+                            {row.label}
+                          </div>
+                          {row.bits.map((mask) => {
+                            const checked = ((singleNode.posixMode ?? 0o644) & mask) !== 0;
+                            return (
+                              <div key={mask} className="flex justify-center">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={isNfsReadOnly || posixUpdating}
+                                  onChange={() => onUpdatePosixBit(singleNode.id, mask)}
+                                  className="w-3.5 h-3.5 accent-[#007AFF] rounded cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                />
+                              </div>
+                            );
+                          })}
+                        </React.Fragment>
+                      ))}
+                    </div>
+
+                    {isNfsReadOnly && (
+                      <p className="mt-2 pt-1.5 border-t border-neutral-200/70 dark:border-white/[0.06] text-[10.5px] text-amber-700 dark:text-amber-300">
+                        当前 NFS 卷以只读模式挂载，已禁止发送 SETATTR 修改权限。
+                      </p>
+                    )}
+                    {!isNfsReadOnly && posixUpdating && (
+                      <p className="mt-2 pt-1.5 border-t border-neutral-200/70 dark:border-white/[0.06] text-[10.5px] text-[#007AFF] dark:text-[#409CFF]">
+                        正在向 NFS 服务端写入 SETATTR 权限变更...
+                      </p>
+                    )}
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Protocol-Specific Details: Cloud */}
             {nodeVolume?.category === 'cloud' && (

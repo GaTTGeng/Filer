@@ -12,6 +12,8 @@ import {
   NfsDiscoverExportsRequest,
   NfsDiscoverExportsResult,
   NfsMountRequest,
+  NfsResolvedSymlink,
+  NfsSetPosixModeRequest,
   NfsVolumeStat,
   RecycleBinInfo,
   StorageAddress,
@@ -499,6 +501,13 @@ export class HostBridgeClient {
       ),
     getVolumeStat: (volumeId: string): Promise<NfsVolumeStat> =>
       this.call<NfsVolumeStat>('nfs.getVolumeStat', { volumeId }),
+    setPosixMode: (request: NfsSetPosixModeRequest): Promise<FileNode> =>
+      this.call<FileNode>('nfs.setPosixMode', request),
+    resolveSymlink: (address: StorageAddress): Promise<NfsResolvedSymlink> =>
+      this.call<NfsResolvedSymlink>('nfs.resolveSymlink', {
+        volumeId: address.volumeId,
+        path: address.path,
+      }),
   };
 }
 

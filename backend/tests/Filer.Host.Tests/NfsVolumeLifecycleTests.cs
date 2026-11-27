@@ -609,6 +609,54 @@ public sealed class NfsVolumeLifecycleTests
             return Task.FromResult(FileSystemStat);
         }
 
+        public Task<IReadOnlyList<NfsEntryPlus>> ReadDirPlusAsync(string path, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult<IReadOnlyList<NfsEntryPlus>>(Array.Empty<NfsEntryPlus>());
+        }
+
+        public Task<IReadOnlyList<NfsEntry>> GetItemListAsync(string path, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult<IReadOnlyList<NfsEntry>>(Array.Empty<NfsEntry>());
+        }
+
+        public Task<NfsFattr> GetItemAttributesAsync(string path, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new NfsFattr(NfsType.Dir, 4096, DateTime.UtcNow)
+            {
+                Mode = 0x1ED, // 0755
+                Uid = 1000,
+                Gid = 1000,
+                FileId = 1,
+            });
+        }
+
+        public Task<string> ReadLinkAsync(string path, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new NfsException("Not a symlink", NfsV3Status.Inval);
+        }
+
+        public Task ChmodAsync(string path, uint mode, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
+        public Task SetAttributesAsync(string path, NfsSetAttributes attributes, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
+        public Task SetAttributesGuardedAsync(string path, NfsSetAttributes attributes, NfsTimestamp guardCtime, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
         public ValueTask DisposeAsync()
         {
             DisposeCount++;

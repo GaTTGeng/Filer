@@ -173,6 +173,8 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.local.shell",
                     "storage.nfs.discover",
                     "storage.nfs.mount",
+                    "storage.nfs.browse",
+                    "storage.nfs.posix",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -451,6 +453,19 @@ public sealed class BridgeDispatcher : IDisposable
         {
             var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "nfs.getVolumeStat");
             return await _nfsVolumeManager.GetVolumeStatAsync(request.VolumeId, ct).ConfigureAwait(false);
+        });
+
+        Register("nfs.setPosixMode", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<NfsSetPosixModeRequest>(parameters, "nfs.setPosixMode");
+            return await _nfsVolumeManager.SetPosixModeAsync(request, ct).ConfigureAwait(false);
+        });
+
+        Register("nfs.resolveSymlink", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<StorageAddressParams>(parameters, "nfs.resolveSymlink");
+            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            return await _nfsVolumeManager.ResolveSymlinkAsync(address.VolumeId, address.Path, ct).ConfigureAwait(false);
         });
     }
 

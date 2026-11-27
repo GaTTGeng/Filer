@@ -300,6 +300,59 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
         return await provider.GetVolumeStatAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Updates POSIX permission bits on a mounted NFS volume via <c>CHMOD</c> or guarded <c>SETATTR</c>.
+    /// </summary>
+    public async Task<FileNodeDto> SetPosixModeAsync(
+        NfsSetPosixModeRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(request);
+
+        var validVolumeId = StoragePath.ValidateVolumeId(request.VolumeId);
+        if (!_sessions.TryGetValue(validVolumeId, out var provider))
+        {
+            throw new StorageException(
+                StorageErrorCode.VolumeNotFound,
+                $"未找到已挂载的 NFS 存储卷 '{validVolumeId}'。",
+                volumeId: validVolumeId,
+                path: request.Path);
+        }
+
+        NfsSharp.Protocol.NfsTimestamp? guardCtime = request.GuardCtimeSeconds.HasValue
+            ? new NfsSharp.Protocol.NfsTimestamp(
+                request.GuardCtimeSeconds.Value,
+                request.GuardCtimeNanoseconds ?? 0u)
+            : null;
+
+        return await provider
+            .SetPosixModeAsync(request.Path, request.PosixMode, guardCtime, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Resolves a symbolic link on a mounted NFS volume via <c>READLINK</c> and returns its target node.
+    /// </summary>
+    public async Task<NfsResolvedSymlinkDto> ResolveSymlinkAsync(
+        string volumeId,
+        string path,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
+        if (!_sessions.TryGetValue(validVolumeId, out var provider))
+        {
+            throw new StorageException(
+                StorageErrorCode.VolumeNotFound,
+                $"未找到已挂载的 NFS 存储卷 '{validVolumeId}'。",
+                volumeId: validVolumeId,
+                path: path);
+        }
+
+        return await provider.ResolveSymlinkAsync(path, cancellationToken).ConfigureAwait(false);
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
