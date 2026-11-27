@@ -74,6 +74,7 @@ public sealed class TransferManager : IDisposable
         }
 
         EnsureWritable(destProvider, destAddress.Path);
+        ValidateDestinationPathSegments(destProvider, destAddress.Path);
         if (request.Operation == TransferOperationKind.Move)
         {
             EnsureWritable(sourceProvider, sourceAddress.Path);
@@ -815,14 +816,14 @@ public sealed class TransferManager : IDisposable
                 parentDestPath);
         }
 
-        if (destProvider.Category != StorageCategory.Nfs &&
-            (entryName.Contains('\\') || entryName.Contains(':')))
+        if (destProvider.Category != StorageCategory.Nfs)
         {
-            throw new StorageException(
-                StorageErrorCode.InvalidPath,
-                $"条目名称 '{entryName}' 包含本地存储不允许的路径分隔符或非法字符，无法安全映射到目标目录。",
-                destProvider.VolumeId,
-                parentDestPath);
+            var enforceWindowsRules = OperatingSystem.IsWindows() || !destProvider.Capabilities.SupportsCaseSensitiveNames;
+            WindowsLongPath.ValidateEntryName(
+                entryName,
+                isWindows: enforceWindowsRules,
+                volumeId: destProvider.VolumeId,
+                virtualPath: parentDestPath);
         }
 
         var childDstPath = CombinePath(destProvider, parentDestPath, entryName);
@@ -843,6 +844,24 @@ public sealed class TransferManager : IDisposable
         }
 
         return childDstPath;
+    }
+
+    private static void ValidateDestinationPathSegments(IStorageProvider destProvider, string normalizedDestPath)
+    {
+        if (destProvider.Category == StorageCategory.Nfs)
+        {
+            return;
+        }
+
+        var enforceWindowsRules = OperatingSystem.IsWindows() || !destProvider.Capabilities.SupportsCaseSensitiveNames;
+        foreach (var segment in StoragePath.GetSegments(normalizedDestPath))
+        {
+            WindowsLongPath.ValidateEntryName(
+                segment,
+                isWindows: enforceWindowsRules,
+                volumeId: destProvider.VolumeId,
+                virtualPath: normalizedDestPath);
+        }
     }
 
     private async Task<TopLevelDestinationResolution> ResolveAndReserveTopLevelDestinationAsync(

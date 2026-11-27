@@ -763,6 +763,40 @@ public sealed class TransferEngineTests : IDisposable
         Assert.True(nfsSrc.Exists("docs/REPORT.txt"));
     }
 
+    [Fact]
+    public async Task NfsToWindowsLocalMove_TrailingDotFilename_IsRejectedBeforeWritingOrDeletingSource()
+    {
+        var localRoot = CreateSubdir("local-win-trailing-dot");
+        var caseInsensitiveDest = new CaseInsensitiveDestinationWrapper(CreateLocalProvider("local-win", localRoot));
+
+        var nfsSrc = new TransferFakeNfsSession();
+        nfsSrc.SeedDirectory("docs");
+        nfsSrc.SeedFile("docs/report.txt", Encoding.UTF8.GetBytes("normal-report"));
+        nfsSrc.SeedFile("docs/report.txt.", Encoding.UTF8.GetBytes("trailing-dot-report"));
+
+        var registry = new StorageRegistry();
+        registry.Register(caseInsensitiveDest);
+        registry.Register(CreateNfsProvider("nfs-src", nfsSrc));
+
+        using var manager = new TransferManager(registry);
+
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/docs"),
+            Destination = StorageAddress.Create("local-win", "/docs"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.Overwrite,
+        });
+
+        var final = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Failed, final.Status);
+        Assert.Equal(StorageErrorCode.InvalidPath, final.Error?.ErrorCode);
+
+        // Source files must remain intact when planning rejects unsupported Windows filenames.
+        Assert.True(nfsSrc.Exists("docs/report.txt"));
+        Assert.True(nfsSrc.Exists("docs/report.txt."));
+    }
+
     private sealed class CaseInsensitiveDestinationWrapper(IStorageProvider inner) : IStorageProvider
     {
         public string VolumeId => inner.VolumeId;

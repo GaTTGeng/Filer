@@ -801,10 +801,8 @@ export const App: React.FC = () => {
       .then((list) => {
         if (cancelled) return;
         for (const task of list) {
-          transferSnapshotMapRef.current.set(task.id, task);
-          transferStatusMapRef.current.set(task.id, task.status);
+          upsertTransferTask(task, { fromRpcResponse: true });
         }
-        setTransfers(list);
       })
       .catch(() => {});
 
@@ -816,6 +814,8 @@ export const App: React.FC = () => {
 
       if (prevStatus !== 'completed' && task.status === 'completed') {
         void (async () => {
+          const nfsIds = realNfsVolumeIdsRef.current;
+
           // Reconcile moved folder paths across cached nodes and all open tabs/history
           // before refreshing the active directory listing.
           if (
@@ -825,7 +825,7 @@ export const App: React.FC = () => {
             task.totalItems !== 0
           ) {
             try {
-              const srcIsNfs = realNfsVolumeIds.has(task.source.volumeId);
+              const srcIsNfs = nfsIds.has(task.source.volumeId);
               const oldId = toStorageNodeId(task.source, srcIsNfs);
               const movedNode = await hostBridge.storage.getNode(task.target);
               let sourceStillExists = false;
@@ -848,14 +848,14 @@ export const App: React.FC = () => {
           if (activeTarget) {
             const touchedFolderIds = new Set<string>();
             if (task.source) {
-              const srcIsNfs = realNfsVolumeIds.has(task.source.volumeId);
+              const srcIsNfs = nfsIds.has(task.source.volumeId);
               const srcParent = getParentStoragePath(task.source.path, srcIsNfs) ?? STORAGE_ROOT_PATH;
               touchedFolderIds.add(
                 toStorageNodeId({ volumeId: task.source.volumeId, path: srcParent }, srcIsNfs)
               );
             }
             if (task.target) {
-              const dstIsNfs = realNfsVolumeIds.has(task.target.volumeId);
+              const dstIsNfs = nfsIds.has(task.target.volumeId);
               const dstParent = getParentStoragePath(task.target.path, dstIsNfs) ?? STORAGE_ROOT_PATH;
               touchedFolderIds.add(
                 toStorageNodeId({ volumeId: task.target.volumeId, path: dstParent }, dstIsNfs)
@@ -877,7 +877,7 @@ export const App: React.FC = () => {
       cancelled = true;
       unsubscribe();
     };
-  }, [isDesktopHost, realNfsVolumeIds, refreshLocalDirectory, showToast, upsertTransferTask]);
+  }, [isDesktopHost, refreshLocalDirectory, showToast, upsertTransferTask]);
 
   // Load directory contents for mounted Local & NFS volumes and manage FileSystemWatcher for local folders.
   useEffect(() => {
