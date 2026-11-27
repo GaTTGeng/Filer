@@ -692,6 +692,94 @@ public sealed class TransferEngineTests : IDisposable
         Assert.True(nfsSrc.Exists("pkg/secret.bin"));
     }
 
+    [Fact]
+    public async Task OverwriteCopy_IntoExistingDestinationDirectorySymlink_IsRejectedWithoutModifyingTarget()
+    {
+        var localRoot = CreateSubdir("local-link-target");
+        var outsideDir = CreateSubdir("outside-protected");
+        var outsideFile = Path.Combine(outsideDir, "secret.txt");
+        await File.WriteAllTextAsync(outsideFile, "OUTSIDE-ORIGINAL");
+
+        // Create a directory symlink inside localRoot pointing to outsideDir.
+        var destLinkPath = Path.Combine(localRoot, "docs");
+        Directory.CreateSymbolicLink(destLinkPath, outsideDir);
+
+        var nfsSrc = new TransferFakeNfsSession();
+        nfsSrc.SeedDirectory("docs");
+        nfsSrc.SeedFile("docs/secret.txt", Encoding.UTF8.GetBytes("OVERWRITTEN-THROUGH-SYMLINK"));
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local-dest", localRoot));
+        registry.Register(CreateNfsProvider("nfs-src", nfsSrc));
+
+        using var manager = new TransferManager(registry);
+
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/docs"),
+            Destination = StorageAddress.Create("local-dest", "/docs"),
+            Operation = TransferOperationKind.Copy,
+            ConflictResolution = ConflictResolution.Overwrite,
+        });
+
+        var final = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Failed, final.Status);
+        Assert.Equal(StorageErrorCode.InvalidOperation, final.Error?.ErrorCode);
+        Assert.Equal("OUTSIDE-ORIGINAL", await File.ReadAllTextAsync(outsideFile));
+    }
+
+    [Fact]
+    public async Task NfsToCaseInsensitiveDestinationMove_NameCollision_FailsBeforeWritingOrDeletingSource()
+    {
+        var localRoot = CreateSubdir("local-ci-dest");
+        var innerLocal = CreateLocalProvider("local-ci", localRoot);
+        var caseInsensitiveDest = new CaseInsensitiveDestinationWrapper(innerLocal);
+
+        var nfsSrc = new TransferFakeNfsSession();
+        nfsSrc.SeedDirectory("docs");
+        nfsSrc.SeedFile("docs/report.txt", Encoding.UTF8.GetBytes("lower-report"));
+        nfsSrc.SeedFile("docs/REPORT.txt", Encoding.UTF8.GetBytes("upper-report"));
+
+        var registry = new StorageRegistry();
+        registry.Register(caseInsensitiveDest);
+        registry.Register(CreateNfsProvider("nfs-src", nfsSrc));
+
+        using var manager = new TransferManager(registry);
+
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/docs"),
+            Destination = StorageAddress.Create("local-ci", "/docs"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.Overwrite,
+        });
+
+        var final = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Failed, final.Status);
+        Assert.Equal(StorageErrorCode.AlreadyExists, final.Error?.ErrorCode);
+
+        // Neither source file may be deleted when planning detected a case-insensitive collision.
+        Assert.True(nfsSrc.Exists("docs/report.txt"));
+        Assert.True(nfsSrc.Exists("docs/REPORT.txt"));
+    }
+
+    private sealed class CaseInsensitiveDestinationWrapper(IStorageProvider inner) : IStorageProvider
+    {
+        public string VolumeId => inner.VolumeId;
+        public StorageCategory Category => inner.Category;
+        public StorageCapabilities Capabilities => inner.Capabilities with { SupportsCaseSensitiveNames = false };
+
+        public Task<StorageVolumeDto> GetVolumeInfoAsync(CancellationToken cancellationToken = default) => inner.GetVolumeInfoAsync(cancellationToken);
+        public Task<DirectoryListingDto> ListDirectoryAsync(string path, ListDirectoryOptions? options = null, CancellationToken cancellationToken = default) => inner.ListDirectoryAsync(path, options, cancellationToken);
+        public Task<FileNodeDto> GetNodeAsync(string path, CancellationToken cancellationToken = default) => inner.GetNodeAsync(path, cancellationToken);
+        public Task<FileNodeDto> CreateDirectoryAsync(string path, CreateDirectoryOptions? options = null, CancellationToken cancellationToken = default) => inner.CreateDirectoryAsync(path, options, cancellationToken);
+        public Task<FileNodeDto> CreateFileAsync(string path, CreateFileOptions? options = null, CancellationToken cancellationToken = default) => inner.CreateFileAsync(path, options, cancellationToken);
+        public Task<FileNodeDto> MoveAsync(string sourcePath, string destinationPath, ConflictResolution conflictResolution = ConflictResolution.Fail, CancellationToken cancellationToken = default) => inner.MoveAsync(sourcePath, destinationPath, conflictResolution, cancellationToken);
+        public Task DeleteAsync(string path, DeleteOptions? options = null, CancellationToken cancellationToken = default) => inner.DeleteAsync(path, options, cancellationToken);
+        public Task<Stream> OpenReadAsync(string path, CancellationToken cancellationToken = default) => inner.OpenReadAsync(path, cancellationToken);
+        public Task<Stream> OpenWriteAsync(string path, WriteFileOptions? options = null, CancellationToken cancellationToken = default) => inner.OpenWriteAsync(path, options, cancellationToken);
+    }
+
     private string CreateSubdir(string name)
     {
         var path = Path.Combine(_tempRoot, name);

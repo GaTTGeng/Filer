@@ -709,6 +709,10 @@ public sealed class TransferManager : IDisposable
     {
         var directories = new List<PlannedDirectory>();
         var files = new List<PlannedFile>();
+        var plannedDestPaths = new HashSet<string>(
+            destProvider.Capabilities.SupportsCaseSensitiveNames
+                ? StringComparer.Ordinal
+                : StringComparer.OrdinalIgnoreCase);
         long totalBytes = 0;
         var hasSkippedEntries = false;
 
@@ -720,6 +724,7 @@ public sealed class TransferManager : IDisposable
         }
 
         directories.Add(new PlannedDirectory(destRootPath, sourceNode.PosixMode));
+        plannedDestPaths.Add(destRootPath);
 
         var stack = new Stack<(string SrcDir, string DstDir, int Depth)>();
         stack.Push((sourceRootPath, destRootPath, 0));
@@ -765,6 +770,15 @@ public sealed class TransferManager : IDisposable
                     currentDstDir,
                     destRootPath,
                     entry.Name);
+
+                if (!plannedDestPaths.Add(childDstPath))
+                {
+                    throw new StorageException(
+                        StorageErrorCode.AlreadyExists,
+                        $"目标存储卷存在重名冲突路径 '{childDstPath}'（可能由大小写不敏感引起），已中止传输以防覆盖丢失数据。",
+                        destProvider.VolumeId,
+                        childDstPath);
+                }
 
                 if (entry.Kind == FileKind.Folder)
                 {
@@ -925,6 +939,15 @@ public sealed class TransferManager : IDisposable
                             destPath);
                     }
 
+                    if (sourceIsDir && existingDest is not null && IsSymlinkOrJunction(existingDest))
+                    {
+                        throw new StorageException(
+                            StorageErrorCode.InvalidOperation,
+                            $"目标路径 '{destPath}' 是符号链接或目录联接点，禁止穿透写入其指向目录。",
+                            destProvider.VolumeId,
+                            destPath);
+                    }
+
                     _reservedDestinations.Add(destKey);
                     return new TopLevelDestinationResolution(destPath, Skipped: false, DestAlreadyExistsAsDir: destIsDir, ReusingPartialRetryDir: false, destKey);
 
@@ -995,6 +1018,15 @@ public sealed class TransferManager : IDisposable
         var existing = await TryGetNodeAsync(destProvider, destPath, ct).ConfigureAwait(false);
         if (existing is not null)
         {
+            if (IsSymlinkOrJunction(existing))
+            {
+                throw new StorageException(
+                    StorageErrorCode.InvalidOperation,
+                    $"目标路径 '{destPath}' 是符号链接或目录联接点，禁止穿透写入其指向目录。",
+                    destProvider.VolumeId,
+                    destPath);
+            }
+
             if (existing.Kind != FileKind.Folder)
             {
                 throw new StorageException(
