@@ -245,6 +245,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               const isNfsReadOnly = Boolean(
                 nodeVolume.readOnly || nodeVolume.nfsConfig?.readOnly
               );
+              const hasKnownPosixMode = singleNode.posixMode !== undefined;
               return (
                 <div className="pt-4 border-t border-neutral-200/80 dark:border-white/[0.07]">
                   <div className="flex items-center justify-between mb-2.5">
@@ -253,7 +254,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <span>NFS 协议属性 (NfsSharp)</span>
                     </h4>
                     <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
-                      {formatPosixOctal(singleNode.posixMode ?? 0o644)}
+                      {hasKnownPosixMode ? formatPosixOctal(singleNode.posixMode) : '----'}
                     </span>
                   </div>
 
@@ -294,11 +295,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         POSIX 权限 (SETATTR)
                       </span>
                       <span className="font-mono text-neutral-800 dark:text-neutral-200">
-                        {formatPosixMode(
-                          singleNode.posixMode ?? 0o644,
-                          singleNode.kind === 'folder',
-                          singleNode.kind === 'symlink'
-                        )}
+                        {hasKnownPosixMode
+                          ? formatPosixMode(
+                              singleNode.posixMode,
+                              singleNode.kind === 'folder',
+                              singleNode.kind === 'symlink'
+                            )
+                          : '----------'}
                       </span>
                     </div>
 
@@ -318,13 +321,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             {row.label}
                           </div>
                           {row.bits.map((mask) => {
-                            const checked = ((singleNode.posixMode ?? 0o644) & mask) !== 0;
+                            const checked = hasKnownPosixMode && ((singleNode.posixMode! & mask) !== 0);
                             return (
                               <div key={mask} className="flex justify-center">
                                 <input
                                   type="checkbox"
                                   checked={checked}
-                                  disabled={isNfsReadOnly || posixUpdating}
+                                  disabled={isNfsReadOnly || posixUpdating || !hasKnownPosixMode}
                                   onChange={() => onUpdatePosixBit(singleNode.id, mask)}
                                   className="w-3.5 h-3.5 accent-[#007AFF] rounded cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                                 />
@@ -340,7 +343,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         当前 NFS 卷以只读模式挂载，已禁止发送 SETATTR 修改权限。
                       </p>
                     )}
-                    {!isNfsReadOnly && posixUpdating && (
+                    {!isNfsReadOnly && !hasKnownPosixMode && (
+                      <p className="mt-2 pt-1.5 border-t border-neutral-200/70 dark:border-white/[0.06] text-[10.5px] text-neutral-500 dark:text-neutral-400">
+                        正在从 NFS 服务端加载真实 POSIX 权限，加载完成后可修改。
+                      </p>
+                    )}
+                    {!isNfsReadOnly && hasKnownPosixMode && posixUpdating && (
                       <p className="mt-2 pt-1.5 border-t border-neutral-200/70 dark:border-white/[0.06] text-[10.5px] text-[#007AFF] dark:text-[#409CFF]">
                         正在向 NFS 服务端写入 SETATTR 权限变更...
                       </p>

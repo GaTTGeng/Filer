@@ -965,6 +965,43 @@ export const App: React.FC = () => {
     [files, activeTab.selectedIds]
   );
 
+  // Hydrate authoritative server metadata when inspecting a synthetic NFS node (e.g., ancestor
+  // folder created by symlink navigation) that does not yet have a real posixMode.
+  useEffect(() => {
+    if (!isDesktopHost || !inspectorOpen || selectedNodes.length !== 1) return;
+    const node = selectedNodes[0];
+    if (node.posixMode !== undefined || !realNfsVolumeIds.has(node.volumeId)) {
+      return;
+    }
+
+    let cancelled = false;
+    void hostBridge.storage
+      .getNode({
+        volumeId: node.volumeId,
+        path: node.path ?? STORAGE_ROOT_PATH,
+      })
+      .then((authoritativeNode) => {
+        if (cancelled) return;
+        setFiles((prev) =>
+          prev.map((f) =>
+            f.id === node.id
+              ? {
+                  ...authoritativeNode,
+                  starred: f.starred,
+                }
+              : f
+          )
+        );
+      })
+      .catch(() => {
+        // Leave posixMode undefined so Inspector keeps permission editing disabled on failure.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isDesktopHost, inspectorOpen, selectedNodes, realNfsVolumeIds]);
+
   const trashCount = useMemo(
     () =>
       files.filter((f) => f.trashed).length +
@@ -2316,14 +2353,39 @@ export const App: React.FC = () => {
         return;
       }
 
-      const currentMode = targetNode.posixMode ?? 0o644;
-      const nextMode = (currentMode ^ bitMask) & 0o7777;
-
       if (isRealNfsVolume(targetNode.volumeId) && hostBridge.isDesktopHost) {
         if (posixUpdatingNodeId === nodeId) {
           return;
         }
 
+        if (targetNode.posixMode === undefined) {
+          setPosixUpdatingNodeId(nodeId);
+          try {
+            const authoritativeNode = await hostBridge.storage.getNode({
+              volumeId: targetNode.volumeId,
+              path: targetNode.path ?? STORAGE_ROOT_PATH,
+            });
+            setFiles((prev) =>
+              prev.map((f) =>
+                f.id === nodeId
+                  ? {
+                      ...authoritativeNode,
+                      starred: f.starred,
+                    }
+                  : f
+              )
+            );
+            showToast('已从 NFS 服务端同步真实 POSIX 权限，请确认后再修改');
+          } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : '无法读取 NFS 服务端真实权限属性';
+            showToast(message);
+          } finally {
+            setPosixUpdatingNodeId((prev) => (prev === nodeId ? null : prev));
+          }
+          return;
+        }
+
+        const nextMode = (targetNode.posixMode ^ bitMask) & 0o7777;
         setPosixUpdatingNodeId(nodeId);
         try {
           const updatedNode = await hostBridge.nfs.setPosixMode({
