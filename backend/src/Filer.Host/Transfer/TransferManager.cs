@@ -1018,12 +1018,41 @@ public sealed class TransferManager : IDisposable
                             destPath);
                     }
 
-                    if (string.Equals(sourceProvider.VolumeId, destProvider.VolumeId, StringComparison.Ordinal) &&
-                        string.Equals(sourcePath, destPath, destProvider.Capabilities.SupportsCaseSensitiveNames ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
+                    var overwriteComparison = destProvider.Capabilities.SupportsCaseSensitiveNames
+                        ? StringComparison.Ordinal
+                        : StringComparison.OrdinalIgnoreCase;
+
+                    if (string.Equals(sourceProvider.VolumeId, destProvider.VolumeId, StringComparison.Ordinal))
+                    {
+                        if (string.Equals(sourcePath, destPath, overwriteComparison))
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.InvalidOperation,
+                                $"无法将 '{GetFileName(sourceProvider, sourcePath)}' 覆盖复制到自身。",
+                                destProvider.VolumeId,
+                                destPath);
+                        }
+
+                        if (sourceIsDir && IsSourceInsideDestinationPath(sourcePath, destPath, overwriteComparison))
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.InvalidOperation,
+                                $"无法将文件夹 '{GetFileName(sourceProvider, sourcePath)}' 覆盖复制到其祖先目录 '{GetFileName(destProvider, destPath)}'。",
+                                destProvider.VolumeId,
+                                destPath);
+                        }
+                    }
+
+                    if (sourceProvider is LocalStorageProvider localSrcProvider &&
+                        destProvider is LocalStorageProvider localDstProvider &&
+                        AreLocalPathsOverlapping(
+                            localSrcProvider.ToNativePath(sourcePath),
+                            localDstProvider.ToNativePath(destPath),
+                            overwriteComparison))
                     {
                         throw new StorageException(
                             StorageErrorCode.InvalidOperation,
-                            $"无法将 '{GetFileName(sourceProvider, sourcePath)}' 覆盖复制到自身。",
+                            $"源路径与目标路径在本地磁盘上存在包含或重叠关系，禁止覆盖写入 '{GetFileName(destProvider, destPath)}'。",
                             destProvider.VolumeId,
                             destPath);
                     }
@@ -1115,6 +1144,43 @@ public sealed class TransferManager : IDisposable
 
     private static bool IsSymlinkOrJunction(FileNodeDto node) =>
         node.Kind == FileKind.Symlink || node.IsSymlink == true || node.IsJunction == true;
+
+    private static bool IsSourceInsideDestinationPath(
+        string sourcePath,
+        string destPath,
+        StringComparison comparison)
+    {
+        if (destPath == StoragePath.Root)
+        {
+            return true;
+        }
+
+        return sourcePath.StartsWith(destPath + "/", comparison);
+    }
+
+    private static bool AreLocalPathsOverlapping(
+        string sourceNativePath,
+        string destNativePath,
+        StringComparison comparison)
+    {
+        var srcFull = TrimTrailingDirectorySeparators(Path.GetFullPath(sourceNativePath));
+        var dstFull = TrimTrailingDirectorySeparators(Path.GetFullPath(destNativePath));
+
+        if (string.Equals(srcFull, dstFull, comparison))
+        {
+            return true;
+        }
+
+        var sep = Path.DirectorySeparatorChar;
+        return srcFull.StartsWith(dstFull + sep, comparison) ||
+            dstFull.StartsWith(srcFull + sep, comparison);
+    }
+
+    private static string TrimTrailingDirectorySeparators(string path)
+    {
+        var trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return trimmed.Length == 0 ? path : trimmed;
+    }
 
     private static async Task<bool> EnsureDirectoryCreatedAsync(
         IStorageProvider destProvider,

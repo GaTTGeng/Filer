@@ -940,6 +940,41 @@ public sealed class TransferEngineTests : IDisposable
         Assert.Equal("data:queued.bin", await File.ReadAllTextAsync(Path.Combine(localRoot, "queued.bin")));
     }
 
+    [Fact]
+    public async Task OverwriteCopy_DirectoryOntoSourceAncestor_IsRejectedWithoutCorruptingSource()
+    {
+        var localRoot = CreateSubdir("local-ancestor-overwrite");
+        var treeTree = Path.Combine(localRoot, "tree", "tree");
+        var treeTreeTree = Path.Combine(treeTree, "tree");
+        Directory.CreateDirectory(treeTreeTree);
+
+        var outerFoo = Path.Combine(treeTree, "foo.txt");
+        var innerFoo = Path.Combine(treeTreeTree, "foo.txt");
+        await File.WriteAllTextAsync(outerFoo, "OUTER-ORIGINAL");
+        await File.WriteAllTextAsync(innerFoo, "INNER-ORIGINAL");
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local-a", localRoot));
+
+        using var manager = new TransferManager(registry);
+
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.Create("local-a", "/tree/tree"),
+            Destination = StorageAddress.Create("local-a", "/tree"),
+            Operation = TransferOperationKind.Copy,
+            ConflictResolution = ConflictResolution.Overwrite,
+        });
+
+        var final = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Failed, final.Status);
+        Assert.Equal(StorageErrorCode.InvalidOperation, final.Error?.ErrorCode);
+
+        // Original source files must remain completely untouched.
+        Assert.Equal("OUTER-ORIGINAL", await File.ReadAllTextAsync(outerFoo));
+        Assert.Equal("INNER-ORIGINAL", await File.ReadAllTextAsync(innerFoo));
+    }
+
     private sealed class CaseInsensitiveDestinationWrapper(IStorageProvider inner) : IStorageProvider
     {
         public string VolumeId => inner.VolumeId;
