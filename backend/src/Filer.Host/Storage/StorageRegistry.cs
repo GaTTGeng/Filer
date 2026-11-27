@@ -169,8 +169,8 @@ public sealed class StorageRegistry
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(address);
-        var normalized = address.Normalize();
-        var provider = GetProvider(normalized.VolumeId);
+        var provider = GetProvider(address.VolumeId);
+        var normalized = NormalizeForProvider(provider, address);
         EnsureWritable(provider, normalized.Path);
 
         if (normalized.IsRoot)
@@ -194,8 +194,8 @@ public sealed class StorageRegistry
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(address);
-        var normalized = address.Normalize();
-        var provider = GetProvider(normalized.VolumeId);
+        var provider = GetProvider(address.VolumeId);
+        var normalized = NormalizeForProvider(provider, address);
         EnsureWritable(provider, normalized.Path);
 
         if (normalized.IsRoot)
@@ -222,19 +222,21 @@ public sealed class StorageRegistry
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(destination);
 
-        var normalizedSource = source.Normalize();
-        var normalizedDest = destination.Normalize();
+        var sourceVolumeId = StoragePath.ValidateVolumeId(source.VolumeId);
+        var destVolumeId = StoragePath.ValidateVolumeId(destination.VolumeId);
 
-        if (!string.Equals(normalizedSource.VolumeId, normalizedDest.VolumeId, StringComparison.Ordinal))
+        if (!string.Equals(sourceVolumeId, destVolumeId, StringComparison.Ordinal))
         {
             throw new StorageException(
                 StorageErrorCode.UnsupportedOperation,
-                $"Cross-volume move from '{normalizedSource.VolumeId}' to '{normalizedDest.VolumeId}' must be handled by the transfer engine.",
-                normalizedSource.VolumeId,
-                normalizedSource.Path);
+                $"Cross-volume move from '{sourceVolumeId}' to '{destVolumeId}' must be handled by the transfer engine.",
+                sourceVolumeId,
+                source.Path);
         }
 
-        var provider = GetProvider(normalizedSource.VolumeId);
+        var provider = GetProvider(sourceVolumeId);
+        var normalizedSource = NormalizeForProvider(provider, source);
+        var normalizedDest = NormalizeForProvider(provider, destination);
         EnsureWritable(provider, normalizedDest.Path);
 
         if (normalizedSource.IsRoot || normalizedDest.IsRoot)
@@ -261,19 +263,21 @@ public sealed class StorageRegistry
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(destination);
 
-        var normalizedSource = source.Normalize();
-        var normalizedDest = destination.Normalize();
+        var sourceVolumeId = StoragePath.ValidateVolumeId(source.VolumeId);
+        var destVolumeId = StoragePath.ValidateVolumeId(destination.VolumeId);
 
-        if (!string.Equals(normalizedSource.VolumeId, normalizedDest.VolumeId, StringComparison.Ordinal))
+        if (!string.Equals(sourceVolumeId, destVolumeId, StringComparison.Ordinal))
         {
             throw new StorageException(
                 StorageErrorCode.UnsupportedOperation,
-                $"Cross-volume copy from '{normalizedSource.VolumeId}' to '{normalizedDest.VolumeId}' must be handled by the transfer engine.",
-                normalizedSource.VolumeId,
-                normalizedSource.Path);
+                $"Cross-volume copy from '{sourceVolumeId}' to '{destVolumeId}' must be handled by the transfer engine.",
+                sourceVolumeId,
+                source.Path);
         }
 
-        var provider = GetProvider(normalizedSource.VolumeId);
+        var provider = GetProvider(sourceVolumeId);
+        var normalizedSource = NormalizeForProvider(provider, source);
+        var normalizedDest = NormalizeForProvider(provider, destination);
         EnsureWritable(provider, normalizedDest.Path);
 
         if (normalizedSource.IsRoot || normalizedDest.IsRoot)
@@ -297,8 +301,8 @@ public sealed class StorageRegistry
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(address);
-        var normalized = address.Normalize();
-        var provider = GetProvider(normalized.VolumeId);
+        var provider = GetProvider(address.VolumeId);
+        var normalized = NormalizeForProvider(provider, address);
         EnsureWritable(provider, normalized.Path);
 
         if (normalized.IsRoot)
@@ -334,8 +338,8 @@ public sealed class StorageRegistry
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(address);
-        var normalized = address.Normalize();
-        var provider = GetProvider(normalized.VolumeId);
+        var provider = GetProvider(address.VolumeId);
+        var normalized = NormalizeForProvider(provider, address);
 
         if (!provider.Capabilities.SupportsStreamingRead)
         {
@@ -367,8 +371,8 @@ public sealed class StorageRegistry
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(address);
-        var normalized = address.Normalize();
-        var provider = GetProvider(normalized.VolumeId);
+        var provider = GetProvider(address.VolumeId);
+        var normalized = NormalizeForProvider(provider, address);
         EnsureWritable(provider, normalized.Path);
 
         if (!provider.Capabilities.SupportsStreamingWrite)

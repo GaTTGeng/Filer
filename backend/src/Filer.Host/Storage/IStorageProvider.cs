@@ -62,3 +62,27 @@ public interface IStorageProvider
         WriteFileOptions? options = null,
         CancellationToken cancellationToken = default);
 }
+
+/// <summary>
+/// Optional capability for providers that can read a bounded prefix directly (e.g., NFSv3 READ at offset)
+/// without buffering or transferring the entire remote file.
+/// </summary>
+public interface IBoundedReadStorageProvider
+{
+    Task<(byte[] Buffer, int BytesRead, bool Truncated)> ReadBoundedAsync(
+        string path,
+        int maxBytes,
+        CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// Optional capability for providers that can forward file content directly into a destination stream
+/// (e.g., NFSv3 ReadAsync into an HTTP loopback response stream) with cancellation support.
+/// </summary>
+public interface IStreamForwardStorageProvider
+{
+    Task CopyToStreamAsync(
+        string path,
+        Stream destination,
+        CancellationToken cancellationToken = default);
+}

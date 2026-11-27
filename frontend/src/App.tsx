@@ -758,7 +758,7 @@ export const App: React.FC = () => {
       });
     } else {
       // NFSv3 does not push directory watch events; unwatch any previous local handle and list remotely.
-      activeLocalTargetRef.current = null;
+      activeLocalTargetRef.current = { folderId, address: parsed };
       void hostBridge.storage.unwatchDirectory('active').catch(() => {});
       void refreshLocalDirectory(parsed, folderId, { silentError: false });
     }
@@ -1407,12 +1407,7 @@ export const App: React.FC = () => {
       baseName = `未命名文件夹 ${idx++}`;
     }
 
-    if (isRealNfsVolume(parentNode.volumeId)) {
-      showToast('NFS 远程新建目录能力将在后续 M3 任务 (#11) 中接入');
-      return;
-    }
-
-    if (isRealLocalVolume(parentNode.volumeId)) {
+    if (isRealLocalVolume(parentNode.volumeId) || isRealNfsVolume(parentNode.volumeId)) {
       const parentAddr = parseStorageNodeId(parentId);
       if (!parentAddr) return;
 
@@ -1517,12 +1512,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (isRealNfsVolume(target.volumeId)) {
-        showToast('NFS 远程重命名能力将在后续 M3 任务 (#11) 中接入');
-        return;
-      }
-
-      if (isRealLocalVolume(target.volumeId)) {
+      if (isRealLocalVolume(target.volumeId) || isRealNfsVolume(target.volumeId)) {
         const sourceAddr = parseStorageNodeId(target.id);
         if (!sourceAddr) return;
         const parentPath = getParentStoragePath(sourceAddr.path);
@@ -1632,20 +1622,23 @@ export const App: React.FC = () => {
 
       const targetIsRealNfs = isRealNfsVolume(targetFolder.volumeId);
       const anySourceIsRealNfs = sourceNodes.some((n) => isRealNfsVolume(n.volumeId));
-      if (targetIsRealNfs || anySourceIsRealNfs) {
-        showToast('NFS 远程移动、复制与跨卷传输将在后续 M3/M4 任务 (#11/#12) 中接入');
-        return;
-      }
-
       const targetIsRealLocal = isRealLocalVolume(targetFolder.volumeId);
       const anySourceIsRealLocal = sourceNodes.some((n) => isRealLocalVolume(n.volumeId));
 
-      if (targetIsRealLocal || anySourceIsRealLocal) {
-        const allSameLocalVolume =
+      if (targetIsRealNfs || anySourceIsRealNfs || targetIsRealLocal || anySourceIsRealLocal) {
+        const allSameRealLocalVolume =
           targetIsRealLocal &&
           sourceNodes.every((n) => n.volumeId === targetFolder.volumeId);
+        const allSameRealNfsVolume =
+          targetIsRealNfs &&
+          sourceNodes.every((n) => n.volumeId === targetFolder.volumeId);
 
-        if (!allSameLocalVolume) {
+        if (targetIsRealNfs || anySourceIsRealNfs) {
+          if (!allSameRealNfsVolume || mode !== 'cut') {
+            showToast('NFS 复制与跨卷传输将在后续 M4 异步传输引擎 (#12) 中接入，当前支持同卷移动与重命名');
+            return;
+          }
+        } else if (!allSameRealLocalVolume) {
           showToast('跨卷传输将在后续版本（M4 异步传输引擎）接入，当前支持同卷移动与复制');
           return;
         }
@@ -1856,25 +1849,24 @@ export const App: React.FC = () => {
 
   const executePermanentDelete = useCallback(
     async (targets: FileNode[]) => {
-      if (targets.some((f) => isRealNfsVolume(f.volumeId))) {
-        showToast('NFS 远程删除能力将在后续 M3 任务 (#11) 中接入');
-        return;
-      }
-
-      const localTargets = targets.filter((f) => isRealLocalVolume(f.volumeId));
-      const mockTargets = targets.filter((f) => !isRealLocalVolume(f.volumeId));
+      const realTargets = targets.filter(
+        (f) => isRealLocalVolume(f.volumeId) || isRealNfsVolume(f.volumeId)
+      );
+      const mockTargets = targets.filter(
+        (f) => !isRealLocalVolume(f.volumeId) && !isRealNfsVolume(f.volumeId)
+      );
 
       let deletedCount = 0;
-      const deletedLocalIds: string[] = [];
+      const deletedRealIds: string[] = [];
       const touchedParentIds = new Set<string>();
 
-      for (const node of localTargets) {
+      for (const node of realTargets) {
         const addr = parseStorageNodeId(node.id);
         if (!addr) continue;
         if (node.parentId) touchedParentIds.add(node.parentId);
         try {
           await hostBridge.storage.delete(addr, { recursive: true, useRecycleBin: false });
-          deletedLocalIds.push(node.id);
+          deletedRealIds.push(node.id);
           deletedCount += 1;
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : `永久删除「${node.name}」失败`;
@@ -1882,8 +1874,8 @@ export const App: React.FC = () => {
         }
       }
 
-      if (deletedLocalIds.length > 0) {
-        evictLocalNodesFromState(deletedLocalIds);
+      if (deletedRealIds.length > 0) {
+        evictLocalNodesFromState(deletedRealIds);
       }
 
       if (mockTargets.length > 0) {
@@ -1892,7 +1884,7 @@ export const App: React.FC = () => {
         deletedCount += mockTargets.length;
       }
 
-      if (localTargets.length > 0) {
+      if (realTargets.length > 0) {
         await refreshActiveLocalIfMatching(Array.from(touchedParentIds));
       }
 
@@ -1916,11 +1908,16 @@ export const App: React.FC = () => {
     const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
     if (selected.length === 0) return;
 
-    if (selected.some((f) => isRealNfsVolume(f.volumeId))) {
-      showToast('NFS 远程删除能力将在后续 M3 任务 (#11) 中接入');
+    const readOnlyNode = selected.find((f) => {
+      const vol = volumes.find((v) => v.id === f.volumeId);
+      return Boolean(vol?.readOnly || vol?.nfsConfig?.readOnly);
+    });
+    if (readOnlyNode) {
+      showToast('当前卷为只读挂载，无法删除');
       return;
     }
 
+    const includesNfs = selected.some((f) => isRealNfsVolume(f.volumeId));
     const names = selected.map((f) => f.name);
     const title =
       selected.length === 1
@@ -1929,7 +1926,9 @@ export const App: React.FC = () => {
 
     setConfirmDialog({
       title,
-      description: '永久删除将跳过回收站且无法撤销，请确认是否继续。',
+      description: includesNfs
+        ? 'NFS 远程存储不支持回收站，删除将递归清除所选文件与目录且无法撤销，请确认是否继续。'
+        : '永久删除将跳过回收站且无法撤销，请确认是否继续。',
       details: names,
       confirmLabel: '永久删除',
       destructive: true,
@@ -1937,7 +1936,7 @@ export const App: React.FC = () => {
         await executePermanentDelete(selected);
       },
     });
-  }, [activeTab.selectedIds, files, isRealNfsVolume, showToast, executePermanentDelete]);
+  }, [activeTab.selectedIds, files, volumes, isRealNfsVolume, showToast, executePermanentDelete]);
 
   const handleDeleteSelected = useCallback(() => {
     if (activeTab.selectedIds.length === 0) return;
@@ -1949,8 +1948,18 @@ export const App: React.FC = () => {
       return;
     }
 
+    const readOnlyNode = selected.find((f) => {
+      const vol = volumes.find((v) => v.id === f.volumeId);
+      return Boolean(vol?.readOnly || vol?.nfsConfig?.readOnly);
+    });
+    if (readOnlyNode) {
+      showToast('当前卷为只读挂载，无法删除');
+      return;
+    }
+
     if (selected.some((f) => isRealNfsVolume(f.volumeId))) {
-      showToast('NFS 远程删除能力将在后续 M3 任务 (#11) 中接入');
+      // NFS volumes do not support Windows Recycle Bin; always confirm before recursive permanent delete.
+      handlePermanentDeleteSelected();
       return;
     }
 
@@ -3068,6 +3077,7 @@ export const App: React.FC = () => {
             : undefined
         }
         isRealLocal={Boolean(quickLookNode && isRealLocalVolume(quickLookNode.volumeId))}
+        isRealNfs={Boolean(quickLookNode && isRealNfsVolume(quickLookNode.volumeId))}
         canPrev={quickLookIndex > 0}
         canNext={quickLookIndex !== -1 && quickLookIndex < displayedItems.length - 1}
         onClose={() => setQuickLookId(null)}
@@ -3108,7 +3118,10 @@ export const App: React.FC = () => {
           !locationInfo.volume?.readOnly &&
           !locationInfo.volume?.nfsConfig?.readOnly &&
           (!isRealLocalVolume(locationInfo.volume?.id) ||
-            clipboard.sourceVolumeId === locationInfo.volume?.id)
+            clipboard.sourceVolumeId === locationInfo.volume?.id) &&
+          (!isRealNfsVolume(locationInfo.volume?.id) ||
+            (clipboard.mode === 'cut' &&
+              clipboard.sourceVolumeId === locationInfo.volume?.id))
         }
         isTrashView={activeTab.location.type === 'trash'}
         canCreateFolder={

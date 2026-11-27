@@ -657,6 +657,60 @@ public sealed class NfsVolumeLifecycleTests
             return Task.CompletedTask;
         }
 
+        public Task<NfsLookup> CreateDirectoryAsync(string path, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new NfsLookup([1, 2, 3, 4], new NfsFattr(NfsType.Dir, 4096, DateTime.UtcNow)));
+        }
+
+        public Task<NfsLookup> CreateFileAsync(string path, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new NfsLookup([1, 2, 3, 5], new NfsFattr(NfsType.Reg, 0, DateTime.UtcNow)));
+        }
+
+        public Task MoveAsync(string sourcePath, string targetPath, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteFileAsync(string path, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteDirectoryAsync(string path, bool recursive = false, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
+        public Task<NfsLookup> OpenFileAsync(string path, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new NfsLookup([1, 2, 3, 6], new NfsFattr(NfsType.Reg, 0, DateTime.UtcNow)));
+        }
+
+        public Task<(int BytesRead, bool Eof)> ReadAtAsync(
+            byte[] fileHandle,
+            ulong offset,
+            byte[] buffer,
+            int bufferOffset,
+            int count,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult((0, true));
+        }
+
+        public Task ReadAsync(string sourceRemotePath, Stream destination, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
         public ValueTask DisposeAsync()
         {
             DisposeCount++;

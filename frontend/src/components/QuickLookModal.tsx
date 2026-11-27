@@ -21,6 +21,7 @@ interface QuickLookModalProps {
   node: FileNode | null;
   volume?: StorageVolume;
   isRealLocal?: boolean;
+  isRealNfs?: boolean;
   canPrev: boolean;
   canNext: boolean;
   onClose: () => void;
@@ -34,6 +35,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   node,
   volume,
   isRealLocal = false,
+  isRealNfs = false,
   canPrev,
   canNext,
   onClose,
@@ -49,6 +51,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [naturalDimensions, setNaturalDimensions] = useState<string | null>(null);
   const activeStreamIdRef = useRef<string | null>(null);
+  const isRealHostNode = isRealLocal || isRealNfs;
 
   const releaseActiveStream = () => {
     const streamId = activeStreamIdRef.current;
@@ -74,7 +77,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
     }
 
     const shouldLoadFromHost =
-      isRealLocal &&
+      isRealHostNode &&
       node.kind !== 'folder' &&
       !node.trashed &&
       hostBridge.isDesktopHost;
@@ -114,7 +117,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
       cancelled = true;
       releaseActiveStream();
     };
-  }, [node?.id, node?.modifiedAt, node?.sizeBytes, isRealLocal, reloadNonce]);
+  }, [node?.id, node?.modifiedAt, node?.sizeBytes, isRealHostNode, reloadNonce]);
 
   useEffect(() => {
     if (!node) return;

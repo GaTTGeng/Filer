@@ -35,6 +35,28 @@ public interface INfsClientSession : IAsyncDisposable
     Task SetAttributesAsync(string path, NfsSetAttributes attributes, CancellationToken cancellationToken = default);
 
     Task SetAttributesGuardedAsync(string path, NfsSetAttributes attributes, NfsTimestamp guardCtime, CancellationToken cancellationToken = default);
+
+    Task<NfsLookup> CreateDirectoryAsync(string path, CancellationToken cancellationToken = default);
+
+    Task<NfsLookup> CreateFileAsync(string path, CancellationToken cancellationToken = default);
+
+    Task MoveAsync(string sourcePath, string targetPath, CancellationToken cancellationToken = default);
+
+    Task DeleteFileAsync(string path, CancellationToken cancellationToken = default);
+
+    Task DeleteDirectoryAsync(string path, bool recursive = false, CancellationToken cancellationToken = default);
+
+    Task<NfsLookup> OpenFileAsync(string path, CancellationToken cancellationToken = default);
+
+    Task<(int BytesRead, bool Eof)> ReadAtAsync(
+        byte[] fileHandle,
+        ulong offset,
+        byte[] buffer,
+        int bufferOffset,
+        int count,
+        CancellationToken cancellationToken = default);
+
+    Task ReadAsync(string sourceRemotePath, Stream destination, CancellationToken cancellationToken = default);
 }
 
 public interface INfsClientFactory
@@ -96,6 +118,36 @@ public sealed class NfsSharpClientSession : INfsClientSession
 
     public Task SetAttributesGuardedAsync(string path, NfsSetAttributes attributes, NfsTimestamp guardCtime, CancellationToken cancellationToken = default) =>
         _client.SetAttributesGuardedAsync(path, attributes, guardCtime, cancellationToken);
+
+    public Task<NfsLookup> CreateDirectoryAsync(string path, CancellationToken cancellationToken = default) =>
+        _client.CreateDirectoryAsync(path, cancellationToken);
+
+    public Task<NfsLookup> CreateFileAsync(string path, CancellationToken cancellationToken = default) =>
+        _client.CreateFileAsync(path, cancellationToken);
+
+    public Task MoveAsync(string sourcePath, string targetPath, CancellationToken cancellationToken = default) =>
+        _client.MoveAsync(sourcePath, targetPath, cancellationToken);
+
+    public Task DeleteFileAsync(string path, CancellationToken cancellationToken = default) =>
+        _client.DeleteFileAsync(path, cancellationToken);
+
+    public Task DeleteDirectoryAsync(string path, bool recursive = false, CancellationToken cancellationToken = default) =>
+        _client.DeleteDirectoryAsync(path, recursive, cancellationToken);
+
+    public Task<NfsLookup> OpenFileAsync(string path, CancellationToken cancellationToken = default) =>
+        _client.OpenFileAsync(path, cancellationToken);
+
+    public Task<(int BytesRead, bool Eof)> ReadAtAsync(
+        byte[] fileHandle,
+        ulong offset,
+        byte[] buffer,
+        int bufferOffset,
+        int count,
+        CancellationToken cancellationToken = default) =>
+        _client.ReadAtAsync(fileHandle, offset, buffer, bufferOffset, count, cancellationToken);
+
+    public Task ReadAsync(string sourceRemotePath, Stream destination, CancellationToken cancellationToken = default) =>
+        _client.ReadAsync(sourceRemotePath, destination, cancellationToken);
 
     public async ValueTask DisposeAsync()
     {

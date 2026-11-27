@@ -5,9 +5,10 @@ namespace Filer.Host.Storage.Nfs;
 /// <summary>
 /// <see cref="IStorageProvider"/> backed by a mounted <see cref="INfsClientSession"/> (NfsSharp NFSv3).
 /// Supports mount lifecycle, FSSTAT capacity queries, READDIRPLUS/READDIR directory browsing,
-/// READLINK symlink resolution, and CHMOD/guarded SETATTR POSIX permission updates.
+/// READLINK symlink resolution, CHMOD/guarded SETATTR POSIX permission updates, remote file/directory
+/// mutations (MKDIR/CREATE/RENAME/REMOVE/recursive RMDIR), and chunked/streaming QuickLook reads.
 /// </summary>
-public sealed class NfsStorageProvider : IStorageProvider, IAsyncDisposable
+public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStorageProvider, IStreamForwardStorageProvider, IAsyncDisposable
 {
     private readonly INfsClientSession _session;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
@@ -674,74 +675,671 @@ public sealed class NfsStorageProvider : IStorageProvider, IAsyncDisposable
     private static bool IsHiddenPosixName(string name) =>
         name.Length > 1 && name[0] == '.';
 
-    public Task<FileNodeDto> CreateDirectoryAsync(
+    private const int MaxDeleteRecursionDepth = 128;
+    private const int BoundedReadChunkSize = 64 * 1024;
+
+    public async Task<FileNodeDto> CreateDirectoryAsync(
         string path,
         CreateDirectoryOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        var normalized = StoragePath.Normalize(path, VolumeId);
+        var normalized = StoragePath.NormalizePosix(path, VolumeId);
         EnsureMounted(normalized);
-        throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "NFS 远程新建目录能力将在后续 M3 任务 (#11) 中接入。",
-            VolumeId,
-            normalized);
+        EnsureWritable(normalized, "新建文件夹");
+
+        if (StoragePath.IsRootPosix(normalized))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "无法创建 NFS 挂载点根目录。",
+                VolumeId,
+                normalized);
+        }
+
+        if (options?.PosixMode is int requestedMode && (requestedMode < 0 || requestedMode > 0xFFF))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                $"无效的 POSIX 权限位：{requestedMode}（有效范围 0000-7777）。",
+                VolumeId,
+                normalized);
+        }
+
+        var createParents = options?.CreateParents ?? false;
+
+        try
+        {
+            if (createParents)
+            {
+                await EnsureParentDirectoriesExistAsync(normalized, cancellationToken).ConfigureAwait(false);
+            }
+
+            var nfsPath = ToNfsRelativePath(normalized);
+            var lookup = await _session.CreateDirectoryAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+
+            if (options?.PosixMode is int mode)
+            {
+                await _session.ChmodAsync(nfsPath, (uint)mode, cancellationToken).ConfigureAwait(false);
+                return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (lookup?.Attr is not null)
+            {
+                return MapNfsFattrToFileNode(
+                    name: StoragePath.GetFileNamePosix(normalized),
+                    virtualPath: normalized,
+                    parentPath: StoragePath.GetParentPathPosix(normalized),
+                    attr: lookup.Attr,
+                    fallbackFileId: lookup.Attr.FileId,
+                    symlinkTarget: null,
+                    isRoot: false);
+            }
+
+            return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+        }
     }
 
-    public Task<FileNodeDto> CreateFileAsync(
+    public async Task<FileNodeDto> CreateFileAsync(
         string path,
         CreateFileOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        var normalized = StoragePath.Normalize(path, VolumeId);
+        var normalized = StoragePath.NormalizePosix(path, VolumeId);
         EnsureMounted(normalized);
-        throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "NFS 远程新建文件能力将在后续 M3 任务 (#11) 中接入。",
-            VolumeId,
-            normalized);
+        EnsureWritable(normalized, "新建文件");
+
+        if (StoragePath.IsRootPosix(normalized))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "无法在 NFS 挂载点根目录路径创建文件。",
+                VolumeId,
+                normalized);
+        }
+
+        if (options?.PosixMode is int requestedMode && (requestedMode < 0 || requestedMode > 0xFFF))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                $"无效的 POSIX 权限位：{requestedMode}（有效范围 0000-7777）。",
+                VolumeId,
+                normalized);
+        }
+
+        var overwrite = options?.Overwrite ?? false;
+        var nfsPath = ToNfsRelativePath(normalized);
+
+        try
+        {
+            var existingAttr = await TryGetAttributesAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+            if (existingAttr is not null)
+            {
+                if (existingAttr.Type == NfsType.Dir)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.IsADirectory,
+                        $"路径 '{normalized}' 已存在同名文件夹。",
+                        VolumeId,
+                        normalized);
+                }
+
+                if (!overwrite)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.AlreadyExists,
+                        $"目标文件 '{StoragePath.GetFileNamePosix(normalized)}' 已存在。",
+                        VolumeId,
+                        normalized);
+                }
+            }
+
+            var lookup = await _session.CreateFileAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+
+            if (options?.PosixMode is int mode)
+            {
+                await _session.ChmodAsync(nfsPath, (uint)mode, cancellationToken).ConfigureAwait(false);
+                return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (lookup?.Attr is not null)
+            {
+                return MapNfsFattrToFileNode(
+                    name: StoragePath.GetFileNamePosix(normalized),
+                    virtualPath: normalized,
+                    parentPath: StoragePath.GetParentPathPosix(normalized),
+                    attr: lookup.Attr,
+                    fallbackFileId: lookup.Attr.FileId,
+                    symlinkTarget: null,
+                    isRoot: false);
+            }
+
+            return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+        }
     }
 
-    public Task<FileNodeDto> MoveAsync(
+    public async Task<FileNodeDto> MoveAsync(
         string sourcePath,
         string destinationPath,
         ConflictResolution conflictResolution = ConflictResolution.Fail,
         CancellationToken cancellationToken = default)
     {
-        var normalized = StoragePath.Normalize(sourcePath, VolumeId);
-        EnsureMounted(normalized);
-        throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "NFS 远程移动/重命名能力将在后续 M3 任务 (#11) 中接入。",
-            VolumeId,
-            normalized);
+        var normalizedSource = StoragePath.NormalizePosix(sourcePath, VolumeId);
+        var normalizedDest = StoragePath.NormalizePosix(destinationPath, VolumeId);
+        EnsureMounted(normalizedSource);
+        EnsureWritable(normalizedDest, "重命名或移动");
+
+        if (StoragePath.IsRootPosix(normalizedSource) || StoragePath.IsRootPosix(normalizedDest))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "无法移动或重命名 NFS 挂载点根目录。",
+                VolumeId,
+                normalizedSource);
+        }
+
+        if (string.Equals(normalizedSource, normalizedDest, StringComparison.Ordinal))
+        {
+            return await GetNodeAsync(normalizedSource, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (normalizedDest.StartsWith(normalizedSource + "/", StringComparison.Ordinal))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                $"无法将文件夹 '{StoragePath.GetFileNamePosix(normalizedSource)}' 移动到其自身子目录中。",
+                VolumeId,
+                normalizedSource);
+        }
+
+        var sourceNfsPath = ToNfsRelativePath(normalizedSource);
+
+        try
+        {
+            var sourceAttr = await _session.GetItemAttributesAsync(sourceNfsPath, cancellationToken).ConfigureAwait(false);
+            var sourceIsDir = sourceAttr.Type == NfsType.Dir;
+
+            var finalDestPath = normalizedDest;
+            var finalDestNfsPath = ToNfsRelativePath(finalDestPath);
+            var destAttr = await TryGetAttributesAsync(finalDestNfsPath, cancellationToken).ConfigureAwait(false);
+
+            if (destAttr is not null)
+            {
+                switch (conflictResolution)
+                {
+                    case ConflictResolution.Fail:
+                        throw new StorageException(
+                            StorageErrorCode.AlreadyExists,
+                            $"目标位置已存在同名项目 '{StoragePath.GetFileNamePosix(finalDestPath)}'。",
+                            VolumeId,
+                            finalDestPath);
+
+                    case ConflictResolution.Skip:
+                        return await GetNodeAsync(finalDestPath, cancellationToken).ConfigureAwait(false);
+
+                    case ConflictResolution.KeepBoth:
+                        finalDestPath = await GenerateUniqueSiblingPathAsync(finalDestPath, sourceIsDir, cancellationToken)
+                            .ConfigureAwait(false);
+                        finalDestNfsPath = ToNfsRelativePath(finalDestPath);
+                        break;
+
+                    case ConflictResolution.Overwrite:
+                        var destIsDir = destAttr.Type == NfsType.Dir;
+                        if (!sourceIsDir && destIsDir)
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.IsADirectory,
+                                $"无法用文件覆盖现有文件夹 '{StoragePath.GetFileNamePosix(finalDestPath)}'。",
+                                VolumeId,
+                                finalDestPath);
+                        }
+
+                        if (sourceIsDir && !destIsDir)
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.NotADirectory,
+                                $"无法用文件夹覆盖现有文件 '{StoragePath.GetFileNamePosix(finalDestPath)}'。",
+                                VolumeId,
+                                finalDestPath);
+                        }
+
+                        if (sourceIsDir && normalizedSource.StartsWith(finalDestPath + "/", StringComparison.Ordinal))
+                        {
+                            throw new StorageException(
+                                StorageErrorCode.InvalidOperation,
+                                $"无法将文件夹 '{StoragePath.GetFileNamePosix(normalizedSource)}' 覆盖移动到其祖先目录 '{StoragePath.GetFileNamePosix(finalDestPath)}'。",
+                                VolumeId,
+                                finalDestPath);
+                        }
+
+                        if (destIsDir)
+                        {
+                            // NFSv3 RENAME cannot replace a non-empty directory; clear target directory first.
+                            await DeleteDirectoryRecursiveAsync(finalDestPath, finalDestNfsPath, 0, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        break;
+
+                    default:
+                        throw new StorageException(
+                            StorageErrorCode.InvalidOperation,
+                            $"不支持的冲突处理策略：'{conflictResolution}'。",
+                            VolumeId,
+                            finalDestPath);
+                }
+            }
+
+            await _session.MoveAsync(sourceNfsPath, finalDestNfsPath, cancellationToken).ConfigureAwait(false);
+            return await GetNodeAsync(finalDestPath, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalizedSource);
+        }
     }
 
-    public Task DeleteAsync(
+    public async Task DeleteAsync(
         string path,
         DeleteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        var normalized = StoragePath.Normalize(path, VolumeId);
+        var normalized = StoragePath.NormalizePosix(path, VolumeId);
         EnsureMounted(normalized);
-        throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "NFS 远程删除能力将在后续 M3 任务 (#11) 中接入。",
-            VolumeId,
-            normalized);
+        EnsureWritable(normalized, "删除");
+
+        if (StoragePath.IsRootPosix(normalized))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "无法删除 NFS 挂载点根目录。",
+                VolumeId,
+                normalized);
+        }
+
+        if (options?.UseRecycleBin == true)
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                $"NFS 存储卷 '{DisplayName}' 不支持系统回收站，请直接执行永久删除。",
+                VolumeId,
+                normalized);
+        }
+
+        var recursive = options?.Recursive ?? false;
+        var nfsPath = ToNfsRelativePath(normalized);
+
+        try
+        {
+            var attr = await _session.GetItemAttributesAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+            if (attr.Type != NfsType.Dir)
+            {
+                await _session.DeleteFileAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            if (!recursive)
+            {
+                await _session.DeleteDirectoryAsync(nfsPath, recursive: false, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            await DeleteDirectoryRecursiveAsync(normalized, nfsPath, 0, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+        }
     }
 
-    public Task<Stream> OpenReadAsync(
+    public async Task<Stream> OpenReadAsync(
         string path,
         CancellationToken cancellationToken = default)
     {
-        var normalized = StoragePath.Normalize(path, VolumeId);
+        var normalized = StoragePath.NormalizePosix(path, VolumeId);
         EnsureMounted(normalized);
+
+        if (StoragePath.IsRootPosix(normalized))
+        {
+            throw new StorageException(
+                StorageErrorCode.IsADirectory,
+                "无法以文件流方式打开 NFS 挂载点根目录。",
+                VolumeId,
+                normalized);
+        }
+
+        var nfsPath = ToNfsRelativePath(normalized);
+        try
+        {
+            var lookup = await _session.OpenFileAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+            if (lookup?.Attr?.Type == NfsType.Dir)
+            {
+                throw new StorageException(
+                    StorageErrorCode.IsADirectory,
+                    $"路径 '{normalized}' 是目录，无法作为文件读取。",
+                    VolumeId,
+                    normalized);
+            }
+
+            if (lookup?.Handle is null || lookup.Handle.Length == 0)
+            {
+                throw new StorageException(
+                    StorageErrorCode.IoError,
+                    $"NFS 服务端未返回文件 '{normalized}' 的有效句柄。",
+                    VolumeId,
+                    normalized);
+            }
+
+            var length = Math.Max(0, lookup.Attr?.Size ?? 0);
+            return new NfsRangeReadStream(_session, lookup.Handle, length, VolumeId, normalized);
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+        }
+    }
+
+    public async Task<(byte[] Buffer, int BytesRead, bool Truncated)> ReadBoundedAsync(
+        string path,
+        int maxBytes,
+        CancellationToken cancellationToken = default)
+    {
+        var normalized = StoragePath.NormalizePosix(path, VolumeId);
+        EnsureMounted(normalized);
+
+        if (StoragePath.IsRootPosix(normalized))
+        {
+            throw new StorageException(
+                StorageErrorCode.IsADirectory,
+                "无法预览 NFS 挂载点根目录内容。",
+                VolumeId,
+                normalized);
+        }
+
+        if (maxBytes <= 0)
+        {
+            return (Array.Empty<byte>(), 0, false);
+        }
+
+        var nfsPath = ToNfsRelativePath(normalized);
+        try
+        {
+            var lookup = await _session.OpenFileAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+            if (lookup?.Attr?.Type == NfsType.Dir)
+            {
+                throw new StorageException(
+                    StorageErrorCode.IsADirectory,
+                    $"路径 '{normalized}' 是目录，无法作为文本文件预览。",
+                    VolumeId,
+                    normalized);
+            }
+
+            if (lookup?.Handle is null || lookup.Handle.Length == 0)
+            {
+                throw new StorageException(
+                    StorageErrorCode.IoError,
+                    $"NFS 服务端未返回文件 '{normalized}' 的有效句柄。",
+                    VolumeId,
+                    normalized);
+            }
+
+            // Read up to maxBytes + 1 bytes via ReadAtAsync so truncation is detected accurately
+            // without ever reading the full remote file into memory.
+            var targetCapacity = maxBytes + 1;
+            var buffer = new byte[targetCapacity];
+            var totalRead = 0;
+
+            while (totalRead < targetCapacity)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var remaining = targetCapacity - totalRead;
+                var chunk = Math.Min(remaining, BoundedReadChunkSize);
+
+                var (bytesRead, eof) = await _session.ReadAtAsync(
+                    lookup.Handle,
+                    (ulong)totalRead,
+                    buffer,
+                    totalRead,
+                    chunk,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (bytesRead <= 0)
+                {
+                    break;
+                }
+
+                totalRead += bytesRead;
+                if (eof)
+                {
+                    break;
+                }
+            }
+
+            var truncated = totalRead > maxBytes;
+            var effectiveLength = truncated ? maxBytes : totalRead;
+            return (buffer, effectiveLength, truncated);
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+        }
+    }
+
+    public async Task CopyToStreamAsync(
+        string path,
+        Stream destination,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        var normalized = StoragePath.NormalizePosix(path, VolumeId);
+        EnsureMounted(normalized);
+
+        if (StoragePath.IsRootPosix(normalized))
+        {
+            throw new StorageException(
+                StorageErrorCode.IsADirectory,
+                "无法流式转发 NFS 挂载点根目录。",
+                VolumeId,
+                normalized);
+        }
+
+        var nfsPath = ToNfsRelativePath(normalized);
+        try
+        {
+            await _session.ReadAsync(nfsPath, destination, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+        }
+    }
+
+    private void EnsureWritable(string path, string operationName)
+    {
+        if (Config.ReadOnly || Capabilities.IsReadOnly)
+        {
+            throw new StorageException(
+                StorageErrorCode.ReadOnlyVolume,
+                $"NFS 存储卷 '{DisplayName}' 以只读模式挂载，禁止执行{operationName}操作。",
+                VolumeId,
+                path);
+        }
+    }
+
+    private async Task<NfsFattr?> TryGetAttributesAsync(string nfsPath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _session.GetItemAttributesAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+        }
+        catch (NfsException nfsEx) when (nfsEx.Status == NfsV3Status.NoEnt)
+        {
+            return null;
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private async Task EnsureParentDirectoriesExistAsync(string normalizedTargetPath, CancellationToken cancellationToken)
+    {
+        var parentPath = StoragePath.GetParentPathPosix(normalizedTargetPath);
+        if (parentPath is null || StoragePath.IsRootPosix(parentPath))
+        {
+            return;
+        }
+
+        var segments = parentPath[1..].Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var current = StoragePath.Root;
+
+        foreach (var segment in segments)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            current = StoragePath.CombinePosix(current, segment);
+            var currentNfs = ToNfsRelativePath(current);
+            var existing = await TryGetAttributesAsync(currentNfs, cancellationToken).ConfigureAwait(false);
+            if (existing is not null)
+            {
+                if (existing.Type != NfsType.Dir)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.NotADirectory,
+                        $"父路径 '{current}' 已存在且不是目录。",
+                        VolumeId,
+                        current);
+                }
+
+                continue;
+            }
+
+            try
+            {
+                await _session.CreateDirectoryAsync(currentNfs, cancellationToken).ConfigureAwait(false);
+            }
+            catch (NfsException nfsEx) when (nfsEx.Status == NfsV3Status.Exist)
+            {
+                var raceAttr = await _session.GetItemAttributesAsync(currentNfs, cancellationToken).ConfigureAwait(false);
+                if (raceAttr.Type != NfsType.Dir)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.NotADirectory,
+                        $"父路径 '{current}' 已存在且不是目录。",
+                        VolumeId,
+                        current);
+                }
+            }
+        }
+    }
+
+    private async Task<string> GenerateUniqueSiblingPathAsync(
+        string desiredVirtualPath,
+        bool isDirectory,
+        CancellationToken cancellationToken)
+    {
+        var parentPath = StoragePath.GetParentPathPosix(desiredVirtualPath) ?? StoragePath.Root;
+        var fileName = StoragePath.GetFileNamePosix(desiredVirtualPath);
+
+        string stem;
+        string extension;
+        if (isDirectory)
+        {
+            stem = fileName;
+            extension = string.Empty;
+        }
+        else
+        {
+            var dotIndex = fileName.LastIndexOf('.');
+            if (dotIndex > 0)
+            {
+                stem = fileName[..dotIndex];
+                extension = fileName[dotIndex..];
+            }
+            else
+            {
+                stem = fileName;
+                extension = string.Empty;
+            }
+        }
+
+        for (var index = 2; index <= 1000; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var candidateName = $"{stem} ({index}){extension}";
+            var candidatePath = StoragePath.CombinePosix(parentPath, candidateName);
+            var existing = await TryGetAttributesAsync(ToNfsRelativePath(candidatePath), cancellationToken)
+                .ConfigureAwait(false);
+            if (existing is null)
+            {
+                return candidatePath;
+            }
+        }
+
         throw new StorageException(
-            StorageErrorCode.UnsupportedOperation,
-            "NFS 远程流式读取能力将在后续 M3 任务 (#11) 中接入。",
+            StorageErrorCode.AlreadyExists,
+            $"无法为 '{fileName}' 生成可用的唯一名称。",
             VolumeId,
-            normalized);
+            desiredVirtualPath);
+    }
+
+    private async Task DeleteDirectoryRecursiveAsync(
+        string virtualPath,
+        string nfsPath,
+        int depth,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (depth > MaxDeleteRecursionDepth)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                $"目录 '{virtualPath}' 递归删除深度超过上限（{MaxDeleteRecursionDepth} 层）。",
+                VolumeId,
+                virtualPath);
+        }
+
+        var rawEntries = await ReadDirectoryEntriesAsync(nfsPath, virtualPath, cancellationToken).ConfigureAwait(false);
+        foreach (var raw in rawEntries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (string.IsNullOrEmpty(raw.Name) || raw.Name is "." or ".." || raw.Name.Contains('/'))
+            {
+                continue;
+            }
+
+            var childVirtualPath = StoragePath.CombinePosix(virtualPath, raw.Name);
+            var childNfsPath = ToNfsRelativePath(childVirtualPath);
+            var childAttr = raw.Attr ?? await _session.GetItemAttributesAsync(childNfsPath, cancellationToken).ConfigureAwait(false);
+
+            // Never follow symlinks when recursively deleting: remove the link entry itself.
+            if (childAttr.Type == NfsType.Dir)
+            {
+                await DeleteDirectoryRecursiveAsync(childVirtualPath, childNfsPath, depth + 1, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                await _session.DeleteFileAsync(childNfsPath, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await _session.DeleteDirectoryAsync(nfsPath, recursive: false, cancellationToken).ConfigureAwait(false);
     }
 
     public Task<Stream> OpenWriteAsync(

@@ -175,6 +175,8 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.nfs.mount",
                     "storage.nfs.browse",
                     "storage.nfs.posix",
+                    "storage.nfs.fileOps",
+                    "storage.nfs.preview",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -268,7 +270,7 @@ public sealed class BridgeDispatcher : IDisposable
         Register("storage.createDirectory", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<CreateDirectoryParams>(parameters, "storage.createDirectory");
-            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var address = CreateAddressForVolume(request.VolumeId, request.Path);
             var options = new CreateDirectoryOptions
             {
                 CreateParents = request.CreateParents ?? false,
@@ -280,7 +282,7 @@ public sealed class BridgeDispatcher : IDisposable
         Register("storage.createFile", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<CreateFileParams>(parameters, "storage.createFile");
-            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var address = CreateAddressForVolume(request.VolumeId, request.Path);
             var options = new CreateFileOptions
             {
                 Overwrite = request.Overwrite ?? false,
@@ -299,8 +301,8 @@ public sealed class BridgeDispatcher : IDisposable
                     "Both 'source' and 'destination' addresses are required for 'storage.move'.");
             }
 
-            var source = StorageAddress.Create(request.Source.VolumeId, request.Source.Path);
-            var destination = StorageAddress.Create(request.Destination.VolumeId, request.Destination.Path);
+            var source = CreateAddressForVolume(request.Source.VolumeId, request.Source.Path);
+            var destination = CreateAddressForVolume(request.Destination.VolumeId, request.Destination.Path);
             var conflict = request.ConflictResolution ?? ConflictResolution.Fail;
             return await _storageRegistry.MoveAsync(source, destination, conflict, ct).ConfigureAwait(false);
         });
@@ -315,8 +317,8 @@ public sealed class BridgeDispatcher : IDisposable
                     "Both 'source' and 'destination' addresses are required for 'storage.copy'.");
             }
 
-            var source = StorageAddress.Create(request.Source.VolumeId, request.Source.Path);
-            var destination = StorageAddress.Create(request.Destination.VolumeId, request.Destination.Path);
+            var source = CreateAddressForVolume(request.Source.VolumeId, request.Source.Path);
+            var destination = CreateAddressForVolume(request.Destination.VolumeId, request.Destination.Path);
             var conflict = request.ConflictResolution ?? ConflictResolution.Fail;
             return await _storageRegistry.CopyAsync(source, destination, conflict, ct).ConfigureAwait(false);
         });
@@ -324,7 +326,7 @@ public sealed class BridgeDispatcher : IDisposable
         Register("storage.delete", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<DeleteParams>(parameters, "storage.delete");
-            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var address = CreateAddressForVolume(request.VolumeId, request.Path);
             var options = new DeleteOptions
             {
                 Recursive = request.Recursive ?? false,
@@ -378,7 +380,7 @@ public sealed class BridgeDispatcher : IDisposable
         Register("storage.getPreview", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<GetPreviewParams>(parameters, "storage.getPreview");
-            var address = StorageAddress.Create(request.VolumeId, request.Path);
+            var address = CreateAddressForVolume(request.VolumeId, request.Path);
             return await _filePreviewService.GetPreviewAsync(address, request.MaxTextBytes, ct).ConfigureAwait(false);
         });
 
