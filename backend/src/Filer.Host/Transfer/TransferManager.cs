@@ -21,6 +21,8 @@ public sealed class TransferManager : IDisposable
 
     private readonly StorageRegistry _storageRegistry;
     private readonly SemaphoreSlim _concurrencyGate;
+    private readonly SemaphoreSlim _destinationReservationGate = new(1, 1);
+    private readonly HashSet<string> _reservedDestinations = new(StringComparer.Ordinal);
     private readonly TimeSpan _progressInterval;
     private readonly int _streamBufferSize;
     private readonly ConcurrentDictionary<string, ManagedTransferTask> _tasks = new(StringComparer.Ordinal);
@@ -79,12 +81,24 @@ public sealed class TransferManager : IDisposable
         var sourceNode = await _storageRegistry.GetNodeAsync(sourceAddress, cancellationToken).ConfigureAwait(false);
         ValidateHierarchy(sourceProvider, destProvider, sourceAddress.Path, destAddress.Path, sourceNode.Kind == FileKind.Folder, request.Operation);
 
+        var isSameVolumeMove = request.Operation == TransferOperationKind.Move &&
+            string.Equals(sourceProvider.VolumeId, destProvider.VolumeId, StringComparison.Ordinal);
+        if (!isSameVolumeMove && IsSymlinkOrJunction(sourceNode))
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                $"跨卷传输暂不支持直接复制或移动符号链接/联接点 '{sourceNode.Name}'。",
+                sourceAddress.VolumeId,
+                sourceAddress.Path);
+        }
+
         // Pre-flight conflict check when ConflictResolution.Fail is requested so the UI can immediately
         // prompt the user with ConflictDialog before queuing a task that would immediately fail.
         if (request.ConflictResolution == ConflictResolution.Fail)
         {
+            var destKey = MakeDestinationReservationKey(destProvider, destAddress.Path);
             var existingDest = await TryGetNodeAsync(destProvider, destAddress.Path, cancellationToken).ConfigureAwait(false);
-            if (existingDest is not null)
+            if (existingDest is not null || IsDestinationReserved(destKey))
             {
                 throw new StorageException(
                     StorageErrorCode.AlreadyExists,
@@ -355,8 +369,19 @@ public sealed class TransferManager : IDisposable
             return;
         }
 
-        // Resolve top-level destination conflict before scanning/copying.
-        var (finalDestPath, topLevelSkipped, destAlreadyExistsAsDir) = await ResolveTopLevelConflictAsync(
+        if (IsSymlinkOrJunction(sourceNode))
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                $"跨卷传输暂不支持直接复制或移动符号链接/联接点 '{sourceNode.Name}'。",
+                sourceProvider.VolumeId,
+                sourcePath);
+        }
+
+        // Resolve and atomically reserve top-level destination before scanning/copying so concurrent tasks
+        // targeting the same path strictly enforce Fail / KeepBoth / Skip / Overwrite semantics.
+        var resolution = await ResolveAndReserveTopLevelDestinationAsync(
+            task,
             sourceProvider,
             destProvider,
             sourcePath,
@@ -365,114 +390,144 @@ public sealed class TransferManager : IDisposable
             conflictResolution,
             ct).ConfigureAwait(false);
 
-        if (topLevelSkipped)
+        try
         {
-            EmitTaskUpdated(task.UpdatePlan(0, totalItems: 0, currentItemName: sourceNode.Name));
-            return;
-        }
-
-        if (!string.Equals(finalDestPath, requestedDestPath, StringComparison.Ordinal))
-        {
-            task.UpdateTarget(NormalizeForProvider(destProvider, new StorageAddress
+            if (resolution.Skipped)
             {
-                VolumeId = destProvider.VolumeId,
-                Path = finalDestPath,
-            }));
-        }
+                EmitTaskUpdated(task.UpdatePlan(0, totalItems: 0, currentItemName: sourceNode.Name));
+                return;
+            }
 
-        // Build transfer plan (single file or recursive directory tree) to know exact totalBytes and totalItems.
-        var plan = await BuildTransferPlanAsync(
-            sourceProvider,
-            destProvider,
-            sourceNode,
-            sourcePath,
-            finalDestPath,
-            ct).ConfigureAwait(false);
+            var finalDestPath = resolution.FinalDestPath;
+            var destAlreadyExistsAsDir = resolution.DestAlreadyExistsAsDir;
+            var reusingPartialRetryDir = resolution.ReusingPartialRetryDir;
 
-        EmitTaskUpdated(task.UpdatePlan(plan.TotalBytes, plan.Files.Count + (plan.Files.Count == 0 ? plan.Directories.Count : 0), sourceNode.Name));
-
-        // Create planned directories on destination.
-        foreach (var dir in plan.Directories)
-        {
-            ct.ThrowIfCancellationRequested();
-            await EnsureDirectoryCreatedAsync(destProvider, dir.DestPath, dir.PosixMode, ct).ConfigureAwait(false);
-        }
-
-        var hadSkippedChild = false;
-
-        // Stream each file with bounded memory and real-time progress reporting.
-        foreach (var file in plan.Files)
-        {
-            ct.ThrowIfCancellationRequested();
-            var itemName = GetFileName(sourceProvider, file.SourcePath);
-            task.SetCurrentItem(itemName);
-
-            var targetFilePath = file.DestPath;
-            if (destAlreadyExistsAsDir)
+            if (!string.Equals(finalDestPath, requestedDestPath, StringComparison.Ordinal))
             {
-                var existingChild = await TryGetNodeAsync(destProvider, targetFilePath, ct).ConfigureAwait(false);
-                if (existingChild is not null)
+                task.UpdateTarget(NormalizeForProvider(destProvider, new StorageAddress
                 {
-                    switch (conflictResolution)
-                    {
-                        case ConflictResolution.Fail:
-                            throw new StorageException(
-                                StorageErrorCode.AlreadyExists,
-                                $"目标文件 '{targetFilePath}' 已存在。",
-                                destProvider.VolumeId,
-                                targetFilePath);
+                    VolumeId = destProvider.VolumeId,
+                    Path = finalDestPath,
+                }));
+            }
 
-                        case ConflictResolution.Skip:
-                            hadSkippedChild = true;
-                            task.RecordItemCompleted();
-                            continue;
+            // Build transfer plan (single file or recursive directory tree) to know exact totalBytes and totalItems.
+            var plan = await BuildTransferPlanAsync(
+                sourceProvider,
+                destProvider,
+                sourceNode,
+                sourcePath,
+                finalDestPath,
+                ct).ConfigureAwait(false);
 
-                        case ConflictResolution.KeepBoth:
-                            targetFilePath = await GenerateUniqueSiblingPathAsync(destProvider, targetFilePath, isDirectory: false, ct)
-                                .ConfigureAwait(false);
-                            break;
+            EmitTaskUpdated(task.UpdatePlan(plan.TotalBytes, plan.Files.Count + (plan.Files.Count == 0 ? plan.Directories.Count : 0), sourceNode.Name));
 
-                        case ConflictResolution.Overwrite:
-                            if (existingChild.Kind == FileKind.Folder)
-                            {
-                                throw new StorageException(
-                                    StorageErrorCode.IsADirectory,
-                                    $"无法用文件覆盖现有文件夹 '{itemName}'。",
-                                    destProvider.VolumeId,
-                                    targetFilePath);
-                            }
-                            break;
-                    }
+            // Create planned directories on destination.
+            foreach (var dir in plan.Directories)
+            {
+                ct.ThrowIfCancellationRequested();
+                var created = await EnsureDirectoryCreatedAsync(destProvider, dir.DestPath, dir.PosixMode, ct).ConfigureAwait(false);
+                if (created && string.Equals(dir.DestPath, finalDestPath, StringComparison.Ordinal))
+                {
+                    task.RecordCreatedDirectory(MakeDestinationReservationKey(destProvider, finalDestPath));
                 }
             }
 
-            await StreamSingleFileAsync(
-                sourceProvider,
-                destProvider,
-                file.SourcePath,
-                targetFilePath,
-                file.SizeBytes,
-                file.PosixMode,
-                delta =>
+            // Preserve source tree if planning skipped any symlinks/junctions or if any child was skipped.
+            var hadSkippedChild = plan.HasSkippedEntries;
+            var effectiveChildConflict = reusingPartialRetryDir
+                ? ConflictResolution.Overwrite
+                : conflictResolution;
+
+            // Stream each file with bounded memory and real-time progress reporting.
+            foreach (var file in plan.Files)
+            {
+                ct.ThrowIfCancellationRequested();
+                var itemName = GetFileName(sourceProvider, file.SourcePath);
+                task.SetCurrentItem(itemName);
+
+                var targetFilePath = file.DestPath;
+                if (destAlreadyExistsAsDir)
                 {
-                    if (task.AddTransferredBytes(delta, _progressInterval, out var snapshot) && snapshot is not null)
+                    var existingChild = await TryGetNodeAsync(destProvider, targetFilePath, ct).ConfigureAwait(false);
+                    if (existingChild is not null)
                     {
-                        EmitTaskUpdated(snapshot);
+                        switch (effectiveChildConflict)
+                        {
+                            case ConflictResolution.Fail:
+                                throw new StorageException(
+                                    StorageErrorCode.AlreadyExists,
+                                    $"目标文件 '{targetFilePath}' 已存在。",
+                                    destProvider.VolumeId,
+                                    targetFilePath);
+
+                            case ConflictResolution.Skip:
+                                hadSkippedChild = true;
+                                task.RecordItemCompleted();
+                                continue;
+
+                            case ConflictResolution.KeepBoth:
+                                targetFilePath = await GenerateUniqueSiblingPathAsync(
+                                    destProvider,
+                                    targetFilePath,
+                                    isDirectory: false,
+                                    checkReservations: false,
+                                    ct).ConfigureAwait(false);
+                                break;
+
+                            case ConflictResolution.Overwrite:
+                                if (existingChild.Kind == FileKind.Folder)
+                                {
+                                    throw new StorageException(
+                                        StorageErrorCode.IsADirectory,
+                                        $"无法用文件覆盖现有文件夹 '{itemName}'。",
+                                        destProvider.VolumeId,
+                                        targetFilePath);
+                                }
+                                break;
+                        }
                     }
-                },
-                ct).ConfigureAwait(false);
+                }
 
-            task.RecordItemCompleted();
+                var allowOverwriteOnCommit = effectiveChildConflict == ConflictResolution.Overwrite;
+
+                await StreamSingleFileAsync(
+                    sourceProvider,
+                    destProvider,
+                    file.SourcePath,
+                    targetFilePath,
+                    file.SizeBytes,
+                    file.PosixMode,
+                    allowOverwriteOnCommit,
+                    delta =>
+                    {
+                        if (task.AddTransferredBytes(delta, _progressInterval, out var snapshot) && snapshot is not null)
+                        {
+                            EmitTaskUpdated(snapshot);
+                        }
+                    },
+                    ct).ConfigureAwait(false);
+
+                task.RecordItemCompleted();
+            }
+
+            // Cross-volume Move: delete source only after all destination files are safely written and committed
+            // and no entries (including symlinks/junctions) were skipped.
+            if (task.Operation == TransferOperationKind.Move && !hadSkippedChild)
+            {
+                ct.ThrowIfCancellationRequested();
+                await sourceProvider.DeleteAsync(
+                    sourcePath,
+                    new DeleteOptions { Recursive = true, UseRecycleBin = false },
+                    ct).ConfigureAwait(false);
+            }
         }
-
-        // Cross-volume Move: delete source only after all destination files are safely written and committed.
-        if (task.Operation == TransferOperationKind.Move && !hadSkippedChild)
+        finally
         {
-            ct.ThrowIfCancellationRequested();
-            await sourceProvider.DeleteAsync(
-                sourcePath,
-                new DeleteOptions { Recursive = true, UseRecycleBin = false },
-                ct).ConfigureAwait(false);
+            if (resolution.ReservationKey is not null)
+            {
+                ReleaseDestinationReservation(resolution.ReservationKey);
+            }
         }
     }
 
@@ -483,6 +538,7 @@ public sealed class TransferManager : IDisposable
         string destPath,
         long expectedLength,
         int? posixMode,
+        bool allowOverwrite,
         Action<long> onProgress,
         CancellationToken ct)
     {
@@ -530,7 +586,19 @@ public sealed class TransferManager : IDisposable
                 }
 
                 ct.ThrowIfCancellationRequested();
-                File.Move(tempIoPath, destIoPath, overwrite: true);
+                try
+                {
+                    File.Move(tempIoPath, destIoPath, overwrite: allowOverwrite);
+                }
+                catch (IOException ex) when (!allowOverwrite && File.Exists(destIoPath))
+                {
+                    throw new StorageException(
+                        StorageErrorCode.AlreadyExists,
+                        $"目标文件 '{destPath}' 已存在。",
+                        destProvider.VolumeId,
+                        destPath,
+                        innerException: ex);
+                }
                 committed = true;
             }
             finally
@@ -552,7 +620,7 @@ public sealed class TransferManager : IDisposable
 
             var writeOptions = new WriteFileOptions
             {
-                Overwrite = true,
+                Overwrite = allowOverwrite,
                 ExpectedLength = expectedLength,
                 PosixMode = destProvider.Capabilities.SupportsPosixMode ? posixMode : null,
             };
@@ -567,7 +635,7 @@ public sealed class TransferManager : IDisposable
             destPath,
             new WriteFileOptions
             {
-                Overwrite = true,
+                Overwrite = allowOverwrite,
                 ExpectedLength = expectedLength,
                 PosixMode = destProvider.Capabilities.SupportsPosixMode ? posixMode : null,
             },
@@ -617,12 +685,13 @@ public sealed class TransferManager : IDisposable
         var directories = new List<PlannedDirectory>();
         var files = new List<PlannedFile>();
         long totalBytes = 0;
+        var hasSkippedEntries = false;
 
         if (sourceNode.Kind != FileKind.Folder)
         {
             var size = Math.Max(0, sourceNode.SizeBytes);
             files.Add(new PlannedFile(sourceRootPath, destRootPath, size, sourceNode.PosixMode));
-            return new TransferPlan(directories, files, size);
+            return new TransferPlan(directories, files, size, HasSkippedEntries: false);
         }
 
         directories.Add(new PlannedDirectory(destRootPath, sourceNode.PosixMode));
@@ -654,9 +723,11 @@ public sealed class TransferManager : IDisposable
                 var childSrcPath = CombinePath(sourceProvider, currentSrcDir, entry.Name);
                 var childDstPath = CombinePath(destProvider, currentDstDir, entry.Name);
 
-                // Never recurse into symlinks or junctions to prevent directory cycles.
-                if (entry.Kind == FileKind.Symlink || entry.IsSymlink == true || entry.IsJunction == true)
+                // Never recurse into symlinks or junctions to prevent directory cycles, and record
+                // that entries were skipped so cross-volume Move preserves the source tree.
+                if (IsSymlinkOrJunction(entry))
                 {
+                    hasSkippedEntries = true;
                     continue;
                 }
 
@@ -674,10 +745,11 @@ public sealed class TransferManager : IDisposable
             }
         }
 
-        return new TransferPlan(directories, files, totalBytes);
+        return new TransferPlan(directories, files, totalBytes, hasSkippedEntries);
     }
 
-    private static async Task<(string FinalDestPath, bool Skipped, bool DestAlreadyExistsAsDir)> ResolveTopLevelConflictAsync(
+    private async Task<TopLevelDestinationResolution> ResolveAndReserveTopLevelDestinationAsync(
+        ManagedTransferTask task,
         IStorageProvider sourceProvider,
         IStorageProvider destProvider,
         string sourcePath,
@@ -686,72 +758,152 @@ public sealed class TransferManager : IDisposable
         ConflictResolution conflictResolution,
         CancellationToken ct)
     {
-        var existingDest = await TryGetNodeAsync(destProvider, destPath, ct).ConfigureAwait(false);
-        if (existingDest is null)
+        await _destinationReservationGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            return (destPath, false, false);
-        }
+            var destKey = MakeDestinationReservationKey(destProvider, destPath);
+            var isReserved = _reservedDestinations.Contains(destKey);
+            var existingDest = await TryGetNodeAsync(destProvider, destPath, ct).ConfigureAwait(false);
 
-        var destIsDir = existingDest.Kind == FileKind.Folder;
+            if (existingDest is null && !isReserved)
+            {
+                _reservedDestinations.Add(destKey);
+                return new TopLevelDestinationResolution(destPath, Skipped: false, DestAlreadyExistsAsDir: false, ReusingPartialRetryDir: false, destKey);
+            }
 
-        switch (conflictResolution)
-        {
-            case ConflictResolution.Fail:
-                throw new StorageException(
-                    StorageErrorCode.AlreadyExists,
-                    $"目标位置已存在同名项目 '{GetFileName(destProvider, destPath)}'。",
-                    destProvider.VolumeId,
-                    destPath);
+            var destIsDir = existingDest?.Kind == FileKind.Folder;
 
-            case ConflictResolution.Skip:
-                return (destPath, true, destIsDir);
+            switch (conflictResolution)
+            {
+                case ConflictResolution.Fail:
+                    // Allow retrying a directory transfer to safely reuse the partial destination
+                    // directory created by this same task on an earlier failed/cancelled attempt.
+                    if (!isReserved && sourceIsDir && destIsDir && task.MatchesCreatedDirectory(destKey))
+                    {
+                        _reservedDestinations.Add(destKey);
+                        return new TopLevelDestinationResolution(destPath, Skipped: false, DestAlreadyExistsAsDir: true, ReusingPartialRetryDir: true, destKey);
+                    }
 
-            case ConflictResolution.KeepBoth:
-                var uniquePath = await GenerateUniqueSiblingPathAsync(destProvider, destPath, sourceIsDir, ct)
-                    .ConfigureAwait(false);
-                return (uniquePath, false, false);
+                    throw new StorageException(
+                        StorageErrorCode.AlreadyExists,
+                        $"目标位置已存在同名项目 '{GetFileName(destProvider, destPath)}'。",
+                        destProvider.VolumeId,
+                        destPath);
 
-            case ConflictResolution.Overwrite:
-                if (string.Equals(sourceProvider.VolumeId, destProvider.VolumeId, StringComparison.Ordinal) &&
-                    string.Equals(sourcePath, destPath, destProvider.Capabilities.SupportsCaseSensitiveNames ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
-                {
+                case ConflictResolution.Skip:
+                    return new TopLevelDestinationResolution(destPath, Skipped: true, DestAlreadyExistsAsDir: destIsDir, ReusingPartialRetryDir: false, ReservationKey: null);
+
+                case ConflictResolution.KeepBoth:
+                    var uniquePath = await GenerateUniqueSiblingPathAsync(
+                        destProvider,
+                        destPath,
+                        sourceIsDir,
+                        checkReservations: true,
+                        ct).ConfigureAwait(false);
+                    var uniqueKey = MakeDestinationReservationKey(destProvider, uniquePath);
+                    _reservedDestinations.Add(uniqueKey);
+                    return new TopLevelDestinationResolution(uniquePath, Skipped: false, DestAlreadyExistsAsDir: false, ReusingPartialRetryDir: false, uniqueKey);
+
+                case ConflictResolution.Overwrite:
+                    if (isReserved)
+                    {
+                        throw new StorageException(
+                            StorageErrorCode.AlreadyExists,
+                            $"目标路径 '{destPath}' 正在被另一个传输任务写入，请稍后重试。",
+                            destProvider.VolumeId,
+                            destPath);
+                    }
+
+                    if (string.Equals(sourceProvider.VolumeId, destProvider.VolumeId, StringComparison.Ordinal) &&
+                        string.Equals(sourcePath, destPath, destProvider.Capabilities.SupportsCaseSensitiveNames ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new StorageException(
+                            StorageErrorCode.InvalidOperation,
+                            $"无法将 '{GetFileName(sourceProvider, sourcePath)}' 覆盖复制到自身。",
+                            destProvider.VolumeId,
+                            destPath);
+                    }
+
+                    if (!sourceIsDir && destIsDir)
+                    {
+                        throw new StorageException(
+                            StorageErrorCode.IsADirectory,
+                            $"无法用文件覆盖现有文件夹 '{GetFileName(destProvider, destPath)}'。",
+                            destProvider.VolumeId,
+                            destPath);
+                    }
+
+                    if (sourceIsDir && !destIsDir)
+                    {
+                        throw new StorageException(
+                            StorageErrorCode.NotADirectory,
+                            $"无法用文件夹覆盖现有文件 '{GetFileName(destProvider, destPath)}'。",
+                            destProvider.VolumeId,
+                            destPath);
+                    }
+
+                    _reservedDestinations.Add(destKey);
+                    return new TopLevelDestinationResolution(destPath, Skipped: false, DestAlreadyExistsAsDir: destIsDir, ReusingPartialRetryDir: false, destKey);
+
+                default:
                     throw new StorageException(
                         StorageErrorCode.InvalidOperation,
-                        $"无法将 '{GetFileName(sourceProvider, sourcePath)}' 覆盖复制到自身。",
+                        $"不支持的冲突处理策略：'{conflictResolution}'。",
                         destProvider.VolumeId,
                         destPath);
-                }
-
-                if (!sourceIsDir && destIsDir)
-                {
-                    throw new StorageException(
-                        StorageErrorCode.IsADirectory,
-                        $"无法用文件覆盖现有文件夹 '{GetFileName(destProvider, destPath)}'。",
-                        destProvider.VolumeId,
-                        destPath);
-                }
-
-                if (sourceIsDir && !destIsDir)
-                {
-                    throw new StorageException(
-                        StorageErrorCode.NotADirectory,
-                        $"无法用文件夹覆盖现有文件 '{GetFileName(destProvider, destPath)}'。",
-                        destProvider.VolumeId,
-                        destPath);
-                }
-
-                return (destPath, false, destIsDir);
-
-            default:
-                throw new StorageException(
-                    StorageErrorCode.InvalidOperation,
-                    $"不支持的冲突处理策略：'{conflictResolution}'。",
-                    destProvider.VolumeId,
-                    destPath);
+            }
+        }
+        finally
+        {
+            _destinationReservationGate.Release();
         }
     }
 
-    private static async Task EnsureDirectoryCreatedAsync(
+    private bool IsDestinationReserved(string key)
+    {
+        _destinationReservationGate.Wait();
+        try
+        {
+            return _reservedDestinations.Contains(key);
+        }
+        finally
+        {
+            _destinationReservationGate.Release();
+        }
+    }
+
+    private void ReleaseDestinationReservation(string key)
+    {
+        try
+        {
+            _destinationReservationGate.Wait();
+            try
+            {
+                _reservedDestinations.Remove(key);
+            }
+            finally
+            {
+                _destinationReservationGate.Release();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Manager was disposed while task was cleaning up.
+        }
+    }
+
+    private static string MakeDestinationReservationKey(IStorageProvider provider, string normalizedPath)
+    {
+        var pathKey = provider.Capabilities.SupportsCaseSensitiveNames
+            ? normalizedPath
+            : normalizedPath.ToUpperInvariant();
+        return $"{provider.VolumeId}\0{pathKey}";
+    }
+
+    private static bool IsSymlinkOrJunction(FileNodeDto node) =>
+        node.Kind == FileKind.Symlink || node.IsSymlink == true || node.IsJunction == true;
+
+    private static async Task<bool> EnsureDirectoryCreatedAsync(
         IStorageProvider destProvider,
         string destPath,
         int? posixMode,
@@ -769,7 +921,7 @@ public sealed class TransferManager : IDisposable
                     destPath);
             }
 
-            return;
+            return false;
         }
 
         await destProvider.CreateDirectoryAsync(
@@ -780,12 +932,14 @@ public sealed class TransferManager : IDisposable
                 PosixMode = destProvider.Capabilities.SupportsPosixMode ? posixMode : null,
             },
             ct).ConfigureAwait(false);
+        return true;
     }
 
-    private static async Task<string> GenerateUniqueSiblingPathAsync(
+    private async Task<string> GenerateUniqueSiblingPathAsync(
         IStorageProvider provider,
         string desiredPath,
         bool isDirectory,
+        bool checkReservations,
         CancellationToken ct)
     {
         var parentPath = GetParentPath(provider, desiredPath);
@@ -818,6 +972,11 @@ public sealed class TransferManager : IDisposable
             ct.ThrowIfCancellationRequested();
             var candidateName = $"{stem} ({index}){extension}";
             var candidatePath = CombinePath(provider, parentPath, candidateName);
+            if (checkReservations && _reservedDestinations.Contains(MakeDestinationReservationKey(provider, candidatePath)))
+            {
+                continue;
+            }
+
             var existing = await TryGetNodeAsync(provider, candidatePath, ct).ConfigureAwait(false);
             if (existing is null)
             {
@@ -1035,14 +1194,23 @@ public sealed class TransferManager : IDisposable
         }
 
         _concurrencyGate.Dispose();
+        _destinationReservationGate.Dispose();
     }
+
+    private sealed record TopLevelDestinationResolution(
+        string FinalDestPath,
+        bool Skipped,
+        bool DestAlreadyExistsAsDir,
+        bool ReusingPartialRetryDir,
+        string? ReservationKey);
 
     private sealed record PlannedDirectory(string DestPath, int? PosixMode);
     private sealed record PlannedFile(string SourcePath, string DestPath, long SizeBytes, int? PosixMode);
     private sealed record TransferPlan(
         IReadOnlyList<PlannedDirectory> Directories,
         IReadOnlyList<PlannedFile> Files,
-        long TotalBytes);
+        long TotalBytes,
+        bool HasSkippedEntries);
 
     private sealed class ManagedTransferTask : IDisposable
     {
@@ -1050,6 +1218,7 @@ public sealed class TransferManager : IDisposable
         private CancellationTokenSource _cts = new();
         private StorageAddress _target;
         private ConflictResolution _conflictResolution;
+        private string? _createdDestinationDirKey;
         private long _totalBytes;
         private long _transferredBytes;
         private double? _bytesPerSecond;
@@ -1101,6 +1270,23 @@ public sealed class TransferManager : IDisposable
         public StorageAddress OriginalDestination { get; }
         public TransferOperationKind Operation { get; }
         public string ProtocolHint { get; }
+
+        public void RecordCreatedDirectory(string destinationKey)
+        {
+            lock (_sync)
+            {
+                _createdDestinationDirKey ??= destinationKey;
+            }
+        }
+
+        public bool MatchesCreatedDirectory(string destinationKey)
+        {
+            lock (_sync)
+            {
+                return _createdDestinationDirKey is not null &&
+                    string.Equals(_createdDestinationDirKey, destinationKey, StringComparison.Ordinal);
+            }
+        }
 
         public CancellationToken GetToken()
         {

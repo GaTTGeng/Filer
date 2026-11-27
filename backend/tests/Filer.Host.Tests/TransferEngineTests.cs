@@ -432,6 +432,169 @@ public sealed class TransferEngineTests : IDisposable
         Assert.Contains(publishedEvents, json => json.Contains("\"event\":\"transfer.updated\"", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task CrossVolumeMove_DirectoryContainingSymlink_RetainsSourceTreeToPreserveLink()
+    {
+        var localRoot = CreateSubdir("local-link-dest");
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local-dest", localRoot));
+
+        var nfsSession = new TransferFakeNfsSession();
+        nfsSession.SeedDirectory("bundle");
+        nfsSession.SeedFile("bundle/app.bin", Encoding.UTF8.GetBytes("payload"));
+        nfsSession.SeedSymlink("bundle/latest");
+        registry.Register(CreateNfsProvider("nfs-src", nfsSession));
+
+        using var manager = new TransferManager(registry);
+
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/bundle"),
+            Destination = StorageAddress.Create("local-dest", "/bundle"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.Fail,
+        });
+
+        var done = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Completed, done.Status);
+
+        // Regular file was copied to destination.
+        Assert.Equal("payload", await File.ReadAllTextAsync(Path.Combine(localRoot, "bundle", "app.bin")));
+
+        // Because the symlink was skipped during planning, source tree must NOT be deleted.
+        Assert.True(nfsSession.Exists("bundle"));
+        Assert.True(nfsSession.Exists("bundle/latest"));
+    }
+
+    [Fact]
+    public async Task ConcurrentTransfersToSameDestination_EnforceFailAndKeepBothWithoutOverwriting()
+    {
+        var localRoot = CreateSubdir("local-concurrent");
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var nfsSession = new TransferFakeNfsSession
+        {
+            CustomReadAsyncHandler = async (path, destination, ct) =>
+            {
+                if (path == "dir1/shared.bin")
+                {
+                    await destination.WriteAsync(Encoding.UTF8.GetBytes("FIRST-PAYLOAD"), ct);
+                    firstEntered.TrySetResult();
+                    await releaseFirst.Task.WaitAsync(ct);
+                }
+                else
+                {
+                    await destination.WriteAsync(Encoding.UTF8.GetBytes("SECOND-PAYLOAD"), ct);
+                }
+            },
+        };
+        nfsSession.SeedDirectory("dir1");
+        nfsSession.SeedDirectory("dir2");
+        nfsSession.SeedFile("dir1/shared.bin", Encoding.UTF8.GetBytes("FIRST-PAYLOAD"));
+        nfsSession.SeedFile("dir2/shared.bin", Encoding.UTF8.GetBytes("SECOND-PAYLOAD"));
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local-dest", localRoot));
+        registry.Register(CreateNfsProvider("nfs-src", nfsSession));
+
+        using var manager = new TransferManager(registry, maxConcurrency: 2);
+
+        // 1. Start first Move (dir1/shared.bin -> /shared.bin) with Fail and pause it mid-stream.
+        var task1 = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/dir1/shared.bin"),
+            Destination = StorageAddress.Create("local-dest", "/shared.bin"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.Fail,
+        });
+
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 2. Enqueuing a second concurrent Move to the same destination with Fail must reject immediately
+        //    and preserve dir2/shared.bin!
+        var conflictEx = await Assert.ThrowsAsync<StorageException>(() => manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/dir2/shared.bin"),
+            Destination = StorageAddress.Create("local-dest", "/shared.bin"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.Fail,
+        }));
+        Assert.Equal(StorageErrorCode.AlreadyExists, conflictEx.ErrorCode);
+        Assert.True(nfsSession.Exists("dir2/shared.bin"));
+
+        // 3. Enqueuing a second concurrent Move with KeepBoth must reserve /shared (2).bin so both survive!
+        var task2 = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/dir2/shared.bin"),
+            Destination = StorageAddress.Create("local-dest", "/shared.bin"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.KeepBoth,
+        });
+
+        var done2 = await WaitForTerminalStateAsync(manager, task2.Id);
+        releaseFirst.TrySetResult();
+        var done1 = await WaitForTerminalStateAsync(manager, task1.Id);
+
+        Assert.Equal(TransferTaskStatus.Completed, done1.Status);
+        Assert.Equal(TransferTaskStatus.Completed, done2.Status);
+        Assert.Equal("/shared.bin", done1.Target?.Path);
+        Assert.Equal("/shared (2).bin", done2.Target?.Path);
+        Assert.Equal("FIRST-PAYLOAD", await File.ReadAllTextAsync(Path.Combine(localRoot, "shared.bin")));
+        Assert.Equal("SECOND-PAYLOAD", await File.ReadAllTextAsync(Path.Combine(localRoot, "shared (2).bin")));
+    }
+
+    [Fact]
+    public async Task RetryFailedDirectoryTransfer_WithDefaultFailPolicy_ReusesPartialDestinationAndCompletes()
+    {
+        var localRoot = CreateSubdir("local-dir-retry");
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local-dest", localRoot));
+
+        var failSecondFileOnce = true;
+        var nfsSession = new TransferFakeNfsSession
+        {
+            CustomReadAsyncHandler = async (path, destination, ct) =>
+            {
+                if (path == "pkg/b.txt" && failSecondFileOnce)
+                {
+                    failSecondFileOnce = false;
+                    throw new IOException("Simulated transient mid-directory failure.");
+                }
+
+                await destination.WriteAsync(Encoding.UTF8.GetBytes($"content:{path}"), ct);
+            },
+        };
+        nfsSession.SeedDirectory("pkg");
+        nfsSession.SeedFile("pkg/a.txt", Encoding.UTF8.GetBytes("content:pkg/a.txt"));
+        nfsSession.SeedFile("pkg/b.txt", Encoding.UTF8.GetBytes("content:pkg/b.txt"));
+
+        registry.Register(CreateNfsProvider("nfs-src", nfsSession));
+
+        using var manager = new TransferManager(registry);
+
+        // First attempt with default ConflictResolution.Fail creates /pkg and copies a.txt, then fails on b.txt.
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/pkg"),
+            Destination = StorageAddress.Create("local-dest", "/pkg"),
+            Operation = TransferOperationKind.Copy,
+            ConflictResolution = ConflictResolution.Fail,
+        });
+
+        var failed = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Failed, failed.Status);
+        Assert.True(Directory.Exists(Path.Combine(localRoot, "pkg")));
+
+        // Retry with NO conflict policy override (matching frontend retry button) must reuse /pkg and succeed!
+        await manager.RetryAsync(task.Id);
+        var retried = await WaitForTerminalStateAsync(manager, task.Id);
+
+        Assert.Equal(TransferTaskStatus.Completed, retried.Status);
+        Assert.Equal("content:pkg/a.txt", await File.ReadAllTextAsync(Path.Combine(localRoot, "pkg", "a.txt")));
+        Assert.Equal("content:pkg/b.txt", await File.ReadAllTextAsync(Path.Combine(localRoot, "pkg", "b.txt")));
+    }
+
     private string CreateSubdir(string name)
     {
         var path = Path.Combine(_tempRoot, name);
@@ -533,6 +696,14 @@ public sealed class TransferEngineTests : IDisposable
             lock (_lock)
             {
                 _nodes[relativePath] = new FakeNode(NfsType.Reg, 0x1A4, _nextFileId++, content.ToArray());
+            }
+        }
+
+        public void SeedSymlink(string relativePath)
+        {
+            lock (_lock)
+            {
+                _nodes[relativePath] = new FakeNode(NfsType.Lnk, 0x1FF, _nextFileId++, null);
             }
         }
 
