@@ -218,6 +218,8 @@ export const App: React.FC = () => {
   const [systemFolders, setSystemFolders] = useState<SystemFolder[]>(MOCK_SYSTEM_FOLDERS);
   const [realLocalVolumeIds, setRealLocalVolumeIds] = useState<Set<string>>(() => new Set());
   const [realNfsVolumeIds, setRealNfsVolumeIds] = useState<Set<string>>(() => new Set());
+  const realNfsVolumeIdsRef = useRef<Set<string>>(realNfsVolumeIds);
+  realNfsVolumeIdsRef.current = realNfsVolumeIds;
   const [files, setFiles] = useState<FileNode[]>(INITIAL_FILES);
   const [tabs, setTabs] = useState<FinderTab[]>(INITIAL_TABS);
   const [activeTabId, setActiveTabId] = useState<string>('tab-1');
@@ -402,10 +404,25 @@ export const App: React.FC = () => {
       });
 
       setVolumes((prev) => {
-        const preserved = prev.filter(
-          (v) => !(v.category === 'nfs' && nextMountedNfsIds.has(v.id))
-        );
-        return [...preserved, ...nfsVolumes];
+        const reconciled = prev
+          .filter((v) => !(v.category === 'nfs' && nextMountedNfsIds.has(v.id)))
+          .map((v) => {
+            if (
+              v.category === 'nfs' &&
+              v.mounted &&
+              realNfsVolumeIdsRef.current.has(v.id) &&
+              !nextMountedNfsIds.has(v.id)
+            ) {
+              const cleanName = v.name.replace(' (未挂载)', '');
+              return {
+                ...v,
+                mounted: false,
+                name: `${cleanName} (未挂载)`,
+              };
+            }
+            return v;
+          });
+        return [...reconciled, ...nfsVolumes];
       });
 
       if (nfsVolumes.length > 0) {
@@ -993,6 +1010,11 @@ export const App: React.FC = () => {
     [realLocalVolumeIds]
   );
 
+  const isRealNfsVolume = useCallback(
+    (volumeId?: string | null) => Boolean(volumeId && realNfsVolumeIds.has(volumeId)),
+    [realNfsVolumeIds]
+  );
+
   const askConflictResolution = useCallback(
     (
       mode: 'copy' | 'cut',
@@ -1320,6 +1342,11 @@ export const App: React.FC = () => {
       baseName = `未命名文件夹 ${idx++}`;
     }
 
+    if (isRealNfsVolume(parentNode.volumeId)) {
+      showToast('NFS 远程新建目录能力将在后续 M3 任务 (#11) 中接入');
+      return;
+    }
+
     if (isRealLocalVolume(parentNode.volumeId)) {
       const parentAddr = parseStorageNodeId(parentId);
       if (!parentAddr) return;
@@ -1384,6 +1411,7 @@ export const App: React.FC = () => {
     files,
     volumes,
     isRealLocalVolume,
+    isRealNfsVolume,
     handleSelectIds,
     refreshActiveLocalIfMatching,
     showToast,
@@ -1421,6 +1449,11 @@ export const App: React.FC = () => {
         trimmed.includes('\0')
       ) {
         showToast('名称不能包含路径分隔符（/、\\）或为保留路径（. / ..）');
+        return;
+      }
+
+      if (isRealNfsVolume(target.volumeId)) {
+        showToast('NFS 远程重命名能力将在后续 M3 任务 (#11) 中接入');
         return;
       }
 
@@ -1464,6 +1497,7 @@ export const App: React.FC = () => {
       activeTab.id,
       files,
       isRealLocalVolume,
+      isRealNfsVolume,
       reconcileMovedLocalSubtree,
       refreshActiveLocalIfMatching,
       showToast,
@@ -1530,6 +1564,13 @@ export const App: React.FC = () => {
           !(mode === 'cut' && f.parentId === targetFolderId)
       );
       if (sourceNodes.length === 0) return;
+
+      const targetIsRealNfs = isRealNfsVolume(targetFolder.volumeId);
+      const anySourceIsRealNfs = sourceNodes.some((n) => isRealNfsVolume(n.volumeId));
+      if (targetIsRealNfs || anySourceIsRealNfs) {
+        showToast('NFS 远程移动、复制与跨卷传输将在后续 M3/M4 任务 (#11/#12) 中接入');
+        return;
+      }
 
       const targetIsRealLocal = isRealLocalVolume(targetFolder.volumeId);
       const anySourceIsRealLocal = sourceNodes.some((n) => isRealLocalVolume(n.volumeId));
@@ -1732,6 +1773,7 @@ export const App: React.FC = () => {
       files,
       volumes,
       isRealLocalVolume,
+      isRealNfsVolume,
       askConflictResolution,
       reconcileMovedLocalSubtree,
       reconcileCopiedLocalOverwrite,
@@ -1749,6 +1791,11 @@ export const App: React.FC = () => {
 
   const executePermanentDelete = useCallback(
     async (targets: FileNode[]) => {
+      if (targets.some((f) => isRealNfsVolume(f.volumeId))) {
+        showToast('NFS 远程删除能力将在后续 M3 任务 (#11) 中接入');
+        return;
+      }
+
       const localTargets = targets.filter((f) => isRealLocalVolume(f.volumeId));
       const mockTargets = targets.filter((f) => !isRealLocalVolume(f.volumeId));
 
@@ -1791,6 +1838,7 @@ export const App: React.FC = () => {
     },
     [
       isRealLocalVolume,
+      isRealNfsVolume,
       evictLocalNodesFromState,
       refreshActiveLocalIfMatching,
       handleSelectIds,
@@ -1802,6 +1850,11 @@ export const App: React.FC = () => {
     if (activeTab.selectedIds.length === 0) return;
     const selected = files.filter((f) => activeTab.selectedIds.includes(f.id));
     if (selected.length === 0) return;
+
+    if (selected.some((f) => isRealNfsVolume(f.volumeId))) {
+      showToast('NFS 远程删除能力将在后续 M3 任务 (#11) 中接入');
+      return;
+    }
 
     const names = selected.map((f) => f.name);
     const title =
@@ -1819,7 +1872,7 @@ export const App: React.FC = () => {
         await executePermanentDelete(selected);
       },
     });
-  }, [activeTab.selectedIds, files, executePermanentDelete]);
+  }, [activeTab.selectedIds, files, isRealNfsVolume, showToast, executePermanentDelete]);
 
   const handleDeleteSelected = useCallback(() => {
     if (activeTab.selectedIds.length === 0) return;
@@ -1828,6 +1881,11 @@ export const App: React.FC = () => {
 
     if (activeTab.location.type === 'trash') {
       handlePermanentDeleteSelected();
+      return;
+    }
+
+    if (selected.some((f) => isRealNfsVolume(f.volumeId))) {
+      showToast('NFS 远程删除能力将在后续 M3 任务 (#11) 中接入');
       return;
     }
 
@@ -1902,6 +1960,7 @@ export const App: React.FC = () => {
     files,
     volumes,
     isRealLocalVolume,
+    isRealNfsVolume,
     evictLocalNodesFromState,
     handlePermanentDeleteSelected,
     refreshActiveLocalIfMatching,
@@ -2137,6 +2196,12 @@ export const App: React.FC = () => {
   }, []);
 
   const handleUpdatePosixBit = useCallback((nodeId: string, bitMask: number) => {
+    const targetNode = files.find((f) => f.id === nodeId);
+    if (targetNode && isRealNfsVolume(targetNode.volumeId)) {
+      showToast('NFS 真实 POSIX 权限修改（SETATTR）将在后续 M3 任务 (#10) 中接入');
+      return;
+    }
+
     setFiles((prev) =>
       prev.map((f) => {
         if (f.id !== nodeId) return f;
@@ -2145,7 +2210,7 @@ export const App: React.FC = () => {
       })
     );
     showToast('已通过 NFS SETATTR 更新 POSIX 权限');
-  }, [showToast]);
+  }, [files, isRealNfsVolume, showToast]);
 
   const handleToggleCloudShare = useCallback(
     (nodeId: string) => {
@@ -2201,6 +2266,7 @@ export const App: React.FC = () => {
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : '卸载 NFS 卷失败';
           showToast(message);
+          void syncNfsVolumes();
           return;
         }
 
@@ -2292,7 +2358,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [volumes, files, isDesktopHost, realNfsVolumeIds, navigateTo, showToast]
+    [volumes, files, isDesktopHost, realNfsVolumeIds, syncNfsVolumes, navigateTo, showToast]
   );
 
   const handleMountNewNfs = useCallback(

@@ -488,7 +488,7 @@ export class HostBridgeClient {
     unmount: (
       volumeId: string
     ): Promise<{ unmounted: boolean; volumeId: string }> =>
-      this.call<{ unmounted: boolean; volumeId: string }>('nfs.unmount', { volumeId }),
+      this.call<{ unmounted: boolean; volumeId: string }>('nfs.unmount', { volumeId }, 30_000),
     getVolumeStat: (volumeId: string): Promise<NfsVolumeStat> =>
       this.call<NfsVolumeStat>('nfs.getVolumeStat', { volumeId }),
   };
