@@ -233,35 +233,14 @@ public sealed class TransferManager : IDisposable
     private async Task ExecuteTaskAsync(ManagedTransferTask task, int attemptGeneration)
     {
         var acquired = false;
-        CancellationToken ct;
+        CancellationToken ct = default;
         try
         {
             ct = task.GetToken(attemptGeneration);
             await _concurrencyGate.WaitAsync(ct).ConfigureAwait(false);
             acquired = true;
             ct.ThrowIfCancellationRequested();
-        }
-        catch (OperationCanceledException)
-        {
-            var cancelled = task.MarkCancelled(attemptGeneration);
-            if (cancelled is not null)
-            {
-                EmitTaskUpdated(cancelled);
-            }
-            return;
-        }
-        catch (ObjectDisposedException)
-        {
-            var cancelled = task.MarkCancelled(attemptGeneration);
-            if (cancelled is not null)
-            {
-                EmitTaskUpdated(cancelled);
-            }
-            return;
-        }
 
-        try
-        {
             var running = task.MarkRunning(attemptGeneration);
             if (running is null)
             {
@@ -277,7 +256,15 @@ public sealed class TransferManager : IDisposable
                 EmitTaskUpdated(completed);
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested || _disposed)
+        catch (OperationCanceledException) when (!acquired || ct.IsCancellationRequested || _disposed)
+        {
+            var cancelled = task.MarkCancelled(attemptGeneration);
+            if (cancelled is not null)
+            {
+                EmitTaskUpdated(cancelled);
+            }
+        }
+        catch (ObjectDisposedException) when (!acquired || _disposed)
         {
             var cancelled = task.MarkCancelled(attemptGeneration);
             if (cancelled is not null)
