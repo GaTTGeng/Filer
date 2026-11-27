@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using Filer.Host.Storage;
 using Filer.Host.Storage.Local;
+using Filer.Host.Storage.Nfs;
 
 namespace Filer.Host.Transfer;
 
@@ -422,11 +423,23 @@ public sealed class TransferManager : IDisposable
 
             EmitTaskUpdated(task.UpdatePlan(plan.TotalBytes, plan.Files.Count + (plan.Files.Count == 0 ? plan.Directories.Count : 0), sourceNode.Name));
 
-            // Create planned directories on destination.
+            // Create planned directories on destination. If a POSIX directory has restrictive permissions
+            // (missing owner rwx 0700, e.g. 0555), create it with temporary owner write/search access and
+            // apply the final restrictive mode in reverse order after all children have been copied.
+            var deferredPosixDirModes = new List<(string DestPath, int Mode)>();
             foreach (var dir in plan.Directories)
             {
                 ct.ThrowIfCancellationRequested();
-                var created = await EnsureDirectoryCreatedAsync(destProvider, dir.DestPath, dir.PosixMode, ct).ConfigureAwait(false);
+                int? creationMode = dir.PosixMode;
+                if (destProvider.Capabilities.SupportsPosixMode &&
+                    dir.PosixMode is int targetMode &&
+                    (targetMode & 0x1C0) != 0x1C0)
+                {
+                    creationMode = targetMode | 0x1C0;
+                    deferredPosixDirModes.Add((dir.DestPath, targetMode));
+                }
+
+                var created = await EnsureDirectoryCreatedAsync(destProvider, dir.DestPath, creationMode, ct).ConfigureAwait(false);
                 if (created && string.Equals(dir.DestPath, finalDestPath, StringComparison.Ordinal))
                 {
                     task.RecordCreatedDirectory(MakeDestinationReservationKey(destProvider, finalDestPath));
@@ -509,6 +522,18 @@ public sealed class TransferManager : IDisposable
                     ct).ConfigureAwait(false);
 
                 task.RecordItemCompleted();
+            }
+
+            // Apply deferred restrictive POSIX directory permissions deepest-first so parent directories
+            // remain writable while tightening child directory permissions.
+            if (deferredPosixDirModes.Count > 0 && destProvider is NfsStorageProvider nfsDest)
+            {
+                for (var i = deferredPosixDirModes.Count - 1; i >= 0; i--)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var (dirDestPath, finalMode) = deferredPosixDirModes[i];
+                    await nfsDest.SetPosixModeAsync(dirDestPath, finalMode, guardCtime: null, ct).ConfigureAwait(false);
+                }
             }
 
             // Cross-volume Move: delete source only after all destination files are safely written and committed

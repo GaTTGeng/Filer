@@ -728,18 +728,68 @@ export const App: React.FC = () => {
   }, [isDesktopHost, refreshLocalDirectory]);
 
   const transferStatusMapRef = useRef<Map<string, TransferTask['status']>>(new Map());
+  const transferSnapshotMapRef = useRef<Map<string, TransferTask>>(new Map());
+  const reconcileMovedLocalSubtreeRef = useRef<
+    ((oldId: string, oldPath: string, movedNode: FileNode, options?: { selectInActiveTabId?: string }) => void) | null
+  >(null);
 
-  const upsertTransferTask = useCallback((incoming: TransferTask) => {
-    setTransfers((prev) => {
-      const idx = prev.findIndex((t) => t.id === incoming.id);
-      if (idx === -1) {
-        return [incoming, ...prev];
+  const upsertTransferTask = useCallback(
+    (incoming: TransferTask, options?: { fromRpcResponse?: boolean }): boolean => {
+      const statusRank = (status: TransferTask['status']): number => {
+        switch (status) {
+          case 'pending':
+            return 0;
+          case 'running':
+            return 1;
+          default:
+            return 2;
+        }
+      };
+
+      const existing = transferSnapshotMapRef.current.get(incoming.id);
+      if (existing) {
+        const existingCreated = existing.createdAtUtc ? Date.parse(existing.createdAtUtc) : 0;
+        const incomingCreated = incoming.createdAtUtc ? Date.parse(incoming.createdAtUtc) : 0;
+
+        if (incomingCreated < existingCreated) {
+          return false;
+        }
+
+        if (incomingCreated === existingCreated) {
+          const existingRank = statusRank(existing.status);
+          const incomingRank = statusRank(incoming.status);
+          if (incomingRank < existingRank) {
+            return false;
+          }
+          if (options?.fromRpcResponse && existingRank >= incomingRank) {
+            return false;
+          }
+          if (
+            existing.status === 'running' &&
+            incoming.status === 'running' &&
+            incoming.transferredBytes < existing.transferredBytes
+          ) {
+            return false;
+          }
+        }
       }
-      const next = [...prev];
-      next[idx] = incoming;
-      return next;
-    });
-  }, []);
+
+      transferSnapshotMapRef.current.set(incoming.id, incoming);
+      transferStatusMapRef.current.set(incoming.id, incoming.status);
+
+      setTransfers((prev) => {
+        const idx = prev.findIndex((t) => t.id === incoming.id);
+        if (idx === -1) {
+          return [incoming, ...prev];
+        }
+        const next = [...prev];
+        next[idx] = incoming;
+        return next;
+      });
+      return true;
+    },
+    []
+  );
 
   // Hydrate existing transfer queue and subscribe to real-time transfer.updated events from desktop host.
   useEffect(() => {
@@ -751,6 +801,7 @@ export const App: React.FC = () => {
       .then((list) => {
         if (cancelled) return;
         for (const task of list) {
+          transferSnapshotMapRef.current.set(task.id, task);
           transferStatusMapRef.current.set(task.id, task.status);
         }
         setTransfers(list);
@@ -759,33 +810,64 @@ export const App: React.FC = () => {
 
     const unsubscribe = hostBridge.onEvent<TransferTask>('transfer.updated', (task) => {
       const prevStatus = transferStatusMapRef.current.get(task.id);
-      transferStatusMapRef.current.set(task.id, task.status);
-      upsertTransferTask(task);
+      if (!upsertTransferTask(task)) {
+        return;
+      }
 
       if (prevStatus !== 'completed' && task.status === 'completed') {
-        const activeTarget = activeLocalTargetRef.current;
-        if (activeTarget) {
-          const touchedFolderIds = new Set<string>();
-          if (task.source) {
-            const srcIsNfs = realNfsVolumeIds.has(task.source.volumeId);
-            const srcParent = getParentStoragePath(task.source.path, srcIsNfs) ?? STORAGE_ROOT_PATH;
-            touchedFolderIds.add(
-              toStorageNodeId({ volumeId: task.source.volumeId, path: srcParent }, srcIsNfs)
-            );
+        void (async () => {
+          // Reconcile moved folder paths across cached nodes and all open tabs/history
+          // before refreshing the active directory listing.
+          if (
+            task.operation === 'move' &&
+            task.source &&
+            task.target &&
+            task.totalItems !== 0
+          ) {
+            try {
+              const srcIsNfs = realNfsVolumeIds.has(task.source.volumeId);
+              const oldId = toStorageNodeId(task.source, srcIsNfs);
+              const movedNode = await hostBridge.storage.getNode(task.target);
+              let sourceStillExists = false;
+              try {
+                await hostBridge.storage.getNode(task.source);
+                sourceStillExists = true;
+              } catch {
+                sourceStillExists = false;
+              }
+
+              if (!sourceStillExists) {
+                reconcileMovedLocalSubtreeRef.current?.(oldId, task.source.path, movedNode);
+              }
+            } catch {
+              // Fall back to directory refresh if node metadata lookup fails.
+            }
           }
-          if (task.target) {
-            const dstIsNfs = realNfsVolumeIds.has(task.target.volumeId);
-            const dstParent = getParentStoragePath(task.target.path, dstIsNfs) ?? STORAGE_ROOT_PATH;
-            touchedFolderIds.add(
-              toStorageNodeId({ volumeId: task.target.volumeId, path: dstParent }, dstIsNfs)
-            );
+
+          const activeTarget = activeLocalTargetRef.current;
+          if (activeTarget) {
+            const touchedFolderIds = new Set<string>();
+            if (task.source) {
+              const srcIsNfs = realNfsVolumeIds.has(task.source.volumeId);
+              const srcParent = getParentStoragePath(task.source.path, srcIsNfs) ?? STORAGE_ROOT_PATH;
+              touchedFolderIds.add(
+                toStorageNodeId({ volumeId: task.source.volumeId, path: srcParent }, srcIsNfs)
+              );
+            }
+            if (task.target) {
+              const dstIsNfs = realNfsVolumeIds.has(task.target.volumeId);
+              const dstParent = getParentStoragePath(task.target.path, dstIsNfs) ?? STORAGE_ROOT_PATH;
+              touchedFolderIds.add(
+                toStorageNodeId({ volumeId: task.target.volumeId, path: dstParent }, dstIsNfs)
+              );
+            }
+            if (touchedFolderIds.has(activeTarget.folderId)) {
+              void refreshLocalDirectory(activeTarget.address, activeTarget.folderId, {
+                silentError: true,
+              });
+            }
           }
-          if (touchedFolderIds.has(activeTarget.folderId)) {
-            void refreshLocalDirectory(activeTarget.address, activeTarget.folderId, {
-              silentError: true,
-            });
-          }
-        }
+        })();
       } else if (prevStatus !== 'failed' && task.status === 'failed' && task.error?.message) {
         showToast(`传输「${task.title}」失败：${task.error.message}`);
       }
@@ -1097,7 +1179,7 @@ export const App: React.FC = () => {
       void hostBridge.transfer
         .cancel(taskId)
         .then((updated) => {
-          upsertTransferTask(updated);
+          upsertTransferTask(updated, { fromRpcResponse: true });
         })
         .catch((err: unknown) => {
           const message = err instanceof Error ? err.message : '取消传输任务失败';
@@ -1114,8 +1196,7 @@ export const App: React.FC = () => {
       void hostBridge.transfer
         .retry(taskId)
         .then((updated) => {
-          transferStatusMapRef.current.set(updated.id, updated.status);
-          upsertTransferTask(updated);
+          upsertTransferTask(updated, { fromRpcResponse: true });
         })
         .catch((err: unknown) => {
           const message = err instanceof Error ? err.message : '重试传输任务失败';
@@ -1126,9 +1207,17 @@ export const App: React.FC = () => {
   );
 
   const handleClearCompletedTransfers = useCallback(() => {
-    setTransfers((prev) =>
-      prev.filter((t) => t.status === 'pending' || t.status === 'running')
-    );
+    setTransfers((prev) => {
+      const kept = prev.filter((t) => t.status === 'pending' || t.status === 'running');
+      const keptIds = new Set(kept.map((t) => t.id));
+      for (const id of Array.from(transferSnapshotMapRef.current.keys())) {
+        if (!keptIds.has(id)) {
+          transferSnapshotMapRef.current.delete(id);
+          transferStatusMapRef.current.delete(id);
+        }
+      }
+      return kept;
+    });
     if (!isDesktopHost) return;
     void hostBridge.transfer.clearCompleted(true).catch(() => {});
   }, [isDesktopHost]);
@@ -1255,6 +1344,7 @@ export const App: React.FC = () => {
               ...f,
               id: nextId,
               parentId: nextParentId,
+              volumeId: movedNode.volumeId,
               path: nextPath,
               parentPath: nextParentPath,
             };
@@ -1288,6 +1378,7 @@ export const App: React.FC = () => {
     },
     []
   );
+  reconcileMovedLocalSubtreeRef.current = reconcileMovedLocalSubtree;
 
   // File Operations
   const handleNewFolder = useCallback(() => {
@@ -1596,8 +1687,7 @@ export const App: React.FC = () => {
 
             try {
               const task = await enqueueWithResolution(initialResolution);
-              transferStatusMapRef.current.set(task.id, task.status);
-              upsertTransferTask(task);
+              upsertTransferTask(task, { fromRpcResponse: true });
               setTransferPopoverOpen(true);
               enqueuedCount += 1;
               if (mode === 'cut') {
@@ -1633,8 +1723,7 @@ export const App: React.FC = () => {
 
                 try {
                   const retriedTask = await enqueueWithResolution(choice.resolution);
-                  transferStatusMapRef.current.set(retriedTask.id, retriedTask.status);
-                  upsertTransferTask(retriedTask);
+                  upsertTransferTask(retriedTask, { fromRpcResponse: true });
                   setTransferPopoverOpen(true);
                   enqueuedCount += 1;
                   if (mode === 'cut') {

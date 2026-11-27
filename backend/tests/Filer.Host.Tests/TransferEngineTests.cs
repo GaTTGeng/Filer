@@ -595,6 +595,37 @@ public sealed class TransferEngineTests : IDisposable
         Assert.Equal("content:pkg/b.txt", await File.ReadAllTextAsync(Path.Combine(localRoot, "pkg", "b.txt")));
     }
 
+    [Fact]
+    public async Task NfsToNfs_CopyReadOnlyModeDirectory0555_DefersRestrictiveChmodUntilAfterChildrenCopied()
+    {
+        var nfsSrc = new TransferFakeNfsSession();
+        nfsSrc.SeedDirectory("readonly-dir", mode: 0x16D); // 0555
+        nfsSrc.SeedDirectory("readonly-dir/nested", mode: 0x16D); // 0555
+        nfsSrc.SeedFile("readonly-dir/nested/doc.txt", Encoding.UTF8.GetBytes("immutable-doc"));
+
+        var nfsDst = new TransferFakeNfsSession { EnforceParentWritePermissions = true };
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateNfsProvider("nfs-src", nfsSrc));
+        registry.Register(CreateNfsProvider("nfs-dst", nfsDst));
+
+        using var manager = new TransferManager(registry);
+
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/readonly-dir"),
+            Destination = StorageAddress.CreatePosix("nfs-dst", "/readonly-dir"),
+            Operation = TransferOperationKind.Copy,
+            ConflictResolution = ConflictResolution.Fail,
+        });
+
+        var done = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Completed, done.Status);
+        Assert.Equal("immutable-doc", Encoding.UTF8.GetString(nfsDst.GetFileBytes("readonly-dir/nested/doc.txt")));
+        Assert.Equal(0x16Du, nfsDst.GetMode("readonly-dir"));
+        Assert.Equal(0x16Du, nfsDst.GetMode("readonly-dir/nested"));
+    }
+
     private string CreateSubdir(string name)
     {
         var path = Path.Combine(_tempRoot, name);
@@ -674,6 +705,7 @@ public sealed class TransferEngineTests : IDisposable
         public bool IsMounted { get; private set; } = true;
         public int ChunkDelayMs { get; set; }
         public int FailNextWriteCount { get; set; }
+        public bool EnforceParentWritePermissions { get; set; }
         public int WriteSafelyCallCount { get; private set; }
         public int WriteAsyncCallCount { get; private set; }
         public int CommitCallCount { get; private set; }
@@ -683,11 +715,19 @@ public sealed class TransferEngineTests : IDisposable
 
         public Func<string, Stream, CancellationToken, Task>? CustomReadAsyncHandler { get; set; }
 
-        public void SeedDirectory(string relativePath)
+        public void SeedDirectory(string relativePath, uint mode = 0x1ED)
         {
             lock (_lock)
             {
-                _nodes[relativePath] = new FakeNode(NfsType.Dir, 0x1ED, _nextFileId++, null);
+                _nodes[relativePath] = new FakeNode(NfsType.Dir, mode, _nextFileId++, null);
+            }
+        }
+
+        public uint GetMode(string relativePath)
+        {
+            lock (_lock)
+            {
+                return _nodes[relativePath].Mode;
             }
         }
 
@@ -819,6 +859,7 @@ public sealed class TransferEngineTests : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             lock (_lock)
             {
+                EnsureParentWritableNoLock(path);
                 if (_nodes.ContainsKey(path))
                 {
                     throw new NfsException($"Directory '{path}' already exists.", NfsV3Status.Exist);
@@ -986,6 +1027,7 @@ public sealed class TransferEngineTests : IDisposable
             lock (_lock)
             {
                 WriteSafelyCallCount++;
+                EnsureParentWritableNoLock(targetRemotePath);
                 if (FailNextWriteCount > 0)
                 {
                     FailNextWriteCount--;
@@ -1043,6 +1085,21 @@ public sealed class TransferEngineTests : IDisposable
             IsMounted = false;
             IsConnected = false;
             return ValueTask.CompletedTask;
+        }
+
+        private void EnsureParentWritableNoLock(string path)
+        {
+            if (!EnforceParentWritePermissions)
+            {
+                return;
+            }
+
+            var slash = path.LastIndexOf('/');
+            var parentKey = slash > 0 ? path[..slash] : ".";
+            if (_nodes.TryGetValue(parentKey, out var parentNode) && (parentNode.Mode & 0x80) == 0)
+            {
+                throw new NfsException($"Parent directory '{parentKey}' is not writable.", NfsV3Status.Access);
+            }
         }
 
         private static NfsFattr ToFattr(FakeNode node) =>
