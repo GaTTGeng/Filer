@@ -975,6 +975,48 @@ public sealed class TransferEngineTests : IDisposable
         Assert.Equal("INNER-ORIGINAL", await File.ReadAllTextAsync(innerFoo));
     }
 
+    [Fact]
+    public async Task CrossVolumeMove_SourceFileModifiedDuringTransfer_RetainsModifiedSourceAndFails()
+    {
+        var localRoot = CreateSubdir("local-src-modified");
+        var nfsSrc = new TransferFakeNfsSession();
+        nfsSrc.SeedDirectory("batch");
+        nfsSrc.SeedFile("batch/first.txt", Encoding.UTF8.GetBytes("v1"));
+        nfsSrc.SeedFile("batch/second.txt", Encoding.UTF8.GetBytes("second-data"));
+        nfsSrc.CustomReadAsyncHandler = async (path, destination, ct) =>
+        {
+            if (path == "batch/second.txt")
+            {
+                // Replace first.txt on source AFTER first.txt was already copied.
+                nfsSrc.SeedFile("batch/first.txt", Encoding.UTF8.GetBytes("v2-updated-concurrently"));
+            }
+
+            await destination.WriteAsync(nfsSrc.GetFileBytes(path), ct);
+        };
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local-dest", localRoot));
+        registry.Register(CreateNfsProvider("nfs-src", nfsSrc));
+
+        using var manager = new TransferManager(registry);
+
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs-src", "/batch"),
+            Destination = StorageAddress.Create("local-dest", "/batch"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.Fail,
+        });
+
+        var final = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Failed, final.Status);
+        Assert.Equal(StorageErrorCode.InvalidOperation, final.Error?.ErrorCode);
+
+        // Modified source file must be retained with its newer contents instead of being deleted!
+        Assert.True(nfsSrc.Exists("batch/first.txt"));
+        Assert.Equal("v2-updated-concurrently", Encoding.UTF8.GetString(nfsSrc.GetFileBytes("batch/first.txt")));
+    }
+
     private sealed class CaseInsensitiveDestinationWrapper(IStorageProvider inner) : IStorageProvider
     {
         public string VolumeId => inner.VolumeId;
@@ -1477,7 +1519,7 @@ public sealed class TransferEngineTests : IDisposable
         }
 
         private static NfsFattr ToFattr(FakeNode node) =>
-            new(node.Type, node.Type == NfsType.Dir ? 4096 : node.Content?.Length ?? 0, DateTime.UtcNow)
+            new(node.Type, node.Type == NfsType.Dir ? 4096 : node.Content?.Length ?? 0, node.ModifiedAtUtc)
             {
                 Mode = node.Mode,
                 Uid = 1000,
@@ -1491,6 +1533,7 @@ public sealed class TransferEngineTests : IDisposable
             public uint Mode { get; set; } = mode;
             public ulong FileId { get; } = fileId;
             public byte[]? Content { get; } = content;
+            public DateTime ModifiedAtUtc { get; } = DateTime.UtcNow;
         }
     }
 }

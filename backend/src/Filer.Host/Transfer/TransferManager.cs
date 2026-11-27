@@ -436,7 +436,7 @@ public sealed class TransferManager : IDisposable
 
             // Preserve source tree if planning skipped any symlinks/junctions or if any child was skipped.
             var hadSkippedChild = plan.HasSkippedEntries;
-            var copiedSourceFiles = new List<string>(plan.Files.Count);
+            var copiedSourceFiles = new List<CopiedSourceFingerprint>(plan.Files.Count);
             var effectiveChildConflict = reusingPartialRetryDir
                 ? ConflictResolution.Overwrite
                 : conflictResolution;
@@ -491,6 +491,18 @@ public sealed class TransferManager : IDisposable
                     }
                 }
 
+                CopiedSourceFingerprint? sourceFingerprint = null;
+                if (task.Operation == TransferOperationKind.Move)
+                {
+                    var preCopyNode = await sourceProvider.GetNodeAsync(file.SourcePath, ct).ConfigureAwait(false);
+                    sourceFingerprint = new CopiedSourceFingerprint(
+                        file.SourcePath,
+                        preCopyNode.SizeBytes,
+                        preCopyNode.ModifiedAt,
+                        preCopyNode.ChangedAt,
+                        preCopyNode.Inode);
+                }
+
                 var allowOverwriteOnCommit = effectiveChildConflict == ConflictResolution.Overwrite;
 
                 await StreamSingleFileAsync(
@@ -510,7 +522,11 @@ public sealed class TransferManager : IDisposable
                     },
                     ct).ConfigureAwait(false);
 
-                copiedSourceFiles.Add(file.SourcePath);
+                if (sourceFingerprint is not null)
+                {
+                    copiedSourceFiles.Add(sourceFingerprint);
+                }
+
                 task.RecordItemCompleted();
             }
 
@@ -526,20 +542,23 @@ public sealed class TransferManager : IDisposable
                 }
             }
 
-            // Cross-volume Move: delete ONLY the source files that were actually transferred and remove
-            // source directories non-recursively (deepest-first), so skipped links or files added to the
-            // source tree after planning are never deleted.
+            // Cross-volume Move: verify each copied source file is unchanged before deleting it, and remove
+            // source directories non-recursively (deepest-first), so modified sources, skipped links, or
+            // files added after planning are never silently lost.
             if (task.Operation == TransferOperationKind.Move)
             {
+                var modifiedSourcePaths = new List<string>();
                 if (!sourceIsDir)
                 {
                     if (!hadSkippedChild && copiedSourceFiles.Count == 1)
                     {
                         ct.ThrowIfCancellationRequested();
-                        await sourceProvider.DeleteAsync(
-                            sourcePath,
-                            new DeleteOptions { Recursive = false, UseRecycleBin = false },
-                            ct).ConfigureAwait(false);
+                        var deleted = await DeleteSourceFileIfUnchangedAsync(sourceProvider, copiedSourceFiles[0], ct)
+                            .ConfigureAwait(false);
+                        if (!deleted)
+                        {
+                            modifiedSourcePaths.Add(copiedSourceFiles[0].SourcePath);
+                        }
                     }
                 }
                 else
@@ -547,14 +566,16 @@ public sealed class TransferManager : IDisposable
                     foreach (var copiedFile in copiedSourceFiles)
                     {
                         ct.ThrowIfCancellationRequested();
-                        await sourceProvider.DeleteAsync(
-                            copiedFile,
-                            new DeleteOptions { Recursive = false, UseRecycleBin = false },
-                            ct).ConfigureAwait(false);
+                        var deleted = await DeleteSourceFileIfUnchangedAsync(sourceProvider, copiedFile, ct)
+                            .ConfigureAwait(false);
+                        if (!deleted)
+                        {
+                            modifiedSourcePaths.Add(copiedFile.SourcePath);
+                        }
                     }
 
                     // Remove directories deepest-first non-recursively; retain any directory that still
-                    // contains skipped links, skipped files, or newly created files added after planning.
+                    // contains modified sources, skipped links, skipped files, or newly created files.
                     for (var i = plan.Directories.Count - 1; i >= 0; i--)
                     {
                         ct.ThrowIfCancellationRequested();
@@ -568,9 +589,18 @@ public sealed class TransferManager : IDisposable
                         }
                         catch (StorageException ex) when (ex.ErrorCode == StorageErrorCode.DirectoryNotEmpty)
                         {
-                            // Expected when directory still contains skipped links or concurrently added files.
+                            // Expected when directory still contains modified sources, skipped links, or new files.
                         }
                     }
+                }
+
+                if (modifiedSourcePaths.Count > 0)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.InvalidOperation,
+                        $"跨卷移动期间源文件 '{modifiedSourcePaths[0]}' 已被外部修改或替换，已保留该源文件以防数据丢失。",
+                        sourceProvider.VolumeId,
+                        modifiedSourcePaths[0]);
                 }
             }
         }
@@ -581,6 +611,34 @@ public sealed class TransferManager : IDisposable
                 ReleaseDestinationReservation(resolution.ReservationKey);
             }
         }
+    }
+
+    private static async Task<bool> DeleteSourceFileIfUnchangedAsync(
+        IStorageProvider sourceProvider,
+        CopiedSourceFingerprint expected,
+        CancellationToken ct)
+    {
+        var current = await TryGetNodeAsync(sourceProvider, expected.SourcePath, ct).ConfigureAwait(false);
+        if (current is null)
+        {
+            return true;
+        }
+
+        if (current.Kind == FileKind.Folder ||
+            IsSymlinkOrJunction(current) ||
+            current.SizeBytes != expected.SizeBytes ||
+            current.ModifiedAt != expected.ModifiedAt ||
+            (expected.ChangedAt.HasValue && current.ChangedAt != expected.ChangedAt) ||
+            (expected.Inode.HasValue && current.Inode != expected.Inode))
+        {
+            return false;
+        }
+
+        await sourceProvider.DeleteAsync(
+            expected.SourcePath,
+            new DeleteOptions { Recursive = false, UseRecycleBin = false },
+            ct).ConfigureAwait(false);
+        return true;
     }
 
     private async Task StreamSingleFileAsync(
@@ -1486,6 +1544,12 @@ public sealed class TransferManager : IDisposable
 
     private sealed record PlannedDirectory(string SourcePath, string DestPath, int? PosixMode);
     private sealed record PlannedFile(string SourcePath, string DestPath, long SizeBytes, int? PosixMode);
+    private sealed record CopiedSourceFingerprint(
+        string SourcePath,
+        long SizeBytes,
+        DateTimeOffset ModifiedAt,
+        DateTimeOffset? ChangedAt,
+        ulong? Inode);
     private sealed record TransferPlan(
         IReadOnlyList<PlannedDirectory> Directories,
         IReadOnlyList<PlannedFile> Files,
