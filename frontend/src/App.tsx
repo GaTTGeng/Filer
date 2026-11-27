@@ -1659,11 +1659,34 @@ export const App: React.FC = () => {
             if (!sourceAddr) continue;
 
             const sourceVol = volumes.find((v) => v.id === src.volumeId);
+            const invalidBaseName =
+              !src.name ||
+              src.name === '.' ||
+              src.name === '..' ||
+              src.name.includes('/') ||
+              src.name.includes('\0') ||
+              (!targetIsRealNfs && (src.name.includes('\\') || src.name.includes(':')));
+
+            if (invalidBaseName) {
+              showToast(`项目名称「${src.name}」包含目标存储不允许的路径字符，已取消传输`);
+              continue;
+            }
+
+            const combinedDestPath = targetIsRealNfs
+              ? combinePosixStoragePath(targetAddr.path, src.name)
+              : combineStoragePath(targetAddr.path, src.name);
+            const expectedParentPath = normalizeStoragePath(targetAddr.path, targetIsRealNfs);
+            const actualParentPath =
+              getParentStoragePath(combinedDestPath, targetIsRealNfs) ?? STORAGE_ROOT_PATH;
+
+            if (actualParentPath !== expectedParentPath) {
+              showToast(`项目名称「${src.name}」解析后超出目标目录范围，已取消传输`);
+              continue;
+            }
+
             const destAddr: StorageAddress = {
               volumeId: targetAddr.volumeId,
-              path: targetIsRealNfs
-                ? combinePosixStoragePath(targetAddr.path, src.name)
-                : combineStoragePath(targetAddr.path, src.name),
+              path: combinedDestPath,
             };
             const isSameFolderDuplicate =
               mode === 'copy' && src.parentId === targetFolderId;

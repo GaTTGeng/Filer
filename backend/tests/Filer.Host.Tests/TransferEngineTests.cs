@@ -797,6 +797,49 @@ public sealed class TransferEngineTests : IDisposable
         Assert.True(nfsSrc.Exists("docs/report.txt."));
     }
 
+    [Fact]
+    public async Task LocalToLocalCopy_PreservesModificationTimeAndUnixExecutableMode()
+    {
+        var rootA = CreateSubdir("meta-a");
+        var rootB = CreateSubdir("meta-b");
+        var srcPath = Path.Combine(rootA, "deploy.sh");
+        await File.WriteAllTextAsync(srcPath, "#!/bin/sh\necho hi\n");
+
+        var expectedWriteUtc = new DateTime(2024, 5, 10, 8, 30, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(srcPath, expectedWriteUtc);
+        var expectedMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                           UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                           UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(srcPath, expectedMode);
+        }
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local-a", rootA));
+        registry.Register(CreateLocalProvider("local-b", rootB));
+
+        using var manager = new TransferManager(registry);
+
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.Create("local-a", "/deploy.sh"),
+            Destination = StorageAddress.Create("local-b", "/deploy.sh"),
+            Operation = TransferOperationKind.Copy,
+            ConflictResolution = ConflictResolution.Fail,
+        });
+
+        var done = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Completed, done.Status);
+
+        var destPath = Path.Combine(rootB, "deploy.sh");
+        Assert.Equal(expectedWriteUtc, File.GetLastWriteTimeUtc(destPath));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(expectedMode, File.GetUnixFileMode(destPath));
+        }
+    }
+
     private sealed class CaseInsensitiveDestinationWrapper(IStorageProvider inner) : IStorageProvider
     {
         public string VolumeId => inner.VolumeId;

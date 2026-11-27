@@ -584,6 +584,29 @@ public sealed class TransferManager : IDisposable
                 ? tempFileName
                 : Path.Combine(parentDir, tempFileName);
 
+            DateTime? preservedLastWriteUtc = null;
+            UnixFileMode? preservedUnixMode = null;
+            if (sourceProvider is LocalStorageProvider localSrc)
+            {
+                var srcIoPath = WindowsLongPath.ToIoPath(localSrc.ToNativePath(sourcePath));
+                try
+                {
+                    preservedLastWriteUtc = File.GetLastWriteTimeUtc(srcIoPath);
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        preservedUnixMode = File.GetUnixFileMode(srcIoPath);
+                    }
+                }
+                catch
+                {
+                    // Best-effort metadata capture; streaming will still surface missing/unreadable source files.
+                }
+            }
+            else if (!OperatingSystem.IsWindows() && posixMode is int remotePosixMode)
+            {
+                preservedUnixMode = (UnixFileMode)(remotePosixMode & 0x0FFF);
+            }
+
             var committed = false;
             try
             {
@@ -612,6 +635,32 @@ public sealed class TransferManager : IDisposable
                 }
 
                 ct.ThrowIfCancellationRequested();
+
+                // Restore source modification time and Unix permissions on the staged file before atomic commit.
+                if (preservedUnixMode.HasValue && !OperatingSystem.IsWindows())
+                {
+                    try
+                    {
+                        File.SetUnixFileMode(tempIoPath, preservedUnixMode.Value);
+                    }
+                    catch
+                    {
+                        // Best-effort permission restoration.
+                    }
+                }
+
+                if (preservedLastWriteUtc.HasValue)
+                {
+                    try
+                    {
+                        File.SetLastWriteTimeUtc(tempIoPath, preservedLastWriteUtc.Value);
+                    }
+                    catch
+                    {
+                        // Best-effort timestamp restoration.
+                    }
+                }
+
                 try
                 {
                     File.Move(tempIoPath, destIoPath, overwrite: allowOverwrite);
