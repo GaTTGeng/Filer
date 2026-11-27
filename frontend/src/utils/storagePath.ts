@@ -67,8 +67,11 @@ export function getStoragePathSegments(
   return normalized === STORAGE_ROOT_PATH ? [] : normalized.slice(1).split('/');
 }
 
-export function getParentStoragePath(path?: string | null): string | null {
-  const normalized = normalizeStoragePath(path);
+export function getParentStoragePath(
+  path?: string | null,
+  preserveBackslashes = false
+): string | null {
+  const normalized = normalizeStoragePath(path, preserveBackslashes);
   if (normalized === STORAGE_ROOT_PATH) {
     return null;
   }
@@ -76,8 +79,11 @@ export function getParentStoragePath(path?: string | null): string | null {
   return lastSlash <= 0 ? STORAGE_ROOT_PATH : normalized.slice(0, lastSlash);
 }
 
-export function getStorageFileName(path?: string | null): string {
-  const normalized = normalizeStoragePath(path);
+export function getStorageFileName(
+  path?: string | null,
+  preserveBackslashes = false
+): string {
+  const normalized = normalizeStoragePath(path, preserveBackslashes);
   if (normalized === STORAGE_ROOT_PATH) {
     return '';
   }
@@ -93,6 +99,24 @@ export function combineStoragePath(basePath: string | null | undefined, ...segme
     }
     const cleaned = segment.replace(/\\/g, '/').replace(/^\/+/, '');
     current = normalizeStoragePath(current === STORAGE_ROOT_PATH ? `/${cleaned}` : `${current}/${cleaned}`);
+  }
+  return current;
+}
+
+export function combinePosixStoragePath(
+  basePath: string | null | undefined,
+  ...segments: string[]
+): string {
+  let current = normalizeStoragePath(basePath, true);
+  for (const segment of segments) {
+    if (!segment) {
+      continue;
+    }
+    const cleaned = segment.replace(/^\/+/, '');
+    current = normalizeStoragePath(
+      current === STORAGE_ROOT_PATH ? `/${cleaned}` : `${current}/${cleaned}`,
+      true
+    );
   }
   return current;
 }

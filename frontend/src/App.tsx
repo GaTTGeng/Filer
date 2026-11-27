@@ -38,6 +38,7 @@ import {
 } from './bridge/hostBridge';
 import {
   STORAGE_ROOT_PATH,
+  combinePosixStoragePath,
   combineStoragePath,
   getParentStoragePath,
   getStoragePathSegments,
@@ -117,16 +118,19 @@ const MOCK_LOCAL_VOLUME_IDS = new Set(
   INITIAL_VOLUMES.filter((v) => v.category === 'local').map((v) => v.id)
 );
 
-function parseStorageNodeId(nodeId: string): StorageAddress | null {
+function parseStorageNodeId(
+  nodeId: string,
+  preserveBackslashes?: boolean
+): StorageAddress | null {
   const idx = nodeId.indexOf(':');
   if (idx <= 0) return null;
   const volumeId = nodeId.slice(0, idx);
   const rawPath = nodeId.slice(idx + 1);
-  const preserveBackslashes = volumeId.startsWith('vol-nfs-');
+  const shouldPreserveBackslashes = preserveBackslashes ?? volumeId.startsWith('vol-nfs-');
   try {
     return {
       volumeId,
-      path: normalizeStoragePath(rawPath, preserveBackslashes),
+      path: normalizeStoragePath(rawPath, shouldPreserveBackslashes),
     };
   } catch {
     return null;
@@ -1408,7 +1412,8 @@ export const App: React.FC = () => {
     }
 
     if (isRealLocalVolume(parentNode.volumeId) || isRealNfsVolume(parentNode.volumeId)) {
-      const parentAddr = parseStorageNodeId(parentId);
+      const isNfs = isRealNfsVolume(parentNode.volumeId);
+      const parentAddr = parseStorageNodeId(parentId, isNfs);
       if (!parentAddr) return;
 
       void (async () => {
@@ -1417,7 +1422,9 @@ export const App: React.FC = () => {
         for (let attempt = 0; attempt < 20; attempt++) {
           const targetAddress: StorageAddress = {
             volumeId: parentAddr.volumeId,
-            path: combineStoragePath(parentAddr.path, candidateName),
+            path: isNfs
+              ? combinePosixStoragePath(parentAddr.path, candidateName)
+              : combineStoragePath(parentAddr.path, candidateName),
           };
           try {
             const created = await hostBridge.storage.createDirectory(targetAddress);
@@ -1501,28 +1508,35 @@ export const App: React.FC = () => {
         return;
       }
 
+      const isNfs = isRealNfsVolume(target.volumeId);
       if (
         trimmed === '.' ||
         trimmed === '..' ||
         trimmed.includes('/') ||
-        trimmed.includes('\\') ||
+        (!isNfs && trimmed.includes('\\')) ||
         trimmed.includes('\0')
       ) {
-        showToast('名称不能包含路径分隔符（/、\\）或为保留路径（. / ..）');
+        showToast(
+          isNfs
+            ? '名称不能包含路径分隔符（/）或为保留路径（. / ..）'
+            : '名称不能包含路径分隔符（/、\\）或为保留路径（. / ..）'
+        );
         return;
       }
 
-      if (isRealLocalVolume(target.volumeId) || isRealNfsVolume(target.volumeId)) {
-        const sourceAddr = parseStorageNodeId(target.id);
+      if (isRealLocalVolume(target.volumeId) || isNfs) {
+        const sourceAddr = parseStorageNodeId(target.id, isNfs);
         if (!sourceAddr) return;
-        const parentPath = getParentStoragePath(sourceAddr.path);
+        const parentPath = getParentStoragePath(sourceAddr.path, isNfs);
         if (parentPath === null) {
           showToast('无法重命名磁盘根目录');
           return;
         }
         const destAddr: StorageAddress = {
           volumeId: sourceAddr.volumeId,
-          path: combineStoragePath(parentPath, trimmed),
+          path: isNfs
+            ? combinePosixStoragePath(parentPath, trimmed)
+            : combineStoragePath(parentPath, trimmed),
         };
 
         void (async () => {
@@ -1643,7 +1657,8 @@ export const App: React.FC = () => {
           return;
         }
 
-        const targetAddr = parseStorageNodeId(targetFolderId);
+        const isNfsTransfer = targetIsRealNfs;
+        const targetAddr = parseStorageNodeId(targetFolderId, isNfsTransfer);
         if (!targetAddr) return;
 
         void (async () => {
@@ -1656,13 +1671,15 @@ export const App: React.FC = () => {
 
           for (let i = 0; i < sourceNodes.length; i++) {
             const src = sourceNodes[i];
-            const sourceAddr = parseStorageNodeId(src.id);
+            const sourceAddr = parseStorageNodeId(src.id, isNfsTransfer);
             if (!sourceAddr) continue;
             if (src.parentId) touchedParentIds.add(src.parentId);
 
             const destAddr: StorageAddress = {
               volumeId: targetAddr.volumeId,
-              path: combineStoragePath(targetAddr.path, src.name),
+              path: isNfsTransfer
+                ? combinePosixStoragePath(targetAddr.path, src.name)
+                : combineStoragePath(targetAddr.path, src.name),
             };
             const isSameFolderDuplicate =
               mode === 'copy' && src.parentId === targetFolderId;
@@ -1861,7 +1878,7 @@ export const App: React.FC = () => {
       const touchedParentIds = new Set<string>();
 
       for (const node of realTargets) {
-        const addr = parseStorageNodeId(node.id);
+        const addr = parseStorageNodeId(node.id, isRealNfsVolume(node.volumeId));
         if (!addr) continue;
         if (node.parentId) touchedParentIds.add(node.parentId);
         try {
