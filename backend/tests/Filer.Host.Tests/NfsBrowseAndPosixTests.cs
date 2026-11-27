@@ -694,6 +694,24 @@ public sealed class NfsBrowseAndPosixTests
             return Task.CompletedTask;
         }
 
+        public Task WriteSafelyAsync(string targetRemotePath, Stream source, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
+        public Task WriteAsync(string targetRemotePath, Stream source, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
+        public Task CommitAsync(string remotePath, ulong offset = 0, uint count = 0, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
         public ValueTask DisposeAsync()
         {
             IsMounted = false;

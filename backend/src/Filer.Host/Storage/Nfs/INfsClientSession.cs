@@ -57,6 +57,12 @@ public interface INfsClientSession : IAsyncDisposable
         CancellationToken cancellationToken = default);
 
     Task ReadAsync(string sourceRemotePath, Stream destination, CancellationToken cancellationToken = default);
+
+    Task WriteSafelyAsync(string targetRemotePath, Stream source, CancellationToken cancellationToken = default);
+
+    Task WriteAsync(string targetRemotePath, Stream source, CancellationToken cancellationToken = default);
+
+    Task CommitAsync(string remotePath, ulong offset = 0, uint count = 0, CancellationToken cancellationToken = default);
 }
 
 public interface INfsClientFactory
@@ -148,6 +154,15 @@ public sealed class NfsSharpClientSession : INfsClientSession
 
     public Task ReadAsync(string sourceRemotePath, Stream destination, CancellationToken cancellationToken = default) =>
         _client.ReadAsync(sourceRemotePath, destination, cancellationToken);
+
+    public Task WriteSafelyAsync(string targetRemotePath, Stream source, CancellationToken cancellationToken = default) =>
+        _client.WriteSafelyAsync(targetRemotePath, source, cancellationToken);
+
+    public Task WriteAsync(string targetRemotePath, Stream source, CancellationToken cancellationToken = default) =>
+        _client.WriteAsync(targetRemotePath, source, cancellationToken);
+
+    public Task CommitAsync(string remotePath, ulong offset = 0, uint count = 0, CancellationToken cancellationToken = default) =>
+        _client.CommitAsync(remotePath, offset, count, cancellationToken);
 
     public async ValueTask DisposeAsync()
     {

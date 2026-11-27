@@ -1,0 +1,1455 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
+using Filer.Host.Storage;
+using Filer.Host.Storage.Local;
+
+namespace Filer.Host.Transfer;
+
+/// <summary>
+/// Unified asynchronous cross-storage transfer engine supporting single files and recursive directory
+/// trees across Local ↔ Local, Local ↔ NFS, and NFS ↔ NFS with bounded memory usage, real-time
+/// progress/throughput reporting, cancellation with temp-file cleanup, retry, and conflict resolution.
+/// </summary>
+public sealed class TransferManager : IDisposable
+{
+    public const int DefaultMaxConcurrency = 2;
+    public const int DefaultStreamBufferSize = 128 * 1024;
+    public static readonly TimeSpan DefaultProgressInterval = TimeSpan.FromMilliseconds(100);
+    private const int MaxDirectoryDepth = 128;
+
+    private readonly StorageRegistry _storageRegistry;
+    private readonly SemaphoreSlim _concurrencyGate;
+    private readonly TimeSpan _progressInterval;
+    private readonly int _streamBufferSize;
+    private readonly ConcurrentDictionary<string, ManagedTransferTask> _tasks = new(StringComparer.Ordinal);
+    private long _sequence;
+    private bool _disposed;
+
+    public event EventHandler<TransferTaskDto>? TaskUpdated;
+
+    public TransferManager(
+        StorageRegistry storageRegistry,
+        int maxConcurrency = DefaultMaxConcurrency,
+        TimeSpan? progressInterval = null,
+        int streamBufferSize = DefaultStreamBufferSize)
+    {
+        _storageRegistry = storageRegistry ?? throw new ArgumentNullException(nameof(storageRegistry));
+        _concurrencyGate = new SemaphoreSlim(Math.Max(1, maxConcurrency), Math.Max(1, maxConcurrency));
+        _progressInterval = progressInterval ?? DefaultProgressInterval;
+        _streamBufferSize = Math.Clamp(streamBufferSize, 4 * 1024, 1024 * 1024);
+    }
+
+    public async Task<TransferTaskDto> EnqueueAsync(
+        TransferEnqueueRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(request);
+
+        if (request.Source is null || request.Destination is null)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidPath,
+                "传输任务必须同时提供源路径（source）与目标路径（destination）。");
+        }
+
+        var sourceProvider = _storageRegistry.GetProvider(request.Source.VolumeId);
+        var destProvider = _storageRegistry.GetProvider(request.Destination.VolumeId);
+
+        var sourceAddress = NormalizeForProvider(sourceProvider, request.Source);
+        var destAddress = NormalizeForProvider(destProvider, request.Destination);
+
+        if (IsRoot(sourceProvider, sourceAddress.Path) || IsRoot(destProvider, destAddress.Path))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "无法对存储卷根目录执行传输操作。",
+                sourceAddress.VolumeId,
+                sourceAddress.Path);
+        }
+
+        EnsureWritable(destProvider, destAddress.Path);
+        if (request.Operation == TransferOperationKind.Move)
+        {
+            EnsureWritable(sourceProvider, sourceAddress.Path);
+        }
+
+        var sourceNode = await _storageRegistry.GetNodeAsync(sourceAddress, cancellationToken).ConfigureAwait(false);
+        ValidateHierarchy(sourceProvider, destProvider, sourceAddress.Path, destAddress.Path, sourceNode.Kind == FileKind.Folder, request.Operation);
+
+        // Pre-flight conflict check when ConflictResolution.Fail is requested so the UI can immediately
+        // prompt the user with ConflictDialog before queuing a task that would immediately fail.
+        if (request.ConflictResolution == ConflictResolution.Fail)
+        {
+            var existingDest = await TryGetNodeAsync(destProvider, destAddress.Path, cancellationToken).ConfigureAwait(false);
+            if (existingDest is not null)
+            {
+                throw new StorageException(
+                    StorageErrorCode.AlreadyExists,
+                    $"目标位置已存在同名项目 '{GetFileName(destProvider, destAddress.Path)}'。",
+                    destAddress.VolumeId,
+                    destAddress.Path);
+            }
+        }
+
+        var sourceLabel = string.IsNullOrWhiteSpace(request.SourceLabel)
+            ? await ResolveVolumeLabelAsync(sourceProvider, cancellationToken).ConfigureAwait(false)
+            : request.SourceLabel.Trim();
+        var targetLabel = string.IsNullOrWhiteSpace(request.TargetLabel)
+            ? await ResolveVolumeLabelAsync(destProvider, cancellationToken).ConfigureAwait(false)
+            : request.TargetLabel.Trim();
+
+        var title = string.IsNullOrWhiteSpace(request.Title)
+            ? sourceNode.Name
+            : request.Title.Trim();
+
+        var protocolHint = BuildProtocolHint(sourceProvider, destProvider, request.Operation);
+        var id = $"tx-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}-{Interlocked.Increment(ref _sequence)}";
+
+        var managed = new ManagedTransferTask(
+            id: id,
+            title: title,
+            sourceLabel: sourceLabel,
+            targetLabel: targetLabel,
+            source: sourceAddress,
+            originalDestination: destAddress,
+            operation: request.Operation,
+            conflictResolution: request.ConflictResolution,
+            protocolHint: protocolHint,
+            initialTotalBytes: sourceNode.Kind == FileKind.Folder ? 0 : Math.Max(0, sourceNode.SizeBytes));
+
+        _tasks[id] = managed;
+        var initialDto = managed.CreateSnapshot();
+        EmitTaskUpdated(initialDto);
+        StartExecution(managed);
+        return initialDto;
+    }
+
+    public IReadOnlyList<TransferTaskDto> ListTasks()
+    {
+        return _tasks.Values
+            .Select(t => t.CreateSnapshot())
+            .OrderByDescending(t => t.CreatedAtUtc)
+            .ThenByDescending(t => t.Id, StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    public TransferTaskDto GetTask(string taskId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+        if (!_tasks.TryGetValue(taskId.Trim(), out var managed))
+        {
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"未找到传输任务 '{taskId}'。");
+        }
+
+        return managed.CreateSnapshot();
+    }
+
+    public TransferTaskDto Cancel(string taskId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+        if (!_tasks.TryGetValue(taskId.Trim(), out var managed))
+        {
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"未找到传输任务 '{taskId}'。");
+        }
+
+        var (snapshot, shouldEmit) = managed.RequestCancel();
+        if (shouldEmit)
+        {
+            EmitTaskUpdated(snapshot);
+        }
+
+        return snapshot;
+    }
+
+    public Task<TransferTaskDto> RetryAsync(
+        string taskId,
+        ConflictResolution? overrideConflictResolution = null,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!_tasks.TryGetValue(taskId.Trim(), out var managed))
+        {
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"未找到传输任务 '{taskId}'。");
+        }
+
+        var snapshot = managed.PrepareRetry(overrideConflictResolution);
+        EmitTaskUpdated(snapshot);
+        StartExecution(managed);
+        return Task.FromResult(snapshot);
+    }
+
+    public int ClearCompleted(bool includeFailedAndCancelled = false)
+    {
+        var removed = 0;
+        foreach (var kvp in _tasks)
+        {
+            var status = kvp.Value.GetStatus();
+            var isRemovable = status == TransferTaskStatus.Completed ||
+                (includeFailedAndCancelled && status is TransferTaskStatus.Failed or TransferTaskStatus.Cancelled);
+
+            if (isRemovable && _tasks.TryRemove(kvp.Key, out var task))
+            {
+                task.Dispose();
+                removed++;
+            }
+        }
+
+        return removed;
+    }
+
+    private void StartExecution(ManagedTransferTask task)
+    {
+        _ = Task.Run(() => ExecuteTaskAsync(task), CancellationToken.None);
+    }
+
+    private async Task ExecuteTaskAsync(ManagedTransferTask task)
+    {
+        var acquired = false;
+        CancellationToken ct;
+        try
+        {
+            ct = task.GetToken();
+            await _concurrencyGate.WaitAsync(ct).ConfigureAwait(false);
+            acquired = true;
+            ct.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException)
+        {
+            var cancelled = task.MarkCancelled();
+            if (cancelled is not null)
+            {
+                EmitTaskUpdated(cancelled);
+            }
+            return;
+        }
+        catch (ObjectDisposedException)
+        {
+            var cancelled = task.MarkCancelled();
+            if (cancelled is not null)
+            {
+                EmitTaskUpdated(cancelled);
+            }
+            return;
+        }
+
+        try
+        {
+            var running = task.MarkRunning();
+            if (running is null)
+            {
+                return;
+            }
+
+            EmitTaskUpdated(running);
+            await RunTransferCoreAsync(task, ct).ConfigureAwait(false);
+
+            var completed = task.MarkCompleted();
+            if (completed is not null)
+            {
+                EmitTaskUpdated(completed);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || _disposed)
+        {
+            var cancelled = task.MarkCancelled();
+            if (cancelled is not null)
+            {
+                EmitTaskUpdated(cancelled);
+            }
+        }
+        catch (StorageException ex) when (ex.ErrorCode == StorageErrorCode.Cancelled && (ct.IsCancellationRequested || _disposed))
+        {
+            var cancelled = task.MarkCancelled();
+            if (cancelled is not null)
+            {
+                EmitTaskUpdated(cancelled);
+            }
+        }
+        catch (StorageException ex)
+        {
+            var failed = task.MarkFailed(ex.ToErrorPayload());
+            if (failed is not null)
+            {
+                EmitTaskUpdated(failed);
+            }
+        }
+        catch (Exception ex)
+        {
+            var storageEx = StorageErrorMapper.FromException(ex, task.Source.VolumeId, task.Source.Path);
+            var failed = task.MarkFailed(storageEx.ToErrorPayload());
+            if (failed is not null)
+            {
+                EmitTaskUpdated(failed);
+            }
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try
+                {
+                    _concurrencyGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Manager was disposed while task was shutting down.
+                }
+            }
+        }
+    }
+
+    private async Task RunTransferCoreAsync(ManagedTransferTask task, CancellationToken ct)
+    {
+        var sourceProvider = _storageRegistry.GetProvider(task.Source.VolumeId);
+        var destProvider = _storageRegistry.GetProvider(task.OriginalDestination.VolumeId);
+        var sourcePath = task.Source.Path;
+        var requestedDestPath = task.OriginalDestination.Path;
+        var conflictResolution = task.GetConflictResolution();
+
+        EnsureWritable(destProvider, requestedDestPath);
+        if (task.Operation == TransferOperationKind.Move)
+        {
+            EnsureWritable(sourceProvider, sourcePath);
+        }
+
+        var sourceNode = await sourceProvider.GetNodeAsync(sourcePath, ct).ConfigureAwait(false);
+        var sourceIsDir = sourceNode.Kind == FileKind.Folder;
+        ValidateHierarchy(sourceProvider, destProvider, sourcePath, requestedDestPath, sourceIsDir, task.Operation);
+
+        // Fast-path: same-volume Move uses native metadata rename (File.Move/Directory.Move or NFSv3 RENAME).
+        if (task.Operation == TransferOperationKind.Move &&
+            string.Equals(sourceProvider.VolumeId, destProvider.VolumeId, StringComparison.Ordinal))
+        {
+            var totalBytes = sourceIsDir ? 0 : Math.Max(0, sourceNode.SizeBytes);
+            EmitTaskUpdated(task.UpdatePlan(totalBytes, totalItems: 1, currentItemName: sourceNode.Name));
+
+            var movedNode = await sourceProvider.MoveAsync(
+                sourcePath,
+                requestedDestPath,
+                conflictResolution,
+                ct).ConfigureAwait(false);
+
+            var movedDest = NormalizeForProvider(destProvider, new StorageAddress
+            {
+                VolumeId = destProvider.VolumeId,
+                Path = movedNode.Path,
+            });
+            task.UpdateTarget(movedDest);
+            task.RecordItemCompleted();
+            if (totalBytes > 0)
+            {
+                task.AddTransferredBytes(totalBytes, _progressInterval, out _);
+            }
+            return;
+        }
+
+        // Resolve top-level destination conflict before scanning/copying.
+        var (finalDestPath, topLevelSkipped, destAlreadyExistsAsDir) = await ResolveTopLevelConflictAsync(
+            sourceProvider,
+            destProvider,
+            sourcePath,
+            requestedDestPath,
+            sourceIsDir,
+            conflictResolution,
+            ct).ConfigureAwait(false);
+
+        if (topLevelSkipped)
+        {
+            EmitTaskUpdated(task.UpdatePlan(0, totalItems: 0, currentItemName: sourceNode.Name));
+            return;
+        }
+
+        if (!string.Equals(finalDestPath, requestedDestPath, StringComparison.Ordinal))
+        {
+            task.UpdateTarget(NormalizeForProvider(destProvider, new StorageAddress
+            {
+                VolumeId = destProvider.VolumeId,
+                Path = finalDestPath,
+            }));
+        }
+
+        // Build transfer plan (single file or recursive directory tree) to know exact totalBytes and totalItems.
+        var plan = await BuildTransferPlanAsync(
+            sourceProvider,
+            destProvider,
+            sourceNode,
+            sourcePath,
+            finalDestPath,
+            ct).ConfigureAwait(false);
+
+        EmitTaskUpdated(task.UpdatePlan(plan.TotalBytes, plan.Files.Count + (plan.Files.Count == 0 ? plan.Directories.Count : 0), sourceNode.Name));
+
+        // Create planned directories on destination.
+        foreach (var dir in plan.Directories)
+        {
+            ct.ThrowIfCancellationRequested();
+            await EnsureDirectoryCreatedAsync(destProvider, dir.DestPath, dir.PosixMode, ct).ConfigureAwait(false);
+        }
+
+        var hadSkippedChild = false;
+
+        // Stream each file with bounded memory and real-time progress reporting.
+        foreach (var file in plan.Files)
+        {
+            ct.ThrowIfCancellationRequested();
+            var itemName = GetFileName(sourceProvider, file.SourcePath);
+            task.SetCurrentItem(itemName);
+
+            var targetFilePath = file.DestPath;
+            if (destAlreadyExistsAsDir)
+            {
+                var existingChild = await TryGetNodeAsync(destProvider, targetFilePath, ct).ConfigureAwait(false);
+                if (existingChild is not null)
+                {
+                    switch (conflictResolution)
+                    {
+                        case ConflictResolution.Fail:
+                            throw new StorageException(
+                                StorageErrorCode.AlreadyExists,
+                                $"目标文件 '{targetFilePath}' 已存在。",
+                                destProvider.VolumeId,
+                                targetFilePath);
+
+                        case ConflictResolution.Skip:
+                            hadSkippedChild = true;
+                            task.RecordItemCompleted();
+                            continue;
+
+                        case ConflictResolution.KeepBoth:
+                            targetFilePath = await GenerateUniqueSiblingPathAsync(destProvider, targetFilePath, isDirectory: false, ct)
+                                .ConfigureAwait(false);
+                            break;
+
+                        case ConflictResolution.Overwrite:
+                            if (existingChild.Kind == FileKind.Folder)
+                            {
+                                throw new StorageException(
+                                    StorageErrorCode.IsADirectory,
+                                    $"无法用文件覆盖现有文件夹 '{itemName}'。",
+                                    destProvider.VolumeId,
+                                    targetFilePath);
+                            }
+                            break;
+                    }
+                }
+            }
+
+            await StreamSingleFileAsync(
+                sourceProvider,
+                destProvider,
+                file.SourcePath,
+                targetFilePath,
+                file.SizeBytes,
+                file.PosixMode,
+                delta =>
+                {
+                    if (task.AddTransferredBytes(delta, _progressInterval, out var snapshot) && snapshot is not null)
+                    {
+                        EmitTaskUpdated(snapshot);
+                    }
+                },
+                ct).ConfigureAwait(false);
+
+            task.RecordItemCompleted();
+        }
+
+        // Cross-volume Move: delete source only after all destination files are safely written and committed.
+        if (task.Operation == TransferOperationKind.Move && !hadSkippedChild)
+        {
+            ct.ThrowIfCancellationRequested();
+            await sourceProvider.DeleteAsync(
+                sourcePath,
+                new DeleteOptions { Recursive = true, UseRecycleBin = false },
+                ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task StreamSingleFileAsync(
+        IStorageProvider sourceProvider,
+        IStorageProvider destProvider,
+        string sourcePath,
+        string destPath,
+        long expectedLength,
+        int? posixMode,
+        Action<long> onProgress,
+        CancellationToken ct)
+    {
+        // Case 1: Destination is Local -> stage into a sibling temp file and atomically replace target on commit.
+        // On cancellation or failure, delete the temp file so existing destination files are never corrupted.
+        if (destProvider is LocalStorageProvider localDest)
+        {
+            var destIoPath = WindowsLongPath.ToIoPath(localDest.ToNativePath(destPath));
+            var parentDir = Path.GetDirectoryName(destIoPath);
+            if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            var tempFileName = $".filer-part-{Guid.NewGuid():N}";
+            var tempIoPath = string.IsNullOrEmpty(parentDir)
+                ? tempFileName
+                : Path.Combine(parentDir, tempFileName);
+
+            var committed = false;
+            try
+            {
+                await using (var tempFileStream = new FileStream(
+                    tempIoPath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 64 * 1024,
+                    useAsync: true))
+                await using (var progressDest = new ProgressTrackingStream(tempFileStream, trackReads: false, onProgress, leaveOpen: true))
+                {
+                    if (sourceProvider is IStreamForwardStorageProvider streamForwarder)
+                    {
+                        // NFS -> Local: stream via NfsClient.ReadAsync directly into local temp file.
+                        await streamForwarder.CopyToStreamAsync(sourcePath, progressDest, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        // Local -> Local (copy or cross-volume move): bounded-buffer streaming copy.
+                        await using var sourceStream = await sourceProvider.OpenReadAsync(sourcePath, ct).ConfigureAwait(false);
+                        await CopyStreamBoundedAsync(sourceStream, progressDest, _streamBufferSize, ct).ConfigureAwait(false);
+                    }
+
+                    await tempFileStream.FlushAsync(ct).ConfigureAwait(false);
+                }
+
+                ct.ThrowIfCancellationRequested();
+                File.Move(tempIoPath, destIoPath, overwrite: true);
+                committed = true;
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    TryDeleteLocalTempFile(tempIoPath);
+                }
+            }
+
+            return;
+        }
+
+        // Case 2: Destination supports IStreamSinkStorageProvider (e.g., NfsStorageProvider via WriteSafelyAsync + COMMIT).
+        if (destProvider is IStreamSinkStorageProvider streamSink)
+        {
+            await using var sourceStream = await sourceProvider.OpenReadAsync(sourcePath, ct).ConfigureAwait(false);
+            await using var progressSource = new ProgressTrackingStream(sourceStream, trackReads: true, onProgress, leaveOpen: true);
+
+            var writeOptions = new WriteFileOptions
+            {
+                Overwrite = true,
+                ExpectedLength = expectedLength,
+                PosixMode = destProvider.Capabilities.SupportsPosixMode ? posixMode : null,
+            };
+
+            await streamSink.WriteFromStreamAsync(destPath, progressSource, writeOptions, ct).ConfigureAwait(false);
+            return;
+        }
+
+        // Case 3: Generic fallback for any future IStorageProvider implementing OpenReadAsync + OpenWriteAsync.
+        await using (var sourceStream = await sourceProvider.OpenReadAsync(sourcePath, ct).ConfigureAwait(false))
+        await using (var destStream = await destProvider.OpenWriteAsync(
+            destPath,
+            new WriteFileOptions
+            {
+                Overwrite = true,
+                ExpectedLength = expectedLength,
+                PosixMode = destProvider.Capabilities.SupportsPosixMode ? posixMode : null,
+            },
+            ct).ConfigureAwait(false))
+        await using (var progressDest = new ProgressTrackingStream(destStream, trackReads: false, onProgress, leaveOpen: true))
+        {
+            await CopyStreamBoundedAsync(sourceStream, progressDest, _streamBufferSize, ct).ConfigureAwait(false);
+            await destStream.FlushAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task CopyStreamBoundedAsync(
+        Stream source,
+        Stream destination,
+        int bufferSize,
+        CancellationToken ct)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var bytesRead = await source.ReadAsync(buffer.AsMemory(0, bufferSize), ct).ConfigureAwait(false);
+                if (bytesRead <= 0)
+                {
+                    break;
+                }
+
+                await destination.WriteAsync(buffer.AsMemory(0, bytesRead), ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static async Task<TransferPlan> BuildTransferPlanAsync(
+        IStorageProvider sourceProvider,
+        IStorageProvider destProvider,
+        FileNodeDto sourceNode,
+        string sourceRootPath,
+        string destRootPath,
+        CancellationToken ct)
+    {
+        var directories = new List<PlannedDirectory>();
+        var files = new List<PlannedFile>();
+        long totalBytes = 0;
+
+        if (sourceNode.Kind != FileKind.Folder)
+        {
+            var size = Math.Max(0, sourceNode.SizeBytes);
+            files.Add(new PlannedFile(sourceRootPath, destRootPath, size, sourceNode.PosixMode));
+            return new TransferPlan(directories, files, size);
+        }
+
+        directories.Add(new PlannedDirectory(destRootPath, sourceNode.PosixMode));
+
+        var stack = new Stack<(string SrcDir, string DstDir, int Depth)>();
+        stack.Push((sourceRootPath, destRootPath, 0));
+
+        while (stack.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (currentSrcDir, currentDstDir, depth) = stack.Pop();
+            if (depth > MaxDirectoryDepth)
+            {
+                throw new StorageException(
+                    StorageErrorCode.InvalidOperation,
+                    $"目录嵌套层级超过安全上限（{MaxDirectoryDepth}），已中止遍历。",
+                    sourceProvider.VolumeId,
+                    currentSrcDir);
+            }
+
+            var listing = await sourceProvider.ListDirectoryAsync(
+                currentSrcDir,
+                new ListDirectoryOptions { IncludeHidden = true, ResolveSymlinks = false },
+                ct).ConfigureAwait(false);
+
+            foreach (var entry in listing.Entries)
+            {
+                ct.ThrowIfCancellationRequested();
+                var childSrcPath = CombinePath(sourceProvider, currentSrcDir, entry.Name);
+                var childDstPath = CombinePath(destProvider, currentDstDir, entry.Name);
+
+                // Never recurse into symlinks or junctions to prevent directory cycles.
+                if (entry.Kind == FileKind.Symlink || entry.IsSymlink == true || entry.IsJunction == true)
+                {
+                    continue;
+                }
+
+                if (entry.Kind == FileKind.Folder)
+                {
+                    directories.Add(new PlannedDirectory(childDstPath, entry.PosixMode));
+                    stack.Push((childSrcPath, childDstPath, depth + 1));
+                }
+                else
+                {
+                    var size = Math.Max(0, entry.SizeBytes);
+                    files.Add(new PlannedFile(childSrcPath, childDstPath, size, entry.PosixMode));
+                    totalBytes += size;
+                }
+            }
+        }
+
+        return new TransferPlan(directories, files, totalBytes);
+    }
+
+    private static async Task<(string FinalDestPath, bool Skipped, bool DestAlreadyExistsAsDir)> ResolveTopLevelConflictAsync(
+        IStorageProvider sourceProvider,
+        IStorageProvider destProvider,
+        string sourcePath,
+        string destPath,
+        bool sourceIsDir,
+        ConflictResolution conflictResolution,
+        CancellationToken ct)
+    {
+        var existingDest = await TryGetNodeAsync(destProvider, destPath, ct).ConfigureAwait(false);
+        if (existingDest is null)
+        {
+            return (destPath, false, false);
+        }
+
+        var destIsDir = existingDest.Kind == FileKind.Folder;
+
+        switch (conflictResolution)
+        {
+            case ConflictResolution.Fail:
+                throw new StorageException(
+                    StorageErrorCode.AlreadyExists,
+                    $"目标位置已存在同名项目 '{GetFileName(destProvider, destPath)}'。",
+                    destProvider.VolumeId,
+                    destPath);
+
+            case ConflictResolution.Skip:
+                return (destPath, true, destIsDir);
+
+            case ConflictResolution.KeepBoth:
+                var uniquePath = await GenerateUniqueSiblingPathAsync(destProvider, destPath, sourceIsDir, ct)
+                    .ConfigureAwait(false);
+                return (uniquePath, false, false);
+
+            case ConflictResolution.Overwrite:
+                if (string.Equals(sourceProvider.VolumeId, destProvider.VolumeId, StringComparison.Ordinal) &&
+                    string.Equals(sourcePath, destPath, destProvider.Capabilities.SupportsCaseSensitiveNames ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new StorageException(
+                        StorageErrorCode.InvalidOperation,
+                        $"无法将 '{GetFileName(sourceProvider, sourcePath)}' 覆盖复制到自身。",
+                        destProvider.VolumeId,
+                        destPath);
+                }
+
+                if (!sourceIsDir && destIsDir)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.IsADirectory,
+                        $"无法用文件覆盖现有文件夹 '{GetFileName(destProvider, destPath)}'。",
+                        destProvider.VolumeId,
+                        destPath);
+                }
+
+                if (sourceIsDir && !destIsDir)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.NotADirectory,
+                        $"无法用文件夹覆盖现有文件 '{GetFileName(destProvider, destPath)}'。",
+                        destProvider.VolumeId,
+                        destPath);
+                }
+
+                return (destPath, false, destIsDir);
+
+            default:
+                throw new StorageException(
+                    StorageErrorCode.InvalidOperation,
+                    $"不支持的冲突处理策略：'{conflictResolution}'。",
+                    destProvider.VolumeId,
+                    destPath);
+        }
+    }
+
+    private static async Task EnsureDirectoryCreatedAsync(
+        IStorageProvider destProvider,
+        string destPath,
+        int? posixMode,
+        CancellationToken ct)
+    {
+        var existing = await TryGetNodeAsync(destProvider, destPath, ct).ConfigureAwait(false);
+        if (existing is not null)
+        {
+            if (existing.Kind != FileKind.Folder)
+            {
+                throw new StorageException(
+                    StorageErrorCode.NotADirectory,
+                    $"目标路径 '{destPath}' 已存在且不是文件夹。",
+                    destProvider.VolumeId,
+                    destPath);
+            }
+
+            return;
+        }
+
+        await destProvider.CreateDirectoryAsync(
+            destPath,
+            new CreateDirectoryOptions
+            {
+                CreateParents = true,
+                PosixMode = destProvider.Capabilities.SupportsPosixMode ? posixMode : null,
+            },
+            ct).ConfigureAwait(false);
+    }
+
+    private static async Task<string> GenerateUniqueSiblingPathAsync(
+        IStorageProvider provider,
+        string desiredPath,
+        bool isDirectory,
+        CancellationToken ct)
+    {
+        var parentPath = GetParentPath(provider, desiredPath);
+        var fileName = GetFileName(provider, desiredPath);
+
+        string stem;
+        string extension;
+        if (isDirectory)
+        {
+            stem = fileName;
+            extension = string.Empty;
+        }
+        else
+        {
+            var dotIndex = fileName.LastIndexOf('.');
+            if (dotIndex > 0)
+            {
+                stem = fileName[..dotIndex];
+                extension = fileName[dotIndex..];
+            }
+            else
+            {
+                stem = fileName;
+                extension = string.Empty;
+            }
+        }
+
+        for (var index = 2; index <= 1000; index++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var candidateName = $"{stem} ({index}){extension}";
+            var candidatePath = CombinePath(provider, parentPath, candidateName);
+            var existing = await TryGetNodeAsync(provider, candidatePath, ct).ConfigureAwait(false);
+            if (existing is null)
+            {
+                return candidatePath;
+            }
+        }
+
+        throw new StorageException(
+            StorageErrorCode.AlreadyExists,
+            $"无法为 '{fileName}' 生成可用的唯一名称。",
+            provider.VolumeId,
+            desiredPath);
+    }
+
+    private static async Task<FileNodeDto?> TryGetNodeAsync(
+        IStorageProvider provider,
+        string path,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await provider.GetNodeAsync(path, ct).ConfigureAwait(false);
+        }
+        catch (StorageException ex) when (ex.ErrorCode == StorageErrorCode.PathNotFound)
+        {
+            return null;
+        }
+    }
+
+    private static void ValidateHierarchy(
+        IStorageProvider sourceProvider,
+        IStorageProvider destProvider,
+        string sourcePath,
+        string destPath,
+        bool sourceIsDir,
+        TransferOperationKind operation)
+    {
+        if (!sourceIsDir || !string.Equals(sourceProvider.VolumeId, destProvider.VolumeId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var comparison = sourceProvider.Capabilities.SupportsCaseSensitiveNames
+            ? StringComparison.Ordinal
+            : StringComparison.OrdinalIgnoreCase;
+
+        if (destPath.StartsWith(sourcePath + "/", comparison))
+        {
+            var verb = operation == TransferOperationKind.Move ? "移动" : "复制";
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                $"无法将文件夹 '{GetFileName(sourceProvider, sourcePath)}' {verb}到其自身子目录中。",
+                destProvider.VolumeId,
+                destPath);
+        }
+    }
+
+    private static async Task<string> ResolveVolumeLabelAsync(IStorageProvider provider, CancellationToken ct)
+    {
+        try
+        {
+            var info = await provider.GetVolumeInfoAsync(ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(info.Name))
+            {
+                return info.Name;
+            }
+        }
+        catch
+        {
+            // Fall back to volumeId if volume metadata lookup fails transiently.
+        }
+
+        return provider.VolumeId;
+    }
+
+    private static string BuildProtocolHint(
+        IStorageProvider source,
+        IStorageProvider dest,
+        TransferOperationKind operation)
+    {
+        var sameVolume = string.Equals(source.VolumeId, dest.VolumeId, StringComparison.Ordinal);
+
+        return (source.Category, dest.Category, sameVolume, operation) switch
+        {
+            (StorageCategory.Local, StorageCategory.Local, true, TransferOperationKind.Move) =>
+                "本地同卷快速移动 (Rename)",
+            (StorageCategory.Local, StorageCategory.Local, _, _) =>
+                "本地流式拷贝",
+            (StorageCategory.Local, StorageCategory.Nfs, _, _) =>
+                "Local → NFSv3 流式写入 (WRITE + COMMIT)",
+            (StorageCategory.Nfs, StorageCategory.Local, _, _) =>
+                "NFSv3 → Local 流式读取 (READ)",
+            (StorageCategory.Nfs, StorageCategory.Nfs, true, TransferOperationKind.Move) =>
+                "NFSv3 同卷元数据移动 (RENAME)",
+            (StorageCategory.Nfs, StorageCategory.Nfs, _, _) =>
+                "NFSv3 ↔ NFSv3 流式桥接 (READ → WRITE + COMMIT)",
+            _ =>
+                $"{source.Category} → {dest.Category} 流式传输",
+        };
+    }
+
+    private static void EnsureWritable(IStorageProvider provider, string path)
+    {
+        if (provider.Capabilities.IsReadOnly)
+        {
+            throw new StorageException(
+                StorageErrorCode.ReadOnlyVolume,
+                $"存储卷 '{provider.VolumeId}' 为只读挂载，无法执行写入操作。",
+                provider.VolumeId,
+                path);
+        }
+    }
+
+    private static StorageAddress NormalizeForProvider(IStorageProvider provider, StorageAddress address) =>
+        provider.Category == StorageCategory.Nfs
+            ? StorageAddress.CreatePosix(provider.VolumeId, address.Path)
+            : StorageAddress.Create(provider.VolumeId, address.Path);
+
+    private static bool IsRoot(IStorageProvider provider, string normalizedPath) =>
+        provider.Category == StorageCategory.Nfs
+            ? StoragePath.IsRootPosix(normalizedPath)
+            : StoragePath.IsRoot(normalizedPath);
+
+    private static string CombinePath(IStorageProvider provider, string parent, string child) =>
+        provider.Category == StorageCategory.Nfs
+            ? StoragePath.CombinePosix(parent, child)
+            : StoragePath.Combine(parent, child);
+
+    private static string GetParentPath(IStorageProvider provider, string path) =>
+        (provider.Category == StorageCategory.Nfs
+            ? StoragePath.GetParentPathPosix(path)
+            : StoragePath.GetParentPath(path)) ?? StoragePath.Root;
+
+    private static string GetFileName(IStorageProvider provider, string path) =>
+        provider.Category == StorageCategory.Nfs
+            ? StoragePath.GetFileNamePosix(path)
+            : StoragePath.GetFileName(path);
+
+    private static void TryDeleteLocalTempFile(string tempIoPath)
+    {
+        try
+        {
+            if (File.Exists(tempIoPath))
+            {
+                File.Delete(tempIoPath);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup for staging temp files.
+        }
+    }
+
+    internal static string FormatSpeed(double bytesPerSecond)
+    {
+        if (!double.IsFinite(bytesPerSecond) || bytesPerSecond <= 0)
+        {
+            return "0 B/s";
+        }
+
+        const double kb = 1024d;
+        const double mb = kb * 1024d;
+        const double gb = mb * 1024d;
+
+        if (bytesPerSecond >= gb)
+        {
+            return $"{(bytesPerSecond / gb).ToString("0.00", CultureInfo.InvariantCulture)} GB/s";
+        }
+
+        if (bytesPerSecond >= mb)
+        {
+            return $"{(bytesPerSecond / mb).ToString("0.0", CultureInfo.InvariantCulture)} MB/s";
+        }
+
+        if (bytesPerSecond >= kb)
+        {
+            return $"{(bytesPerSecond / kb).ToString("0.0", CultureInfo.InvariantCulture)} KB/s";
+        }
+
+        return $"{Math.Round(bytesPerSecond).ToString(CultureInfo.InvariantCulture)} B/s";
+    }
+
+    private void EmitTaskUpdated(TransferTaskDto snapshot)
+    {
+        try
+        {
+            TaskUpdated?.Invoke(this, snapshot);
+        }
+        catch
+        {
+            // Isolate event subscriber errors from transfer execution.
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        foreach (var task in _tasks.Values)
+        {
+            try
+            {
+                task.RequestCancel();
+            }
+            catch
+            {
+                // Ignore cancellation races during shutdown.
+            }
+
+            task.Dispose();
+        }
+
+        _concurrencyGate.Dispose();
+    }
+
+    private sealed record PlannedDirectory(string DestPath, int? PosixMode);
+    private sealed record PlannedFile(string SourcePath, string DestPath, long SizeBytes, int? PosixMode);
+    private sealed record TransferPlan(
+        IReadOnlyList<PlannedDirectory> Directories,
+        IReadOnlyList<PlannedFile> Files,
+        long TotalBytes);
+
+    private sealed class ManagedTransferTask : IDisposable
+    {
+        private readonly object _sync = new();
+        private CancellationTokenSource _cts = new();
+        private StorageAddress _target;
+        private ConflictResolution _conflictResolution;
+        private long _totalBytes;
+        private long _transferredBytes;
+        private double? _bytesPerSecond;
+        private string _speedLabel = "等待中...";
+        private TransferTaskStatus _status = TransferTaskStatus.Pending;
+        private StorageErrorPayload? _error;
+        private int? _totalItems;
+        private int? _completedItems;
+        private string? _currentItemName;
+        private DateTimeOffset _createdAtUtc = DateTimeOffset.UtcNow;
+        private DateTimeOffset? _completedAtUtc;
+
+        private long _startTimestamp;
+        private long _lastSampleTimestamp;
+        private long _lastSampleBytes;
+        private long _lastEmitTimestamp;
+        private bool _disposed;
+
+        public ManagedTransferTask(
+            string id,
+            string title,
+            string sourceLabel,
+            string targetLabel,
+            StorageAddress source,
+            StorageAddress originalDestination,
+            TransferOperationKind operation,
+            ConflictResolution conflictResolution,
+            string protocolHint,
+            long initialTotalBytes)
+        {
+            Id = id;
+            Title = title;
+            SourceLabel = sourceLabel;
+            TargetLabel = targetLabel;
+            Source = source;
+            OriginalDestination = originalDestination;
+            _target = originalDestination;
+            Operation = operation;
+            _conflictResolution = conflictResolution;
+            ProtocolHint = protocolHint;
+            _totalBytes = initialTotalBytes;
+        }
+
+        public string Id { get; }
+        public string Title { get; }
+        public string SourceLabel { get; }
+        public string TargetLabel { get; }
+        public StorageAddress Source { get; }
+        public StorageAddress OriginalDestination { get; }
+        public TransferOperationKind Operation { get; }
+        public string ProtocolHint { get; }
+
+        public CancellationToken GetToken()
+        {
+            lock (_sync)
+            {
+                return _cts.Token;
+            }
+        }
+
+        public TransferTaskStatus GetStatus()
+        {
+            lock (_sync)
+            {
+                return _status;
+            }
+        }
+
+        public ConflictResolution GetConflictResolution()
+        {
+            lock (_sync)
+            {
+                return _conflictResolution;
+            }
+        }
+
+        public TransferTaskDto CreateSnapshot()
+        {
+            lock (_sync)
+            {
+                return CreateSnapshotNoLock();
+            }
+        }
+
+        public TransferTaskDto? MarkRunning()
+        {
+            lock (_sync)
+            {
+                if (_status != TransferTaskStatus.Pending || _cts.IsCancellationRequested)
+                {
+                    return null;
+                }
+
+                var now = Stopwatch.GetTimestamp();
+                _status = TransferTaskStatus.Running;
+                _startTimestamp = now;
+                _lastSampleTimestamp = now;
+                _lastEmitTimestamp = now;
+                _lastSampleBytes = 0;
+                _speedLabel = "计算中...";
+                _error = null;
+                _completedAtUtc = null;
+                return CreateSnapshotNoLock();
+            }
+        }
+
+        public TransferTaskDto UpdatePlan(long totalBytes, int totalItems, string? currentItemName)
+        {
+            lock (_sync)
+            {
+                _totalBytes = Math.Max(0, totalBytes);
+                _totalItems = Math.Max(0, totalItems);
+                _completedItems = 0;
+                _currentItemName = currentItemName;
+                return CreateSnapshotNoLock();
+            }
+        }
+
+        public void UpdateTarget(StorageAddress newTarget)
+        {
+            lock (_sync)
+            {
+                _target = newTarget;
+            }
+        }
+
+        public void SetCurrentItem(string itemName)
+        {
+            lock (_sync)
+            {
+                _currentItemName = itemName;
+            }
+        }
+
+        public void RecordItemCompleted()
+        {
+            lock (_sync)
+            {
+                _completedItems = (_completedItems ?? 0) + 1;
+            }
+        }
+
+        public bool AddTransferredBytes(long delta, TimeSpan minEmitInterval, out TransferTaskDto? snapshot)
+        {
+            lock (_sync)
+            {
+                if (_status != TransferTaskStatus.Running)
+                {
+                    snapshot = null;
+                    return false;
+                }
+
+                _transferredBytes += delta;
+                if (_totalBytes > 0 && _transferredBytes > _totalBytes)
+                {
+                    _totalBytes = _transferredBytes;
+                }
+
+                var now = Stopwatch.GetTimestamp();
+                var sampleElapsedSec = Stopwatch.GetElapsedTime(_lastSampleTimestamp, now).TotalSeconds;
+                if (sampleElapsedSec >= 0.2)
+                {
+                    var bytesDelta = _transferredBytes - _lastSampleBytes;
+                    var instantRate = bytesDelta / sampleElapsedSec;
+                    _bytesPerSecond = _bytesPerSecond.HasValue
+                        ? (_bytesPerSecond.Value * 0.65) + (instantRate * 0.35)
+                        : instantRate;
+                    _speedLabel = FormatSpeed(_bytesPerSecond.Value);
+                    _lastSampleTimestamp = now;
+                    _lastSampleBytes = _transferredBytes;
+                }
+                else if (!_bytesPerSecond.HasValue)
+                {
+                    var totalElapsedSec = Stopwatch.GetElapsedTime(_startTimestamp, now).TotalSeconds;
+                    if (totalElapsedSec > 0.01)
+                    {
+                        var rate = _transferredBytes / totalElapsedSec;
+                        _bytesPerSecond = rate;
+                        _speedLabel = FormatSpeed(rate);
+                    }
+                }
+
+                if (Stopwatch.GetElapsedTime(_lastEmitTimestamp, now) >= minEmitInterval)
+                {
+                    _lastEmitTimestamp = now;
+                    snapshot = CreateSnapshotNoLock();
+                    return true;
+                }
+
+                snapshot = null;
+                return false;
+            }
+        }
+
+        public TransferTaskDto? MarkCompleted()
+        {
+            lock (_sync)
+            {
+                if (_status is TransferTaskStatus.Cancelled or TransferTaskStatus.Failed)
+                {
+                    return null;
+                }
+
+                var now = Stopwatch.GetTimestamp();
+                var totalElapsedSec = _startTimestamp > 0
+                    ? Stopwatch.GetElapsedTime(_startTimestamp, now).TotalSeconds
+                    : 0;
+
+                if (_totalBytes > 0)
+                {
+                    _transferredBytes = _totalBytes;
+                }
+
+                if (_totalItems.HasValue)
+                {
+                    _completedItems = _totalItems;
+                }
+
+                if (totalElapsedSec > 0.001 && _transferredBytes > 0)
+                {
+                    _bytesPerSecond = _transferredBytes / totalElapsedSec;
+                    _speedLabel = FormatSpeed(_bytesPerSecond.Value);
+                }
+                else
+                {
+                    _bytesPerSecond = null;
+                    _speedLabel = "已完成";
+                }
+
+                _status = TransferTaskStatus.Completed;
+                _error = null;
+                _completedAtUtc = DateTimeOffset.UtcNow;
+                return CreateSnapshotNoLock();
+            }
+        }
+
+        public TransferTaskDto? MarkCancelled()
+        {
+            lock (_sync)
+            {
+                if (_status == TransferTaskStatus.Completed)
+                {
+                    return null;
+                }
+
+                var alreadyCancelled = _status == TransferTaskStatus.Cancelled;
+                _status = TransferTaskStatus.Cancelled;
+                _bytesPerSecond = null;
+                _speedLabel = "已取消";
+                _error = null;
+                _completedAtUtc ??= DateTimeOffset.UtcNow;
+                return alreadyCancelled ? null : CreateSnapshotNoLock();
+            }
+        }
+
+        public TransferTaskDto? MarkFailed(StorageErrorPayload error)
+        {
+            lock (_sync)
+            {
+                if (_status == TransferTaskStatus.Cancelled)
+                {
+                    return null;
+                }
+
+                _status = TransferTaskStatus.Failed;
+                _bytesPerSecond = null;
+                _speedLabel = "失败";
+                _error = error;
+                _completedAtUtc = DateTimeOffset.UtcNow;
+                return CreateSnapshotNoLock();
+            }
+        }
+
+        public (TransferTaskDto Snapshot, bool ShouldEmit) RequestCancel()
+        {
+            CancellationTokenSource? ctsToCancel = null;
+            TransferTaskDto snapshot;
+            bool shouldEmit = false;
+
+            lock (_sync)
+            {
+                if (_status is TransferTaskStatus.Completed or TransferTaskStatus.Failed or TransferTaskStatus.Cancelled)
+                {
+                    return (CreateSnapshotNoLock(), false);
+                }
+
+                if (!_disposed)
+                {
+                    ctsToCancel = _cts;
+                }
+
+                if (_status == TransferTaskStatus.Pending)
+                {
+                    _status = TransferTaskStatus.Cancelled;
+                    _bytesPerSecond = null;
+                    _speedLabel = "已取消";
+                    _completedAtUtc = DateTimeOffset.UtcNow;
+                    shouldEmit = true;
+                }
+                else
+                {
+                    _speedLabel = "正在取消...";
+                    shouldEmit = true;
+                }
+
+                snapshot = CreateSnapshotNoLock();
+            }
+
+            try
+            {
+                ctsToCancel?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore concurrent disposal.
+            }
+
+            return (snapshot, shouldEmit);
+        }
+
+        public TransferTaskDto PrepareRetry(ConflictResolution? overrideConflictResolution)
+        {
+            CancellationTokenSource? oldCts;
+            TransferTaskDto snapshot;
+
+            lock (_sync)
+            {
+                if (_status is not (TransferTaskStatus.Failed or TransferTaskStatus.Cancelled))
+                {
+                    throw new StorageException(
+                        StorageErrorCode.InvalidOperation,
+                        $"仅失败或已取消的传输任务支持重试（当前状态：{_status}）。");
+                }
+
+                oldCts = _cts;
+                _cts = new CancellationTokenSource();
+                _target = OriginalDestination;
+                if (overrideConflictResolution.HasValue)
+                {
+                    _conflictResolution = overrideConflictResolution.Value;
+                }
+
+                _transferredBytes = 0;
+                _bytesPerSecond = null;
+                _speedLabel = "等待中...";
+                _status = TransferTaskStatus.Pending;
+                _error = null;
+                _completedItems = 0;
+                _currentItemName = null;
+                _createdAtUtc = DateTimeOffset.UtcNow;
+                _completedAtUtc = null;
+                _startTimestamp = 0;
+                _lastSampleTimestamp = 0;
+                _lastSampleBytes = 0;
+                _lastEmitTimestamp = 0;
+
+                snapshot = CreateSnapshotNoLock();
+            }
+
+            oldCts.Dispose();
+            return snapshot;
+        }
+
+        private TransferTaskDto CreateSnapshotNoLock() =>
+            new()
+            {
+                Id = Id,
+                Title = Title,
+                SourceLabel = SourceLabel,
+                TargetLabel = TargetLabel,
+                Source = Source,
+                Target = _target,
+                Operation = Operation,
+                ConflictResolution = _conflictResolution,
+                TotalBytes = _totalBytes,
+                TransferredBytes = _transferredBytes,
+                BytesPerSecond = _bytesPerSecond,
+                SpeedLabel = _speedLabel,
+                Status = _status,
+                ProtocolHint = ProtocolHint,
+                Error = _error,
+                TotalItems = _totalItems,
+                CompletedItems = _completedItems,
+                CurrentItemName = _currentItemName,
+                CreatedAtUtc = _createdAtUtc,
+                CompletedAtUtc = _completedAtUtc,
+            };
+
+        public void Dispose()
+        {
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                _cts.Dispose();
+            }
+        }
+    }
+}

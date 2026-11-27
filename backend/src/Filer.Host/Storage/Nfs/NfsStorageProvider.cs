@@ -8,7 +8,7 @@ namespace Filer.Host.Storage.Nfs;
 /// READLINK symlink resolution, CHMOD/guarded SETATTR POSIX permission updates, remote file/directory
 /// mutations (MKDIR/CREATE/RENAME/REMOVE/recursive RMDIR), and chunked/streaming QuickLook reads.
 /// </summary>
-public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStorageProvider, IStreamForwardStorageProvider, IAsyncDisposable
+public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStorageProvider, IStreamForwardStorageProvider, IStreamSinkStorageProvider, IAsyncDisposable
 {
     private readonly INfsClientSession _session;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
@@ -1158,6 +1158,84 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         try
         {
             await _session.ReadAsync(nfsPath, destination, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+        }
+    }
+
+    public async Task WriteFromStreamAsync(
+        string path,
+        Stream source,
+        WriteFileOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        var normalized = StoragePath.NormalizePosix(path, VolumeId);
+        EnsureMounted(normalized);
+        EnsureWritable(normalized, "写入");
+
+        if (StoragePath.IsRootPosix(normalized))
+        {
+            throw new StorageException(
+                StorageErrorCode.IsADirectory,
+                "无法向 NFS 挂载点根目录写入文件流。",
+                VolumeId,
+                normalized);
+        }
+
+        var nfsPath = ToNfsRelativePath(normalized);
+        var overwrite = options?.Overwrite ?? true;
+
+        try
+        {
+            if (!overwrite)
+            {
+                var existing = await TryGetAttributesAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+                if (existing is not null)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.AlreadyExists,
+                        $"目标路径 '{normalized}' 已存在。",
+                        VolumeId,
+                        normalized);
+                }
+            }
+
+            try
+            {
+                await _session.WriteSafelyAsync(nfsPath, source, cancellationToken).ConfigureAwait(false);
+            }
+            catch (NfsException nfsEx) when (nfsEx.Status == NfsV3Status.NotSupp)
+            {
+                if (source.CanSeek)
+                {
+                    source.Position = 0;
+                }
+
+                await _session.WriteAsync(nfsPath, source, cancellationToken).ConfigureAwait(false);
+            }
+
+            // Guarantee NFSv3 COMMIT so unstable writes are flushed to server stable storage.
+            try
+            {
+                await _session.CommitAsync(nfsPath, 0, 0, cancellationToken).ConfigureAwait(false);
+            }
+            catch (NfsException nfsEx) when (nfsEx.Status == NfsV3Status.NotSupp)
+            {
+                // Some NFS servers do not implement COMMIT or write synchronously by default.
+            }
+
+            if (options?.PosixMode is int mode)
+            {
+                var maskedMode = (uint)(mode & 0x0FFF);
+                await _session.ChmodAsync(nfsPath, maskedMode, cancellationToken).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException)
         {

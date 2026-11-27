@@ -86,3 +86,16 @@ public interface IStreamForwardStorageProvider
         Stream destination,
         CancellationToken cancellationToken = default);
 }
+
+/// <summary>
+/// Optional capability for providers that can consume a source stream directly into a target file
+/// (e.g., NFSv3 WriteSafelyAsync / WriteAsync + COMMIT) with constant memory usage and cancellation support.
+/// </summary>
+public interface IStreamSinkStorageProvider
+{
+    Task WriteFromStreamAsync(
+        string path,
+        Stream source,
+        WriteFileOptions? options = null,
+        CancellationToken cancellationToken = default);
+}
