@@ -5,6 +5,7 @@ using Filer.Host.Server;
 using Filer.Host.Storage;
 using Filer.Host.Storage.Local;
 using Filer.Host.Storage.Nfs;
+using Filer.Host.Transfer;
 using NfsSharp.Client;
 
 namespace Filer.Host.Bridge;
@@ -23,8 +24,10 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly ILocalShellFileOperations _shellFileOperations;
     private readonly IStreamContentRegistry _streamRegistry;
     private readonly FilePreviewService _filePreviewService;
+    private readonly TransferManager _transferManager;
     private readonly bool _ownsDirectoryWatcherManager;
     private readonly bool _ownsNfsVolumeManager;
+    private readonly bool _ownsTransferManager;
     private bool _disposed;
 
     public event Action<string>? EventPublished;
@@ -33,6 +36,7 @@ public sealed class BridgeDispatcher : IDisposable
     public NfsVolumeManager NfsVolumeManager => _nfsVolumeManager;
     public LocalDirectoryWatcherManager DirectoryWatcherManager => _directoryWatcherManager;
     public IStreamContentRegistry StreamRegistry => _streamRegistry;
+    public TransferManager TransferManager => _transferManager;
 
     public BridgeDispatcher(
         IWindowController? windowController = null,
@@ -42,7 +46,8 @@ public sealed class BridgeDispatcher : IDisposable
         LocalDirectoryWatcherManager? directoryWatcherManager = null,
         ILocalShellFileOperations? shellFileOperations = null,
         IStreamContentRegistry? streamRegistry = null,
-        NfsVolumeManager? nfsVolumeManager = null)
+        NfsVolumeManager? nfsVolumeManager = null,
+        TransferManager? transferManager = null)
     {
         _windowController = windowController ?? new NoOpWindowController();
         _storageRegistry = storageRegistry ?? new StorageRegistry();
@@ -56,9 +61,12 @@ public sealed class BridgeDispatcher : IDisposable
         _shellFileOperations = shellFileOperations ?? WindowsShellFileOperations.Instance;
         _streamRegistry = streamRegistry ?? new StreamContentRegistry();
         _filePreviewService = new FilePreviewService(_storageRegistry, _streamRegistry);
+        _ownsTransferManager = transferManager is null;
+        _transferManager = transferManager ?? new TransferManager(_storageRegistry);
         _windowController.StateChanged += OnWindowStateChanged;
         _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
         _directoryWatcherManager.DirectoryChanged += OnDirectoryChanged;
+        _transferManager.TaskUpdated += OnTransferTaskUpdated;
 
         RegisterBuiltInHandlers();
     }
@@ -177,6 +185,7 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.nfs.posix",
                     "storage.nfs.fileOps",
                     "storage.nfs.preview",
+                    "storage.transfer",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -469,6 +478,47 @@ public sealed class BridgeDispatcher : IDisposable
             var address = StorageAddress.CreatePosix(request.VolumeId, request.Path);
             return await _nfsVolumeManager.ResolveSymlinkAsync(address.VolumeId, address.Path, ct).ConfigureAwait(false);
         });
+
+        Register("transfer.enqueue", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<TransferEnqueueRequest>(parameters, "transfer.enqueue");
+            if (request.Source is null || request.Destination is null)
+            {
+                throw new BridgeException(
+                    RpcErrorCodes.InvalidParams,
+                    "Both 'source' and 'destination' addresses are required for 'transfer.enqueue'.");
+            }
+
+            return await _transferManager.EnqueueAsync(request, ct).ConfigureAwait(false);
+        });
+
+        Register("transfer.list", (_, _) =>
+            Task.FromResult<object?>(_transferManager.ListTasks()));
+
+        Register("transfer.get", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<TransferTaskIdParams>(parameters, "transfer.get");
+            return Task.FromResult<object?>(_transferManager.GetTask(request.TaskId));
+        });
+
+        Register("transfer.cancel", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<TransferTaskIdParams>(parameters, "transfer.cancel");
+            return Task.FromResult<object?>(_transferManager.Cancel(request.TaskId));
+        });
+
+        Register("transfer.retry", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<TransferRetryParams>(parameters, "transfer.retry");
+            return await _transferManager.RetryAsync(request.TaskId, request.ConflictResolution, ct).ConfigureAwait(false);
+        });
+
+        Register("transfer.clearCompleted", (parameters, _) =>
+        {
+            var request = DeserializeOptionalParams<TransferClearParams>(parameters);
+            var cleared = _transferManager.ClearCompleted(request?.IncludeFailedAndCancelled ?? false);
+            return Task.FromResult<object?>(new { cleared });
+        });
     }
 
     private StorageAddress CreateAddressForVolume(string volumeId, string? path)
@@ -544,6 +594,11 @@ public sealed class BridgeDispatcher : IDisposable
         PublishEvent("storage.directoryChanged", e);
     }
 
+    private void OnTransferTaskUpdated(object? sender, TransferTaskDto e)
+    {
+        PublishEvent("transfer.updated", e);
+    }
+
     private static string SerializeResponse(RpcResponse response) =>
         JsonSerializer.Serialize(response, BridgeJsonOptions.Default);
 
@@ -558,6 +613,11 @@ public sealed class BridgeDispatcher : IDisposable
         _windowController.StateChanged -= OnWindowStateChanged;
         _storageRegistry.VolumesChanged -= OnStorageVolumesChanged;
         _directoryWatcherManager.DirectoryChanged -= OnDirectoryChanged;
+        _transferManager.TaskUpdated -= OnTransferTaskUpdated;
+        if (_ownsTransferManager)
+        {
+            _transferManager.Dispose();
+        }
         if (_ownsDirectoryWatcherManager)
         {
             _directoryWatcherManager.Dispose();
@@ -580,4 +640,7 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record UnwatchDirectoryParams(string? WatchKey);
     private sealed record GetPreviewParams(string VolumeId, string? Path, int? MaxTextBytes);
     private sealed record ReleasePreviewParams(string StreamId);
+    private sealed record TransferTaskIdParams(string TaskId);
+    private sealed record TransferRetryParams(string TaskId, ConflictResolution? ConflictResolution);
+    private sealed record TransferClearParams(bool? IncludeFailedAndCancelled);
 }

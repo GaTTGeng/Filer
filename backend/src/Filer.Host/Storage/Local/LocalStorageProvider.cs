@@ -102,9 +102,10 @@ public sealed class LocalStorageProvider : IStorageProvider
         var nativePath = WindowsLongPath.ToIoPath(ToNativePath(normalizedPath));
         var includeHidden = options?.IncludeHidden ?? true;
         var resolveSymlinks = options?.ResolveSymlinks ?? true;
+        var strictAttributes = options?.StrictAttributes ?? false;
 
         return Task.Run(
-            () => ListDirectoryCore(normalizedPath, nativePath, includeHidden, resolveSymlinks, cancellationToken),
+            () => ListDirectoryCore(normalizedPath, nativePath, includeHidden, resolveSymlinks, strictAttributes, cancellationToken),
             cancellationToken);
     }
 
@@ -113,6 +114,7 @@ public sealed class LocalStorageProvider : IStorageProvider
         string nativePath,
         bool includeHidden,
         bool resolveSymlinks,
+        bool strictAttributes,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -183,7 +185,7 @@ public sealed class LocalStorageProvider : IStorageProvider
                 }
                 catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException)
                 {
-                    if (!enumeratedAny)
+                    if (strictAttributes || !enumeratedAny)
                     {
                         throw new StorageException(
                             StorageErrorCode.PermissionDenied,
@@ -198,7 +200,7 @@ public sealed class LocalStorageProvider : IStorageProvider
                 }
                 catch (Exception ex) when (ex is IOException or PathTooLongException)
                 {
-                    if (!enumeratedAny)
+                    if (strictAttributes || !enumeratedAny)
                     {
                         throw StorageErrorMapper.FromException(ex, VolumeId, normalizedPath);
                     }
@@ -232,6 +234,11 @@ public sealed class LocalStorageProvider : IStorageProvider
                     or IOException
                     or PathTooLongException)
                 {
+                    if (strictAttributes)
+                    {
+                        throw StorageErrorMapper.FromException(ex, VolumeId, StoragePath.Combine(normalizedPath, item.Name));
+                    }
+
                     // Skip inaccessible system special files (e.g., pagefile.sys, System Volume Information)
                     // so the rest of the directory remains browsable.
                 }

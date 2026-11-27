@@ -312,6 +312,18 @@ export interface ClipboardState {
 
 export type TransferTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
 
+export type TransferOperationKind = 'copy' | 'move';
+
+export interface TransferEnqueueRequest {
+  source: StorageAddress;
+  destination: StorageAddress;
+  operation: TransferOperationKind;
+  conflictResolution?: ConflictResolution;
+  title?: string;
+  sourceLabel?: string;
+  targetLabel?: string;
+}
+
 export interface TransferTask {
   id: string;
   title: string;
@@ -319,6 +331,8 @@ export interface TransferTask {
   targetLabel: string;
   source?: StorageAddress;
   target?: StorageAddress;
+  operation?: TransferOperationKind;
+  conflictResolution?: ConflictResolution;
   totalBytes: number;
   transferredBytes: number;
   bytesPerSecond?: number;
@@ -326,6 +340,11 @@ export interface TransferTask {
   status: TransferTaskStatus;
   protocolHint: string;
   error?: StorageErrorPayload;
+  totalItems?: number;
+  completedItems?: number;
+  currentItemName?: string;
+  createdAtUtc?: string;
+  completedAtUtc?: string;
 }
 
 export interface ContextMenuState {

@@ -727,6 +727,158 @@ export const App: React.FC = () => {
     };
   }, [isDesktopHost, refreshLocalDirectory]);
 
+  const transferStatusMapRef = useRef<Map<string, TransferTask['status']>>(new Map());
+  const transferSnapshotMapRef = useRef<Map<string, TransferTask>>(new Map());
+  const reconcileMovedLocalSubtreeRef = useRef<
+    ((oldId: string, oldPath: string, movedNode: FileNode, options?: { selectInActiveTabId?: string }) => void) | null
+  >(null);
+
+  const upsertTransferTask = useCallback(
+    (incoming: TransferTask, options?: { fromRpcResponse?: boolean }): boolean => {
+      const statusRank = (status: TransferTask['status']): number => {
+        switch (status) {
+          case 'pending':
+            return 0;
+          case 'running':
+            return 1;
+          default:
+            return 2;
+        }
+      };
+
+      const existing = transferSnapshotMapRef.current.get(incoming.id);
+      if (existing) {
+        const existingCreated = existing.createdAtUtc ? Date.parse(existing.createdAtUtc) : 0;
+        const incomingCreated = incoming.createdAtUtc ? Date.parse(incoming.createdAtUtc) : 0;
+
+        if (incomingCreated < existingCreated) {
+          return false;
+        }
+
+        if (incomingCreated === existingCreated) {
+          const existingRank = statusRank(existing.status);
+          const incomingRank = statusRank(incoming.status);
+          if (incomingRank < existingRank) {
+            return false;
+          }
+          if (options?.fromRpcResponse && existingRank >= incomingRank) {
+            return false;
+          }
+          if (
+            existing.status === 'running' &&
+            incoming.status === 'running' &&
+            incoming.transferredBytes < existing.transferredBytes
+          ) {
+            return false;
+          }
+        }
+      }
+
+      transferSnapshotMapRef.current.set(incoming.id, incoming);
+      transferStatusMapRef.current.set(incoming.id, incoming.status);
+
+      setTransfers((prev) => {
+        const idx = prev.findIndex((t) => t.id === incoming.id);
+        if (idx === -1) {
+          return [incoming, ...prev];
+        }
+        const next = [...prev];
+        next[idx] = incoming;
+        return next;
+      });
+      return true;
+    },
+    []
+  );
+
+  // Hydrate existing transfer queue and subscribe to real-time transfer.updated events from desktop host.
+  useEffect(() => {
+    if (!isDesktopHost) return;
+    let cancelled = false;
+
+    void hostBridge.transfer
+      .list()
+      .then((list) => {
+        if (cancelled) return;
+        for (const task of list) {
+          upsertTransferTask(task, { fromRpcResponse: true });
+        }
+      })
+      .catch(() => {});
+
+    const unsubscribe = hostBridge.onEvent<TransferTask>('transfer.updated', (task) => {
+      const prevStatus = transferStatusMapRef.current.get(task.id);
+      if (!upsertTransferTask(task)) {
+        return;
+      }
+
+      if (prevStatus !== 'completed' && task.status === 'completed') {
+        void (async () => {
+          const nfsIds = realNfsVolumeIdsRef.current;
+
+          // Reconcile moved folder paths across cached nodes and all open tabs/history
+          // before refreshing the active directory listing.
+          if (
+            task.operation === 'move' &&
+            task.source &&
+            task.target &&
+            task.totalItems !== 0
+          ) {
+            try {
+              const srcIsNfs = nfsIds.has(task.source.volumeId);
+              const oldId = toStorageNodeId(task.source, srcIsNfs);
+              const movedNode = await hostBridge.storage.getNode(task.target);
+              let sourceStillExists = false;
+              try {
+                await hostBridge.storage.getNode(task.source);
+                sourceStillExists = true;
+              } catch {
+                sourceStillExists = false;
+              }
+
+              if (!sourceStillExists) {
+                reconcileMovedLocalSubtreeRef.current?.(oldId, task.source.path, movedNode);
+              }
+            } catch {
+              // Fall back to directory refresh if node metadata lookup fails.
+            }
+          }
+
+          const activeTarget = activeLocalTargetRef.current;
+          if (activeTarget) {
+            const touchedFolderIds = new Set<string>();
+            if (task.source) {
+              const srcIsNfs = nfsIds.has(task.source.volumeId);
+              const srcParent = getParentStoragePath(task.source.path, srcIsNfs) ?? STORAGE_ROOT_PATH;
+              touchedFolderIds.add(
+                toStorageNodeId({ volumeId: task.source.volumeId, path: srcParent }, srcIsNfs)
+              );
+            }
+            if (task.target) {
+              const dstIsNfs = nfsIds.has(task.target.volumeId);
+              const dstParent = getParentStoragePath(task.target.path, dstIsNfs) ?? STORAGE_ROOT_PATH;
+              touchedFolderIds.add(
+                toStorageNodeId({ volumeId: task.target.volumeId, path: dstParent }, dstIsNfs)
+              );
+            }
+            if (touchedFolderIds.has(activeTarget.folderId)) {
+              void refreshLocalDirectory(activeTarget.address, activeTarget.folderId, {
+                silentError: true,
+              });
+            }
+          }
+        })();
+      } else if (prevStatus !== 'failed' && task.status === 'failed' && task.error?.message) {
+        showToast(`传输「${task.title}」失败：${task.error.message}`);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [isDesktopHost, refreshLocalDirectory, showToast, upsertTransferTask]);
+
   // Load directory contents for mounted Local & NFS volumes and manage FileSystemWatcher for local folders.
   useEffect(() => {
     if (!isDesktopHost) return;
@@ -1013,66 +1165,62 @@ export const App: React.FC = () => {
     [files, recycleBinInfo]
   );
 
-  // Trigger simulated smooth cross-storage transfer progress
-  const enqueueTransfer = useCallback(
-    (
-      title: string,
-      sourceVol: StorageVolume | undefined,
-      targetVol: StorageVolume | undefined,
-      totalBytes: number
-    ) => {
-      const id = `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const bytes = Math.max(totalBytes, 240_000);
-      const isTargetNfs = targetVol?.category === 'nfs';
-      const isTargetCloud = targetVol?.category === 'cloud';
-
-      const protocolHint = isTargetNfs
-        ? 'NfsSharp 流式写入 (WRITE + COMMIT)'
-        : isTargetCloud
-          ? `${targetVol?.cloudConfig?.provider ?? '云盘'} 分片上传`
-          : '本地 NTFS 零拷贝写入';
-
-      const speedLabel = isTargetNfs
-        ? '418 MB/s'
-        : isTargetCloud
-          ? '86 MB/s'
-          : '1.2 GB/s';
-
-      const newTask: TransferTask = {
-        id,
-        title,
-        sourceLabel: sourceVol?.name ?? '本地磁盘',
-        targetLabel: targetVol?.name ?? '目标目录',
-        totalBytes: bytes,
-        transferredBytes: Math.round(bytes * 0.25),
-        speedLabel,
-        status: 'running',
-        protocolHint,
-      };
-
-      setTransfers((prev) => [newTask, ...prev]);
-      setTransferPopoverOpen(true);
-
-      setTimeout(() => {
+  const handleCancelTransfer = useCallback(
+    (taskId: string) => {
+      if (!isDesktopHost) {
         setTransfers((prev) =>
           prev.map((t) =>
-            t.id === id ? { ...t, transferredBytes: Math.round(bytes * 0.72) } : t
+            t.id === taskId ? { ...t, status: 'cancelled', speedLabel: '已取消' } : t
           )
         );
-      }, 360);
+        return;
+      }
 
-      setTimeout(() => {
-        setTransfers((prev) =>
-          prev.map((t) =>
-            t.id === id
-              ? { ...t, transferredBytes: bytes, status: 'completed' }
-              : t
-          )
-        );
-      }, 820);
+      void hostBridge.transfer
+        .cancel(taskId)
+        .then((updated) => {
+          upsertTransferTask(updated, { fromRpcResponse: true });
+        })
+        .catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : '取消传输任务失败';
+          showToast(message);
+        });
     },
-    []
+    [isDesktopHost, upsertTransferTask, showToast]
   );
+
+  const handleRetryTransfer = useCallback(
+    (taskId: string) => {
+      if (!isDesktopHost) return;
+
+      void hostBridge.transfer
+        .retry(taskId)
+        .then((updated) => {
+          upsertTransferTask(updated, { fromRpcResponse: true });
+        })
+        .catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : '重试传输任务失败';
+          showToast(message);
+        });
+    },
+    [isDesktopHost, upsertTransferTask, showToast]
+  );
+
+  const handleClearCompletedTransfers = useCallback(() => {
+    setTransfers((prev) => {
+      const kept = prev.filter((t) => t.status === 'pending' || t.status === 'running');
+      const keptIds = new Set(kept.map((t) => t.id));
+      for (const id of Array.from(transferSnapshotMapRef.current.keys())) {
+        if (!keptIds.has(id)) {
+          transferSnapshotMapRef.current.delete(id);
+          transferStatusMapRef.current.delete(id);
+        }
+      }
+      return kept;
+    });
+    if (!isDesktopHost) return;
+    void hostBridge.transfer.clearCompleted(true).catch(() => {});
+  }, [isDesktopHost]);
 
   const isRealLocalVolume = useCallback(
     (volumeId?: string | null) => Boolean(volumeId && realLocalVolumeIds.has(volumeId)),
@@ -1196,6 +1344,7 @@ export const App: React.FC = () => {
               ...f,
               id: nextId,
               parentId: nextParentId,
+              volumeId: movedNode.volumeId,
               path: nextPath,
               parentPath: nextParentPath,
             };
@@ -1229,163 +1378,7 @@ export const App: React.FC = () => {
     },
     []
   );
-
-  const reconcileCopiedLocalOverwrite = useCallback(
-    (copiedNode: FileNode) => {
-      const destId = copiedNode.id;
-      const destPrefix = `${destId}/`;
-      const isRegularCopiedDir =
-        copiedNode.kind === 'folder' && !copiedNode.isSymlink && !copiedNode.isJunction;
-      const currentDest = files.find((f) => f.id === destId);
-      const wasLinkDest = Boolean(currentDest?.isSymlink || currentDest?.isJunction);
-      const evictDescendants = !isRegularCopiedDir || wasLinkDest;
-
-      const cachedDescendants = evictDescendants
-        ? []
-        : files.filter((f) => f.id.startsWith(destPrefix));
-
-      setFiles((prev) => {
-        const previousDest = prev.find((f) => f.id === destId);
-        const shouldEvict =
-          !isRegularCopiedDir || Boolean(previousDest?.isSymlink || previousDest?.isJunction);
-        const filtered = prev.filter(
-          (f) => f.id !== destId && (!shouldEvict || !f.id.startsWith(destPrefix))
-        );
-        const updatedNode =
-          previousDest?.starred !== undefined && copiedNode.starred === undefined
-            ? { ...copiedNode, starred: previousDest.starred }
-            : copiedNode;
-        return [...filtered, updatedNode];
-      });
-
-      if (evictDescendants) {
-        setTabs((prev) =>
-          prev.map((tab) => {
-            if (tab.selectedIds.length === 0) return tab;
-            const remaining = tab.selectedIds.filter((id) => !id.startsWith(destPrefix));
-            return remaining.length === tab.selectedIds.length
-              ? tab
-              : { ...tab, selectedIds: remaining };
-          })
-        );
-
-        setClipboard((prev) => {
-          if (!prev) return prev;
-          const remaining = prev.itemIds.filter((id) => !id.startsWith(destPrefix));
-          return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
-        });
-        return;
-      }
-
-      if (cachedDescendants.length === 0) {
-        return;
-      }
-
-      // Reconcile previously browsed folders inside the merged destination tree so any
-      // nested directory replaced by a symlink/file has its stale descendants evicted while
-      // surviving files keep their starred metadata.
-      const cachedParentIds = Array.from(
-        new Set(
-          cachedDescendants
-            .map((node) => node.parentId)
-            .filter((parentId): parentId is string =>
-              Boolean(parentId && (parentId === destId || parentId.startsWith(destPrefix)))
-            )
-        )
-      ).sort((a, b) => a.length - b.length);
-
-      const previousByIdSnapshot = new Map(files.map((node) => [node.id, node]));
-
-      void (async () => {
-        const invalidatedSubtreePrefixes: string[] = [];
-        const isUnderInvalidated = (candidateId: string): boolean =>
-          invalidatedSubtreePrefixes.some(
-            (prefix) => candidateId === prefix.slice(0, -1) || candidateId.startsWith(prefix)
-          );
-
-        for (const parentId of cachedParentIds) {
-          if (isUnderInvalidated(parentId)) {
-            continue;
-          }
-
-          const parentAddr = parseStorageNodeId(parentId);
-          if (!parentAddr) continue;
-
-          try {
-            const listing = await hostBridge.storage.listDirectory(parentAddr);
-            const nextEntryIds = new Set(listing.entries.map((entry) => entry.id));
-            const replacedLinkSubtreeIds: string[] = [];
-
-            for (const entry of listing.entries) {
-              const prevEntry = previousByIdSnapshot.get(entry.id);
-              const becameLink = Boolean(entry.isSymlink || entry.isJunction);
-              const wasLink = Boolean(prevEntry?.isSymlink || prevEntry?.isJunction);
-              if (becameLink && !wasLink) {
-                replacedLinkSubtreeIds.push(entry.id);
-                invalidatedSubtreePrefixes.push(`${entry.id}/`);
-              }
-            }
-
-            const removedDirectChildIds = cachedDescendants
-              .filter((node) => node.parentId === parentId && !nextEntryIds.has(node.id))
-              .map((node) => node.id);
-
-            for (const removedId of removedDirectChildIds) {
-              invalidatedSubtreePrefixes.push(`${removedId}/`);
-            }
-
-            const removedSet = new Set(removedDirectChildIds);
-            const evictedPrefixes = [
-              ...removedDirectChildIds.map((id) => `${id}/`),
-              ...replacedLinkSubtreeIds.map((id) => `${id}/`),
-            ];
-            const isEvictedDescendant = (candidateId: string): boolean =>
-              removedSet.has(candidateId) ||
-              evictedPrefixes.some((prefix) => candidateId.startsWith(prefix));
-
-            setFiles((prev) => {
-              const prevMap = new Map(prev.map((n) => [n.id, n]));
-              const kept = prev.filter(
-                (n) => n.parentId !== parentId && !isEvictedDescendant(n.id)
-              );
-              const merged = new Map(kept.map((n) => [n.id, n]));
-              for (const entry of listing.entries) {
-                const prevEntry = prevMap.get(entry.id);
-                merged.set(
-                  entry.id,
-                  prevEntry?.starred !== undefined && entry.starred === undefined
-                    ? { ...entry, starred: prevEntry.starred }
-                    : entry
-                );
-              }
-              return Array.from(merged.values());
-            });
-
-            if (removedDirectChildIds.length > 0 || replacedLinkSubtreeIds.length > 0) {
-              setTabs((prev) =>
-                prev.map((tab) => {
-                  if (tab.selectedIds.length === 0) return tab;
-                  const remaining = tab.selectedIds.filter((id) => !isEvictedDescendant(id));
-                  return remaining.length === tab.selectedIds.length
-                    ? tab
-                    : { ...tab, selectedIds: remaining };
-                })
-              );
-              setClipboard((prev) => {
-                if (!prev) return prev;
-                const remaining = prev.itemIds.filter((id) => !isEvictedDescendant(id));
-                return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
-              });
-            }
-          } catch {
-            invalidatedSubtreePrefixes.push(`${parentId}/`);
-            evictLocalNodesFromState([parentId]);
-          }
-        }
-      })();
-    },
-    [files, evictLocalNodesFromState]
-  );
+  reconcileMovedLocalSubtreeRef.current = reconcileMovedLocalSubtree;
 
   // File Operations
   const handleNewFolder = useCallback(() => {
@@ -1635,59 +1628,79 @@ export const App: React.FC = () => {
       if (sourceNodes.length === 0) return;
 
       const targetIsRealNfs = isRealNfsVolume(targetFolder.volumeId);
-      const anySourceIsRealNfs = sourceNodes.some((n) => isRealNfsVolume(n.volumeId));
       const targetIsRealLocal = isRealLocalVolume(targetFolder.volumeId);
-      const anySourceIsRealLocal = sourceNodes.some((n) => isRealLocalVolume(n.volumeId));
+      const targetIsReal = targetIsRealNfs || targetIsRealLocal;
+      const anySourceIsReal = sourceNodes.some(
+        (n) => isRealNfsVolume(n.volumeId) || isRealLocalVolume(n.volumeId)
+      );
 
-      if (targetIsRealNfs || anySourceIsRealNfs || targetIsRealLocal || anySourceIsRealLocal) {
-        const allSameRealLocalVolume =
-          targetIsRealLocal &&
-          sourceNodes.every((n) => n.volumeId === targetFolder.volumeId);
-        const allSameRealNfsVolume =
-          targetIsRealNfs &&
-          sourceNodes.every((n) => n.volumeId === targetFolder.volumeId);
-
-        if (targetIsRealNfs || anySourceIsRealNfs) {
-          if (!allSameRealNfsVolume || mode !== 'cut') {
-            showToast('NFS 复制与跨卷传输将在后续 M4 异步传输引擎 (#12) 中接入，当前支持同卷移动与重命名');
-            return;
-          }
-        } else if (!allSameRealLocalVolume) {
-          showToast('跨卷传输将在后续版本（M4 异步传输引擎）接入，当前支持同卷移动与复制');
+      if (targetIsReal || anySourceIsReal) {
+        const allSourcesAreReal = sourceNodes.every(
+          (n) => isRealNfsVolume(n.volumeId) || isRealLocalVolume(n.volumeId)
+        );
+        if (!targetIsReal || !allSourcesAreReal) {
+          showToast('暂不支持在真实磁盘/NFS 与演示云盘之间混合传输');
           return;
         }
 
-        const isNfsTransfer = targetIsRealNfs;
-        const targetAddr = parseStorageNodeId(targetFolderId, isNfsTransfer);
+        const targetAddr = parseStorageNodeId(targetFolderId, targetIsRealNfs);
         if (!targetAddr) return;
 
         void (async () => {
           let applyAllResolution: Exclude<ConflictResolution, 'fail'> | null = null;
-          let succeededCount = 0;
+          let enqueuedCount = 0;
           let skippedCount = 0;
-          const touchedParentIds = new Set<string>([targetFolderId]);
-          const movedIds: string[] = [];
-          const movedClipboardIds = new Set<string>();
+          const queuedClipboardIds = new Set<string>();
 
           for (let i = 0; i < sourceNodes.length; i++) {
             const src = sourceNodes[i];
-            const sourceAddr = parseStorageNodeId(src.id, isNfsTransfer);
+            const srcIsNfs = isRealNfsVolume(src.volumeId);
+            const sourceAddr = parseStorageNodeId(src.id, srcIsNfs);
             if (!sourceAddr) continue;
-            if (src.parentId) touchedParentIds.add(src.parentId);
+
+            const sourceVol = volumes.find((v) => v.id === src.volumeId);
+            const invalidBaseName =
+              !src.name ||
+              src.name === '.' ||
+              src.name === '..' ||
+              src.name.includes('/') ||
+              src.name.includes('\0') ||
+              (!targetIsRealNfs && (src.name.includes('\\') || src.name.includes(':')));
+
+            if (invalidBaseName) {
+              showToast(`项目名称「${src.name}」包含目标存储不允许的路径字符，已取消传输`);
+              continue;
+            }
+
+            const combinedDestPath = targetIsRealNfs
+              ? combinePosixStoragePath(targetAddr.path, src.name)
+              : combineStoragePath(targetAddr.path, src.name);
+            const expectedParentPath = normalizeStoragePath(targetAddr.path, targetIsRealNfs);
+            const actualParentPath =
+              getParentStoragePath(combinedDestPath, targetIsRealNfs) ?? STORAGE_ROOT_PATH;
+
+            if (actualParentPath !== expectedParentPath) {
+              showToast(`项目名称「${src.name}」解析后超出目标目录范围，已取消传输`);
+              continue;
+            }
 
             const destAddr: StorageAddress = {
               volumeId: targetAddr.volumeId,
-              path: isNfsTransfer
-                ? combinePosixStoragePath(targetAddr.path, src.name)
-                : combineStoragePath(targetAddr.path, src.name),
+              path: combinedDestPath,
             };
             const isSameFolderDuplicate =
               mode === 'copy' && src.parentId === targetFolderId;
 
-            const executeOp = (resolution: ConflictResolution) =>
-              mode === 'cut'
-                ? hostBridge.storage.move(sourceAddr, destAddr, resolution)
-                : hostBridge.storage.copy(sourceAddr, destAddr, resolution);
+            const enqueueWithResolution = (resolution: ConflictResolution) =>
+              hostBridge.transfer.enqueue({
+                source: sourceAddr,
+                destination: destAddr,
+                operation: mode === 'cut' ? 'move' : 'copy',
+                conflictResolution: resolution,
+                title: src.name,
+                sourceLabel: sourceVol?.name ?? src.volumeId,
+                targetLabel: targetVol?.name ?? targetFolder.name,
+              });
 
             const initialResolution: ConflictResolution = isSameFolderDuplicate
               ? 'keepBoth'
@@ -1696,16 +1709,13 @@ export const App: React.FC = () => {
                 : 'fail';
 
             try {
-              const result = await executeOp(initialResolution);
+              const task = await enqueueWithResolution(initialResolution);
+              upsertTransferTask(task, { fromRpcResponse: true });
+              setTransferPopoverOpen(true);
+              enqueuedCount += 1;
               if (mode === 'cut') {
-                reconcileMovedLocalSubtree(src.id, sourceAddr.path, result);
-                movedClipboardIds.add(src.id);
-                movedClipboardIds.add(result.id);
-              } else if (initialResolution === 'overwrite') {
-                reconcileCopiedLocalOverwrite(result);
+                queuedClipboardIds.add(src.id);
               }
-              succeededCount += 1;
-              movedIds.push(result.id);
             } catch (err: unknown) {
               if (
                 err instanceof BridgeRpcError &&
@@ -1733,53 +1743,38 @@ export const App: React.FC = () => {
                   skippedCount += 1;
                   continue;
                 }
+
                 try {
-                  const retried = await executeOp(choice.resolution);
+                  const retriedTask = await enqueueWithResolution(choice.resolution);
+                  upsertTransferTask(retriedTask, { fromRpcResponse: true });
+                  setTransferPopoverOpen(true);
+                  enqueuedCount += 1;
                   if (mode === 'cut') {
-                    reconcileMovedLocalSubtree(src.id, sourceAddr.path, retried);
-                    movedClipboardIds.add(src.id);
-                    movedClipboardIds.add(retried.id);
-                  } else if (choice.resolution === 'overwrite') {
-                    reconcileCopiedLocalOverwrite(retried);
+                    queuedClipboardIds.add(src.id);
                   }
-                  succeededCount += 1;
-                  movedIds.push(retried.id);
                 } catch (retryErr: unknown) {
-                  const message = retryErr instanceof Error ? retryErr.message : '操作失败';
+                  const message = retryErr instanceof Error ? retryErr.message : '加入传输队列失败';
                   showToast(message);
                 }
               } else {
-                const message = err instanceof Error ? err.message : '文件操作失败';
+                const message = err instanceof Error ? err.message : '文件传输失败';
                 showToast(message);
               }
             }
           }
 
-          await refreshActiveLocalIfMatching(Array.from(touchedParentIds));
-          if (mode === 'cut' && succeededCount > 0) {
-            handleSelectIds(
-              activeTab.location.type === 'folder' && activeTab.location.folderId === targetFolderId
-                ? movedIds
-                : []
-            );
+          if (mode === 'cut' && queuedClipboardIds.size > 0) {
             setClipboard((prev) => {
               if (!prev || prev.mode !== 'cut') return prev;
-              const remaining = prev.itemIds.filter((id) => !movedClipboardIds.has(id));
+              const remaining = prev.itemIds.filter((id) => !queuedClipboardIds.has(id));
               return remaining.length === 0 ? null : { ...prev, itemIds: remaining };
             });
-          } else if (mode === 'copy' && succeededCount > 0) {
-            if (
-              activeTab.location.type === 'folder' &&
-              activeTab.location.folderId === targetFolderId
-            ) {
-              handleSelectIds(movedIds);
-            }
           }
 
-          if (succeededCount > 0) {
+          if (enqueuedCount > 0) {
             const verb = mode === 'cut' ? '移动' : '复制';
             const skipNote = skippedCount > 0 ? `，已跳过 ${skippedCount} 项` : '';
-            showToast(`已${verb} ${succeededCount} 个项目到「${targetFolder.name}」${skipNote}`);
+            showToast(`已将 ${enqueuedCount} 个${verb}任务加入传输队列${skipNote}`);
           } else if (skippedCount > 0) {
             showToast(`已跳过 ${skippedCount} 个同名项目`);
           }
@@ -1789,7 +1784,6 @@ export const App: React.FC = () => {
 
       const validIds = new Set(sourceNodes.map((n) => n.id));
       const sourceVol = volumes.find((v) => v.id === sourceNodes[0].volumeId);
-      const totalBytes = sourceNodes.reduce((sum, n) => sum + n.sizeBytes, 0);
       const crossVolume = sourceVol?.id !== targetVol?.id;
 
       if (mode === 'cut' && !crossVolume) {
@@ -1830,30 +1824,20 @@ export const App: React.FC = () => {
               : prev;
           return [...base, ...clones];
         });
-
-        enqueueTransfer(
-          sourceNodes.length === 1
-            ? sourceNodes[0].name
-            : `${sourceNodes[0].name} 等 ${sourceNodes.length} 项`,
-          sourceVol,
-          targetVol,
-          totalBytes
+        showToast(
+          `已${mode === 'cut' ? '移动' : '复制'} ${sourceNodes.length} 个项目到「${targetFolder.name}」`
         );
       }
 
       if (mode === 'cut') setClipboard(null);
     },
     [
-      activeTab.location,
       files,
       volumes,
       isRealLocalVolume,
       isRealNfsVolume,
       askConflictResolution,
-      reconcileMovedLocalSubtree,
-      reconcileCopiedLocalOverwrite,
-      refreshActiveLocalIfMatching,
-      enqueueTransfer,
+      upsertTransferTask,
       showToast,
       handleSelectIds,
     ]
@@ -3134,11 +3118,10 @@ export const App: React.FC = () => {
           activeTab.location.type === 'folder' &&
           !locationInfo.volume?.readOnly &&
           !locationInfo.volume?.nfsConfig?.readOnly &&
-          (!isRealLocalVolume(locationInfo.volume?.id) ||
-            clipboard.sourceVolumeId === locationInfo.volume?.id) &&
-          (!isRealNfsVolume(locationInfo.volume?.id) ||
-            (clipboard.mode === 'cut' &&
-              clipboard.sourceVolumeId === locationInfo.volume?.id))
+          ((isRealLocalVolume(locationInfo.volume?.id) ||
+            isRealNfsVolume(locationInfo.volume?.id)) ===
+            (isRealLocalVolume(clipboard.sourceVolumeId) ||
+              isRealNfsVolume(clipboard.sourceVolumeId)))
         }
         isTrashView={activeTab.location.type === 'trash'}
         canCreateFolder={
@@ -3217,9 +3200,9 @@ export const App: React.FC = () => {
         open={transferPopoverOpen}
         tasks={transfers}
         onClose={() => setTransferPopoverOpen(false)}
-        onClearCompleted={() =>
-          setTransfers((prev) => prev.filter((t) => t.status !== 'completed'))
-        }
+        onClearCompleted={handleClearCompletedTransfers}
+        onCancelTask={handleCancelTransfer}
+        onRetryTask={handleRetryTransfer}
       />
 
       {/* Subtle Floating Action Toast */}

@@ -232,6 +232,24 @@ public sealed record FileNodeDto
     public string? Etag { get; init; }
 }
 
+[JsonConverter(typeof(CamelCaseEnumJsonConverter<TransferOperationKind>))]
+public enum TransferOperationKind
+{
+    Copy,
+    Move,
+}
+
+public sealed record TransferEnqueueRequest
+{
+    public StorageAddress Source { get; init; } = new();
+    public StorageAddress Destination { get; init; } = new();
+    public TransferOperationKind Operation { get; init; } = TransferOperationKind.Copy;
+    public ConflictResolution ConflictResolution { get; init; } = ConflictResolution.Fail;
+    public string? Title { get; init; }
+    public string? SourceLabel { get; init; }
+    public string? TargetLabel { get; init; }
+}
+
 public sealed record TransferTaskDto
 {
     public string Id { get; init; } = string.Empty;
@@ -240,6 +258,8 @@ public sealed record TransferTaskDto
     public string TargetLabel { get; init; } = string.Empty;
     public StorageAddress? Source { get; init; }
     public StorageAddress? Target { get; init; }
+    public TransferOperationKind Operation { get; init; } = TransferOperationKind.Copy;
+    public ConflictResolution ConflictResolution { get; init; } = ConflictResolution.Fail;
     public long TotalBytes { get; init; }
     public long TransferredBytes { get; init; }
     public double? BytesPerSecond { get; init; }
@@ -247,6 +267,11 @@ public sealed record TransferTaskDto
     public TransferTaskStatus Status { get; init; }
     public string ProtocolHint { get; init; } = string.Empty;
     public StorageErrorPayload? Error { get; init; }
+    public int? TotalItems { get; init; }
+    public int? CompletedItems { get; init; }
+    public string? CurrentItemName { get; init; }
+    public DateTimeOffset CreatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? CompletedAtUtc { get; init; }
 }
 
 public sealed record DirectoryListingDto
@@ -260,6 +285,7 @@ public sealed record ListDirectoryOptions
 {
     public bool IncludeHidden { get; init; } = true;
     public bool ResolveSymlinks { get; init; } = true;
+    public bool StrictAttributes { get; init; }
 }
 
 public sealed record CreateDirectoryOptions

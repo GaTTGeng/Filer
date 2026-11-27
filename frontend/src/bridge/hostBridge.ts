@@ -21,6 +21,8 @@ import {
   StorageErrorPayload,
   StorageVolume,
   SystemFolder,
+  TransferEnqueueRequest,
+  TransferTask,
 } from '../types';
 
 export type { DirectoryChangedEvent };
@@ -507,6 +509,31 @@ export class HostBridgeClient {
       this.call<NfsResolvedSymlink>('nfs.resolveSymlink', {
         volumeId: address.volumeId,
         path: address.path,
+      }),
+  };
+
+  readonly transfer = {
+    enqueue: (request: TransferEnqueueRequest): Promise<TransferTask> =>
+      this.call<TransferTask>('transfer.enqueue', request),
+    list: (): Promise<TransferTask[]> =>
+      this.call<TransferTask[]>('transfer.list'),
+    get: (taskId: string): Promise<TransferTask> =>
+      this.call<TransferTask>('transfer.get', { taskId }),
+    cancel: (taskId: string): Promise<TransferTask> =>
+      this.call<TransferTask>('transfer.cancel', { taskId }),
+    retry: (
+      taskId: string,
+      conflictResolution?: ConflictResolution
+    ): Promise<TransferTask> =>
+      this.call<TransferTask>('transfer.retry', {
+        taskId,
+        ...(conflictResolution ? { conflictResolution } : {}),
+      }),
+    clearCompleted: (
+      includeFailedAndCancelled: boolean = false
+    ): Promise<{ cleared: number }> =>
+      this.call<{ cleared: number }>('transfer.clearCompleted', {
+        includeFailedAndCancelled,
       }),
   };
 }
