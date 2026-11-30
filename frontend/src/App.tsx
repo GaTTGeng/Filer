@@ -1486,13 +1486,33 @@ export const App: React.FC = () => {
       const targetFolderName =
         getStorageFileName(targetAddress.path, targetIsNfs) || targetVol.name;
 
-      const itemsToTransfer = sourceIds
-        .map((id) => allKnownNodesMap.get(id))
-        .filter((n): n is FileNode => Boolean(n && !n.trashed));
-
-      if (itemsToTransfer.length === 0) return;
+      if (sourceIds.length === 0) return;
 
       void (async () => {
+        const itemsToTransfer: FileNode[] = [];
+        for (const id of sourceIds) {
+          const cached = allKnownNodesMap.get(id);
+          if (cached) {
+            if (!cached.trashed) itemsToTransfer.push(cached);
+            continue;
+          }
+          const parsedAddr = parseStorageNodeId(id);
+          if (!parsedAddr) continue;
+          try {
+            const resolved = await filerApi.storage.getNode(parsedAddr);
+            if (!resolved.trashed) {
+              itemsToTransfer.push(resolved);
+            }
+          } catch (err: unknown) {
+            const fallbackName =
+              getStorageFileName(parsedAddr.path, isNfsVolume(parsedAddr.volumeId)) ||
+              parsedAddr.path;
+            showToast(err instanceof Error ? err.message : `找不到源项目「${fallbackName}」`);
+          }
+        }
+
+        if (itemsToTransfer.length === 0) return;
+
         let rememberedResolution: Exclude<ConflictResolution, 'fail'> | null = null;
         let enqueuedCount = 0;
 
