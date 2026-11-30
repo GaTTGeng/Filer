@@ -501,18 +501,90 @@ export const App: React.FC = () => {
         return Array.from(byId.values());
       });
 
-      // Drop deleted items from selection in tabs viewing this folder.
+      const dirIsNfs = isNfsVolume(address.volumeId);
+      const normalizedDirPath = normalizeStoragePath(address.path, dirIsNfs);
+      const isExternallyDeletedAddress = (candidate: StorageAddress): boolean => {
+        if (candidate.volumeId !== address.volumeId) return false;
+        const candPath = normalizeStoragePath(candidate.path, dirIsNfs);
+        if (candPath === normalizedDirPath) return false;
+
+        let rel: string;
+        if (normalizedDirPath === STORAGE_ROOT_PATH) {
+          rel = candPath.slice(1);
+        } else if (candPath.startsWith(`${normalizedDirPath}/`)) {
+          rel = candPath.slice(normalizedDirPath.length + 1);
+        } else {
+          return false;
+        }
+
+        const slashIdx = rel.indexOf('/');
+        const directSegment = slashIdx === -1 ? rel : rel.slice(0, slashIdx);
+        if (!directSegment) return false;
+
+        const directChildPath =
+          normalizedDirPath === STORAGE_ROOT_PATH
+            ? `/${directSegment}`
+            : `${normalizedDirPath}/${directSegment}`;
+        const directChildId = toStorageNodeId(
+          { volumeId: address.volumeId, path: directChildPath },
+          dirIsNfs
+        );
+        return !nextEntryIds.has(directChildId);
+      };
+
+      const isExternallyDeletedNode = (node: FileNode): boolean =>
+        isExternallyDeletedAddress(getNodeAddress(node));
+
+      for (const cachedKey of Array.from(loadedFolderKeysRef.current)) {
+        const parsed = parseStorageNodeId(cachedKey);
+        if (parsed && isExternallyDeletedAddress(parsed)) {
+          loadedFolderKeysRef.current.delete(cachedKey);
+        }
+      }
+
+      setStarredNodes((prev) => {
+        if (prev.size === 0) return prev;
+        let changed = false;
+        const next = new Map<string, FileNode>();
+        for (const [key, node] of prev.entries()) {
+          if (isExternallyDeletedNode(node)) {
+            changed = true;
+          } else {
+            next.set(key, node);
+          }
+        }
+        return changed ? next : prev;
+      });
+
+      setRecentNodes((prev) => {
+        const filtered = prev.filter((n) => !isExternallyDeletedNode(n));
+        return filtered.length === prev.length ? prev : filtered;
+      });
+
+      setSearchResults((prev) => {
+        const filtered = prev.filter((n) => !isExternallyDeletedNode(n));
+        return filtered.length === prev.length ? prev : filtered;
+      });
+
+      setQuickLookId((prev) => {
+        if (!prev) return prev;
+        const parsed = parseStorageNodeId(prev);
+        return parsed && isExternallyDeletedAddress(parsed) ? null : prev;
+      });
+
+      setClipboard((prev) => {
+        if (!prev) return prev;
+        const remaining = prev.items.filter((addr) => !isExternallyDeletedAddress(addr));
+        if (remaining.length === prev.items.length) return prev;
+        return remaining.length > 0 ? { ...prev, items: remaining } : null;
+      });
+
+      // Drop deleted items from selection in tabs viewing this folder or holding deleted descendants.
       setTabs((prev) =>
         prev.map((tab) => {
-          if (
-            tab.location.type !== 'folder' ||
-            !storageAddressesEqual(tab.location.address, address)
-          ) {
-            return tab;
-          }
           if (tab.selectedAddresses.length === 0) return tab;
-          const remaining = tab.selectedAddresses.filter((addr) =>
-            nextEntryIds.has(getStorageAddressKey(addr))
+          const remaining = tab.selectedAddresses.filter(
+            (addr) => !isExternallyDeletedAddress(addr)
           );
           return remaining.length === tab.selectedAddresses.length
             ? tab
@@ -520,7 +592,7 @@ export const App: React.FC = () => {
         })
       );
     },
-    []
+    [isNfsVolume]
   );
 
   const refreshDirectory = useCallback(

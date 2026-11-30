@@ -88,6 +88,7 @@ public sealed class StorageSearchService
         var results = new List<FileNodeDto>();
         var truncated = false;
         var scannedDirectories = 0;
+        var attemptedDirectories = 0;
 
         var totalBudget = hasVolumeScope
             ? (queue.Peek().Provider.Category == StorageCategory.Local
@@ -105,7 +106,7 @@ public sealed class StorageSearchService
                 break;
             }
 
-            if (scannedDirectories >= totalBudget)
+            if (attemptedDirectories >= totalBudget)
             {
                 truncated = true;
                 break;
@@ -115,6 +116,8 @@ public sealed class StorageSearchService
             var address = provider.Category == StorageCategory.Nfs
                 ? StorageAddress.CreatePosix(provider.VolumeId, currentPath)
                 : StorageAddress.Create(provider.VolumeId, currentPath);
+
+            attemptedDirectories++;
 
             DirectoryListingDto listing;
             try
