@@ -1871,7 +1871,7 @@ export const App: React.FC = () => {
         navigateTo({ type: 'folder', address: getNodeAddress(node) });
         return;
       }
-      if (node.kind === 'symlink' || node.isSymlink) {
+      if ((node.kind === 'symlink' || node.isSymlink) && isNfsVolume(node.volumeId)) {
         void handleFollowSymlink(node);
         return;
       }
@@ -1882,7 +1882,7 @@ export const App: React.FC = () => {
         setQuickLookId(node.id);
       }
     },
-    [navigateTo, handleFollowSymlink, recordRecentNode, isLocalVolume, isDesktopHost, handleOpenExternal, showToast]
+    [navigateTo, isNfsVolume, handleFollowSymlink, recordRecentNode, isLocalVolume, isDesktopHost, handleOpenExternal, showToast]
   );
 
   const handleRevealInExplorer = useCallback(
