@@ -149,6 +149,8 @@ export const App: React.FC = () => {
 
   const [files, setFiles] = useState<FileNode[]>([]);
   const [starredNodes, setStarredNodes] = useState<Map<string, FileNode>>(() => new Map());
+  const starredNodesRef = useRef<Map<string, FileNode>>(starredNodes);
+  starredNodesRef.current = starredNodes;
   const [recentNodes, setRecentNodes] = useState<FileNode[]>([]);
   const [demoTrashNodes, setDemoTrashNodes] = useState<FileNode[]>([]);
 
@@ -850,7 +852,12 @@ export const App: React.FC = () => {
         )
         .then((res) => {
           if (controller.signal.aborted) return;
-          setSearchResults(res.entries);
+          const starredMap = starredNodesRef.current;
+          setSearchResults(
+            res.entries.map((entry) =>
+              starredMap.has(entry.id) ? { ...entry, starred: true } : entry
+            )
+          );
           setSearchTruncated(res.truncated);
           setSearchError(null);
           setSearchLoading(false);
@@ -926,11 +933,15 @@ export const App: React.FC = () => {
   // Unified lookup map covering cached directory nodes, search results, recents, starred, and demo trash.
   const allKnownNodesMap = useMemo(() => {
     const map = new Map<string, FileNode>();
-    for (const n of recentNodes) map.set(n.id, n);
-    for (const n of starredNodes.values()) map.set(n.id, n);
-    for (const n of demoTrashNodes) map.set(n.id, n);
-    for (const n of files) map.set(n.id, n);
-    for (const n of searchResults) map.set(n.id, n);
+    const put = (n: FileNode) => {
+      const isStarred = starredNodes.has(n.id);
+      map.set(n.id, Boolean(n.starred) === isStarred ? n : { ...n, starred: isStarred });
+    };
+    for (const n of recentNodes) put(n);
+    for (const n of starredNodes.values()) put(n);
+    for (const n of demoTrashNodes) put(n);
+    for (const n of files) put(n);
+    for (const n of searchResults) put(n);
     return map;
   }, [files, searchResults, recentNodes, starredNodes, demoTrashNodes]);
 
@@ -1916,12 +1927,15 @@ export const App: React.FC = () => {
     (id: string) => {
       const target = allKnownNodesMap.get(id);
       if (!target) return;
-      const nextStarred = !target.starred;
+      const nextStarred = !starredNodesRef.current.has(id);
 
       setFiles((prev) =>
         prev.map((f) => (f.id === id ? { ...f, starred: nextStarred } : f))
       );
       setSearchResults((prev) =>
+        prev.map((f) => (f.id === id ? { ...f, starred: nextStarred } : f))
+      );
+      setRecentNodes((prev) =>
         prev.map((f) => (f.id === id ? { ...f, starred: nextStarred } : f))
       );
       setStarredNodes((prev) => {
