@@ -1090,6 +1090,22 @@ export const App: React.FC = () => {
     [selectedIds, allKnownNodesMap]
   );
 
+  const updateNodeAcrossStores = useCallback((id: string, authoritativeNode: FileNode) => {
+    const applyUpdate = (f: FileNode): FileNode =>
+      f.id === id ? { ...authoritativeNode, starred: f.starred } : f;
+
+    setFiles((prev) => prev.map(applyUpdate));
+    setSearchResults((prev) => prev.map(applyUpdate));
+    setRecentNodes((prev) => prev.map(applyUpdate));
+    setStarredNodes((prev) => {
+      const existing = prev.get(id);
+      if (!existing) return prev;
+      const next = new Map(prev);
+      next.set(id, { ...authoritativeNode, starred: existing.starred });
+      return next;
+    });
+  }, []);
+
   // Hydrate authoritative server metadata when inspecting an NFS node missing posixMode.
   useEffect(() => {
     if (!inspectorOpen || selectedNodes.length !== 1) return;
@@ -1101,18 +1117,14 @@ export const App: React.FC = () => {
       .getNode(getNodeAddress(node))
       .then((authoritativeNode) => {
         if (cancelled) return;
-        setFiles((prev) =>
-          prev.map((f) =>
-            f.id === node.id ? { ...authoritativeNode, starred: f.starred } : f
-          )
-        );
+        updateNodeAcrossStores(node.id, authoritativeNode);
       })
       .catch(() => {});
 
     return () => {
       cancelled = true;
     };
-  }, [inspectorOpen, selectedNodes, isNfsVolume]);
+  }, [inspectorOpen, selectedNodes, isNfsVolume, updateNodeAcrossStores]);
 
   const trashCount = useMemo(
     () =>
@@ -1568,32 +1580,72 @@ export const App: React.FC = () => {
   const executeDeleteNodes = useCallback(
     async (nodes: FileNode[], permanent: boolean) => {
       let deletedCount = 0;
-      const deletedIds = new Set<string>();
+      const deletedRoots: Array<{ address: StorageAddress; isNfs: boolean }> = [];
 
       for (const node of nodes) {
         const useRecycleBin = !permanent && isLocalVolume(node.volumeId);
+        const addr = getNodeAddress(node);
         try {
-          await filerApi.storage.delete(getNodeAddress(node), {
+          await filerApi.storage.delete(addr, {
             recursive: true,
             useRecycleBin,
           });
           deletedCount++;
-          deletedIds.add(node.id);
+          deletedRoots.push({ address: addr, isNfs: isNfsVolume(node.volumeId) });
         } catch (err: unknown) {
           showToast(err instanceof Error ? err.message : `删除「${node.name}」失败`);
         }
       }
 
       if (deletedCount > 0) {
-        setFiles((prev) => prev.filter((n) => !deletedIds.has(n.id)));
-        setSearchResults((prev) => prev.filter((n) => !deletedIds.has(n.id)));
-        setRecentNodes((prev) => prev.filter((n) => !deletedIds.has(n.id)));
+        const isDeletedAddress = (addr: StorageAddress): boolean =>
+          deletedRoots.some((root) => isAddressWithinSubtree(addr, root.address, root.isNfs));
+        const isDeletedNode = (node: FileNode): boolean =>
+          isDeletedAddress(getNodeAddress(node));
+
+        for (const cachedKey of Array.from(loadedFolderKeysRef.current)) {
+          const parsed = parseStorageNodeId(cachedKey);
+          if (parsed && isDeletedAddress(parsed)) {
+            loadedFolderKeysRef.current.delete(cachedKey);
+          }
+        }
+
+        setFiles((prev) => prev.filter((n) => !isDeletedNode(n)));
+        setSearchResults((prev) => prev.filter((n) => !isDeletedNode(n)));
+        setRecentNodes((prev) => prev.filter((n) => !isDeletedNode(n)));
         setStarredNodes((prev) => {
-          const next = new Map(prev);
-          deletedIds.forEach((id) => next.delete(id));
-          return next;
+          if (prev.size === 0) return prev;
+          let changed = false;
+          const next = new Map<string, FileNode>();
+          for (const [key, node] of prev.entries()) {
+            if (isDeletedNode(node)) {
+              changed = true;
+            } else {
+              next.set(key, node);
+            }
+          }
+          return changed ? next : prev;
         });
-        updateActiveTab((tab) => ({ ...tab, selectedAddresses: [] }));
+        setQuickLookId((prev) => {
+          if (!prev) return prev;
+          const parsed = parseStorageNodeId(prev);
+          return parsed && isDeletedAddress(parsed) ? null : prev;
+        });
+        setClipboard((prev) => {
+          if (!prev) return prev;
+          const remaining = prev.items.filter((addr) => !isDeletedAddress(addr));
+          if (remaining.length === prev.items.length) return prev;
+          return remaining.length > 0 ? { ...prev, items: remaining } : null;
+        });
+        setTabs((prev) =>
+          prev.map((tab) => {
+            const remaining = tab.selectedAddresses.filter((addr) => !isDeletedAddress(addr));
+            return remaining.length === tab.selectedAddresses.length
+              ? tab
+              : { ...tab, selectedAddresses: remaining };
+          })
+        );
+
         void refreshRecycleBinInfo();
         if (activeFolderRef.current) {
           void refreshDirectory(activeFolderRef.current.address, { silentError: true });
@@ -1607,7 +1659,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [isLocalVolume, updateActiveTab, refreshRecycleBinInfo, refreshDirectory, showToast]
+    [isLocalVolume, isNfsVolume, refreshRecycleBinInfo, refreshDirectory, showToast]
   );
 
   const handlePermanentDeleteSelected = useCallback(() => {
@@ -1876,23 +1928,18 @@ export const App: React.FC = () => {
             showToast('无法获取该项目的 POSIX 权限位');
             return;
           }
-          const nextMode = (currentMode ^ bit) & 0o777;
+          const nextMode = (currentMode ^ bit) & 0o7777;
           const updatedNode = await filerApi.nfs.setPosixMode({
             volumeId: targetNode.volumeId,
             path: targetNode.path ?? STORAGE_ROOT_PATH,
             posixMode: nextMode,
           });
-          setFiles((prev) =>
-            prev.map((f) =>
-              f.id === id ? { ...updatedNode, starred: f.starred } : f
-            )
-          );
-          setSearchResults((prev) =>
-            prev.map((f) =>
-              f.id === id ? { ...updatedNode, starred: f.starred } : f
-            )
-          );
-          showToast(`已更新权限为 ${nextMode.toString(8).padStart(3, '0')}`);
+          updateNodeAcrossStores(id, updatedNode);
+          const octalLabel =
+            nextMode > 0o777
+              ? nextMode.toString(8).padStart(4, '0')
+              : nextMode.toString(8).padStart(3, '0');
+          showToast(`已更新权限为 ${octalLabel}`);
         } catch (err: unknown) {
           showToast(err instanceof Error ? err.message : '修改 POSIX 权限失败');
         } finally {
@@ -1900,7 +1947,7 @@ export const App: React.FC = () => {
         }
       })();
     },
-    [allKnownNodesMap, isNfsVolume, volumes, showToast]
+    [allKnownNodesMap, isNfsVolume, volumes, updateNodeAcrossStores, showToast]
   );
 
   const handleToggleCloudShare = useCallback((id: string) => {
