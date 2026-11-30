@@ -95,6 +95,13 @@ function combineForVolume(
     : combineStoragePath(basePath, segment);
 }
 
+function isValidEntryNameForVolume(name: string, isNfs: boolean): boolean {
+  if (!name || name === '.' || name === '..') return false;
+  if (name.includes('/') || name.includes('\0')) return false;
+  if (!isNfs && name.includes('\\')) return false;
+  return true;
+}
+
 function isAddressWithinSubtree(
   candidate: StorageAddress,
   root: StorageAddress,
@@ -1493,7 +1500,32 @@ export const App: React.FC = () => {
             continue;
           }
 
-          const destPath = combineForVolume(targetAddress.path, item.name, targetIsNfs);
+          if (!isValidEntryNameForVolume(item.name, targetIsNfs)) {
+            showToast(
+              targetIsNfs
+                ? `无法传输「${item.name}」：目标文件名包含非法字符`
+                : `无法传输「${item.name}」：目标磁盘不支持文件名包含路径分隔符（/ 或 \\）或保留名称`
+            );
+            continue;
+          }
+
+          const normalizedTargetDir = normalizeStoragePath(targetAddress.path, targetIsNfs);
+          let destPath: string;
+          try {
+            destPath = combineForVolume(normalizedTargetDir, item.name, targetIsNfs);
+          } catch {
+            showToast(`无法传输「${item.name}」：目标路径无效`);
+            continue;
+          }
+
+          if (
+            getParentStoragePath(destPath, targetIsNfs) !== normalizedTargetDir ||
+            getStorageFileName(destPath, targetIsNfs) !== item.name
+          ) {
+            showToast(`无法传输「${item.name}」：目标路径超出所选目录范围`);
+            continue;
+          }
+
           const destAddr: StorageAddress = {
             volumeId: targetAddress.volumeId,
             path: destPath,
