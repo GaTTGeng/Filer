@@ -14,7 +14,8 @@ import {
   FolderSearch,
   Link2,
 } from 'lucide-react';
-import { ContextMenuState, FileNode } from '../types';
+import { ContextMenuState, FileNode, StorageAddress } from '../types';
+import { STORAGE_ROOT_PATH } from '../utils/storagePath';
 
 interface ContextMenuProps {
   menu: ContextMenuState | null;
@@ -26,7 +27,7 @@ interface ContextMenuProps {
   canCopyPath: boolean;
   onClose: () => void;
   onOpen: (node: FileNode) => void;
-  onOpenInNewTab: (folderId: string) => void;
+  onOpenInNewTab: (address: StorageAddress) => void;
   onQuickLook: (node: FileNode) => void;
   onRevealInExplorer: () => void;
   onCopyFullPath: () => void;
@@ -121,7 +122,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             <button
               type="button"
               onClick={() => {
-                onOpenInNewTab(targetNode.id);
+                onOpenInNewTab({
+                  volumeId: targetNode.volumeId,
+                  path: targetNode.path ?? STORAGE_ROOT_PATH,
+                });
                 onClose();
               }}
               className={itemCls}

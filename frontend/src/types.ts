@@ -290,8 +290,41 @@ export interface FilePreview {
   reason?: string;
 }
 
+export interface StorageSearchRequest {
+  query: string;
+  volumeId?: string;
+  path?: string;
+  maxResults?: number;
+  maxDepth?: number;
+  includeHidden?: boolean;
+  searchId?: string;
+}
+
+export interface StorageSearchResult {
+  query: string;
+  volumeId?: string;
+  basePath?: string;
+  entries: FileNode[];
+  truncated: boolean;
+  scannedDirectories: number;
+  durationMs: number;
+}
+
+export interface DirectoryErrorState {
+  code?: StorageErrorCode;
+  message: string;
+  retryable?: boolean;
+  details?: string;
+}
+
+export interface BreadcrumbItem {
+  id: string;
+  address: StorageAddress;
+  name: string;
+}
+
 export type SpecialLocation =
-  | { type: 'folder'; folderId: string }
+  | { type: 'folder'; address: StorageAddress }
   | { type: 'recents' }
   | { type: 'favorites' }
   | { type: 'trash' };
@@ -301,12 +334,12 @@ export interface FinderTab {
   location: SpecialLocation;
   history: SpecialLocation[];
   historyIndex: number;
-  selectedIds: string[];
+  selectedAddresses: StorageAddress[];
 }
 
 export interface ClipboardState {
   mode: 'copy' | 'cut';
-  itemIds: string[];
+  items: StorageAddress[];
   sourceVolumeId: string;
 }
 

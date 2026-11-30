@@ -139,3 +139,43 @@ export function toStorageNodeId(
   const normalized = createStorageAddress(address.volumeId, address.path, preserveBackslashes);
   return `${normalized.volumeId}:${normalized.path}`;
 }
+
+export function getStorageAddressKey(
+  address: StorageAddress,
+  preserveBackslashes?: boolean
+): string {
+  const shouldPreserve = preserveBackslashes ?? address.volumeId.startsWith('vol-nfs-');
+  return toStorageNodeId(address, shouldPreserve);
+}
+
+export function storageAddressesEqual(
+  a: StorageAddress | null | undefined,
+  b: StorageAddress | null | undefined
+): boolean {
+  if (!a || !b) return false;
+  if (a.volumeId !== b.volumeId) return false;
+  const preserveBackslashes = a.volumeId.startsWith('vol-nfs-');
+  return (
+    normalizeStoragePath(a.path, preserveBackslashes) ===
+    normalizeStoragePath(b.path, preserveBackslashes)
+  );
+}
+
+export function parseStorageNodeId(
+  nodeId: string,
+  preserveBackslashes?: boolean
+): StorageAddress | null {
+  const idx = nodeId.indexOf(':');
+  if (idx <= 0) return null;
+  const volumeId = nodeId.slice(0, idx);
+  const rawPath = nodeId.slice(idx + 1);
+  const shouldPreserve = preserveBackslashes ?? volumeId.startsWith('vol-nfs-');
+  try {
+    return {
+      volumeId,
+      path: normalizeStoragePath(rawPath, shouldPreserve),
+    };
+  } catch {
+    return null;
+  }
+}

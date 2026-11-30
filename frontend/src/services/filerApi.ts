@@ -1,0 +1,1334 @@
+import {
+  BridgeRpcError,
+  DirectoryChangedEvent,
+  hostBridge,
+  PingResult,
+  StorageVolumesChangedEvent,
+  WindowStateSnapshot,
+} from '../bridge/hostBridge';
+import { INITIAL_FILES, INITIAL_VOLUMES, PREVIEW_IMAGES } from '../data/initialFileSystem';
+import {
+  CloudMountConfig,
+  ConflictResolution,
+  CreateDirectoryOptions,
+  CreateFileOptions,
+  DeleteOptions,
+  DirectoryErrorState,
+  DirectoryListing,
+  DirectoryWatchResult,
+  FileNode,
+  FilePreview,
+  ListDirectoryOptions,
+  NfsDiscoverExportsRequest,
+  NfsDiscoverExportsResult,
+  NfsMountRequest,
+  NfsResolvedSymlink,
+  NfsSetPosixModeRequest,
+  NfsVolumeStat,
+  RecycleBinInfo,
+  StorageAddress,
+  StorageCategory,
+  StorageErrorCode,
+  StorageSearchRequest,
+  StorageSearchResult,
+  StorageVolume,
+  SystemFolder,
+  TransferEnqueueRequest,
+  TransferTask,
+} from '../types';
+import {
+  STORAGE_ROOT_PATH,
+  combinePosixStoragePath,
+  combineStoragePath,
+  getParentStoragePath,
+  getStorageAddressKey,
+  getStorageFileName,
+  normalizeStoragePath,
+  toStorageNodeId,
+} from '../utils/storagePath';
+
+export type FilerApiMode = 'host' | 'demo';
+
+export function isDemoModeRequested(): boolean {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const demo = params.get('demo')?.trim().toLowerCase();
+    return demo === '1' || demo === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function isAbortError(error: unknown): boolean {
+  if (!error) return false;
+  if (error instanceof DOMException && error.name === 'AbortError') {
+    return true;
+  }
+  if (error instanceof BridgeRpcError && error.code === -32018) {
+    return true;
+  }
+  if (error instanceof Error && error.name === 'AbortError') {
+    return true;
+  }
+  return false;
+}
+
+export function extractDirectoryError(
+  error: unknown,
+  fallbackMessage = '无法读取目录内容'
+): DirectoryErrorState {
+  if (error instanceof BridgeRpcError) {
+    const storageErr = error.storageError;
+    if (storageErr) {
+      return {
+        code: storageErr.errorCode,
+        message: storageErr.message || fallbackMessage,
+        retryable: storageErr.retryable,
+        details: storageErr.details,
+      };
+    }
+    return {
+      code: mapRpcCodeToErrorCode(error.code),
+      message: error.message || fallbackMessage,
+      retryable: true,
+    };
+  }
+
+  if (error instanceof TypeError) {
+    return {
+      code: 'NETWORK_UNREACHABLE',
+      message: '与后端服务的连接已断开，请确认 Filer 桌面宿主正在运行后重试。',
+      retryable: true,
+      details: error.message,
+    };
+  }
+
+  if (error instanceof Error) {
+    const lower = error.message.toLowerCase();
+    const isBridgeUnavailable =
+      lower.includes('desktop host bridge is unavailable') ||
+      lower.includes('failed to fetch') ||
+      lower.includes('networkerror');
+    const isTimeout = lower.includes('timed out') || lower.includes('timeout');
+
+    return {
+      code: isBridgeUnavailable
+        ? 'NETWORK_UNREACHABLE'
+        : isTimeout
+          ? 'NETWORK_TIMEOUT'
+          : 'UNKNOWN',
+      message: isBridgeUnavailable
+        ? '当前未连接到 Filer 桌面后端服务（如需在纯浏览器中体验，可在地址栏追加 ?demo=1）。'
+        : error.message || fallbackMessage,
+      retryable: true,
+    };
+  }
+
+  return {
+    code: 'UNKNOWN',
+    message: fallbackMessage,
+    retryable: true,
+  };
+}
+
+function mapRpcCodeToErrorCode(code: number): StorageErrorCode {
+  switch (code) {
+    case -32005:
+      return 'PERMISSION_DENIED';
+    case -32004:
+      return 'PATH_NOT_FOUND';
+    case -32002:
+      return 'VOLUME_NOT_FOUND';
+    case -32003:
+      return 'VOLUME_NOT_MOUNTED';
+    case -32016:
+      return 'NETWORK_TIMEOUT';
+    case -32017:
+      return 'NETWORK_UNREACHABLE';
+    case -32018:
+      return 'CANCELLED';
+    default:
+      return 'UNKNOWN';
+  }
+}
+
+// ============================================================================
+// Optional ?demo=1 In-Memory Backend Adapter (never used unless ?demo=1)
+// ============================================================================
+
+class DemoBackendStore {
+  private volumes: StorageVolume[] = [];
+  private nodes = new Map<string, FileNode>();
+  private systemFolders: SystemFolder[] = [];
+  private transfers: TransferTask[] = [];
+  private readonly volumeListeners = new Set<(evt: StorageVolumesChangedEvent) => void>();
+  private readonly transferListeners = new Set<(task: TransferTask) => void>();
+
+  constructor() {
+    this.seedFromFixtures();
+  }
+
+  private seedFromFixtures(): void {
+    const rawById = new Map<string, FileNode>(INITIAL_FILES.map((n) => [n.id, n]));
+    const volumeById = new Map<string, StorageVolume>();
+
+    this.volumes = INITIAL_VOLUMES.map((vol) => {
+      const normalizedVol: StorageVolume = {
+        ...vol,
+        rootPath: STORAGE_ROOT_PATH,
+        rootFolderId: toStorageNodeId(
+          { volumeId: vol.id, path: STORAGE_ROOT_PATH },
+          vol.category === 'nfs'
+        ),
+      };
+      volumeById.set(normalizedVol.id, normalizedVol);
+      return normalizedVol;
+    });
+
+    const resolvedPaths = new Map<string, string>();
+    const resolvePath = (node: FileNode): string => {
+      const cached = resolvedPaths.get(node.id);
+      if (cached !== undefined) return cached;
+
+      if (!node.parentId) {
+        resolvedPaths.set(node.id, STORAGE_ROOT_PATH);
+        return STORAGE_ROOT_PATH;
+      }
+
+      const parent = rawById.get(node.parentId);
+      const parentPath = parent ? resolvePath(parent) : STORAGE_ROOT_PATH;
+      const isNfs = volumeById.get(node.volumeId)?.category === 'nfs';
+      const nextPath = isNfs
+        ? combinePosixStoragePath(parentPath, node.name)
+        : combineStoragePath(parentPath, node.name);
+      resolvedPaths.set(node.id, nextPath);
+      return nextPath;
+    };
+
+    const oldIdToNewId = new Map<string, string>();
+    for (const raw of INITIAL_FILES) {
+      const path = resolvePath(raw);
+      const isNfs = volumeById.get(raw.volumeId)?.category === 'nfs';
+      const newId = toStorageNodeId({ volumeId: raw.volumeId, path }, isNfs);
+      oldIdToNewId.set(raw.id, newId);
+    }
+
+    for (const raw of INITIAL_FILES) {
+      const path = resolvedPaths.get(raw.id) ?? STORAGE_ROOT_PATH;
+      const isNfs = volumeById.get(raw.volumeId)?.category === 'nfs';
+      const id = toStorageNodeId({ volumeId: raw.volumeId, path }, isNfs);
+      const parentPath = getParentStoragePath(path, isNfs);
+      const parentId =
+        parentPath !== null
+          ? toStorageNodeId({ volumeId: raw.volumeId, path: parentPath }, isNfs)
+          : null;
+
+      this.nodes.set(id, {
+        ...raw,
+        id,
+        path,
+        parentPath,
+        parentId,
+        originalParentId: raw.originalParentId
+          ? oldIdToNewId.get(raw.originalParentId) ?? raw.originalParentId
+          : undefined,
+      });
+    }
+
+    const desktopNode = this.nodes.get(oldIdToNewId.get('c-desktop') ?? '');
+    const documentsNode = this.nodes.get(oldIdToNewId.get('c-documents') ?? '');
+    const downloadsNode = this.nodes.get(oldIdToNewId.get('c-downloads') ?? '');
+
+    this.systemFolders = [
+      {
+        key: 'desktop',
+        name: '桌面',
+        nativePath: 'C:\\Users\\Demo\\Desktop',
+        address: {
+          volumeId: desktopNode?.volumeId ?? 'vol-local-c',
+          path: desktopNode?.path ?? '/桌面',
+        },
+        nodeId: desktopNode?.id ?? 'vol-local-c:/桌面',
+        exists: true,
+      },
+      {
+        key: 'documents',
+        name: '文稿',
+        nativePath: 'C:\\Users\\Demo\\Documents',
+        address: {
+          volumeId: documentsNode?.volumeId ?? 'vol-local-c',
+          path: documentsNode?.path ?? '/文稿',
+        },
+        nodeId: documentsNode?.id ?? 'vol-local-c:/文稿',
+        exists: true,
+      },
+      {
+        key: 'downloads',
+        name: '下载',
+        nativePath: 'C:\\Users\\Demo\\Downloads',
+        address: {
+          volumeId: downloadsNode?.volumeId ?? 'vol-local-c',
+          path: downloadsNode?.path ?? '/下载',
+        },
+        nodeId: downloadsNode?.id ?? 'vol-local-c:/下载',
+        exists: true,
+      },
+    ];
+  }
+
+  private emitVolumeChanged(evt: StorageVolumesChangedEvent): void {
+    this.volumeListeners.forEach((fn) => fn(evt));
+  }
+
+  private emitTransferUpdated(task: TransferTask): void {
+    this.transferListeners.forEach((fn) => fn(task));
+  }
+
+  onVolumesChanged(handler: (evt: StorageVolumesChangedEvent) => void): () => void {
+    this.volumeListeners.add(handler);
+    return () => this.volumeListeners.delete(handler);
+  }
+
+  onTransferUpdated(handler: (task: TransferTask) => void): () => void {
+    this.transferListeners.add(handler);
+    return () => this.transferListeners.delete(handler);
+  }
+
+  listVolumes(category?: StorageCategory): StorageVolume[] {
+    const list = category
+      ? this.volumes.filter((v) => v.category === category)
+      : this.volumes;
+    return list.map((v) => ({ ...v }));
+  }
+
+  getVolume(volumeId: string): StorageVolume {
+    const vol = this.volumes.find((v) => v.id === volumeId);
+    if (!vol) {
+      throw new BridgeRpcError({
+        code: -32002,
+        message: `找不到存储卷 ${volumeId}`,
+        data: {
+          errorCode: 'VOLUME_NOT_FOUND',
+          rpcCode: -32002,
+          message: `找不到存储卷 ${volumeId}`,
+          volumeId,
+          retryable: false,
+        },
+      });
+    }
+    return { ...vol };
+  }
+
+  listSystemFolders(): SystemFolder[] {
+    return this.systemFolders.map((f) => ({ ...f, address: { ...f.address } }));
+  }
+
+  listDirectory(address: StorageAddress): DirectoryListing {
+    const vol = this.getVolume(address.volumeId);
+    if (!vol.mounted) {
+      throw new BridgeRpcError({
+        code: -32003,
+        message: `存储卷「${vol.name}」尚未挂载`,
+        data: {
+          errorCode: 'VOLUME_NOT_MOUNTED',
+          rpcCode: -32003,
+          message: `存储卷「${vol.name}」尚未挂载`,
+          volumeId: vol.id,
+          path: address.path,
+          retryable: true,
+        },
+      });
+    }
+
+    const preserveBackslashes = vol.category === 'nfs';
+    const normalizedPath = normalizeStoragePath(address.path, preserveBackslashes);
+    const parentId = toStorageNodeId({ volumeId: vol.id, path: normalizedPath }, preserveBackslashes);
+
+    if (!this.nodes.has(parentId)) {
+      throw new BridgeRpcError({
+        code: -32004,
+        message: `找不到目录：${normalizedPath}`,
+        data: {
+          errorCode: 'PATH_NOT_FOUND',
+          rpcCode: -32004,
+          message: `找不到目录：${normalizedPath}`,
+          volumeId: vol.id,
+          path: normalizedPath,
+          retryable: false,
+        },
+      });
+    }
+
+    const entries = Array.from(this.nodes.values())
+      .filter((n) => n.parentId === parentId && !n.trashed)
+      .map((n) => ({ ...n }));
+
+    return {
+      address: { volumeId: vol.id, path: normalizedPath },
+      entries,
+      listedAtUtc: new Date().toISOString(),
+    };
+  }
+
+  getNode(address: StorageAddress): FileNode {
+    const key = getStorageAddressKey(address);
+    const node = this.nodes.get(key);
+    if (!node) {
+      throw new BridgeRpcError({
+        code: -32004,
+        message: `找不到项目：${address.path}`,
+        data: {
+          errorCode: 'PATH_NOT_FOUND',
+          rpcCode: -32004,
+          message: `找不到项目：${address.path}`,
+          volumeId: address.volumeId,
+          path: address.path,
+          retryable: false,
+        },
+      });
+    }
+    return { ...node };
+  }
+
+  createDirectory(address: StorageAddress, options?: CreateDirectoryOptions): FileNode {
+    const vol = this.getVolume(address.volumeId);
+    const isNfs = vol.category === 'nfs';
+    const normalizedPath = normalizeStoragePath(address.path, isNfs);
+    const id = toStorageNodeId({ volumeId: vol.id, path: normalizedPath }, isNfs);
+
+    if (this.nodes.has(id)) {
+      throw new BridgeRpcError({
+        code: -32007,
+        message: `目标文件夹「${getStorageFileName(normalizedPath, isNfs)}」已存在`,
+        data: {
+          errorCode: 'ALREADY_EXISTS',
+          rpcCode: -32007,
+          message: `目标文件夹已存在`,
+          volumeId: vol.id,
+          path: normalizedPath,
+          retryable: false,
+        },
+      });
+    }
+
+    const parentPath = getParentStoragePath(normalizedPath, isNfs) ?? STORAGE_ROOT_PATH;
+    const parentId = toStorageNodeId({ volumeId: vol.id, path: parentPath }, isNfs);
+    const now = new Date().toISOString();
+
+    const created: FileNode = {
+      id,
+      parentId,
+      volumeId: vol.id,
+      path: normalizedPath,
+      parentPath,
+      name: getStorageFileName(normalizedPath, isNfs),
+      kind: 'folder',
+      kindLabel: isNfs ? 'NFS 目录' : '文件夹',
+      sizeBytes: 0,
+      modifiedAt: now,
+      createdAt: now,
+      posixMode: isNfs ? options?.posixMode ?? 0o755 : undefined,
+      uid: vol.nfsConfig?.uid,
+      gid: vol.nfsConfig?.gid,
+    };
+
+    this.nodes.set(id, created);
+    return { ...created };
+  }
+
+  move(
+    source: StorageAddress,
+    destination: StorageAddress,
+    conflictResolution: ConflictResolution = 'fail'
+  ): FileNode {
+    return this.copyOrMove(source, destination, 'move', conflictResolution);
+  }
+
+  copy(
+    source: StorageAddress,
+    destination: StorageAddress,
+    conflictResolution: ConflictResolution = 'fail'
+  ): FileNode {
+    return this.copyOrMove(source, destination, 'copy', conflictResolution);
+  }
+
+  private copyOrMove(
+    source: StorageAddress,
+    destination: StorageAddress,
+    mode: 'copy' | 'move',
+    conflictResolution: ConflictResolution
+  ): FileNode {
+    const srcNode = this.getNode(source);
+    const dstVol = this.getVolume(destination.volumeId);
+    const dstIsNfs = dstVol.category === 'nfs';
+    let targetPath = normalizeStoragePath(destination.path, dstIsNfs);
+    let targetId = toStorageNodeId({ volumeId: dstVol.id, path: targetPath }, dstIsNfs);
+
+    if (this.nodes.has(targetId) && targetId !== srcNode.id) {
+      if (conflictResolution === 'fail') {
+        throw new BridgeRpcError({
+          code: -32007,
+          message: `目标位置已存在同名项目「${getStorageFileName(targetPath, dstIsNfs)}」`,
+          data: {
+            errorCode: 'ALREADY_EXISTS',
+            rpcCode: -32007,
+            message: `目标位置已存在同名项目`,
+            volumeId: dstVol.id,
+            path: targetPath,
+            retryable: false,
+          },
+        });
+      }
+      if (conflictResolution === 'skip') {
+        return { ...this.nodes.get(targetId)! };
+      }
+      if (conflictResolution === 'keepBoth') {
+        const parentPath = getParentStoragePath(targetPath, dstIsNfs) ?? STORAGE_ROOT_PATH;
+        const baseName = getStorageFileName(targetPath, dstIsNfs);
+        let counter = 2;
+        while (this.nodes.has(targetId)) {
+          const candidateName = `${baseName} (${counter++})`;
+          targetPath = dstIsNfs
+            ? combinePosixStoragePath(parentPath, candidateName)
+            : combineStoragePath(parentPath, candidateName);
+          targetId = toStorageNodeId({ volumeId: dstVol.id, path: targetPath }, dstIsNfs);
+        }
+      } else if (conflictResolution === 'overwrite') {
+        this.deleteSubtree(targetId);
+      }
+    }
+
+    const parentPath = getParentStoragePath(targetPath, dstIsNfs) ?? STORAGE_ROOT_PATH;
+    const parentId = toStorageNodeId({ volumeId: dstVol.id, path: parentPath }, dstIsNfs);
+    const now = new Date().toISOString();
+
+    const updatedRoot: FileNode = {
+      ...srcNode,
+      id: targetId,
+      volumeId: dstVol.id,
+      path: targetPath,
+      parentPath,
+      parentId,
+      name: getStorageFileName(targetPath, dstIsNfs),
+      modifiedAt: now,
+    };
+
+    const descendants = this.collectDescendants(srcNode.id);
+    if (mode === 'move') {
+      this.nodes.delete(srcNode.id);
+      for (const desc of descendants) {
+        this.nodes.delete(desc.id);
+      }
+    }
+
+    this.nodes.set(updatedRoot.id, updatedRoot);
+    const oldPrefix = srcNode.path ?? STORAGE_ROOT_PATH;
+    for (const desc of descendants) {
+      const rel = (desc.path ?? '').slice(oldPrefix.length);
+      const nextDescPath = normalizeStoragePath(`${targetPath}${rel}`, dstIsNfs);
+      const nextDescParentPath = getParentStoragePath(nextDescPath, dstIsNfs) ?? STORAGE_ROOT_PATH;
+      const nextDescId = toStorageNodeId({ volumeId: dstVol.id, path: nextDescPath }, dstIsNfs);
+      const nextDescParentId = toStorageNodeId(
+        { volumeId: dstVol.id, path: nextDescParentPath },
+        dstIsNfs
+      );
+      this.nodes.set(nextDescId, {
+        ...desc,
+        id: nextDescId,
+        volumeId: dstVol.id,
+        path: nextDescPath,
+        parentPath: nextDescParentPath,
+        parentId: nextDescParentId,
+      });
+    }
+
+    return { ...updatedRoot };
+  }
+
+  private collectDescendants(rootId: string): FileNode[] {
+    const result: FileNode[] = [];
+    const queue = [rootId];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const node of this.nodes.values()) {
+        if (node.parentId === current) {
+          result.push(node);
+          queue.push(node.id);
+        }
+      }
+    }
+    return result;
+  }
+
+  private deleteSubtree(rootId: string): void {
+    const descendants = this.collectDescendants(rootId);
+    this.nodes.delete(rootId);
+    for (const desc of descendants) {
+      this.nodes.delete(desc.id);
+    }
+  }
+
+  delete(address: StorageAddress, options?: DeleteOptions): { deleted: boolean } {
+    const key = getStorageAddressKey(address);
+    const existing = this.nodes.get(key);
+    if (!existing) {
+      return { deleted: false };
+    }
+
+    if (options?.useRecycleBin) {
+      existing.trashed = true;
+      existing.originalParentId = existing.parentId;
+      this.nodes.set(key, existing);
+    } else {
+      this.deleteSubtree(key);
+    }
+    return { deleted: true };
+  }
+
+  listTrashed(): FileNode[] {
+    return Array.from(this.nodes.values())
+      .filter((n) => n.trashed)
+      .map((n) => ({ ...n }));
+  }
+
+  restoreTrashed(addresses: StorageAddress[]): void {
+    for (const addr of addresses) {
+      const key = getStorageAddressKey(addr);
+      const node = this.nodes.get(key);
+      if (node && node.trashed) {
+        node.trashed = false;
+        this.nodes.set(key, node);
+      }
+    }
+  }
+
+  emptyTrash(): void {
+    for (const [id, node] of Array.from(this.nodes.entries())) {
+      if (node.trashed) {
+        this.nodes.delete(id);
+      }
+    }
+  }
+
+  async search(request: StorageSearchRequest, signal?: AbortSignal): Promise<StorageSearchResult> {
+    const started = performance.now();
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, 90);
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        reject(new DOMException('Search aborted', 'AbortError'));
+      };
+      if (signal?.aborted) {
+        onAbort();
+      } else {
+        signal?.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+
+    const query = request.query.trim().toLowerCase();
+    const maxResults = request.maxResults ?? 120;
+    const mountedIds = new Set(this.volumes.filter((v) => v.mounted).map((v) => v.id));
+    const basePath = request.volumeId
+      ? normalizeStoragePath(request.path ?? STORAGE_ROOT_PATH, request.volumeId.startsWith('vol-nfs-'))
+      : undefined;
+
+    if (!query) {
+      return {
+        query: '',
+        volumeId: request.volumeId,
+        basePath,
+        entries: [],
+        truncated: false,
+        scannedDirectories: 0,
+        durationMs: Math.round(performance.now() - started),
+      };
+    }
+
+    const matches: FileNode[] = [];
+    let truncated = false;
+
+    for (const node of this.nodes.values()) {
+      if (node.parentId === null || node.trashed || !mountedIds.has(node.volumeId)) {
+        continue;
+      }
+      if (request.volumeId) {
+        if (node.volumeId !== request.volumeId) continue;
+        const nodePath = node.path ?? STORAGE_ROOT_PATH;
+        if (
+          basePath &&
+          basePath !== STORAGE_ROOT_PATH &&
+          !nodePath.startsWith(`${basePath}/`)
+        ) {
+          continue;
+        }
+      }
+
+      if (
+        node.name.toLowerCase().includes(query) ||
+        node.kindLabel.toLowerCase().includes(query)
+      ) {
+        matches.push({ ...node });
+        if (matches.length >= maxResults) {
+          truncated = true;
+          break;
+        }
+      }
+    }
+
+    return {
+      query: request.query.trim(),
+      volumeId: request.volumeId,
+      basePath,
+      entries: matches,
+      truncated,
+      scannedDirectories: 1,
+      durationMs: Math.round(performance.now() - started),
+    };
+  }
+
+  getPreview(address: StorageAddress): FilePreview {
+    const node = this.getNode(address);
+    if (node.imageUrl) {
+      return {
+        kind: 'image',
+        mimeType: 'image/jpeg',
+        sizeBytes: node.sizeBytes,
+        truncated: false,
+        bytesRead: node.sizeBytes,
+      };
+    }
+    if (node.textContent !== undefined) {
+      return {
+        kind: 'text',
+        mimeType: 'text/plain',
+        sizeBytes: node.sizeBytes,
+        textContent: node.textContent,
+        encoding: 'utf-8',
+        truncated: false,
+        bytesRead: node.textContent.length,
+        language: node.language,
+      };
+    }
+    return {
+      kind: 'unsupported',
+      mimeType: 'application/octet-stream',
+      sizeBytes: node.sizeBytes,
+      truncated: false,
+      bytesRead: 0,
+      reason: '演示模式暂不支持该文件类型的流式预览',
+    };
+  }
+
+  mountNfs(request: NfsMountRequest): StorageVolume {
+    const ts = Date.now();
+    const volId = request.volumeId ?? `vol-nfs-${ts}`;
+    const existing = this.volumes.find((v) => v.id === volId);
+    if (existing) {
+      existing.mounted = true;
+      existing.name = existing.name.replace(' (未挂载)', '');
+      this.emitVolumeChanged({ volumeId: volId, action: 'updated' });
+      return { ...existing };
+    }
+
+    const rootId = toStorageNodeId({ volumeId: volId, path: STORAGE_ROOT_PATH }, true);
+    const TB = 1024 ** 4;
+    const GB = 1024 ** 3;
+    const newVol: StorageVolume = {
+      id: volId,
+      name: request.displayName?.trim() || `${request.config.host}:${request.config.exportPath}`,
+      subtitle: `${request.config.host}:${request.config.exportPath}`,
+      category: 'nfs',
+      rootFolderId: rootId,
+      rootPath: STORAGE_ROOT_PATH,
+      mounted: true,
+      readOnly: request.config.readOnly,
+      usedBytes: 640 * GB,
+      totalBytes: 12 * TB,
+      fileSystem: request.config.protocol.startsWith('NFSv4') ? 'NFSv4.1' : 'NFSv3',
+      driveLetter: request.config.driveLetter,
+      nfsConfig: request.config,
+    };
+
+    const now = new Date().toISOString();
+    this.volumes.push(newVol);
+    this.nodes.set(rootId, {
+      id: rootId,
+      parentId: null,
+      volumeId: volId,
+      path: STORAGE_ROOT_PATH,
+      parentPath: null,
+      name: newVol.name,
+      kind: 'folder',
+      kindLabel: `${newVol.fileSystem} 挂载点`,
+      sizeBytes: 0,
+      modifiedAt: now,
+      createdAt: now,
+      posixMode: 0o755,
+      uid: request.config.uid,
+      gid: request.config.gid,
+      inode: 2,
+    });
+
+    const readmePath = '/MOUNT_SESSION.txt';
+    const readmeId = toStorageNodeId({ volumeId: volId, path: readmePath }, true);
+    this.nodes.set(readmeId, {
+      id: readmeId,
+      parentId: rootId,
+      volumeId: volId,
+      path: readmePath,
+      parentPath: STORAGE_ROOT_PATH,
+      name: 'MOUNT_SESSION.txt',
+      kind: 'document',
+      kindLabel: '纯文本文档',
+      extension: 'txt',
+      sizeBytes: 1024,
+      modifiedAt: now,
+      createdAt: now,
+      posixMode: request.config.readOnly ? 0o444 : 0o644,
+      uid: request.config.uid,
+      gid: request.config.gid,
+      textContent: `NfsSharp 演示挂载会话\n主机: ${request.config.host}:${request.config.port}\n导出: ${request.config.exportPath}`,
+    });
+
+    const imgPath = '/Storage_Rack_Inspect.jpg';
+    const imgId = toStorageNodeId({ volumeId: volId, path: imgPath }, true);
+    this.nodes.set(imgId, {
+      id: imgId,
+      parentId: rootId,
+      volumeId: volId,
+      path: imgPath,
+      parentPath: STORAGE_ROOT_PATH,
+      name: 'Storage_Rack_Inspect.jpg',
+      kind: 'image',
+      kindLabel: 'JPEG 图像',
+      extension: 'jpg',
+      sizeBytes: 4_120_000,
+      modifiedAt: now,
+      createdAt: now,
+      imageUrl: PREVIEW_IMAGES.nas,
+      imageDimensions: '3200 × 2400',
+      posixMode: 0o644,
+    });
+
+    this.emitVolumeChanged({ volumeId: volId, action: 'registered' });
+    return { ...newVol };
+  }
+
+  unmountVolume(volumeId: string): { unmounted: boolean; volumeId: string } {
+    const vol = this.volumes.find((v) => v.id === volumeId);
+    if (!vol) return { unmounted: false, volumeId };
+    vol.mounted = false;
+    if (!vol.name.endsWith(' (未挂载)')) {
+      vol.name = `${vol.name} (未挂载)`;
+    }
+    this.emitVolumeChanged({ volumeId, action: 'updated' });
+    return { unmounted: true, volumeId };
+  }
+
+  mountCloud(displayName: string, config: CloudMountConfig): StorageVolume {
+    const ts = Date.now();
+    const volId = `vol-cloud-${ts}`;
+    const rootId = toStorageNodeId({ volumeId: volId, path: STORAGE_ROOT_PATH });
+    const TB = 1024 ** 4;
+    const GB = 1024 ** 3;
+    const newVol: StorageVolume = {
+      id: volId,
+      name: displayName,
+      subtitle: `${config.provider} · ${config.syncMode}`,
+      category: 'cloud',
+      rootFolderId: rootId,
+      rootPath: STORAGE_ROOT_PATH,
+      mounted: true,
+      usedBytes: 180 * GB,
+      totalBytes: 2 * TB,
+      fileSystem: config.provider,
+      cloudConfig: config,
+    };
+    const now = new Date().toISOString();
+    this.volumes.push(newVol);
+    this.nodes.set(rootId, {
+      id: rootId,
+      parentId: null,
+      volumeId: volId,
+      path: STORAGE_ROOT_PATH,
+      parentPath: null,
+      name: displayName,
+      kind: 'folder',
+      kindLabel: '云盘卷',
+      sizeBytes: 0,
+      modifiedAt: now,
+      createdAt: now,
+    });
+    this.emitVolumeChanged({ volumeId: volId, action: 'registered' });
+    return { ...newVol };
+  }
+
+  setPosixMode(request: NfsSetPosixModeRequest): FileNode {
+    const key = getStorageAddressKey({ volumeId: request.volumeId, path: request.path }, true);
+    const node = this.nodes.get(key);
+    if (!node) {
+      throw new Error('找不到目标节点');
+    }
+    node.posixMode = request.posixMode;
+    this.nodes.set(key, node);
+    return { ...node };
+  }
+
+  enqueueTransfer(request: TransferEnqueueRequest): TransferTask {
+    const srcNode = this.getNode(request.source);
+    const result = this.copyOrMove(
+      request.source,
+      request.destination,
+      request.operation,
+      request.conflictResolution ?? 'fail'
+    );
+    const now = new Date().toISOString();
+    const task: TransferTask = {
+      id: `demo-tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: request.title || result.name,
+      sourceLabel: request.sourceLabel || request.source.volumeId,
+      targetLabel: request.targetLabel || request.destination.volumeId,
+      source: request.source,
+      target: { volumeId: result.volumeId, path: result.path ?? request.destination.path },
+      operation: request.operation,
+      conflictResolution: request.conflictResolution ?? 'fail',
+      totalBytes: Math.max(srcNode.sizeBytes, 1),
+      transferredBytes: Math.max(srcNode.sizeBytes, 1),
+      speedLabel: '已完成',
+      status: 'completed',
+      protocolHint: 'Demo 内存传输',
+      totalItems: 1,
+      completedItems: 1,
+      createdAtUtc: now,
+      completedAtUtc: now,
+    };
+    this.transfers = [task, ...this.transfers];
+    this.emitTransferUpdated(task);
+    return task;
+  }
+
+  listTransfers(): TransferTask[] {
+    return this.transfers.map((t) => ({ ...t }));
+  }
+
+  clearCompletedTransfers(): { cleared: number } {
+    const before = this.transfers.length;
+    this.transfers = this.transfers.filter((t) => t.status === 'pending' || t.status === 'running');
+    return { cleared: before - this.transfers.length };
+  }
+}
+
+// ============================================================================
+// Unified Frontend API Service Layer (Host RPC + Optional ?demo=1 Fallback)
+// ============================================================================
+
+class FilerApiService {
+  readonly mode: FilerApiMode;
+  private demoStoreInstance: DemoBackendStore | null = null;
+  private nextSearchSeq = 1;
+
+  constructor() {
+    this.mode = isDemoModeRequested() ? 'demo' : 'host';
+  }
+
+  get isDemoMode(): boolean {
+    return this.mode === 'demo';
+  }
+
+  get isDesktopHost(): boolean {
+    return !this.isDemoMode && hostBridge.isDesktopHost;
+  }
+
+  private get demo(): DemoBackendStore {
+    if (!this.demoStoreInstance) {
+      this.demoStoreInstance = new DemoBackendStore();
+    }
+    return this.demoStoreInstance;
+  }
+
+  ping(): Promise<PingResult> {
+    if (this.isDemoMode) {
+      return Promise.resolve({
+        pong: true,
+        serverTimeUtc: new Date().toISOString(),
+        runtime: 'Browser Demo Mode',
+        hostPlatform: 'web',
+        nfsClientVersion: 'demo',
+        bridgeVersion: 'demo',
+        capabilities: ['demo'],
+      });
+    }
+    return hostBridge.ping();
+  }
+
+  getPreviewStreamUrl(streamId: string): string | null {
+    if (this.isDemoMode) {
+      return null;
+    }
+    return hostBridge.getStreamUrl(streamId);
+  }
+
+  readonly events = {
+    onWindowStateChanged: (handler: (state: WindowStateSnapshot) => void): (() => void) => {
+      if (this.isDemoMode) return () => {};
+      return hostBridge.onEvent<WindowStateSnapshot>('window.stateChanged', handler);
+    },
+    onVolumesChanged: (handler: (evt: StorageVolumesChangedEvent) => void): (() => void) => {
+      if (this.isDemoMode) return this.demo.onVolumesChanged(handler);
+      return hostBridge.onEvent<StorageVolumesChangedEvent>('storage.volumesChanged', handler);
+    },
+    onDirectoryChanged: (handler: (evt: DirectoryChangedEvent) => void): (() => void) => {
+      if (this.isDemoMode) return () => {};
+      return hostBridge.onEvent<DirectoryChangedEvent>('storage.directoryChanged', handler);
+    },
+    onTransferUpdated: (handler: (task: TransferTask) => void): (() => void) => {
+      if (this.isDemoMode) return this.demo.onTransferUpdated(handler);
+      return hostBridge.onEvent<TransferTask>('transfer.updated', handler);
+    },
+  };
+
+  readonly windowControls = {
+    getState: (): Promise<WindowStateSnapshot> => {
+      if (this.isDemoMode) {
+        return Promise.resolve({ isMaximized: true, isMinimized: false, isFocused: true });
+      }
+      return hostBridge.windowControls.getState();
+    },
+    minimize: (): Promise<WindowStateSnapshot> => {
+      if (this.isDemoMode) {
+        return Promise.resolve({ isMaximized: false, isMinimized: true, isFocused: false });
+      }
+      return hostBridge.windowControls.minimize();
+    },
+    toggleMaximize: (): Promise<WindowStateSnapshot> => {
+      if (this.isDemoMode) {
+        return Promise.resolve({ isMaximized: true, isMinimized: false, isFocused: true });
+      }
+      return hostBridge.windowControls.toggleMaximize();
+    },
+    close: (): Promise<{ closing: boolean }> => {
+      if (this.isDemoMode) {
+        return Promise.resolve({ closing: false });
+      }
+      return hostBridge.windowControls.close();
+    },
+    startDrag: (): Promise<{ dragging: boolean }> => {
+      if (this.isDemoMode) {
+        return Promise.resolve({ dragging: false });
+      }
+      return hostBridge.windowControls.startDrag();
+    },
+  };
+
+  readonly storage = {
+    listVolumes: async (category?: StorageCategory): Promise<StorageVolume[]> => {
+      if (this.isDemoMode) return this.demo.listVolumes(category);
+      return hostBridge.storage.listVolumes(category);
+    },
+    refreshLocalVolumes: async (): Promise<StorageVolume[]> => {
+      if (this.isDemoMode) return this.demo.listVolumes('local');
+      return hostBridge.storage.refreshLocalVolumes();
+    },
+    listSystemFolders: async (): Promise<SystemFolder[]> => {
+      if (this.isDemoMode) return this.demo.listSystemFolders();
+      return hostBridge.storage.listSystemFolders();
+    },
+    getVolume: async (volumeId: string): Promise<StorageVolume> => {
+      if (this.isDemoMode) return this.demo.getVolume(volumeId);
+      return hostBridge.storage.getVolume(volumeId);
+    },
+    listDirectory: async (
+      address: StorageAddress,
+      options?: ListDirectoryOptions
+    ): Promise<DirectoryListing> => {
+      if (this.isDemoMode) return this.demo.listDirectory(address);
+      return hostBridge.storage.listDirectory(address, options);
+    },
+    getNode: async (address: StorageAddress): Promise<FileNode> => {
+      if (this.isDemoMode) return this.demo.getNode(address);
+      return hostBridge.storage.getNode(address);
+    },
+    createDirectory: async (
+      address: StorageAddress,
+      options?: CreateDirectoryOptions
+    ): Promise<FileNode> => {
+      if (this.isDemoMode) return this.demo.createDirectory(address, options);
+      return hostBridge.storage.createDirectory(address, options);
+    },
+    createFile: async (
+      address: StorageAddress,
+      options?: CreateFileOptions
+    ): Promise<FileNode> => {
+      if (this.isDemoMode) {
+        throw new Error('演示模式暂不支持新建空文件');
+      }
+      return hostBridge.storage.createFile(address, options);
+    },
+    move: async (
+      source: StorageAddress,
+      destination: StorageAddress,
+      conflictResolution: ConflictResolution = 'fail'
+    ): Promise<FileNode> => {
+      if (this.isDemoMode) return this.demo.move(source, destination, conflictResolution);
+      return hostBridge.storage.move(source, destination, conflictResolution);
+    },
+    copy: async (
+      source: StorageAddress,
+      destination: StorageAddress,
+      conflictResolution: ConflictResolution = 'fail'
+    ): Promise<FileNode> => {
+      if (this.isDemoMode) return this.demo.copy(source, destination, conflictResolution);
+      return hostBridge.storage.copy(source, destination, conflictResolution);
+    },
+    delete: async (
+      address: StorageAddress,
+      options?: DeleteOptions
+    ): Promise<{ deleted: boolean }> => {
+      if (this.isDemoMode) return this.demo.delete(address, options);
+      return hostBridge.storage.delete(address, options);
+    },
+    search: async (
+      request: StorageSearchRequest,
+      signal?: AbortSignal
+    ): Promise<StorageSearchResult> => {
+      if (this.isDemoMode) {
+        return this.demo.search(request, signal);
+      }
+
+      const searchId = request.searchId ?? `search-${Date.now()}-${this.nextSearchSeq++}`;
+      const onAbort = () => {
+        void hostBridge.storage.cancelSearch(searchId).catch(() => {});
+      };
+
+      if (signal) {
+        if (signal.aborted) {
+          throw new DOMException('Search aborted', 'AbortError');
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      try {
+        return await hostBridge.storage.search({ ...request, searchId }, signal);
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+      }
+    },
+    cancelSearch: async (
+      searchId: string
+    ): Promise<{ cancelled: boolean; searchId: string }> => {
+      if (this.isDemoMode) return { cancelled: true, searchId };
+      return hostBridge.storage.cancelSearch(searchId);
+    },
+    getRecycleBinInfo: async (): Promise<RecycleBinInfo> => {
+      if (this.isDemoMode) {
+        const trashed = this.demo.listTrashed();
+        return {
+          supported: true,
+          itemCount: trashed.length,
+          totalBytes: trashed.reduce((sum, n) => sum + n.sizeBytes, 0),
+        };
+      }
+      return hostBridge.storage.getRecycleBinInfo();
+    },
+    openRecycleBin: async (): Promise<{ opened: boolean }> => {
+      if (this.isDemoMode) return { opened: false };
+      return hostBridge.storage.openRecycleBin();
+    },
+    emptyRecycleBin: async (): Promise<{ emptied: boolean }> => {
+      if (this.isDemoMode) {
+        this.demo.emptyTrash();
+        return { emptied: true };
+      }
+      return hostBridge.storage.emptyRecycleBin();
+    },
+    listDemoTrash: (): FileNode[] => {
+      if (!this.isDemoMode) return [];
+      return this.demo.listTrashed();
+    },
+    restoreDemoTrash: (addresses: StorageAddress[]): void => {
+      if (!this.isDemoMode) return;
+      this.demo.restoreTrashed(addresses);
+    },
+    watchDirectory: async (
+      address: StorageAddress,
+      watchKey?: string
+    ): Promise<DirectoryWatchResult> => {
+      if (this.isDemoMode) {
+        return {
+          watching: false,
+          watchKey: watchKey ?? 'active',
+          volumeId: address.volumeId,
+          path: address.path,
+          folderId: getStorageAddressKey(address),
+        };
+      }
+      return hostBridge.storage.watchDirectory(address, watchKey);
+    },
+    unwatchDirectory: async (
+      watchKey?: string
+    ): Promise<{ unwatched: boolean; watchKey: string }> => {
+      if (this.isDemoMode) {
+        return { unwatched: true, watchKey: watchKey ?? 'active' };
+      }
+      return hostBridge.storage.unwatchDirectory(watchKey);
+    },
+    getPreview: async (
+      address: StorageAddress,
+      maxTextBytes?: number
+    ): Promise<FilePreview> => {
+      if (this.isDemoMode) return this.demo.getPreview(address);
+      return hostBridge.storage.getPreview(address, maxTextBytes);
+    },
+    releasePreview: async (streamId: string): Promise<{ released: boolean }> => {
+      if (this.isDemoMode) return { released: true };
+      return hostBridge.storage.releasePreview(streamId);
+    },
+    openWithDefaultApp: async (
+      address: StorageAddress
+    ): Promise<{ opened: boolean; nativePath: string }> => {
+      if (this.isDemoMode) {
+        throw new Error('演示模式无法调用本地默认程序打开文件');
+      }
+      return hostBridge.storage.openWithDefaultApp(address);
+    },
+    revealInExplorer: async (
+      address: StorageAddress
+    ): Promise<{ revealed: boolean; nativePath: string }> => {
+      if (this.isDemoMode) {
+        throw new Error('演示模式无法调用 Windows 资源管理器');
+      }
+      return hostBridge.storage.revealInExplorer(address);
+    },
+    resolveNativePath: async (
+      address: StorageAddress
+    ): Promise<{ nativePath: string }> => {
+      if (this.isDemoMode) {
+        return { nativePath: `${address.volumeId}:${address.path}` };
+      }
+      return hostBridge.storage.resolveNativePath(address);
+    },
+  };
+
+  readonly nfs = {
+    discoverExports: async (
+      request: NfsDiscoverExportsRequest
+    ): Promise<NfsDiscoverExportsResult> => {
+      if (this.isDemoMode) {
+        return {
+          host: request.host,
+          protocol: request.protocol ?? 'NFSv3 (TCP)',
+          exports: [
+            { path: '/srv/datasets', groups: ['192.168.10.0/24'] },
+            { path: '/volume1/media', groups: ['*'] },
+          ],
+        };
+      }
+      return hostBridge.nfs.discoverExports(request);
+    },
+    mount: async (request: NfsMountRequest): Promise<StorageVolume> => {
+      if (this.isDemoMode) return this.demo.mountNfs(request);
+      return hostBridge.nfs.mount(request);
+    },
+    unmount: async (
+      volumeId: string
+    ): Promise<{ unmounted: boolean; volumeId: string }> => {
+      if (this.isDemoMode) return this.demo.unmountVolume(volumeId);
+      return hostBridge.nfs.unmount(volumeId);
+    },
+    getVolumeStat: async (volumeId: string): Promise<NfsVolumeStat> => {
+      if (this.isDemoMode) {
+        const vol = this.demo.getVolume(volumeId);
+        const free = Math.max(0, vol.totalBytes - vol.usedBytes);
+        return {
+          volumeId,
+          totalBytes: vol.totalBytes,
+          freeBytes: free,
+          availableBytes: free,
+          usedBytes: vol.usedBytes,
+          totalFiles: 100_000,
+          freeFiles: 80_000,
+          availableFiles: 80_000,
+        };
+      }
+      return hostBridge.nfs.getVolumeStat(volumeId);
+    },
+    setPosixMode: async (request: NfsSetPosixModeRequest): Promise<FileNode> => {
+      if (this.isDemoMode) return this.demo.setPosixMode(request);
+      return hostBridge.nfs.setPosixMode(request);
+    },
+    resolveSymlink: async (address: StorageAddress): Promise<NfsResolvedSymlink> => {
+      if (this.isDemoMode) {
+        const node = this.demo.getNode(address);
+        return {
+          volumeId: address.volumeId,
+          linkPath: address.path,
+          rawTarget: node.symlinkTarget ?? STORAGE_ROOT_PATH,
+          targetPath: STORAGE_ROOT_PATH,
+          targetNode: this.demo.getNode({ volumeId: address.volumeId, path: STORAGE_ROOT_PATH }),
+        };
+      }
+      return hostBridge.nfs.resolveSymlink(address);
+    },
+  };
+
+  readonly cloud = {
+    mountDemo: (displayName: string, config: CloudMountConfig): StorageVolume => {
+      return this.demo.mountCloud(displayName, config);
+    },
+    unmountDemo: (volumeId: string): { unmounted: boolean; volumeId: string } => {
+      return this.demo.unmountVolume(volumeId);
+    },
+  };
+
+  readonly transfer = {
+    enqueue: async (request: TransferEnqueueRequest): Promise<TransferTask> => {
+      if (this.isDemoMode) return this.demo.enqueueTransfer(request);
+      return hostBridge.transfer.enqueue(request);
+    },
+    list: async (): Promise<TransferTask[]> => {
+      if (this.isDemoMode) return this.demo.listTransfers();
+      return hostBridge.transfer.list();
+    },
+    get: async (taskId: string): Promise<TransferTask> => {
+      if (this.isDemoMode) {
+        const found = this.demo.listTransfers().find((t) => t.id === taskId);
+        if (!found) throw new Error('找不到传输任务');
+        return found;
+      }
+      return hostBridge.transfer.get(taskId);
+    },
+    cancel: async (taskId: string): Promise<TransferTask> => {
+      if (this.isDemoMode) {
+        const found = this.demo.listTransfers().find((t) => t.id === taskId);
+        if (!found) throw new Error('找不到传输任务');
+        return { ...found, status: 'cancelled', speedLabel: '已取消' };
+      }
+      return hostBridge.transfer.cancel(taskId);
+    },
+    retry: async (
+      taskId: string,
+      conflictResolution?: ConflictResolution
+    ): Promise<TransferTask> => {
+      if (this.isDemoMode) {
+        const found = this.demo.listTransfers().find((t) => t.id === taskId);
+        if (!found) throw new Error('找不到传输任务');
+        return found;
+      }
+      return hostBridge.transfer.retry(taskId, conflictResolution);
+    },
+    clearCompleted: async (
+      includeFailedAndCancelled: boolean = false
+    ): Promise<{ cleared: number }> => {
+      if (this.isDemoMode) return this.demo.clearCompletedTransfers();
+      return hostBridge.transfer.clearCompleted(includeFailedAndCancelled);
+    },
+  };
+}
+
+export const filerApi = new FilerApiService();

@@ -382,3 +382,25 @@ public sealed record FilePreviewDto
     public string? StreamId { get; init; }
     public string? Reason { get; init; }
 }
+
+public sealed record StorageSearchRequest
+{
+    public string Query { get; init; } = string.Empty;
+    public string? VolumeId { get; init; }
+    public string? Path { get; init; }
+    public int? MaxResults { get; init; }
+    public int? MaxDepth { get; init; }
+    public bool? IncludeHidden { get; init; }
+    public string? SearchId { get; init; }
+}
+
+public sealed record StorageSearchResultDto
+{
+    public string Query { get; init; } = string.Empty;
+    public string? VolumeId { get; init; }
+    public string? BasePath { get; init; }
+    public IReadOnlyList<FileNodeDto> Entries { get; init; } = Array.Empty<FileNodeDto>();
+    public bool Truncated { get; init; }
+    public int ScannedDirectories { get; init; }
+    public long DurationMs { get; init; }
+}
