@@ -1330,14 +1330,36 @@ export const App: React.FC = () => {
         return node;
       };
 
-      setFiles((prev) => prev.map(rewriteNode));
-      setSearchResults((prev) => prev.map(rewriteNode));
-      setRecentNodes((prev) => prev.map(rewriteNode));
+      const isOverwrittenDestination = (node: FileNode): boolean => {
+        const nodeAddr = getNodeAddress(node);
+        return (
+          !isAddressWithinSubtree(nodeAddr, oldAddress, oldIsNfs) &&
+          isAddressWithinSubtree(nodeAddr, newAddress, newIsNfs)
+        );
+      };
+
+      const reconcileList = (prev: FileNode[]): FileNode[] => {
+        const byId = new Map<string, FileNode>();
+        for (const node of prev) {
+          if (isOverwrittenDestination(node)) continue;
+          const updated = rewriteNode(node);
+          byId.set(updated.id, updated);
+        }
+        return Array.from(byId.values());
+      };
+
+      setFiles(reconcileList);
+      setSearchResults(reconcileList);
+      setRecentNodes(reconcileList);
       setStarredNodes((prev) => {
         if (prev.size === 0) return prev;
         let changed = false;
         const next = new Map<string, FileNode>();
         for (const node of prev.values()) {
+          if (isOverwrittenDestination(node)) {
+            changed = true;
+            continue;
+          }
           const updated = rewriteNode(node);
           if (updated !== node) changed = true;
           next.set(updated.id, updated);
