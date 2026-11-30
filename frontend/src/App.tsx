@@ -1587,8 +1587,10 @@ export const App: React.FC = () => {
 
         let rememberedResolution: Exclude<ConflictResolution, 'fail'> | null = null;
         let enqueuedCount = 0;
+        const acceptedCutSources: StorageAddress[] = [];
+        let userCancelled = false;
 
-        for (let idx = 0; idx < itemsToTransfer.length; idx++) {
+        for (let idx = 0; idx < itemsToTransfer.length && !userCancelled; idx++) {
           const item = itemsToTransfer[idx];
           const srcAddr = getNodeAddress(item);
           const srcIsNfs = isNfsVolume(item.volumeId);
@@ -1653,6 +1655,9 @@ export const App: React.FC = () => {
               });
               upsertTransferTask(task, { fromRpcResponse: true });
               enqueuedCount++;
+              if (mode === 'cut' && resolution !== 'skip') {
+                acceptedCutSources.push(srcAddr);
+              }
               break;
             } catch (err: unknown) {
               const isConflict =
@@ -1667,7 +1672,8 @@ export const App: React.FC = () => {
                   itemsToTransfer.length - idx - 1
                 );
                 if (!choice) {
-                  return;
+                  userCancelled = true;
+                  break;
                 }
                 if (choice.applyToAll) {
                   rememberedResolution = choice.resolution;
@@ -1682,10 +1688,20 @@ export const App: React.FC = () => {
           }
         }
 
+        if (mode === 'cut' && acceptedCutSources.length > 0) {
+          setClipboard((prev) => {
+            if (!prev || prev.mode !== 'cut') return prev;
+            const remaining = prev.items.filter(
+              (addr) => !acceptedCutSources.some((moved) => storageAddressesEqual(addr, moved))
+            );
+            if (remaining.length === prev.items.length) return prev;
+            return remaining.length > 0
+              ? { ...prev, items: remaining, sourceVolumeId: remaining[0].volumeId }
+              : null;
+          });
+        }
+
         if (enqueuedCount > 0) {
-          if (mode === 'cut') {
-            setClipboard(null);
-          }
           if (activeFolderRef.current) {
             void refreshDirectory(activeFolderRef.current.address, { silentError: true });
           }
