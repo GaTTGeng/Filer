@@ -1190,7 +1190,7 @@ export const App: React.FC = () => {
     []
   );
 
-  // Reconcile cached nodes, tabs, history, and selection when a folder/file moves or renames.
+  // Reconcile cached nodes, search/recent/starred stores, tabs, history, and selection when a folder/file moves or renames.
   const reconcileMovedSubtree = useCallback(
     (oldAddress: StorageAddress, movedNode: FileNode, selectInTabId?: string) => {
       const oldIsNfs = isNfsVolume(oldAddress.volumeId);
@@ -1198,37 +1198,84 @@ export const App: React.FC = () => {
       const newAddress = getNodeAddress(movedNode);
       const oldId = toStorageNodeId(oldAddress, oldIsNfs);
 
-      setFiles((prev) =>
-        prev.map((node) => {
-          if (node.id === oldId) {
-            return { ...movedNode, starred: node.starred };
-          }
-          const nodeAddr = getNodeAddress(node);
-          if (isAddressWithinSubtree(nodeAddr, oldAddress, oldIsNfs)) {
-            const rewritten = rewriteAddressPrefix(
-              nodeAddr,
-              oldAddress,
-              newAddress,
-              oldIsNfs,
+      const rewriteNode = (node: FileNode): FileNode => {
+        if (node.id === oldId) {
+          return { ...movedNode, starred: node.starred };
+        }
+        const nodeAddr = getNodeAddress(node);
+        if (isAddressWithinSubtree(nodeAddr, oldAddress, oldIsNfs)) {
+          const rewritten = rewriteAddressPrefix(
+            nodeAddr,
+            oldAddress,
+            newAddress,
+            oldIsNfs,
+            newIsNfs
+          );
+          const nextParentPath =
+            getParentStoragePath(rewritten.path, newIsNfs) ?? STORAGE_ROOT_PATH;
+          return {
+            ...node,
+            id: toStorageNodeId(rewritten, newIsNfs),
+            volumeId: rewritten.volumeId,
+            path: rewritten.path,
+            parentPath: nextParentPath,
+            parentId: toStorageNodeId(
+              { volumeId: rewritten.volumeId, path: nextParentPath },
               newIsNfs
-            );
-            const nextParentPath =
-              getParentStoragePath(rewritten.path, newIsNfs) ?? STORAGE_ROOT_PATH;
-            return {
-              ...node,
-              id: toStorageNodeId(rewritten, newIsNfs),
-              volumeId: rewritten.volumeId,
-              path: rewritten.path,
-              parentPath: nextParentPath,
-              parentId: toStorageNodeId(
-                { volumeId: rewritten.volumeId, path: nextParentPath },
-                newIsNfs
-              ),
-            };
+            ),
+          };
+        }
+        return node;
+      };
+
+      setFiles((prev) => prev.map(rewriteNode));
+      setSearchResults((prev) => prev.map(rewriteNode));
+      setRecentNodes((prev) => prev.map(rewriteNode));
+      setStarredNodes((prev) => {
+        if (prev.size === 0) return prev;
+        let changed = false;
+        const next = new Map<string, FileNode>();
+        for (const node of prev.values()) {
+          const updated = rewriteNode(node);
+          if (updated !== node) changed = true;
+          next.set(updated.id, updated);
+        }
+        return changed ? next : prev;
+      });
+      setQuickLookId((prev) => {
+        if (!prev) return prev;
+        if (prev === oldId) return movedNode.id;
+        const parsed = parseStorageNodeId(prev, oldIsNfs);
+        if (parsed && isAddressWithinSubtree(parsed, oldAddress, oldIsNfs)) {
+          const rewritten = rewriteAddressPrefix(
+            parsed,
+            oldAddress,
+            newAddress,
+            oldIsNfs,
+            newIsNfs
+          );
+          return toStorageNodeId(rewritten, newIsNfs);
+        }
+        return prev;
+      });
+      setClipboard((prev) => {
+        if (!prev) return prev;
+        let changed = false;
+        const nextItems = prev.items.map((itemAddr) => {
+          if (isAddressWithinSubtree(itemAddr, oldAddress, oldIsNfs)) {
+            changed = true;
+            return rewriteAddressPrefix(itemAddr, oldAddress, newAddress, oldIsNfs, newIsNfs);
           }
-          return node;
-        })
-      );
+          return itemAddr;
+        });
+        return changed
+          ? {
+              ...prev,
+              items: nextItems,
+              sourceVolumeId: nextItems[0]?.volumeId ?? prev.sourceVolumeId,
+            }
+          : prev;
+      });
 
       const rewriteLoc = (loc: SpecialLocation): SpecialLocation => {
         if (loc.type !== 'folder') return loc;
@@ -1332,6 +1379,21 @@ export const App: React.FC = () => {
       if (!target || target.name === trimmed) return;
 
       const isNfs = isNfsVolume(target.volumeId);
+      if (
+        trimmed === '.' ||
+        trimmed === '..' ||
+        trimmed.includes('/') ||
+        trimmed.includes('\0') ||
+        (!isNfs && trimmed.includes('\\'))
+      ) {
+        showToast(
+          isNfs
+            ? '文件名不能包含 /、空字符，且不能为 . 或 ..'
+            : '文件名不能包含 /、\\、空字符，且不能为 . 或 ..'
+        );
+        return;
+      }
+
       const sourceAddr = getNodeAddress(target);
       const parentPath = getParentStoragePath(sourceAddr.path, isNfs) ?? STORAGE_ROOT_PATH;
       const destAddr: StorageAddress = {
