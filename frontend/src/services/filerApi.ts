@@ -43,7 +43,9 @@ import {
   getParentStoragePath,
   getStorageAddressKey,
   getStorageFileName,
+  isPosixVolume,
   normalizeStoragePath,
+  syncVolumeCategories,
   toStorageNodeId,
 } from '../utils/storagePath';
 
@@ -634,8 +636,14 @@ class DemoBackendStore {
     const query = request.query.trim().toLowerCase();
     const maxResults = request.maxResults ?? 120;
     const mountedIds = new Set(this.volumes.filter((v) => v.mounted).map((v) => v.id));
+    const scopedVol = request.volumeId
+      ? this.volumes.find((v) => v.id === request.volumeId)
+      : undefined;
     const basePath = request.volumeId
-      ? normalizeStoragePath(request.path ?? STORAGE_ROOT_PATH, request.volumeId.startsWith('vol-nfs-'))
+      ? normalizeStoragePath(
+          request.path ?? STORAGE_ROOT_PATH,
+          scopedVol ? scopedVol.category === 'nfs' : isPosixVolume(request.volumeId)
+        )
       : undefined;
 
     if (!query) {
@@ -1028,20 +1036,29 @@ class FilerApiService {
 
   readonly storage = {
     listVolumes: async (category?: StorageCategory): Promise<StorageVolume[]> => {
-      if (this.isDemoMode) return this.demo.listVolumes(category);
-      return hostBridge.storage.listVolumes(category);
+      const result = this.isDemoMode
+        ? this.demo.listVolumes(category)
+        : await hostBridge.storage.listVolumes(category);
+      syncVolumeCategories(result);
+      return result;
     },
     refreshLocalVolumes: async (): Promise<StorageVolume[]> => {
-      if (this.isDemoMode) return this.demo.listVolumes('local');
-      return hostBridge.storage.refreshLocalVolumes();
+      const result = this.isDemoMode
+        ? this.demo.listVolumes('local')
+        : await hostBridge.storage.refreshLocalVolumes();
+      syncVolumeCategories(result);
+      return result;
     },
     listSystemFolders: async (): Promise<SystemFolder[]> => {
       if (this.isDemoMode) return this.demo.listSystemFolders();
       return hostBridge.storage.listSystemFolders();
     },
     getVolume: async (volumeId: string): Promise<StorageVolume> => {
-      if (this.isDemoMode) return this.demo.getVolume(volumeId);
-      return hostBridge.storage.getVolume(volumeId);
+      const result = this.isDemoMode
+        ? this.demo.getVolume(volumeId)
+        : await hostBridge.storage.getVolume(volumeId);
+      syncVolumeCategories([result]);
+      return result;
     },
     listDirectory: async (
       address: StorageAddress,
@@ -1232,8 +1249,11 @@ class FilerApiService {
       return hostBridge.nfs.discoverExports(request);
     },
     mount: async (request: NfsMountRequest): Promise<StorageVolume> => {
-      if (this.isDemoMode) return this.demo.mountNfs(request);
-      return hostBridge.nfs.mount(request);
+      const result = this.isDemoMode
+        ? this.demo.mountNfs(request)
+        : await hostBridge.nfs.mount(request);
+      syncVolumeCategories([result]);
+      return result;
     },
     unmount: async (
       volumeId: string

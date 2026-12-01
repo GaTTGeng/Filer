@@ -140,24 +140,44 @@ export function toStorageNodeId(
   return `${normalized.volumeId}:${normalized.path}`;
 }
 
+const volumeCategoryRegistry = new Map<string, 'local' | 'cloud' | 'nfs'>();
+
+export function syncVolumeCategories(
+  volumes: ReadonlyArray<{ id: string; category: 'local' | 'cloud' | 'nfs' }>
+): void {
+  for (const vol of volumes) {
+    volumeCategoryRegistry.set(vol.id, vol.category);
+  }
+}
+
+export function isPosixVolume(volumeId?: string | null): boolean {
+  if (!volumeId) return false;
+  const category = volumeCategoryRegistry.get(volumeId);
+  if (category !== undefined) {
+    return category === 'nfs';
+  }
+  return volumeId.startsWith('vol-nfs-');
+}
+
 export function getStorageAddressKey(
   address: StorageAddress,
   preserveBackslashes?: boolean
 ): string {
-  const shouldPreserve = preserveBackslashes ?? address.volumeId.startsWith('vol-nfs-');
+  const shouldPreserve = preserveBackslashes ?? isPosixVolume(address.volumeId);
   return toStorageNodeId(address, shouldPreserve);
 }
 
 export function storageAddressesEqual(
   a: StorageAddress | null | undefined,
-  b: StorageAddress | null | undefined
+  b: StorageAddress | null | undefined,
+  preserveBackslashes?: boolean
 ): boolean {
   if (!a || !b) return false;
   if (a.volumeId !== b.volumeId) return false;
-  const preserveBackslashes = a.volumeId.startsWith('vol-nfs-');
+  const shouldPreserve = preserveBackslashes ?? isPosixVolume(a.volumeId);
   return (
-    normalizeStoragePath(a.path, preserveBackslashes) ===
-    normalizeStoragePath(b.path, preserveBackslashes)
+    normalizeStoragePath(a.path, shouldPreserve) ===
+    normalizeStoragePath(b.path, shouldPreserve)
   );
 }
 
@@ -169,7 +189,7 @@ export function parseStorageNodeId(
   if (idx <= 0) return null;
   const volumeId = nodeId.slice(0, idx);
   const rawPath = nodeId.slice(idx + 1);
-  const shouldPreserve = preserveBackslashes ?? volumeId.startsWith('vol-nfs-');
+  const shouldPreserve = preserveBackslashes ?? isPosixVolume(volumeId);
   try {
     return {
       volumeId,

@@ -42,6 +42,7 @@ import {
   getStorageAddressKey,
   getStorageFileName,
   getStoragePathSegments,
+  isPosixVolume,
 } from '../utils/storagePath';
 import { FileIcon } from './FileIcon';
 
@@ -186,14 +187,24 @@ export const FileViews: React.FC<FileViewsProps> = ({
     }
   }, [viewMode, activeLocation, selectedIds]);
 
+  const isVolumePosix = (volumeId: string): boolean => {
+    const vol = volumes.find((v) => v.id === volumeId);
+    return vol ? vol.category === 'nfs' : isPosixVolume(volumeId);
+  };
+
   const activeFolderKey =
-    activeLocation.type === 'folder' ? getStorageAddressKey(activeLocation.address) : null;
+    activeLocation.type === 'folder'
+      ? getStorageAddressKey(
+          activeLocation.address,
+          isVolumePosix(activeLocation.address.volumeId)
+        )
+      : null;
 
   const currentFolderName =
     activeLocation.type === 'folder'
       ? getStorageFileName(
           activeLocation.address.path,
-          activeLocation.address.volumeId.startsWith('vol-nfs-')
+          isVolumePosix(activeLocation.address.volumeId)
         ) ||
         volumes.find((v) => v.id === activeLocation.address.volumeId)?.name ||
         activeLocation.address.volumeId
@@ -1123,7 +1134,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
     if (activeLocation.type === 'folder' && !isSearching) {
       const addr = activeLocation.address;
-      const preserveBackslashes = addr.volumeId.startsWith('vol-nfs-');
+      const preserveBackslashes = isVolumePosix(addr.volumeId);
       const segments = getStoragePathSegments(addr.path, preserveBackslashes);
       const chainAddresses: StorageAddress[] = [{ volumeId: addr.volumeId, path: STORAGE_ROOT_PATH }];
       let runningPath = STORAGE_ROOT_PATH;

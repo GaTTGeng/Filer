@@ -49,9 +49,11 @@ import {
   getStorageAddressKey,
   getStorageFileName,
   getStoragePathSegments,
+  isPosixVolume,
   normalizeStoragePath,
   parseStorageNodeId,
   storageAddressesEqual,
+  syncVolumeCategories,
   toStorageNodeId,
 } from './utils/storagePath';
 
@@ -219,6 +221,7 @@ export const App: React.FC = () => {
 
   const volumesRef = useRef<StorageVolume[]>(volumes);
   volumesRef.current = volumes;
+  syncVolumeCategories(volumes);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -236,7 +239,7 @@ export const App: React.FC = () => {
     if (!volumeId) return false;
     const vol = volumesRef.current.find((v) => v.id === volumeId);
     if (vol) return vol.category === 'nfs';
-    return volumeId.startsWith('vol-nfs-');
+    return isPosixVolume(volumeId);
   }, []);
 
   const isLocalVolume = useCallback((volumeId?: string | null): boolean => {
@@ -1064,7 +1067,7 @@ export const App: React.FC = () => {
 
     const addr = loc.address;
     const vol = volumes.find((v) => v.id === addr.volumeId);
-    const preserveBackslashes = vol?.category === 'nfs' || addr.volumeId.startsWith('vol-nfs-');
+    const preserveBackslashes = vol ? vol.category === 'nfs' : isNfsVolume(addr.volumeId);
     const segments = getStoragePathSegments(addr.path, preserveBackslashes);
 
     const crumbs: BreadcrumbItem[] = [
@@ -1101,7 +1104,7 @@ export const App: React.FC = () => {
       volume: vol,
       breadcrumbs: crumbs,
     };
-  }, [activeTab.location, volumes]);
+  }, [activeTab.location, volumes, isNfsVolume]);
 
   const getTabTitle = useCallback(
     (tab: FinderTab) => {
@@ -1110,12 +1113,13 @@ export const App: React.FC = () => {
       if (loc.type === 'favorites') return '星标收藏';
       if (loc.type === 'trash') return '废纸篓';
       const addr = loc.address;
-      const preserveBackslashes = addr.volumeId.startsWith('vol-nfs-');
+      const vol = volumes.find((v) => v.id === addr.volumeId);
+      const preserveBackslashes = vol ? vol.category === 'nfs' : isNfsVolume(addr.volumeId);
       const leaf = getStorageFileName(addr.path, preserveBackslashes);
       if (leaf) return leaf;
-      return volumes.find((v) => v.id === addr.volumeId)?.name ?? addr.volumeId;
+      return vol?.name ?? addr.volumeId;
     },
-    [volumes]
+    [volumes, isNfsVolume]
   );
 
   const isSearching = searchQuery.trim().length > 0;
@@ -1445,7 +1449,7 @@ export const App: React.FC = () => {
       return;
     }
 
-    const isNfs = vol?.category === 'nfs' || targetDir.volumeId.startsWith('vol-nfs-');
+    const isNfs = vol ? vol.category === 'nfs' : isNfsVolume(targetDir.volumeId);
     const folderKey = getStorageAddressKey(targetDir, isNfs);
     const existingNames = new Set(
       files.filter((f) => f.parentId === folderKey && !f.trashed).map((f) => f.name)
