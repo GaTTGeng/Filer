@@ -1666,7 +1666,10 @@ export const App: React.FC = () => {
             continue;
           }
 
-          let resolution: ConflictResolution = rememberedResolution ?? 'fail';
+          let resolution: ConflictResolution =
+            rememberedResolution && rememberedResolution !== 'skip'
+              ? rememberedResolution
+              : 'fail';
 
           while (true) {
             try {
@@ -1681,7 +1684,7 @@ export const App: React.FC = () => {
               });
               upsertTransferTask(task, { fromRpcResponse: true });
               enqueuedCount++;
-              if (mode === 'cut' && resolution !== 'skip') {
+              if (mode === 'cut' && task.totalItems !== 0) {
                 acceptedCutSources.push(srcAddr);
               }
               break;
@@ -1691,6 +1694,9 @@ export const App: React.FC = () => {
                 (err.storageError?.errorCode === 'ALREADY_EXISTS' || err.code === -32007);
 
               if (isConflict && resolution === 'fail') {
+                if (rememberedResolution === 'skip') {
+                  break;
+                }
                 const choice = await askConflictResolution(
                   mode,
                   item.name,
@@ -1703,6 +1709,9 @@ export const App: React.FC = () => {
                 }
                 if (choice.applyToAll) {
                   rememberedResolution = choice.resolution;
+                }
+                if (choice.resolution === 'skip') {
+                  break;
                 }
                 resolution = choice.resolution;
                 continue;
