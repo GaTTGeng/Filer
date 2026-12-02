@@ -158,17 +158,23 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
   const renameInputRef = useRef<HTMLInputElement>(null);
   const columnsContainerRef = useRef<HTMLDivElement>(null);
+  const itemsRef = useRef<FileNode[]>(items);
+  itemsRef.current = items;
+  const allFilesRef = useRef<FileNode[]>(allFiles);
+  allFilesRef.current = allFiles;
 
   useEffect(() => {
     if (renamingId) {
-      const target = allFiles.find((f) => f.id === renamingId);
+      const target =
+        itemsRef.current.find((f) => f.id === renamingId) ??
+        allFilesRef.current.find((f) => f.id === renamingId);
       setRenameDraft(target?.name ?? '');
       setTimeout(() => {
         renameInputRef.current?.focus();
         renameInputRef.current?.select();
       }, 20);
     }
-  }, [renamingId, allFiles]);
+  }, [renamingId]);
 
   useEffect(() => {
     if (draggingIds.length === 0) {
@@ -1191,7 +1197,8 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
     const previewNode =
       selectedIds.length === 1
-        ? allFiles.find((f) => f.id === selectedIds[0] && f.kind !== 'folder')
+        ? items.find((f) => f.id === selectedIds[0] && f.kind !== 'folder') ??
+          allFiles.find((f) => f.id === selectedIds[0] && f.kind !== 'folder')
         : undefined;
 
     return (
