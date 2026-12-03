@@ -298,8 +298,49 @@ export const App: React.FC = () => {
         return [...allVolumes, ...unmountedNfsPlaceholders];
       });
 
-      // Drop cached nodes belonging to volumes that are no longer registered.
+      // Drop cached nodes and selections belonging to volumes that are no longer registered.
+      for (const cachedKey of Array.from(loadedFolderKeysRef.current)) {
+        const parsed = parseStorageNodeId(cachedKey);
+        if (parsed && !activeIds.has(parsed.volumeId)) {
+          loadedFolderKeysRef.current.delete(cachedKey);
+        }
+      }
+
       setFiles((prev) => prev.filter((n) => activeIds.has(n.volumeId)));
+      setSearchResults((prev) => {
+        const filtered = prev.filter((n) => activeIds.has(n.volumeId));
+        return filtered.length === prev.length ? prev : filtered;
+      });
+      setRecentNodes((prev) => {
+        const filtered = prev.filter((n) => activeIds.has(n.volumeId));
+        return filtered.length === prev.length ? prev : filtered;
+      });
+      setStarredNodes((prev) => {
+        if (prev.size === 0) return prev;
+        let changed = false;
+        const next = new Map<string, FileNode>();
+        for (const [key, node] of prev.entries()) {
+          if (activeIds.has(node.volumeId)) {
+            next.set(key, node);
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setQuickLookId((prev) => {
+        if (!prev) return prev;
+        const parsed = parseStorageNodeId(prev);
+        return parsed && !activeIds.has(parsed.volumeId) ? null : prev;
+      });
+      setClipboard((prev) => {
+        if (!prev) return prev;
+        const remaining = prev.items.filter((addr) => activeIds.has(addr.volumeId));
+        if (remaining.length === prev.items.length) return prev;
+        return remaining.length > 0
+          ? { ...prev, items: remaining, sourceVolumeId: remaining[0].volumeId }
+          : null;
+      });
 
       const firstMounted =
         allVolumes.find((v) => v.category === 'local' && v.mounted) ??
@@ -325,13 +366,24 @@ export const App: React.FC = () => {
           ]);
           setActiveTabId('tab-1');
         } else {
-          // If a tab is currently pointing to a removed volume, redirect it cleanly.
+          // Redirect tabs pointing to a removed volume and prune removed-volume selections.
           setTabs((prev) =>
             prev.map((tab) => {
-              if (tab.location.type !== 'folder') return tab;
+              const remainingSelected = tab.selectedAddresses.filter((addr) =>
+                activeIds.has(addr.volumeId)
+              );
+              if (tab.location.type !== 'folder') {
+                return remainingSelected.length === tab.selectedAddresses.length
+                  ? tab
+                  : { ...tab, selectedAddresses: remainingSelected };
+              }
               const volId = tab.location.address.volumeId;
               const stillMounted = allVolumes.some((v) => v.id === volId && v.mounted);
-              if (stillMounted) return tab;
+              if (stillMounted) {
+                return remainingSelected.length === tab.selectedAddresses.length
+                  ? tab
+                  : { ...tab, selectedAddresses: remainingSelected };
+              }
               return {
                 ...tab,
                 location: defaultLocation,
@@ -342,6 +394,17 @@ export const App: React.FC = () => {
             })
           );
         }
+      } else {
+        setTabs((prev) =>
+          prev.map((tab) => {
+            const remainingSelected = tab.selectedAddresses.filter((addr) =>
+              activeIds.has(addr.volumeId)
+            );
+            return remainingSelected.length === tab.selectedAddresses.length
+              ? tab
+              : { ...tab, selectedAddresses: remainingSelected };
+          })
+        );
       }
     } catch (err: unknown) {
       if (isInitialLoad) {
@@ -1763,13 +1826,25 @@ export const App: React.FC = () => {
     performTransferToFolder(ids, activeTab.location.address, clipboard.mode);
   }, [clipboard, activeTab.location, performTransferToFolder]);
 
+  const volumeSupportsRecycleBin = useCallback(
+    (volumeId?: string | null): boolean => {
+      if (!volumeId) return false;
+      const vol = volumesRef.current.find((v) => v.id === volumeId);
+      if (vol?.capabilities) {
+        return vol.capabilities.supportsRecycleBin;
+      }
+      return isLocalVolume(volumeId);
+    },
+    [isLocalVolume]
+  );
+
   const executeDeleteNodes = useCallback(
     async (nodes: FileNode[], permanent: boolean) => {
       let deletedCount = 0;
       const deletedRoots: Array<{ address: StorageAddress; isNfs: boolean }> = [];
 
       for (const node of nodes) {
-        const useRecycleBin = !permanent && isLocalVolume(node.volumeId);
+        const useRecycleBin = !permanent && volumeSupportsRecycleBin(node.volumeId);
         const addr = getNodeAddress(node);
         try {
           await filerApi.storage.delete(addr, {
@@ -1839,13 +1914,13 @@ export const App: React.FC = () => {
         showToast(
           permanent
             ? `已永久删除 ${deletedCount} 个项目`
-            : isLocalVolume(nodes[0]?.volumeId)
+            : volumeSupportsRecycleBin(nodes[0]?.volumeId)
               ? `已将 ${deletedCount} 个项目移至回收站`
               : `已删除 ${deletedCount} 个项目`
         );
       }
     },
-    [isLocalVolume, isNfsVolume, refreshRecycleBinInfo, refreshDirectory, showToast]
+    [volumeSupportsRecycleBin, isNfsVolume, refreshRecycleBinInfo, refreshDirectory, showToast]
   );
 
   const handlePermanentDeleteSelected = useCallback(() => {
@@ -1874,22 +1949,34 @@ export const App: React.FC = () => {
       return;
     }
 
-    const allLocal = selectedNodes.every((n) => isLocalVolume(n.volumeId));
-    if (allLocal && activeTab.location.type !== 'trash') {
+    const allSupportRecycleBin = selectedNodes.every((n) => volumeSupportsRecycleBin(n.volumeId));
+    if (allSupportRecycleBin && activeTab.location.type !== 'trash') {
       void executeDeleteNodes(selectedNodes, false);
       return;
     }
 
-    // NFS shares do not have a recycle bin — confirm permanent deletion.
+    const hasRemoteNfs = selectedNodes.some((n) => isNfsVolume(n.volumeId));
     setConfirmDialog({
-      title: `删除 ${selectedNodes.length} 个远程项目？`,
-      description: 'NFS 共享目录不支持系统回收站，删除操作将立即从服务器移除文件且无法恢复。',
+      title: hasRemoteNfs
+        ? `删除 ${selectedNodes.length} 个远程项目？`
+        : `永久删除 ${selectedNodes.length} 个项目？`,
+      description: hasRemoteNfs
+        ? 'NFS 共享目录不支持系统回收站，删除操作将立即从服务器移除文件且无法恢复。'
+        : '当前存储卷不支持系统回收站，删除操作将永久移除文件且无法恢复。',
       details: selectedNodes.slice(0, 5).map((n) => n.name),
-      confirmLabel: '确认删除',
+      confirmLabel: hasRemoteNfs ? '确认删除' : '永久删除',
       destructive: true,
       onConfirm: () => executeDeleteNodes(selectedNodes, true),
     });
-  }, [selectedNodes, volumes, isLocalVolume, activeTab.location.type, executeDeleteNodes, showToast]);
+  }, [
+    selectedNodes,
+    volumes,
+    volumeSupportsRecycleBin,
+    isNfsVolume,
+    activeTab.location.type,
+    executeDeleteNodes,
+    showToast,
+  ]);
 
   const handleRestoreFromTrash = useCallback(
     (ids: string[]) => {
