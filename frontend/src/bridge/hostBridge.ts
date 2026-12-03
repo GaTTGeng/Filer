@@ -19,6 +19,8 @@ import {
   StorageAddress,
   StorageCategory,
   StorageErrorPayload,
+  StorageSearchRequest,
+  StorageSearchResult,
   StorageVolume,
   SystemFolder,
   TransferEnqueueRequest,
@@ -235,9 +237,14 @@ export class HostBridgeClient {
   async call<TResult = unknown>(
     method: string,
     params?: unknown,
-    timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS
+    timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS,
+    signal?: AbortSignal
   ): Promise<TResult> {
     this.ensureTransportInitialized();
+
+    if (signal?.aborted) {
+      throw new DOMException(`RPC call '${method}' was aborted.`, 'AbortError');
+    }
 
     const id = `rpc-${this.nextRequestId++}`;
     const requestPayload = {
@@ -250,17 +257,42 @@ export class HostBridgeClient {
     const wv = this.webView;
     if (wv) {
       return new Promise<TResult>((resolve, reject) => {
+        const onAbort = () => {
+          const entry = this.pending.get(id);
+          if (!entry) return;
+          this.pending.delete(id);
+          if (entry.timer !== undefined) {
+            window.clearTimeout(entry.timer);
+          }
+          reject(new DOMException(`RPC call '${method}' was aborted.`, 'AbortError'));
+        };
+
+        const cleanupAbort = () => {
+          signal?.removeEventListener('abort', onAbort);
+        };
+
         const timer =
           Number.isFinite(timeoutMs) && timeoutMs > 0
             ? window.setTimeout(() => {
                 this.pending.delete(id);
+                cleanupAbort();
                 reject(new Error(`RPC call '${method}' timed out after ${timeoutMs}ms.`));
               }, timeoutMs)
             : undefined;
 
+        if (signal) {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+
         this.pending.set(id, {
-          resolve: resolve as (value: unknown) => void,
-          reject,
+          resolve: (value: unknown) => {
+            cleanupAbort();
+            resolve(value as TResult);
+          },
+          reject: (reason?: unknown) => {
+            cleanupAbort();
+            reject(reason);
+          },
           timer,
         });
 
@@ -277,6 +309,7 @@ export class HostBridgeClient {
           'X-Filer-Token': cfg.token,
         },
         body: JSON.stringify(requestPayload),
+        signal,
       });
 
       const envelope = (await response.json()) as RpcResponseEnvelope<TResult>;
@@ -479,6 +512,22 @@ export class HostBridgeClient {
       this.call<{ nativePath: string }>('storage.resolveNativePath', {
         volumeId: address.volumeId,
         path: address.path,
+      }),
+    search: (
+      request: StorageSearchRequest,
+      signal?: AbortSignal
+    ): Promise<StorageSearchResult> =>
+      this.call<StorageSearchResult>(
+        'storage.search',
+        request,
+        LONG_RUNNING_RPC_TIMEOUT_MS,
+        signal
+      ),
+    cancelSearch: (
+      searchId: string
+    ): Promise<{ cancelled: boolean; searchId: string }> =>
+      this.call<{ cancelled: boolean; searchId: string }>('storage.cancelSearch', {
+        searchId,
       }),
   };
 

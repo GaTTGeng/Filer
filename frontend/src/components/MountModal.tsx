@@ -12,7 +12,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { CloudMountConfig, NfsExportInfo, NfsMountConfig } from '../types';
-import { hostBridge } from '../bridge/hostBridge';
+import { filerApi } from '../services/filerApi';
 
 interface MountModalProps {
   open: boolean;
@@ -87,15 +87,15 @@ export const MountModal: React.FC<MountModalProps> = ({
     setDiscoverError(null);
     setDiscoverNotice(null);
 
-    if (!hostBridge.isDesktopHost) {
+    if (!filerApi.isDesktopHost && !filerApi.isDemoMode) {
       setDiscovering(false);
       setDiscoveredExports([]);
-      setDiscoverError('当前为浏览器预览模式，无法发起真实 Portmap/RPC 网络探测，请在 Filer 桌面客户端中使用。');
+      setDiscoverError('当前未连接到 Filer 桌面后端服务，无法发起真实 Portmap/RPC 网络探测。');
       return;
     }
 
     try {
-      const result = await hostBridge.nfs.discoverExports({
+      const result = await filerApi.nfs.discoverExports({
         host: trimmedHost,
         port: Number(port) || 2049,
         protocol,

@@ -17,13 +17,15 @@ import {
   Power,
   PlugZap,
 } from 'lucide-react';
-import { SpecialLocation, StorageVolume, SystemFolder } from '../types';
+import { SpecialLocation, StorageAddress, StorageVolume, SystemFolder } from '../types';
 import { formatCapacity } from '../utils/format';
+import { STORAGE_ROOT_PATH, storageAddressesEqual } from '../utils/storagePath';
 import { Tooltip } from './Tooltip';
 
 interface SidebarProps {
   volumes: StorageVolume[];
   systemFolders: SystemFolder[];
+  volumesLoading?: boolean;
   activeLocation: SpecialLocation;
   trashCount: number;
   onNavigate: (loc: SpecialLocation) => void;
@@ -35,6 +37,7 @@ interface SidebarProps {
 export const Sidebar: React.FC<SidebarProps> = ({
   volumes,
   systemFolders,
+  volumesLoading = false,
   activeLocation,
   trashCount,
   onNavigate,
@@ -58,8 +61,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const cloudVolumes = volumes.filter((v) => v.category === 'cloud');
   const nfsVolumes = volumes.filter((v) => v.category === 'nfs');
 
-  const isFolderActive = (folderId: string) =>
-    activeLocation.type === 'folder' && activeLocation.folderId === folderId;
+  const isAddressActive = (address: StorageAddress) =>
+    activeLocation.type === 'folder' && storageAddressesEqual(activeLocation.address, address);
 
   const itemBase =
     'group w-full flex items-center gap-2.5 px-2.5 py-[6px] rounded-[7px] text-[13px] transition-colors duration-150 cursor-pointer select-none text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]';
@@ -107,7 +110,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   );
 
   const renderVolumeRow = (vol: StorageVolume) => {
-    const active = isFolderActive(vol.rootFolderId);
+    const volAddress: StorageAddress = {
+      volumeId: vol.id,
+      path: vol.rootPath ?? STORAGE_ROOT_PATH,
+    };
+    const active = isAddressActive(volAddress);
     const hasCapacity = vol.totalBytes > 0;
     const pct = hasCapacity
       ? Math.min(100, Math.max(0, Math.round((vol.usedBytes / vol.totalBytes) * 100)))
@@ -169,7 +176,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           tabIndex={0}
           onClick={() => {
             if (vol.mounted) {
-              onNavigate({ type: 'folder', folderId: vol.rootFolderId });
+              onNavigate({ type: 'folder', address: volAddress });
             } else {
               onToggleMount(vol.id);
             }
@@ -178,7 +185,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
               if (vol.mounted) {
-                onNavigate({ type: 'folder', folderId: vol.rootFolderId });
+                onNavigate({ type: 'folder', address: volAddress });
               } else {
                 onToggleMount(vol.id);
               }
@@ -284,8 +291,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   key={folder.key}
                   type="button"
                   title={folder.nativePath || folder.name}
-                  onClick={() => onNavigate({ type: 'folder', folderId: folder.nodeId })}
-                  className={getItemClass(isFolderActive(folder.nodeId))}
+                  onClick={() => onNavigate({ type: 'folder', address: folder.address })}
+                  className={getItemClass(isAddressActive(folder.address))}
                 >
                   <FolderIcon
                     className="w-4 h-4 shrink-0 text-[#007AFF] dark:text-[#409CFF]"
@@ -314,19 +321,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* Local Windows Disks */}
         {renderSectionHeader('local', '本地磁盘')}
         {!collapsed.local && (
-          <div className="space-y-1">{localVolumes.map(renderVolumeRow)}</div>
+          <div className="space-y-1">
+            {volumesLoading && localVolumes.length === 0 ? (
+              <div className="space-y-1.5 px-2 py-1">
+                <div className="h-9 rounded-[7px] bg-black/[0.05] dark:bg-white/[0.06] animate-pulse" />
+                <div className="h-9 rounded-[7px] bg-black/[0.04] dark:bg-white/[0.05] animate-pulse" />
+              </div>
+            ) : localVolumes.length === 0 ? (
+              <div className="px-2.5 py-1.5 text-[11.5px] text-neutral-400 dark:text-neutral-500">
+                暂无已发现磁盘
+              </div>
+            ) : (
+              localVolumes.map(renderVolumeRow)
+            )}
+          </div>
         )}
 
         {/* Cloud Drives */}
-        {renderSectionHeader('cloud', '云盘存储', () => onOpenMountModal('cloud'), '连接云盘或对象存储')}
-        {!collapsed.cloud && (
-          <div className="space-y-1">{cloudVolumes.map(renderVolumeRow)}</div>
+        {cloudVolumes.length > 0 && (
+          <>
+            {renderSectionHeader('cloud', '云盘存储', () => onOpenMountModal('cloud'), '连接云盘或对象存储')}
+            {!collapsed.cloud && (
+              <div className="space-y-1">{cloudVolumes.map(renderVolumeRow)}</div>
+            )}
+          </>
         )}
 
         {/* NFS Shares (NfsSharp) */}
         {renderSectionHeader('nfs', 'NFS 共享盘', () => onOpenMountModal('nfs'), '通过 NfsSharp 挂载 NFS 导出')}
         {!collapsed.nfs && (
-          <div className="space-y-1">{nfsVolumes.map(renderVolumeRow)}</div>
+          <div className="space-y-1">
+            {nfsVolumes.length === 0 ? (
+              <div className="px-2.5 py-1.5 text-[11.5px] text-neutral-400 dark:text-neutral-500">
+                点击 + 挂载 NFS 导出
+              </div>
+            ) : (
+              nfsVolumes.map(renderVolumeRow)
+            )}
+          </div>
         )}
       </div>
 

@@ -27,13 +27,15 @@ import {
   Clock,
   Star,
   Trash2,
+  Loader2,
 } from 'lucide-react';
 import {
-  FileNode,
+  BreadcrumbItem,
   FinderTab,
   SortDirection,
   SortField,
   SpecialLocation,
+  StorageAddress,
   StorageVolume,
   TransferTask,
   ViewMode,
@@ -42,7 +44,7 @@ import { Tooltip } from './Tooltip';
 
 interface WindowHeaderProps {
   title: string;
-  breadcrumbs: FileNode[];
+  breadcrumbs: BreadcrumbItem[];
   activeLocation: SpecialLocation;
   volume?: StorageVolume;
   canGoBack: boolean;
@@ -52,9 +54,12 @@ interface WindowHeaderProps {
   sortDirection: SortDirection;
   searchQuery: string;
   searchOpen: boolean;
+  searchLoading?: boolean;
+  searchScope?: 'current' | 'all';
   inspectorOpen: boolean;
   darkMode: boolean;
   isDesktopHost: boolean;
+  isDemoMode?: boolean;
   isMaximized: boolean;
   hasSelection: boolean;
   tabs: FinderTab[];
@@ -65,12 +70,13 @@ interface WindowHeaderProps {
   draggingIds: string[];
   onGoBack: () => void;
   onGoForward: () => void;
-  onNavigateFolder: (folderId: string) => void;
-  onDropOnFolder: (targetFolderId: string, draggedIds: string[]) => void;
+  onNavigateFolder: (address: StorageAddress) => void;
+  onDropOnFolder: (targetAddress: StorageAddress, draggedIds: string[]) => void;
   onViewModeChange: (mode: ViewMode) => void;
   onSortChange: (field: SortField) => void;
   onSearchChange: (q: string) => void;
   onSearchOpenChange: (open: boolean) => void;
+  onSearchScopeChange?: (scope: 'current' | 'all') => void;
   onNewFolder: () => void;
   onQuickLook: () => void;
   onToggleInspector: () => void;
@@ -97,9 +103,12 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   sortDirection,
   searchQuery,
   searchOpen,
+  searchLoading = false,
+  searchScope = 'current',
   inspectorOpen,
   darkMode,
   isDesktopHost,
+  isDemoMode = false,
   isMaximized,
   hasSelection,
   tabs,
@@ -116,6 +125,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   onSortChange,
   onSearchChange,
   onSearchOpenChange,
+  onSearchScopeChange,
   onNewFolder,
   onQuickLook,
   onToggleInspector,
@@ -366,7 +376,11 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
         <div className="flex-1 min-w-0">
           {searchOpen ? (
             <div className="h-[32px] w-full flex items-center gap-2 px-3 rounded-[8px] bg-white dark:bg-[#16171A] border border-[#007AFF]/70 shadow-[0_0_0_2px_rgba(0,122,255,0.12)]">
-              <Search className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF]" />
+              {searchLoading ? (
+                <Loader2 className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF] animate-spin" />
+              ) : (
+                <Search className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF]" />
+              )}
               <input
                 ref={searchInputRef}
                 type="text"
@@ -378,9 +392,39 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                     onSearchOpenChange(false);
                   }
                 }}
-                placeholder="搜索全部本地磁盘、云盘与 NFS 共享文件..."
+                placeholder={
+                  searchScope === 'current' && activeLocation.type === 'folder'
+                    ? `在「${title}」中异步搜索文件...`
+                    : '在全部已挂载磁盘与 NFS 共享中异步搜索...'
+                }
                 className="flex-1 min-w-0 bg-transparent text-[13px] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none"
               />
+              {onSearchScopeChange && activeLocation.type === 'folder' && (
+                <div className="flex items-center rounded-[6px] bg-black/[0.05] dark:bg-white/[0.07] p-0.5 text-[11px] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onSearchScopeChange('current')}
+                    className={`px-1.5 py-0.5 rounded-[4px] transition-colors cursor-pointer ${
+                      searchScope === 'current'
+                        ? 'bg-white dark:bg-[#2B2D32] text-neutral-900 dark:text-white shadow-xs font-medium'
+                        : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200'
+                    }`}
+                  >
+                    当前目录
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSearchScopeChange('all')}
+                    className={`px-1.5 py-0.5 rounded-[4px] transition-colors cursor-pointer ${
+                      searchScope === 'all'
+                        ? 'bg-white dark:bg-[#2B2D32] text-neutral-900 dark:text-white shadow-xs font-medium'
+                        : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200'
+                    }`}
+                  >
+                    全部卷
+                  </button>
+                </div>
+              )}
               <Tooltip label="关闭搜索" shortcut="Esc">
                 <button
                   type="button"
@@ -412,7 +456,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                         )}
                         <button
                           type="button"
-                          onClick={() => onNavigateFolder(crumb.id)}
+                          onClick={() => onNavigateFolder(crumb.address)}
                           onDragEnter={(e) => {
                             e.preventDefault();
                             if (dragOverCrumbId !== crumb.id) {
@@ -421,7 +465,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                               // Spring-loaded folder: auto-switch to hovered breadcrumb after 550ms
                               if (!isLast) {
                                 springTimerRef.current = window.setTimeout(() => {
-                                  onNavigateFolder(crumb.id);
+                                  onNavigateFolder(crumb.address);
                                   springTimerRef.current = null;
                                 }, 550);
                               }
@@ -455,7 +499,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                               }
                             }
                             if (ids.length > 0) {
-                              onDropOnFolder(crumb.id, ids);
+                              onDropOnFolder(crumb.address, ids);
                             }
                           }}
                           className={`flex items-center gap-1.5 px-1.5 py-0.5 rounded-[5px] text-[13px] transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
@@ -481,15 +525,22 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               </div>
 
               {/* Quiet protocol context on the right edge of the address bar */}
-              {volume && (
-                <span className="hidden lg:inline text-[11.5px] font-mono text-neutral-400 dark:text-neutral-500 whitespace-nowrap shrink-0">
-                  {volume.category === 'nfs' && volume.nfsConfig
-                    ? `${volume.nfsConfig.host}:${volume.nfsConfig.exportPath}`
-                    : volume.category === 'cloud' && volume.cloudConfig
-                      ? volume.cloudConfig.provider
-                      : volume.fileSystem}
-                </span>
-              )}
+              <div className="hidden lg:flex items-center gap-2 shrink-0">
+                {isDemoMode && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-500/12 text-amber-700 dark:text-amber-300 text-[10.5px] font-medium whitespace-nowrap">
+                    Demo 模式
+                  </span>
+                )}
+                {volume && (
+                  <span className="text-[11.5px] font-mono text-neutral-400 dark:text-neutral-500 whitespace-nowrap">
+                    {volume.category === 'nfs' && volume.nfsConfig
+                      ? `${volume.nfsConfig.host}:${volume.nfsConfig.exportPath}`
+                      : volume.category === 'cloud' && volume.cloudConfig
+                        ? volume.cloudConfig.provider
+                        : volume.fileSystem}
+                  </span>
+                )}
+              </div>
             </nav>
           )}
         </div>

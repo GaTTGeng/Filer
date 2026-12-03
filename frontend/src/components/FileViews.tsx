@@ -12,13 +12,22 @@ import {
   ExternalLink,
   RefreshCw,
   Trash2,
+  ShieldAlert,
+  WifiOff,
+  FolderX,
+  AlertCircle,
+  Loader2,
+  Search,
+  ArrowUpLeft,
 } from 'lucide-react';
 import {
+  DirectoryErrorState,
   FileNode,
   RecycleBinInfo,
   SortDirection,
   SortField,
   SpecialLocation,
+  StorageAddress,
   StorageVolume,
   ViewMode,
 } from '../types';
@@ -28,6 +37,13 @@ import {
   formatPosixMode,
   getVolumeCategoryLabel,
 } from '../utils/format';
+import {
+  STORAGE_ROOT_PATH,
+  getStorageAddressKey,
+  getStorageFileName,
+  getStoragePathSegments,
+  isPosixVolume,
+} from '../utils/storagePath';
 import { FileIcon } from './FileIcon';
 
 interface FileViewsProps {
@@ -42,9 +58,20 @@ interface FileViewsProps {
   sortField: SortField;
   sortDirection: SortDirection;
   isTrashView: boolean;
+  loading?: boolean;
+  isSearching?: boolean;
+  searchQuery?: string;
+  error?: DirectoryErrorState | null;
+  canGoParent?: boolean;
+  canCreateFolder?: boolean;
+  canEnterDemoMode?: boolean;
+  onRetry?: () => void;
+  onGoParent?: () => void;
+  onClearSearch?: () => void;
+  onEnterDemoMode?: () => void;
   onSelect: (ids: string[]) => void;
   onOpenNode: (node: FileNode) => void;
-  onNavigateFolder: (folderId: string) => void;
+  onNavigateFolder: (address: StorageAddress) => void;
   onSortChange: (field: SortField) => void;
   onContextMenu: (e: React.MouseEvent, nodeId: string | null) => void;
   onCommitRename: (id: string, newName: string) => void;
@@ -57,7 +84,7 @@ interface FileViewsProps {
   onEmptySystemRecycleBin?: () => void;
   onRefreshRecycleBin?: () => void;
   onQuickLook: (node: FileNode) => void;
-  onDropOnFolder: (targetFolderId: string, draggedIds: string[]) => void;
+  onDropOnFolder: (targetAddress: StorageAddress, draggedIds: string[]) => void;
   onDragStartIds: (ids: string[]) => void;
   onDragEndIds: () => void;
 }
@@ -67,6 +94,13 @@ interface MarqueeBox {
   top: number;
   width: number;
   height: number;
+}
+
+function getNodeAddress(node: FileNode): StorageAddress {
+  return {
+    volumeId: node.volumeId,
+    path: node.path ?? STORAGE_ROOT_PATH,
+  };
 }
 
 export const FileViews: React.FC<FileViewsProps> = ({
@@ -81,6 +115,17 @@ export const FileViews: React.FC<FileViewsProps> = ({
   sortField,
   sortDirection,
   isTrashView,
+  loading = false,
+  isSearching = false,
+  searchQuery = '',
+  error = null,
+  canGoParent = false,
+  canCreateFolder = true,
+  canEnterDemoMode = false,
+  onRetry,
+  onGoParent,
+  onClearSearch,
+  onEnterDemoMode,
   onSelect,
   onOpenNode,
   onNavigateFolder,
@@ -113,17 +158,23 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
   const renameInputRef = useRef<HTMLInputElement>(null);
   const columnsContainerRef = useRef<HTMLDivElement>(null);
+  const itemsRef = useRef<FileNode[]>(items);
+  itemsRef.current = items;
+  const allFilesRef = useRef<FileNode[]>(allFiles);
+  allFilesRef.current = allFiles;
 
   useEffect(() => {
     if (renamingId) {
-      const target = allFiles.find((f) => f.id === renamingId);
+      const target =
+        itemsRef.current.find((f) => f.id === renamingId) ??
+        allFilesRef.current.find((f) => f.id === renamingId);
       setRenameDraft(target?.name ?? '');
       setTimeout(() => {
         renameInputRef.current?.focus();
         renameInputRef.current?.select();
       }, 20);
     }
-  }, [renamingId, allFiles]);
+  }, [renamingId]);
 
   useEffect(() => {
     if (draggingIds.length === 0) {
@@ -142,9 +193,27 @@ export const FileViews: React.FC<FileViewsProps> = ({
     }
   }, [viewMode, activeLocation, selectedIds]);
 
-  const currentFolderNode =
+  const isVolumePosix = (volumeId: string): boolean => {
+    const vol = volumes.find((v) => v.id === volumeId);
+    return vol ? vol.category === 'nfs' : isPosixVolume(volumeId);
+  };
+
+  const activeFolderKey =
     activeLocation.type === 'folder'
-      ? allFiles.find((f) => f.id === activeLocation.folderId)
+      ? getStorageAddressKey(
+          activeLocation.address,
+          isVolumePosix(activeLocation.address.volumeId)
+        )
+      : null;
+
+  const currentFolderName =
+    activeLocation.type === 'folder'
+      ? getStorageFileName(
+          activeLocation.address.path,
+          isVolumePosix(activeLocation.address.volumeId)
+        ) ||
+        volumes.find((v) => v.id === activeLocation.address.volumeId)?.name ||
+        activeLocation.address.volumeId
       : undefined;
 
   const extractDraggedIds = (e: React.DragEvent): string[] => {
@@ -273,7 +342,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
     setDragOverFolderId(null);
     const ids = extractDraggedIds(e);
     if (ids.length > 0) {
-      onDropOnFolder(activeLocation.folderId, ids);
+      onDropOnFolder(activeLocation.address, ids);
     }
     onDragEndIds();
   };
@@ -349,14 +418,166 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
   // Subtle floating hint when dragging onto the current directory canvas
   const CanvasDropIndicator =
-    dragOverCanvas && !dragOverFolderId && currentFolderNode ? (
+    dragOverCanvas && !dragOverFolderId && currentFolderName ? (
       <div className="pointer-events-none fixed bottom-10 left-1/2 -translate-x-1/2 z-40 px-3.5 py-1.5 rounded-[8px] bg-[#007AFF] text-white text-[12px] font-medium shadow-lg">
-        松开鼠标以移动到「{currentFolderNode.name}」
+        松开鼠标以移动到「{currentFolderName}」
       </div>
     ) : null;
 
-  // Empty state (also accepts drops directly into current directory!)
+  // 1. Error state (Permission Denied / Network Disconnected / Path Not Found / Generic)
+  if (error && items.length === 0) {
+    const isPermission = error.code === 'PERMISSION_DENIED';
+    const isNetwork =
+      error.code === 'NETWORK_UNREACHABLE' ||
+      error.code === 'NETWORK_TIMEOUT' ||
+      error.code === 'VOLUME_NOT_MOUNTED';
+    const isNotFound = error.code === 'PATH_NOT_FOUND' || error.code === 'VOLUME_NOT_FOUND';
+
+    const ErrorIcon = isPermission
+      ? ShieldAlert
+      : isNetwork
+        ? WifiOff
+        : isNotFound
+          ? FolderX
+          : AlertCircle;
+
+    const errorTitle = isPermission
+      ? '无权访问此目录'
+      : error.code === 'VOLUME_NOT_MOUNTED'
+        ? '存储卷尚未挂载'
+        : isNetwork
+          ? '网络连接已断开或超时'
+          : isNotFound
+            ? '找不到该目录'
+            : isSearching
+              ? '异步搜索失败'
+              : '无法加载目录内容';
+
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517]">
+        <div
+          className={`w-14 h-14 rounded-2xl flex items-center justify-center mb-4 ${
+            isPermission
+              ? 'bg-amber-500/12 text-amber-600 dark:text-amber-400'
+              : 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
+          }`}
+        >
+          <ErrorIcon className="w-6 h-6" strokeWidth={1.7} />
+        </div>
+        <p className="text-[14.5px] font-semibold text-neutral-900 dark:text-neutral-100">
+          {errorTitle}
+        </p>
+        <p className="mt-1.5 text-[12.5px] text-neutral-500 dark:text-neutral-400 max-w-md leading-relaxed">
+          {error.message}
+        </p>
+        {error.details && (
+          <p className="mt-1 text-[11px] font-mono text-neutral-400 dark:text-neutral-500 max-w-md break-all">
+            {error.details}
+          </p>
+        )}
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-[#007AFF] hover:bg-[#0066D6] text-white transition-colors cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>重试</span>
+            </button>
+          )}
+          {canGoParent && onGoParent && !isSearching && (
+            <button
+              type="button"
+              onClick={onGoParent}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+            >
+              <ArrowUpLeft className="w-3.5 h-3.5" />
+              <span>返回上一级</span>
+            </button>
+          )}
+          {isSearching && onClearSearch && (
+            <button
+              type="button"
+              onClick={onClearSearch}
+              className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+            >
+              退出搜索
+            </button>
+          )}
+          {canEnterDemoMode && onEnterDemoMode && (
+            <button
+              type="button"
+              onClick={onEnterDemoMode}
+              className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-amber-500/12 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 transition-colors cursor-pointer"
+            >
+              启用浏览器演示模式 (?demo=1)
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // 2. Loading skeleton / spinner state (when no items are cached yet)
+  if (loading && items.length === 0) {
+    if (isSearching) {
+      return (
+        <div className="flex-1 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517]">
+          <Loader2 className="w-7 h-7 text-[#007AFF] dark:text-[#409CFF] animate-spin mb-3" />
+          <p className="text-[13.5px] font-medium text-neutral-800 dark:text-neutral-200">
+            正在异步搜索「{searchQuery.trim()}」...
+          </p>
+          <p className="mt-1 text-[12px] text-neutral-500 dark:text-neutral-400">
+            正在遍历目录树并匹配名称与文件类型
+          </p>
+        </div>
+      );
+    }
+
+    if (viewMode === 'icons') {
+      return (
+        <div className="flex-1 p-5 bg-white dark:bg-[#141517] overflow-hidden select-none">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(122px,1fr))] gap-x-3 gap-y-4">
+            {Array.from({ length: 12 }).map((_, i) => (
+              <div key={i} className="flex flex-col items-center gap-2 p-2.5">
+                <div className="w-12 h-12 rounded-xl bg-neutral-200/70 dark:bg-white/[0.06] animate-pulse" />
+                <div className="w-16 h-3 rounded bg-neutral-200/70 dark:bg-white/[0.06] animate-pulse" />
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="flex-1 bg-white dark:bg-[#141517] overflow-hidden select-none">
+        <div className="px-4 py-2.5 border-b border-neutral-200/80 dark:border-white/[0.07] flex items-center gap-2 text-[12px] text-neutral-400 dark:text-neutral-500">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#007AFF] dark:text-[#409CFF]" />
+          <span>正在加载目录内容...</span>
+        </div>
+        <div className="divide-y divide-neutral-100 dark:divide-white/[0.04] px-4">
+          {Array.from({ length: 10 }).map((_, i) => (
+            <div key={i} className="h-[36px] flex items-center gap-4">
+              <div className="w-5 h-5 rounded bg-neutral-200/75 dark:bg-white/[0.06] animate-pulse shrink-0" />
+              <div
+                className="h-3 rounded bg-neutral-200/75 dark:bg-white/[0.06] animate-pulse"
+                style={{ width: `${140 + ((i * 37) % 160)}px` }}
+              />
+              <div className="ml-auto w-20 h-3 rounded bg-neutral-200/60 dark:bg-white/[0.05] animate-pulse" />
+              <div className="w-14 h-3 rounded bg-neutral-200/60 dark:bg-white/[0.05] animate-pulse" />
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  // 3. Empty state (also accepts drops directly into current directory!)
   if (items.length === 0 && viewMode !== 'columns') {
+    const isRecents = !isSearching && activeLocation.type === 'recents';
+    const isFavorites = !isSearching && activeLocation.type === 'favorites';
+
     return (
       <div
         onClick={handleCanvasClick}
@@ -371,31 +592,54 @@ export const FileViews: React.FC<FileViewsProps> = ({
         }`}
       >
         <div className="w-14 h-14 rounded-2xl bg-neutral-100 dark:bg-white/[0.05] flex items-center justify-center mb-4 text-neutral-400 dark:text-neutral-500">
-          {isTrashView ? (
+          {isSearching ? (
+            <Search className="w-6 h-6" strokeWidth={1.6} />
+          ) : isTrashView ? (
             <Trash2 className="w-6 h-6" strokeWidth={1.6} />
           ) : (
             <FolderPlus className="w-6 h-6" strokeWidth={1.6} />
           )}
         </div>
         <p className="text-[14px] font-medium text-neutral-800 dark:text-neutral-200">
-          {isTrashView
-            ? recycleBinInfo?.supported
-              ? recycleBinInfo.itemCount > 0
-                ? `Windows 系统回收站中有 ${recycleBinInfo.itemCount} 个项目`
-                : 'Windows 系统回收站是空的'
-              : '废纸篓是空的'
-            : '当前位置暂无项目'}
+          {isSearching
+            ? `未找到与「${searchQuery.trim()}」匹配的项目`
+            : isTrashView
+              ? recycleBinInfo?.supported
+                ? recycleBinInfo.itemCount > 0
+                  ? `Windows 系统回收站中有 ${recycleBinInfo.itemCount} 个项目`
+                  : 'Windows 系统回收站是空的'
+                : '废纸篓是空的'
+              : isRecents
+                ? '暂无最近使用记录'
+                : isFavorites
+                  ? '暂无星标收藏项目'
+                  : '此文件夹为空'}
         </p>
         <p className="mt-1 text-[12.5px] text-neutral-500 dark:text-neutral-400 max-w-md">
-          {isTrashView
-            ? recycleBinInfo?.supported
-              ? recycleBinInfo.itemCount > 0
-                ? `共占用 ${formatBytes(recycleBinInfo.totalBytes)}。从本地磁盘删除的文件已安全移入 Windows 系统回收站，可直接打开系统回收站查看并还原。`
-                : '本地磁盘执行普通删除后，文件会安全移入 Windows 系统回收站并支持随时还原。'
-              : '删除的文件会暂存于此，可随时还原至原本地磁盘、云盘或 NFS 共享目录。'
-            : '您可以新建文件夹，或将其他目录的文件直接拖拽到此空白区域。'}
+          {isSearching
+            ? '尝试更换关键词，或在搜索栏切换为「全部卷」范围进行搜索。'
+            : isTrashView
+              ? recycleBinInfo?.supported
+                ? recycleBinInfo.itemCount > 0
+                  ? `共占用 ${formatBytes(recycleBinInfo.totalBytes)}。从本地磁盘删除的文件已安全移入 Windows 系统回收站，可直接打开系统回收站查看并还原。`
+                  : '本地磁盘执行普通删除后，文件会安全移入 Windows 系统回收站并支持随时还原。'
+                : '删除的文件会暂存于此，可随时还原至原本地磁盘、云盘或 NFS 共享目录。'
+              : isRecents
+                ? '打开或预览文件后，它们会自动出现在「最近使用」列表中。'
+                : isFavorites
+                  ? '在右侧简介面板中点击星标按钮，即可将常用文件或目录固定到此列表。'
+                  : '您可以新建文件夹，或将其他目录的文件直接拖拽到此空白区域。'}
         </p>
-        {isTrashView && recycleBinInfo?.supported && (
+        {isSearching && onClearSearch && (
+          <button
+            type="button"
+            onClick={onClearSearch}
+            className="mt-4 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+          >
+            清除搜索条件
+          </button>
+        )}
+        {!isSearching && isTrashView && recycleBinInfo?.supported && (
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
             {onOpenSystemRecycleBin && (
               <button
@@ -428,7 +672,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
             )}
           </div>
         )}
-        {!isTrashView && activeLocation.type === 'folder' && (
+        {!isSearching && !isTrashView && activeLocation.type === 'folder' && canCreateFolder && (
           <button
             type="button"
             onClick={onNewFolder}
@@ -558,7 +802,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
               setDragOverFolderId(null);
               setDragOverCanvas(false);
               const ids = extractDraggedIds(e);
-              if (ids.length > 0) onDropOnFolder(node.id, ids);
+              if (ids.length > 0) onDropOnFolder(getNodeAddress(node), ids);
               onDragEndIds();
             }}
             onClick={(e) => handleRowClick(e, node)}
@@ -816,7 +1060,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                     setDragOverFolderId(null);
                     setDragOverCanvas(false);
                     const ids = extractDraggedIds(e);
-                    if (ids.length > 0) onDropOnFolder(node.id, ids);
+                    if (ids.length > 0) onDropOnFolder(getNodeAddress(node), ids);
                     onDragEndIds();
                   }}
                   onClick={(e) => handleRowClick(e, node)}
@@ -887,49 +1131,57 @@ export const FileViews: React.FC<FileViewsProps> = ({
   if (viewMode === 'columns') {
     type ColumnSpec = {
       id: string;
-      folderId: string | null;
+      address: StorageAddress | null;
       entries: FileNode[];
       activeId: string | null;
     };
 
     const columns: ColumnSpec[] = [];
 
-    if (activeLocation.type === 'folder') {
-      const chain: FileNode[] = [];
-      let cursor = allFiles.find((f) => f.id === activeLocation.folderId);
-      while (cursor) {
-        chain.unshift(cursor);
-        cursor = cursor.parentId
-          ? allFiles.find((f) => f.id === cursor!.parentId)
-          : undefined;
+    if (activeLocation.type === 'folder' && !isSearching) {
+      const addr = activeLocation.address;
+      const preserveBackslashes = isVolumePosix(addr.volumeId);
+      const segments = getStoragePathSegments(addr.path, preserveBackslashes);
+      const chainAddresses: StorageAddress[] = [{ volumeId: addr.volumeId, path: STORAGE_ROOT_PATH }];
+      let runningPath = STORAGE_ROOT_PATH;
+      for (const seg of segments) {
+        runningPath = runningPath === STORAGE_ROOT_PATH ? `/${seg}` : `${runningPath}/${seg}`;
+        chainAddresses.push({ volumeId: addr.volumeId, path: runningPath });
       }
 
-      chain.forEach((folder, idx) => {
-        const nextFolderId = chain[idx + 1]?.id ?? null;
-        const children = allFiles
-          .filter((f) => f.parentId === folder.id && !f.trashed)
-          .sort((a, b) => {
-            if (a.kind === 'folder' && b.kind !== 'folder') return -1;
-            if (a.kind !== 'folder' && b.kind === 'folder') return 1;
-            return a.name.localeCompare(b.name, 'zh-CN');
-          });
-        const isLastCol = idx === chain.length - 1;
+      chainAddresses.forEach((colAddr, idx) => {
+        const colKey = getStorageAddressKey(colAddr, preserveBackslashes);
+        const nextColKey =
+          idx + 1 < chainAddresses.length
+            ? getStorageAddressKey(chainAddresses[idx + 1], preserveBackslashes)
+            : null;
+        const isLastCol = idx === chainAddresses.length - 1;
+        const children = isLastCol
+          ? items
+          : allFiles
+              .filter((f) => f.parentId === colKey && !f.trashed)
+              .sort((a, b) => {
+                if (a.kind === 'folder' && b.kind !== 'folder') return -1;
+                if (a.kind !== 'folder' && b.kind === 'folder') return 1;
+                return a.name.localeCompare(b.name, 'zh-CN');
+              });
+
         columns.push({
-          id: folder.id,
-          folderId: folder.id,
+          id: colKey,
+          address: colAddr,
           entries: children,
-          activeId: isLastCol ? selectedIds[0] ?? null : nextFolderId,
+          activeId: isLastCol ? selectedIds[0] ?? null : nextColKey,
         });
       });
 
       const selNode = allFiles.find((f) => f.id === selectedIds[0]);
-      if (selNode && selNode.kind === 'folder' && selNode.parentId === activeLocation.folderId) {
+      if (selNode && selNode.kind === 'folder' && selNode.parentId === activeFolderKey) {
         const subChildren = allFiles
           .filter((f) => f.parentId === selNode.id && !f.trashed)
           .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
         columns.push({
           id: selNode.id,
-          folderId: selNode.id,
+          address: getNodeAddress(selNode),
           entries: subChildren,
           activeId: null,
         });
@@ -937,7 +1189,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
     } else {
       columns.push({
         id: 'virtual-col',
-        folderId: null,
+        address: null,
         entries: items,
         activeId: selectedIds[0] ?? null,
       });
@@ -945,7 +1197,8 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
     const previewNode =
       selectedIds.length === 1
-        ? allFiles.find((f) => f.id === selectedIds[0] && f.kind !== 'folder')
+        ? items.find((f) => f.id === selectedIds[0] && f.kind !== 'folder') ??
+          allFiles.find((f) => f.id === selectedIds[0] && f.kind !== 'folder')
         : undefined;
 
     return (
@@ -957,29 +1210,29 @@ export const FileViews: React.FC<FileViewsProps> = ({
           onContextMenu={(e) => onContextMenu(e, null)}
         >
           {columns.map((col, colIdx) => {
-            const isColDragOver = col.folderId !== null && dragOverColumnId === col.folderId;
+            const isColDragOver = col.address !== null && dragOverColumnId === col.id;
             return (
               <div
                 key={`${col.id}-${colIdx}`}
                 onDragOver={(e) => {
-                  if (!col.folderId || isTrashView) return;
+                  if (!col.address || isTrashView) return;
                   e.preventDefault();
                   e.dataTransfer.dropEffect = 'move';
-                  if (!dragOverFolderId) setDragOverColumnId(col.folderId);
+                  if (!dragOverFolderId) setDragOverColumnId(col.id);
                 }}
                 onDragLeave={(e) => {
                   if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    setDragOverColumnId((prev) => (prev === col.folderId ? null : prev));
+                    setDragOverColumnId((prev) => (prev === col.id ? null : prev));
                   }
                 }}
                 onDrop={(e) => {
-                  if (!col.folderId || isTrashView) return;
+                  if (!col.address || isTrashView) return;
                   e.preventDefault();
                   e.stopPropagation();
                   setDragOverColumnId(null);
                   setDragOverFolderId(null);
                   const ids = extractDraggedIds(e);
-                  if (ids.length > 0) onDropOnFolder(col.folderId, ids);
+                  if (ids.length > 0) onDropOnFolder(col.address, ids);
                   onDragEndIds();
                 }}
                 className={`w-[248px] shrink-0 h-full overflow-y-auto py-1.5 px-1.5 transition-colors ${
@@ -1025,13 +1278,13 @@ export const FileViews: React.FC<FileViewsProps> = ({
                             setDragOverFolderId(null);
                             setDragOverColumnId(null);
                             const ids = extractDraggedIds(e);
-                            if (ids.length > 0) onDropOnFolder(entry.id, ids);
+                            if (ids.length > 0) onDropOnFolder(getNodeAddress(entry), ids);
                             onDragEndIds();
                           }}
                           onClick={(e) => {
                             e.stopPropagation();
                             if (entry.kind === 'folder' && activeLocation.type === 'folder') {
-                              onNavigateFolder(entry.id);
+                              onNavigateFolder(getNodeAddress(entry));
                             } else {
                               onSelect([entry.id]);
                             }

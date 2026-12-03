@@ -24,7 +24,9 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly ILocalShellFileOperations _shellFileOperations;
     private readonly IStreamContentRegistry _streamRegistry;
     private readonly FilePreviewService _filePreviewService;
+    private readonly StorageSearchService _storageSearchService;
     private readonly TransferManager _transferManager;
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeSearches = new(StringComparer.Ordinal);
     private readonly bool _ownsDirectoryWatcherManager;
     private readonly bool _ownsNfsVolumeManager;
     private readonly bool _ownsTransferManager;
@@ -61,6 +63,7 @@ public sealed class BridgeDispatcher : IDisposable
         _shellFileOperations = shellFileOperations ?? WindowsShellFileOperations.Instance;
         _streamRegistry = streamRegistry ?? new StreamContentRegistry();
         _filePreviewService = new FilePreviewService(_storageRegistry, _streamRegistry);
+        _storageSearchService = new StorageSearchService(_storageRegistry);
         _ownsTransferManager = transferManager is null;
         _transferManager = transferManager ?? new TransferManager(_storageRegistry);
         _windowController.StateChanged += OnWindowStateChanged;
@@ -186,6 +189,7 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.nfs.fileOps",
                     "storage.nfs.preview",
                     "storage.transfer",
+                    "storage.search",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -519,6 +523,62 @@ public sealed class BridgeDispatcher : IDisposable
             var cleared = _transferManager.ClearCompleted(request?.IncludeFailedAndCancelled ?? false);
             return Task.FromResult<object?>(new { cleared });
         });
+
+        Register("storage.search", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<StorageSearchRequest>(parameters, "storage.search");
+            var searchId = string.IsNullOrWhiteSpace(request.SearchId)
+                ? null
+                : request.SearchId.Trim();
+
+            if (searchId is null)
+            {
+                return await _storageSearchService.SearchAsync(request, ct).ConfigureAwait(false);
+            }
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            if (_activeSearches.TryRemove(searchId, out var existingCts))
+            {
+                try
+                {
+                    existingCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            _activeSearches[searchId] = linkedCts;
+            try
+            {
+                return await _storageSearchService.SearchAsync(request, linkedCts.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _activeSearches.TryRemove(new KeyValuePair<string, CancellationTokenSource>(searchId, linkedCts));
+            }
+        });
+
+        Register("storage.cancelSearch", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<CancelSearchParams>(parameters, "storage.cancelSearch");
+            var searchId = request.SearchId?.Trim();
+            var cancelled = false;
+            if (!string.IsNullOrEmpty(searchId) &&
+                _activeSearches.TryRemove(searchId, out var cts))
+            {
+                try
+                {
+                    cts.Cancel();
+                    cancelled = true;
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            return Task.FromResult<object?>(new { cancelled, searchId = searchId ?? string.Empty });
+        });
     }
 
     private StorageAddress CreateAddressForVolume(string volumeId, string? path)
@@ -610,6 +670,19 @@ public sealed class BridgeDispatcher : IDisposable
         }
 
         _disposed = true;
+        foreach (var pair in _activeSearches)
+        {
+            if (_activeSearches.TryRemove(pair.Key, out var cts))
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
         _windowController.StateChanged -= OnWindowStateChanged;
         _storageRegistry.VolumesChanged -= OnStorageVolumesChanged;
         _directoryWatcherManager.DirectoryChanged -= OnDirectoryChanged;
@@ -643,4 +716,5 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record TransferTaskIdParams(string TaskId);
     private sealed record TransferRetryParams(string TaskId, ConflictResolution? ConflictResolution);
     private sealed record TransferClearParams(bool? IncludeFailedAndCancelled);
+    private sealed record CancelSearchParams(string? SearchId);
 }

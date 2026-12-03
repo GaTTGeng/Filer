@@ -12,7 +12,7 @@ import {
   RotateCw,
 } from 'lucide-react';
 import { FileNode, FilePreview, StorageVolume } from '../types';
-import { hostBridge } from '../bridge/hostBridge';
+import { filerApi } from '../services/filerApi';
 import { formatBytes, formatDateTime, formatPosixMode } from '../utils/format';
 import { FileIcon } from './FileIcon';
 import { Tooltip } from './Tooltip';
@@ -57,8 +57,8 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
     const streamId = activeStreamIdRef.current;
     if (!streamId) return;
     activeStreamIdRef.current = null;
-    if (hostBridge.isDesktopHost) {
-      void hostBridge.storage.releasePreview(streamId).catch(() => {
+    if (filerApi.isDesktopHost) {
+      void filerApi.storage.releasePreview(streamId).catch(() => {
         // Ignore cleanup failures if host closed or stream already evicted.
       });
     }
@@ -80,7 +80,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
       isRealHostNode &&
       node.kind !== 'folder' &&
       !node.trashed &&
-      hostBridge.isDesktopHost;
+      (filerApi.isDesktopHost || filerApi.isDemoMode);
 
     if (!shouldLoadFromHost) {
       setLoading(false);
@@ -90,7 +90,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
     let cancelled = false;
     setLoading(true);
 
-    hostBridge.storage
+    filerApi.storage
       .getPreview({
         volumeId: node.volumeId,
         path: node.path ?? '/',
@@ -98,7 +98,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
       .then((result) => {
         if (cancelled) {
           if (result.streamId) {
-            void hostBridge.storage.releasePreview(result.streamId).catch(() => {});
+            void filerApi.storage.releasePreview(result.streamId).catch(() => {});
           }
           return;
         }
@@ -140,9 +140,9 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   if (!node) return null;
 
   const streamUrl =
-    preview?.streamId ? hostBridge.getStreamUrl(preview.streamId) : null;
+    preview?.streamId ? filerApi.getPreviewStreamUrl(preview.streamId) : null;
   const effectiveImageUrl =
-    preview?.kind === 'image' ? streamUrl : node.imageUrl ?? null;
+    preview?.kind === 'image' ? streamUrl ?? node.imageUrl ?? null : node.imageUrl ?? null;
   const effectiveVideoUrl = preview?.kind === 'video' ? streamUrl : null;
   const effectiveAudioUrl = preview?.kind === 'audio' ? streamUrl : null;
   const effectiveTextContent =
