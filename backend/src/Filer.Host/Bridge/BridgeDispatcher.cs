@@ -1,12 +1,15 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Filer.Host.Config;
+using Filer.Host.Diagnostics;
 using Filer.Host.Server;
 using Filer.Host.Storage;
 using Filer.Host.Storage.Local;
 using Filer.Host.Storage.Nfs;
 using Filer.Host.Transfer;
+using Microsoft.Extensions.Logging;
 using NfsSharp.Client;
 
 namespace Filer.Host.Bridge;
@@ -29,6 +32,9 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly TransferManager _transferManager;
     private readonly AppConfigStore _appConfigStore;
     private readonly PersistedPathResolver _persistedPathResolver;
+    private readonly FilerLogHost _logHost;
+    private readonly ILogger<BridgeDispatcher> _logger;
+    private readonly ILogger _clientErrorLogger;
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeSearches = new(StringComparer.Ordinal);
     private readonly bool _ownsDirectoryWatcherManager;
     private readonly bool _ownsNfsVolumeManager;
@@ -43,6 +49,7 @@ public sealed class BridgeDispatcher : IDisposable
     public IStreamContentRegistry StreamRegistry => _streamRegistry;
     public TransferManager TransferManager => _transferManager;
     public AppConfigStore AppConfigStore => _appConfigStore;
+    public FilerLogHost LogHost => _logHost;
 
     public BridgeDispatcher(
         IWindowController? windowController = null,
@@ -54,13 +61,17 @@ public sealed class BridgeDispatcher : IDisposable
         IStreamContentRegistry? streamRegistry = null,
         NfsVolumeManager? nfsVolumeManager = null,
         TransferManager? transferManager = null,
-        AppConfigStore? appConfigStore = null)
+        AppConfigStore? appConfigStore = null,
+        FilerLogHost? logHost = null)
     {
+        _logHost = logHost ?? FilerLogHost.CreateNull();
+        _logger = _logHost.CreateLogger<BridgeDispatcher>();
+        _clientErrorLogger = _logHost.CreateLogger("Filer.Frontend");
         _windowController = windowController ?? new NoOpWindowController();
         _storageRegistry = storageRegistry ?? new StorageRegistry();
         _localVolumeManager = localVolumeManager;
         _ownsNfsVolumeManager = nfsVolumeManager is null;
-        _nfsVolumeManager = nfsVolumeManager ?? new NfsVolumeManager(_storageRegistry);
+        _nfsVolumeManager = nfsVolumeManager ?? new NfsVolumeManager(_storageRegistry, loggerFactory: _logHost.LoggerFactory);
         _systemFolderResolver = systemFolderResolver
             ?? (localVolumeManager is not null ? new SystemFolderResolver(localVolumeManager) : null);
         _ownsDirectoryWatcherManager = directoryWatcherManager is null;
@@ -75,6 +86,7 @@ public sealed class BridgeDispatcher : IDisposable
         _persistedPathResolver = new PersistedPathResolver(_storageRegistry);
         _windowController.StateChanged += OnWindowStateChanged;
         _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
+        _nfsVolumeManager.ConnectionStateChanged += OnNfsConnectionStateChanged;
         _directoryWatcherManager.DirectoryChanged += OnDirectoryChanged;
         _transferManager.TaskUpdated += OnTransferTaskUpdated;
 
@@ -112,6 +124,7 @@ public sealed class BridgeDispatcher : IDisposable
         }
         catch (JsonException ex)
         {
+            _logger.LogWarning(ex, "Failed to parse incoming JSON-RPC payload.");
             return SerializeResponse(RpcResponse.Fail(null, RpcErrorCodes.ParseError, "Invalid JSON payload.", ex.Message));
         }
 
@@ -130,12 +143,14 @@ public sealed class BridgeDispatcher : IDisposable
 
         if (!_handlers.TryGetValue(request.Method, out var handler))
         {
+            _logger.LogWarning("RPC method {Method} was not found.", request.Method);
             return RpcResponse.Fail(
                 request.Id,
                 RpcErrorCodes.MethodNotFound,
                 $"RPC method '{request.Method}' was not found.");
         }
 
+        var stopwatch = Stopwatch.StartNew();
         try
         {
             var result = await handler(request.Params, cancellationToken).ConfigureAwait(false);
@@ -143,10 +158,30 @@ public sealed class BridgeDispatcher : IDisposable
         }
         catch (BridgeException ex)
         {
+            _logger.LogWarning(
+                ex,
+                "RPC method {Method} failed with BridgeException code={RpcCode} in {ElapsedMs}ms: {Message}",
+                request.Method,
+                ex.Code,
+                stopwatch.ElapsedMilliseconds,
+                ex.Message);
             return RpcResponse.Fail(request.Id, ex.Code, ex.Message, ex.ErrorData);
         }
         catch (StorageException ex)
         {
+            if (ex.ErrorCode != StorageErrorCode.Cancelled)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "RPC method {Method} failed with StorageException [{ErrorCode}] volumeId={VolumeId} path={Path} in {ElapsedMs}ms: {Message}",
+                    request.Method,
+                    ex.ErrorCode,
+                    ex.VolumeId ?? "-",
+                    ex.Path ?? "-",
+                    stopwatch.ElapsedMilliseconds,
+                    ex.Message);
+            }
+
             return RpcResponse.Fail(request.Id, ex.RpcCode, ex.Message, ex.ToErrorPayload());
         }
         catch (OperationCanceledException)
@@ -155,6 +190,12 @@ public sealed class BridgeDispatcher : IDisposable
         }
         catch (Exception ex)
         {
+            _logger.LogError(
+                ex,
+                "Unhandled exception in RPC method {Method} after {ElapsedMs}ms: {Message}",
+                request.Method,
+                stopwatch.ElapsedMilliseconds,
+                ex.Message);
             return RpcResponse.Fail(request.Id, RpcErrorCodes.InternalError, ex.Message);
         }
     }
@@ -195,10 +236,12 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.nfs.posix",
                     "storage.nfs.fileOps",
                     "storage.nfs.preview",
+                    "storage.nfs.health",
                     "storage.transfer",
                     "storage.search",
                     "app.config",
                     "app.credentials.dpapi",
+                    "diagnostics.logging",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -243,6 +286,7 @@ public sealed class BridgeDispatcher : IDisposable
 
         RegisterStorageHandlers();
         RegisterConfigHandlers();
+        RegisterDiagnosticsHandlers();
     }
 
     private void RegisterStorageHandlers()
@@ -525,6 +569,66 @@ public sealed class BridgeDispatcher : IDisposable
             return await _nfsVolumeManager.ResolveSymlinkAsync(address.VolumeId, address.Path, ct).ConfigureAwait(false);
         });
 
+        Register("nfs.reconnect", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "nfs.reconnect");
+            StorageVolumeDto reconnected;
+            if (_nfsVolumeManager.TryGetProvider(request.VolumeId, out _))
+            {
+                reconnected = await _nfsVolumeManager.ReconnectAsync(request.VolumeId, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                // Fallback: remount directly from persisted SavedNfsMounts without losing saved configuration.
+                var saved = _appConfigStore
+                    .GetSnapshot()
+                    .SavedNfsMounts
+                    .FirstOrDefault(m => string.Equals(m.VolumeId, request.VolumeId, StringComparison.Ordinal));
+
+                if (saved is null)
+                {
+                    throw new StorageException(
+                        StorageErrorCode.VolumeNotFound,
+                        $"未找到可重连的 NFS 存储卷 '{request.VolumeId}'。",
+                        volumeId: request.VolumeId);
+                }
+
+                reconnected = await _nfsVolumeManager.MountAsync(new NfsMountRequest
+                {
+                    VolumeId = saved.VolumeId,
+                    DisplayName = saved.DisplayName,
+                    Config = saved.Config,
+                }, ct).ConfigureAwait(false);
+            }
+
+            if (reconnected.NfsConfig is not null)
+            {
+                try
+                {
+                    _appConfigStore.UpsertSavedNfsMount(new SavedNfsMountDto
+                    {
+                        VolumeId = reconnected.Id,
+                        DisplayName = reconnected.Name,
+                        Config = reconnected.NfsConfig,
+                        AutoMount = true,
+                        LastMountedAtUtc = DateTimeOffset.UtcNow,
+                    });
+                }
+                catch
+                {
+                    // Best-effort persistence after successful reconnect.
+                }
+            }
+
+            return reconnected;
+        });
+
+        Register("nfs.checkHealth", async (parameters, ct) =>
+        {
+            var request = DeserializeOptionalParams<OptionalVolumeIdParams>(parameters);
+            return await _nfsVolumeManager.CheckHealthAsync(request?.VolumeId, ct).ConfigureAwait(false);
+        });
+
         Register("transfer.enqueue", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<TransferEnqueueRequest>(parameters, "transfer.enqueue");
@@ -715,6 +819,48 @@ public sealed class BridgeDispatcher : IDisposable
         });
     }
 
+    private void RegisterDiagnosticsHandlers()
+    {
+        Register("diagnostics.getLogInfo", (_, _) =>
+            Task.FromResult<object?>(_logHost.GetDiagnostics()));
+
+        Register("diagnostics.openLogDirectory", (_, ct) =>
+            Task.Run<object?>(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var logDirectory = _logHost.LogDirectory;
+                Directory.CreateDirectory(logDirectory);
+                _shellFileOperations.OpenDirectory(logDirectory);
+                _logger.LogInformation("Opened local log directory: {LogDirectory}", logDirectory);
+                return new { opened = true, logDirectory };
+            }, ct));
+
+        Register("diagnostics.reportClientError", (parameters, _) =>
+        {
+            var report = DeserializeRequiredParams<ClientErrorReportDto>(parameters, "diagnostics.reportClientError");
+            var source = string.IsNullOrWhiteSpace(report.Source) ? "frontend" : report.Source.Trim();
+            var message = string.IsNullOrWhiteSpace(report.Message) ? "(empty client error message)" : report.Message.Trim();
+            var level = string.Equals(report.Severity, "critical", StringComparison.OrdinalIgnoreCase)
+                ? LogLevel.Critical
+                : string.Equals(report.Severity, "warning", StringComparison.OrdinalIgnoreCase)
+                    ? LogLevel.Warning
+                    : LogLevel.Error;
+
+            _clientErrorLogger.Log(
+                level,
+                "Client error [{Source}] url={Url}: {Message}\nStack: {Stack}\nComponentStack: {ComponentStack}\nExtra: {Extra}",
+                source,
+                report.Url ?? "-",
+                message,
+                string.IsNullOrWhiteSpace(report.Stack) ? "-" : report.Stack,
+                string.IsNullOrWhiteSpace(report.ComponentStack) ? "-" : report.ComponentStack,
+                string.IsNullOrWhiteSpace(report.Extra) ? "-" : report.Extra);
+
+            _logHost.Flush();
+            return Task.FromResult<object?>(new { logged = true });
+        });
+    }
+
     private StorageAddress CreateAddressForVolume(string volumeId, string? path)
     {
         var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
@@ -783,6 +929,11 @@ public sealed class BridgeDispatcher : IDisposable
         PublishEvent("storage.volumesChanged", new { volumeId = e.VolumeId, action = e.Action });
     }
 
+    private void OnNfsConnectionStateChanged(object? sender, NfsConnectionStateChangedEventDto e)
+    {
+        PublishEvent("nfs.connectionStateChanged", e);
+    }
+
     private void OnDirectoryChanged(object? sender, DirectoryChangedEventDto e)
     {
         PublishEvent("storage.directoryChanged", e);
@@ -819,6 +970,7 @@ public sealed class BridgeDispatcher : IDisposable
         }
         _windowController.StateChanged -= OnWindowStateChanged;
         _storageRegistry.VolumesChanged -= OnStorageVolumesChanged;
+        _nfsVolumeManager.ConnectionStateChanged -= OnNfsConnectionStateChanged;
         _directoryWatcherManager.DirectoryChanged -= OnDirectoryChanged;
         _transferManager.TaskUpdated -= OnTransferTaskUpdated;
         if (_ownsTransferManager)
@@ -837,6 +989,7 @@ public sealed class BridgeDispatcher : IDisposable
 
     private sealed record ListVolumesParams(StorageCategory? Category);
     private sealed record VolumeIdParams(string VolumeId);
+    private sealed record OptionalVolumeIdParams(string? VolumeId);
     private sealed record StorageAddressParams(string VolumeId, string? Path);
     private sealed record ListDirectoryParams(string VolumeId, string? Path, bool? IncludeHidden, bool? ResolveSymlinks);
     private sealed record CreateDirectoryParams(string VolumeId, string? Path, bool? CreateParents, int? PosixMode);

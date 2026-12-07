@@ -26,6 +26,8 @@ public interface ILocalShellFileOperations
     void OpenWithDefaultApp(string nativePath);
 
     void RevealInExplorer(string nativePath);
+
+    void OpenDirectory(string nativePath) => RevealInExplorer(nativePath);
 }
 
 /// <summary>
@@ -310,6 +312,37 @@ public sealed class WindowsShellFileOperations : ILocalShellFileOperations
             {
                 FileName = "explorer.exe",
                 Arguments = arguments,
+                UseShellExecute = true,
+            });
+        }
+        catch (Win32Exception ex)
+        {
+            throw MapShellLaunchException(ex, nativePath);
+        }
+    }
+
+    public void OpenDirectory(string nativePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(nativePath);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                "仅 Windows 系统支持在资源管理器中打开目录。",
+                path: nativePath);
+        }
+
+        var ioPath = WindowsLongPath.ToIoPath(nativePath);
+        Directory.CreateDirectory(ioPath);
+
+        var shellPath = PrepareShellPath(nativePath);
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = $"\"{shellPath}\"",
                 UseShellExecute = true,
             });
         }

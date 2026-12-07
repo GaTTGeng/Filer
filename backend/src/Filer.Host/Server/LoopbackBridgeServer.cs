@@ -6,6 +6,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Filer.Host.Bridge;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Filer.Host.Server;
 
@@ -15,6 +17,7 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
 
     private readonly BridgeDispatcher _dispatcher;
     private readonly IStreamContentRegistry _streamRegistry;
+    private readonly ILogger<LoopbackBridgeServer> _logger;
     private readonly HttpListener _listener = new();
     private readonly ConcurrentDictionary<Guid, WebSocketClient> _webSockets = new();
     private readonly CancellationTokenSource _shutdownCts = new();
@@ -33,10 +36,12 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
         BridgeDispatcher dispatcher,
         IStreamContentRegistry? streamRegistry = null,
         int port = 0,
-        string? authToken = null)
+        string? authToken = null,
+        ILogger<LoopbackBridgeServer>? logger = null)
     {
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
         _streamRegistry = streamRegistry ?? _dispatcher.StreamRegistry;
+        _logger = logger ?? _dispatcher.LogHost.CreateLogger<LoopbackBridgeServer>();
 
         Port = port > 0 ? port : AllocateEphemeralPort();
         BaseUri = new Uri($"http://127.0.0.1:{Port}/");
@@ -60,6 +65,7 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
 
         _listener.Start();
         _started = true;
+        _logger.LogInformation("LoopbackBridgeServer started on {BaseUri}", BaseUri);
         _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_shutdownCts.Token));
     }
 
@@ -149,8 +155,13 @@ public sealed class LoopbackBridgeServer : IAsyncDisposable, IDisposable
             context.Response.StatusCode = (int)HttpStatusCode.NotFound;
             context.Response.Close();
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            _logger.LogError(
+                ex,
+                "Unhandled exception in LoopbackBridgeServer for {Method} {Path}",
+                context.Request.HttpMethod,
+                context.Request.Url?.AbsolutePath ?? "/");
             try
             {
                 context.Response.StatusCode = (int)HttpStatusCode.InternalServerError;

@@ -133,6 +133,34 @@ export interface CloudMountConfig {
 
 export type LocalDriveType = 'fixed' | 'removable' | 'network';
 
+export type VolumeConnectionState = 'connected' | 'disconnected' | 'reconnecting';
+
+export interface NfsConnectionStateChangedEvent {
+  volumeId: string;
+  state: VolumeConnectionState;
+  message?: string;
+  errorCode?: string;
+  updatedAtUtc: string;
+}
+
+export interface LogDiagnosticsInfo {
+  logDirectory: string;
+  currentLogFilePath?: string;
+  retainedFileCount: number;
+  totalSizeBytes: number;
+  loggingEnabled: boolean;
+}
+
+export interface ClientErrorReport {
+  source: string;
+  message: string;
+  stack?: string;
+  componentStack?: string;
+  url?: string;
+  severity?: 'warning' | 'error' | 'critical';
+  extra?: string;
+}
+
 export interface StorageVolume {
   id: string;
   name: string;
@@ -150,6 +178,9 @@ export interface StorageVolume {
   nfsConfig?: NfsMountConfig;
   cloudConfig?: CloudMountConfig;
   capabilities?: StorageCapabilities;
+  connectionState?: VolumeConnectionState;
+  connectionError?: string;
+  lastCheckedAtUtc?: string;
 }
 
 export type SystemFolderKey = 'desktop' | 'documents' | 'downloads';

@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using NfsSharp.Protocol;
 
 namespace Filer.Host.Storage.Nfs;
@@ -6,21 +8,33 @@ namespace Filer.Host.Storage.Nfs;
 /// <see cref="IStorageProvider"/> backed by a mounted <see cref="INfsClientSession"/> (NfsSharp NFSv3).
 /// Supports mount lifecycle, FSSTAT capacity queries, READDIRPLUS/READDIR directory browsing,
 /// READLINK symlink resolution, CHMOD/guarded SETATTR POSIX permission updates, remote file/directory
-/// mutations (MKDIR/CREATE/RENAME/REMOVE/recursive RMDIR), and chunked/streaming QuickLook reads.
+/// mutations (MKDIR/CREATE/RENAME/REMOVE/recursive RMDIR), chunked/streaming QuickLook reads,
+/// and live connection health diagnostics.
 /// </summary>
 public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStorageProvider, IStreamForwardStorageProvider, IStreamSinkStorageProvider, IAsyncDisposable
 {
+    private static readonly TimeSpan VolumeInfoStatTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan HealthProbeTimeout = TimeSpan.FromSeconds(4);
+
     private readonly INfsClientSession _session;
+    private readonly ILogger<NfsStorageProvider> _logger;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private readonly object _stateGate = new();
     private NfsVolumeStatDto? _lastKnownStat;
+    private VolumeConnectionState _connectionState = VolumeConnectionState.Connected;
+    private string? _connectionError;
+    private DateTimeOffset _lastCheckedAtUtc = DateTimeOffset.UtcNow;
     private int _unmounted;
+
+    public event Action<NfsConnectionStateChangedEventDto>? ConnectionStateChanged;
 
     public NfsStorageProvider(
         string volumeId,
         string displayName,
         NfsMountConfigDto config,
         INfsClientSession session,
-        NfsVolumeStatDto? initialStat = null)
+        NfsVolumeStatDto? initialStat = null,
+        ILogger<NfsStorageProvider>? logger = null)
     {
         VolumeId = StoragePath.ValidateVolumeId(volumeId);
         Config = config ?? throw new ArgumentNullException(nameof(config));
@@ -29,6 +43,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             : displayName.Trim();
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _lastKnownStat = initialStat;
+        _logger = logger ?? NullLogger<NfsStorageProvider>.Instance;
 
         Capabilities = new StorageCapabilities
         {
@@ -51,6 +66,236 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
     public INfsClientSession Session => _session;
     public bool IsMounted => Volatile.Read(ref _unmounted) == 0 && _session.IsMounted;
 
+    public VolumeConnectionState ConnectionState
+    {
+        get
+        {
+            lock (_stateGate)
+            {
+                return _connectionState;
+            }
+        }
+    }
+
+    public string? ConnectionError
+    {
+        get
+        {
+            lock (_stateGate)
+            {
+                return _connectionError;
+            }
+        }
+    }
+
+    public DateTimeOffset LastCheckedAtUtc
+    {
+        get
+        {
+            lock (_stateGate)
+            {
+                return _lastCheckedAtUtc;
+            }
+        }
+    }
+
+    internal void SetConnectionState(
+        VolumeConnectionState nextState,
+        string? errorMessage = null,
+        string? errorCode = null)
+    {
+        NfsConnectionStateChangedEventDto? changeEvent = null;
+        var now = DateTimeOffset.UtcNow;
+
+        lock (_stateGate)
+        {
+            var normalizedError = nextState == VolumeConnectionState.Connected ? null : errorMessage;
+            var changed = _connectionState != nextState ||
+                          !string.Equals(_connectionError, normalizedError, StringComparison.Ordinal);
+
+            _connectionState = nextState;
+            _connectionError = normalizedError;
+            _lastCheckedAtUtc = now;
+
+            if (changed)
+            {
+                changeEvent = new NfsConnectionStateChangedEventDto
+                {
+                    VolumeId = VolumeId,
+                    State = nextState,
+                    Message = normalizedError,
+                    ErrorCode = errorCode,
+                    UpdatedAtUtc = now,
+                };
+            }
+        }
+
+        if (changeEvent is not null)
+        {
+            _logger.LogInformation(
+                "NFS volume {VolumeId} ({Host}:{ExportPath}) connection state transitioned to {State}. Message={Message}",
+                VolumeId,
+                Config.Host,
+                Config.ExportPath,
+                changeEvent.State,
+                changeEvent.Message ?? "ok");
+            ConnectionStateChanged?.Invoke(changeEvent);
+        }
+    }
+
+    private void MarkConnected()
+    {
+        if (Volatile.Read(ref _unmounted) != 0)
+        {
+            return;
+        }
+
+        SetConnectionState(VolumeConnectionState.Connected);
+    }
+
+    private void MarkDisconnected(StorageException ex)
+    {
+        if (Volatile.Read(ref _unmounted) != 0)
+        {
+            return;
+        }
+
+        SetConnectionState(
+            VolumeConnectionState.Disconnected,
+            ex.Message,
+            ex.ErrorCode.ToString());
+    }
+
+    private StorageException HandleNfsFailure(Exception ex, string path, string operation)
+    {
+        var mapped = ex is StorageException storageEx
+            ? storageEx
+            : StorageErrorMapper.FromException(
+                ex,
+                VolumeId,
+                path,
+                StorageErrorContext.FromNfsConfig(Config, operation));
+
+        if (StorageErrorMapper.IsNfsConnectivityFailure(mapped))
+        {
+            _logger.LogWarning(
+                mapped,
+                "NFS connectivity failure during {Operation} on volume {VolumeId} ({Host}:{ExportPath}) path={Path}: [{ErrorCode}] {Message}",
+                operation,
+                VolumeId,
+                Config.Host,
+                Config.ExportPath,
+                path,
+                mapped.ErrorCode,
+                mapped.Message);
+            MarkDisconnected(mapped);
+        }
+        else if (mapped.ErrorCode != StorageErrorCode.Cancelled)
+        {
+            _logger.LogWarning(
+                mapped,
+                "NFS operation {Operation} failed on volume {VolumeId} ({Host}:{ExportPath}) path={Path}: [{ErrorCode}] {Message}",
+                operation,
+                VolumeId,
+                Config.Host,
+                Config.ExportPath,
+                path,
+                mapped.ErrorCode,
+                mapped.Message);
+        }
+
+        return mapped;
+    }
+
+    /// <summary>
+    /// Actively probes the NFS export with a bounded FSSTAT (falling back to root GETATTR)
+    /// and updates <see cref="ConnectionState"/> accordingly.
+    /// </summary>
+    public async Task<bool> ProbeHealthAsync(CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _unmounted) != 0)
+        {
+            return false;
+        }
+
+        if (!_session.IsMounted || !_session.IsConnected)
+        {
+            var disconnectedEx = new StorageException(
+                StorageErrorCode.VolumeNotMounted,
+                $"与 NFS 服务端 {Config.Host} 的挂载会话已中断，请在侧边栏点击一键重连。",
+                VolumeId,
+                StoragePath.Root,
+                retryable: true);
+            MarkDisconnected(disconnectedEx);
+            return false;
+        }
+
+        using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        probeCts.CancelAfter(HealthProbeTimeout);
+
+        try
+        {
+            var rawStat = await _session.GetFileSystemStatAsync(".", probeCts.Token).ConfigureAwait(false);
+            Volatile.Write(ref _lastKnownStat, ConvertFileSystemStat(VolumeId, rawStat));
+            MarkConnected();
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException ex)
+        {
+            var timeoutEx = new StorageException(
+                StorageErrorCode.NetworkTimeout,
+                $"检测 NFS 服务端 {Config.Host} 连通性超时，请检查网络或服务端状态后一键重连。",
+                VolumeId,
+                StoragePath.Root,
+                retryable: true,
+                details: "HealthProbeTimeout",
+                innerException: ex);
+            MarkDisconnected(timeoutEx);
+            return false;
+        }
+        catch (NfsException nfsEx) when (nfsEx.Status == NfsV3Status.NotSupp)
+        {
+            // Server does not implement FSSTAT; fall back to root GETATTR.
+            try
+            {
+                await _session.GetItemAttributesAsync(".", probeCts.Token).ConfigureAwait(false);
+                MarkConnected();
+                return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception fallbackEx)
+            {
+                var mapped = HandleNfsFailure(fallbackEx, StoragePath.Root, "healthProbe");
+                if (!StorageErrorMapper.IsNfsConnectivityFailure(mapped))
+                {
+                    MarkConnected();
+                    return true;
+                }
+
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            var mapped = HandleNfsFailure(ex, StoragePath.Root, "healthProbe");
+            if (!StorageErrorMapper.IsNfsConnectivityFailure(mapped))
+            {
+                // Non-network NFS error means server responded over TCP.
+                MarkConnected();
+                return true;
+            }
+
+            return false;
+        }
+    }
+
     public async Task<NfsVolumeStatDto> GetVolumeStatAsync(CancellationToken cancellationToken = default)
     {
         EnsureMounted(StoragePath.Root);
@@ -60,20 +305,19 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             var rawStat = await _session.GetFileSystemStatAsync(".", cancellationToken).ConfigureAwait(false);
             var statDto = ConvertFileSystemStat(VolumeId, rawStat);
             Volatile.Write(ref _lastKnownStat, statDto);
+            MarkConnected();
             return statDto;
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, StoragePath.Root);
+            throw HandleNfsFailure(ex, StoragePath.Root, "getVolumeStat");
         }
     }
-
-    private static readonly TimeSpan VolumeInfoStatTimeout = TimeSpan.FromSeconds(3);
 
     public async Task<StorageVolumeDto> GetVolumeInfoAsync(CancellationToken cancellationToken = default)
     {
         var stat = Volatile.Read(ref _lastKnownStat);
-        if (IsMounted)
+        if (IsMounted && ConnectionState != VolumeConnectionState.Reconnecting)
         {
             using var statCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             statCts.CancelAfter(VolumeInfoStatTimeout);
@@ -90,9 +334,29 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             {
                 throw;
             }
+            catch (OperationCanceledException ex)
+            {
+                // Stat probe timed out — mark volume disconnected while keeping volume listing resilient.
+                var timeoutEx = new StorageException(
+                    StorageErrorCode.NetworkTimeout,
+                    $"获取 NFS 服务端 {Config.Host} 状态超时，连接可能已中断。请在侧边栏点击一键重连。",
+                    VolumeId,
+                    StoragePath.Root,
+                    retryable: true,
+                    details: "VolumeInfoStatTimeout",
+                    innerException: ex);
+                MarkDisconnected(timeoutEx);
+            }
+            catch (StorageException ex)
+            {
+                if (StorageErrorMapper.IsNfsConnectivityFailure(ex))
+                {
+                    MarkDisconnected(ex);
+                }
+            }
             catch
             {
-                // Preserve last known capacity if FSSTAT times out or fails transiently so volume listing remains resilient.
+                // Preserve last known capacity if FSSTAT fails transiently so volume listing remains resilient.
             }
         }
 
@@ -179,6 +443,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                     isRoot: false));
             }
 
+            MarkConnected();
             return new DirectoryListingDto
             {
                 Address = StorageAddress.CreatePosix(VolumeId, normalized),
@@ -188,7 +453,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+            throw HandleNfsFailure(ex, normalized, "listDirectory");
         }
     }
 
@@ -211,6 +476,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                 symlinkTarget = await SafeReadLinkAsync(nfsPath, cancellationToken).ConfigureAwait(false);
             }
 
+            MarkConnected();
             return MapNfsFattrToFileNode(
                 name: isRoot ? DisplayName : StoragePath.GetFileNamePosix(normalized),
                 virtualPath: normalized,
@@ -222,7 +488,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+            throw HandleNfsFailure(ex, normalized, "getNode");
         }
     }
 
@@ -393,6 +659,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                 symlinkTarget: null,
                 isRoot: targetIsRoot);
 
+            MarkConnected();
             return new NfsResolvedSymlinkDto
             {
                 VolumeId = VolumeId,
@@ -404,7 +671,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalizedLinkPath);
+            throw HandleNfsFailure(ex, normalizedLinkPath, "resolveSymlink");
         }
     }
 
@@ -457,7 +724,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+            throw HandleNfsFailure(ex, normalized, "setPosixMode");
         }
 
         return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
@@ -731,6 +998,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
 
             if (lookup?.Attr is not null)
             {
+                MarkConnected();
                 return MapNfsFattrToFileNode(
                     name: StoragePath.GetFileNamePosix(normalized),
                     virtualPath: normalized,
@@ -745,7 +1013,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+            throw HandleNfsFailure(ex, normalized, "createDirectory");
         }
     }
 
@@ -813,6 +1081,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
 
             if (lookup?.Attr is not null)
             {
+                MarkConnected();
                 return MapNfsFattrToFileNode(
                     name: StoragePath.GetFileNamePosix(normalized),
                     virtualPath: normalized,
@@ -827,7 +1096,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+            throw HandleNfsFailure(ex, normalized, "createFile");
         }
     }
 
@@ -952,7 +1221,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalizedSource);
+            throw HandleNfsFailure(ex, normalizedSource, "move");
         }
     }
 
@@ -992,20 +1261,23 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             if (attr.Type != NfsType.Dir)
             {
                 await _session.DeleteFileAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+                MarkConnected();
                 return;
             }
 
             if (!recursive)
             {
                 await _session.DeleteDirectoryAsync(nfsPath, recursive: false, cancellationToken).ConfigureAwait(false);
+                MarkConnected();
                 return;
             }
 
             await DeleteDirectoryRecursiveAsync(normalized, nfsPath, 0, cancellationToken).ConfigureAwait(false);
+            MarkConnected();
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+            throw HandleNfsFailure(ex, normalized, "delete");
         }
     }
 
@@ -1048,11 +1320,12 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             }
 
             var length = Math.Max(0, lookup.Attr?.Size ?? 0);
+            MarkConnected();
             return new NfsRangeReadStream(_session, lookup.Handle, length, VolumeId, normalized);
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+            throw HandleNfsFailure(ex, normalized, "openRead");
         }
     }
 
@@ -1134,11 +1407,12 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
 
             var truncated = totalRead > maxBytes;
             var effectiveLength = truncated ? maxBytes : totalRead;
+            MarkConnected();
             return (buffer, effectiveLength, truncated);
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+            throw HandleNfsFailure(ex, normalized, "readBounded");
         }
     }
 
@@ -1164,6 +1438,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         try
         {
             await _session.ReadAsync(nfsPath, destination, cancellationToken).ConfigureAwait(false);
+            MarkConnected();
         }
         catch (OperationCanceledException)
         {
@@ -1171,7 +1446,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+            throw HandleNfsFailure(ex, normalized, "copyToStream");
         }
     }
 
@@ -1242,6 +1517,8 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                 var maskedMode = (uint)(mode & 0x0FFF);
                 await _session.ChmodAsync(nfsPath, maskedMode, cancellationToken).ConfigureAwait(false);
             }
+
+            MarkConnected();
         }
         catch (OperationCanceledException)
         {
@@ -1249,7 +1526,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, VolumeId, normalized);
+            throw HandleNfsFailure(ex, normalized, "writeFromStream");
         }
     }
 
@@ -1557,33 +1834,56 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
     }
 
-    private StorageVolumeDto BuildVolumeDto(NfsVolumeStatDto? stat) => new()
+    private StorageVolumeDto BuildVolumeDto(NfsVolumeStatDto? stat)
     {
-        Id = VolumeId,
-        Name = DisplayName,
-        Subtitle = $"{Config.Host}:{Config.ExportPath}",
-        Category = StorageCategory.Nfs,
-        RootFolderId = StorageAddress.Root(VolumeId).ToNodeId(),
-        RootPath = StoragePath.Root,
-        Mounted = IsMounted,
-        ReadOnly = Config.ReadOnly,
-        UsedBytes = stat?.UsedBytes ?? 0,
-        TotalBytes = stat?.TotalBytes ?? 0,
-        FileSystem = "NFSv3",
-        DriveLetter = Config.DriveLetter,
-        NfsConfig = Config,
-        Capabilities = Capabilities,
-    };
+        VolumeConnectionState connectionState;
+        string? connectionError;
+        DateTimeOffset lastCheckedAtUtc;
+        lock (_stateGate)
+        {
+            connectionState = _connectionState;
+            connectionError = _connectionError;
+            lastCheckedAtUtc = _lastCheckedAtUtc;
+        }
+
+        return new StorageVolumeDto
+        {
+            Id = VolumeId,
+            Name = DisplayName,
+            Subtitle = $"{Config.Host}:{Config.ExportPath}",
+            Category = StorageCategory.Nfs,
+            RootFolderId = StorageAddress.Root(VolumeId).ToNodeId(),
+            RootPath = StoragePath.Root,
+            Mounted = IsMounted,
+            ReadOnly = Config.ReadOnly,
+            UsedBytes = stat?.UsedBytes ?? 0,
+            TotalBytes = stat?.TotalBytes ?? 0,
+            FileSystem = "NFSv3",
+            DriveLetter = Config.DriveLetter,
+            NfsConfig = Config,
+            Capabilities = Capabilities,
+            ConnectionState = connectionState,
+            ConnectionError = connectionError,
+            LastCheckedAtUtc = lastCheckedAtUtc,
+        };
+    }
 
     private void EnsureMounted(string path)
     {
         if (!IsMounted)
         {
-            throw new StorageException(
+            var ex = new StorageException(
                 StorageErrorCode.VolumeNotMounted,
-                $"NFS 存储卷 '{VolumeId}' 当前未挂载。",
+                $"NFS 存储卷「{DisplayName}」当前未挂载或连接已断开，请在侧边栏点击一键重连。",
                 VolumeId,
-                path);
+                path,
+                retryable: true);
+            if (Volatile.Read(ref _unmounted) == 0)
+            {
+                MarkDisconnected(ex);
+            }
+
+            throw ex;
         }
     }
 

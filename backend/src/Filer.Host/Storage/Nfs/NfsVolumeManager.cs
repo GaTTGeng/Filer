@@ -1,31 +1,49 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Filer.Host.Storage.Nfs;
 
 /// <summary>
 /// Manages active <see cref="INfsClientSession"/> / <see cref="NfsStorageProvider"/> instances,
-/// Portmap export discovery, mount/unmount lifecycle, and FSSTAT capacity queries.
+/// Portmap export discovery, mount/unmount lifecycle, one-click reconnect without losing config,
+/// connection health probing, and FSSTAT capacity queries.
 /// </summary>
 public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
 {
     private static readonly TimeSpan MountLifecycleTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan InitialStatTimeout = TimeSpan.FromSeconds(3);
+    public static readonly TimeSpan DefaultHealthCheckInterval = TimeSpan.FromSeconds(20);
 
     private readonly StorageRegistry _registry;
     private readonly INfsClientFactory _clientFactory;
+    private readonly ILoggerFactory _loggerFactory;
+    private readonly ILogger<NfsVolumeManager> _logger;
     private readonly ConcurrentDictionary<string, NfsStorageProvider> _sessions = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _poolGate = new(1, 1);
     private readonly CancellationTokenSource _disposeCts = new();
+    private readonly Task? _healthMonitorTask;
     private int _disposed;
+
+    public event EventHandler<NfsConnectionStateChangedEventDto>? ConnectionStateChanged;
 
     public NfsVolumeManager(
         StorageRegistry registry,
-        INfsClientFactory? clientFactory = null)
+        INfsClientFactory? clientFactory = null,
+        ILoggerFactory? loggerFactory = null,
+        TimeSpan? healthCheckInterval = null)
     {
         _registry = registry ?? throw new ArgumentNullException(nameof(registry));
-        _clientFactory = clientFactory ?? new NfsSharpClientFactory();
+        _loggerFactory = loggerFactory ?? NullLoggerFactory.Instance;
+        _logger = _loggerFactory.CreateLogger<NfsVolumeManager>();
+        _clientFactory = clientFactory ?? new NfsSharpClientFactory(loggerFactory: loggerFactory);
+
+        if (healthCheckInterval is { } interval && interval > TimeSpan.Zero)
+        {
+            _healthMonitorTask = Task.Run(() => RunHealthMonitorLoopAsync(interval, _disposeCts.Token));
+        }
     }
 
     public int ActiveSessionCount => _sessions.Count;
@@ -74,6 +92,14 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
             },
             requireExportPath: false);
 
+        var errorContext = StorageErrorContext.FromNfsConfig(probeConfig, "discover");
+        _logger.LogInformation(
+            "Discovering NFS exports on {Host} (portmap={PortmapPort}, protocol={Protocol}, privilegedPort={PrivilegedPort})",
+            probeConfig.Host,
+            probeConfig.PortmapPort,
+            probeConfig.Protocol,
+            probeConfig.PrivilegedSourcePort);
+
         try
         {
             await using var session = _clientFactory.CreateSession(probeConfig);
@@ -93,6 +119,11 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                 .OrderBy(e => e.Path, StringComparer.Ordinal)
                 .ToArray();
 
+            _logger.LogInformation(
+                "Discovered {Count} NFS exports on {Host}",
+                normalizedExports.Length,
+                probeConfig.Host);
+
             return new NfsDiscoverExportsResult
             {
                 Host = probeConfig.Host,
@@ -102,7 +133,15 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
         }
         catch (Exception ex) when (ex is not StorageException)
         {
-            throw StorageErrorMapper.FromException(ex, path: probeConfig.Host);
+            var mapped = StorageErrorMapper.FromException(ex, path: probeConfig.Host, context: errorContext);
+            _logger.LogWarning(
+                mapped,
+                "NFS export discovery failed on {Host} (portmap={PortmapPort}): [{ErrorCode}] {Message}",
+                probeConfig.Host,
+                probeConfig.PortmapPort,
+                mapped.ErrorCode,
+                mapped.Message);
+            throw mapped;
         }
     }
 
@@ -129,6 +168,8 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
         var displayName = string.IsNullOrWhiteSpace(request.DisplayName)
             ? $"{normalizedConfig.Host}:{normalizedConfig.ExportPath}"
             : request.DisplayName.Trim();
+
+        var errorContext = StorageErrorContext.FromNfsConfig(normalizedConfig, "mount");
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
         linkedCts.CancelAfter(MountLifecycleTimeout);
@@ -160,32 +201,27 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                     volumeId: duplicateTarget.VolumeId);
             }
 
-            INfsClientSession? session = null;
+            _logger.LogInformation(
+                "Mounting NFS volume {VolumeId} ({DisplayName}) from {Host}:{ExportPath} (portmap={PortmapPort}, uid={Uid}, gid={Gid}, privilegedPort={PrivilegedPort}, readOnly={ReadOnly})",
+                volumeId,
+                displayName,
+                normalizedConfig.Host,
+                normalizedConfig.ExportPath,
+                normalizedConfig.PortmapPort,
+                normalizedConfig.Uid,
+                normalizedConfig.Gid,
+                normalizedConfig.PrivilegedSourcePort,
+                normalizedConfig.ReadOnly);
+
+            var (session, initialStat) = await ConnectAndMountSessionAsync(
+                volumeId,
+                normalizedConfig,
+                errorContext,
+                effectiveToken,
+                cancellationToken).ConfigureAwait(false);
+
             try
             {
-                session = _clientFactory.CreateSession(normalizedConfig);
-                await session.ConnectAsync(normalizedConfig.Host, effectiveToken).ConfigureAwait(false);
-                await session.MountDeviceAsync(normalizedConfig.ExportPath, effectiveToken).ConfigureAwait(false);
-
-                NfsVolumeStatDto? initialStat = null;
-                using (var statCts = CancellationTokenSource.CreateLinkedTokenSource(effectiveToken))
-                {
-                    statCts.CancelAfter(InitialStatTimeout);
-                    try
-                    {
-                        var rawStat = await session.GetFileSystemStatAsync(".", statCts.Token).ConfigureAwait(false);
-                        initialStat = NfsStorageProvider.ConvertFileSystemStat(volumeId, rawStat);
-                    }
-                    catch (OperationCanceledException) when (effectiveToken.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch
-                    {
-                        // Allow mount to succeed even if the remote server rejects, omits, or is slow on FSSTAT.
-                    }
-                }
-
                 ThrowIfDisposed();
 
                 var provider = new NfsStorageProvider(
@@ -193,7 +229,9 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                     displayName,
                     normalizedConfig,
                     session,
-                    initialStat);
+                    initialStat,
+                    _loggerFactory.CreateLogger<NfsStorageProvider>());
+                provider.ConnectionStateChanged += OnProviderConnectionStateChanged;
 
                 // Register with replaceExisting: false first so a concurrent collision in the shared
                 // registry never overwrites an unrelated provider or leaves an orphan session in _sessions.
@@ -201,39 +239,218 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                 _sessions[volumeId] = provider;
                 session = null; // Ownership transferred to provider.
 
+                _logger.LogInformation(
+                    "Mounted NFS volume {VolumeId} ({Host}:{ExportPath}) successfully. TotalBytes={TotalBytes}, UsedBytes={UsedBytes}",
+                    volumeId,
+                    normalizedConfig.Host,
+                    normalizedConfig.ExportPath,
+                    initialStat?.TotalBytes ?? 0,
+                    initialStat?.UsedBytes ?? 0);
+
                 return provider.ToVolumeDtoSnapshot();
             }
-            catch (Exception ex)
+            catch
             {
                 if (session is not null)
                 {
                     await SafeTeardownSessionAsync(session).ConfigureAwait(false);
                 }
 
-                if (ex is OperationCanceledException &&
-                    !cancellationToken.IsCancellationRequested &&
-                    !_disposeCts.IsCancellationRequested)
-                {
-                    throw new StorageException(
-                        StorageErrorCode.NetworkTimeout,
-                        $"挂载 NFS 导出 {normalizedConfig.Host}:{normalizedConfig.ExportPath} 超时（超过 {(int)MountLifecycleTimeout.TotalSeconds} 秒）。",
-                        volumeId,
-                        normalizedConfig.ExportPath,
-                        innerException: ex);
-                }
-
-                if (ex is StorageException or ObjectDisposedException)
-                {
-                    throw;
-                }
-
-                throw StorageErrorMapper.FromException(ex, volumeId, normalizedConfig.ExportPath);
+                throw;
             }
         }
         finally
         {
             _poolGate.Release();
         }
+    }
+
+    /// <summary>
+    /// Re-establishes the TCP/RPC/MOUNT session for an existing mounted (or disconnected) NFS volume
+    /// without losing its <see cref="NfsStorageProvider.VolumeId"/>, display name, or mount configuration.
+    /// </summary>
+    public async Task<StorageVolumeDto> ReconnectAsync(
+        string volumeId,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
+
+        if (!_sessions.TryGetValue(validVolumeId, out var existingProvider))
+        {
+            throw new StorageException(
+                StorageErrorCode.VolumeNotFound,
+                $"未找到已挂载的 NFS 存储卷 '{validVolumeId}'。",
+                volumeId: validVolumeId);
+        }
+
+        var config = existingProvider.Config;
+        var displayName = existingProvider.DisplayName;
+        var errorContext = StorageErrorContext.FromNfsConfig(config, "reconnect");
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+        linkedCts.CancelAfter(MountLifecycleTimeout);
+        var effectiveToken = linkedCts.Token;
+
+        await _poolGate.WaitAsync(effectiveToken).ConfigureAwait(false);
+        NfsStorageProvider? oldProviderToDispose = null;
+        try
+        {
+            ThrowIfDisposed();
+
+            if (!_sessions.TryGetValue(validVolumeId, out existingProvider))
+            {
+                throw new StorageException(
+                    StorageErrorCode.VolumeNotFound,
+                    $"未找到已挂载的 NFS 存储卷 '{validVolumeId}'。",
+                    volumeId: validVolumeId);
+            }
+
+            existingProvider.SetConnectionState(
+                VolumeConnectionState.Reconnecting,
+                $"正在重新连接 {config.Host}:{config.ExportPath}...");
+
+            _logger.LogInformation(
+                "Reconnecting NFS volume {VolumeId} ({Host}:{ExportPath}, portmap={PortmapPort}, uid={Uid}, gid={Gid})",
+                validVolumeId,
+                config.Host,
+                config.ExportPath,
+                config.PortmapPort,
+                config.Uid,
+                config.Gid);
+
+            INfsClientSession? newSession = null;
+            try
+            {
+                NfsVolumeStatDto? refreshedStat;
+                (newSession, refreshedStat) = await ConnectAndMountSessionAsync(
+                    validVolumeId,
+                    config,
+                    errorContext,
+                    effectiveToken,
+                    cancellationToken).ConfigureAwait(false);
+
+                ThrowIfDisposed();
+
+                var replacement = new NfsStorageProvider(
+                    validVolumeId,
+                    displayName,
+                    config,
+                    newSession,
+                    refreshedStat,
+                    _loggerFactory.CreateLogger<NfsStorageProvider>());
+                replacement.ConnectionStateChanged += OnProviderConnectionStateChanged;
+
+                existingProvider.ConnectionStateChanged -= OnProviderConnectionStateChanged;
+                _registry.Register(replacement, replaceExisting: true);
+                _sessions[validVolumeId] = replacement;
+                newSession = null; // Ownership transferred.
+                oldProviderToDispose = existingProvider;
+
+                var connectedEvent = new NfsConnectionStateChangedEventDto
+                {
+                    VolumeId = validVolumeId,
+                    State = VolumeConnectionState.Connected,
+                    Message = null,
+                    UpdatedAtUtc = DateTimeOffset.UtcNow,
+                };
+                OnProviderConnectionStateChanged(connectedEvent);
+
+                _logger.LogInformation(
+                    "Reconnected NFS volume {VolumeId} ({Host}:{ExportPath}) successfully.",
+                    validVolumeId,
+                    config.Host,
+                    config.ExportPath);
+
+                return replacement.ToVolumeDtoSnapshot();
+            }
+            catch (Exception ex)
+            {
+                if (newSession is not null)
+                {
+                    await SafeTeardownSessionAsync(newSession).ConfigureAwait(false);
+                }
+
+                var storageEx = ex as StorageException
+                    ?? StorageErrorMapper.FromException(ex, validVolumeId, config.ExportPath, errorContext);
+
+                // Keep existing provider registered so user never loses mount config and can retry again.
+                existingProvider.SetConnectionState(
+                    VolumeConnectionState.Disconnected,
+                    storageEx.Message,
+                    storageEx.ErrorCode.ToString());
+
+                _logger.LogWarning(
+                    storageEx,
+                    "Reconnect failed for NFS volume {VolumeId} ({Host}:{ExportPath}): [{ErrorCode}] {Message}",
+                    validVolumeId,
+                    config.Host,
+                    config.ExportPath,
+                    storageEx.ErrorCode,
+                    storageEx.Message);
+
+                throw storageEx;
+            }
+        }
+        finally
+        {
+            _poolGate.Release();
+            if (oldProviderToDispose is not null)
+            {
+                try
+                {
+                    await oldProviderToDispose.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort cleanup of replaced broken session.
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Probes connection health for a specific mounted NFS volume or all mounted NFS volumes
+    /// and returns their refreshed <see cref="StorageVolumeDto"/> snapshots.
+    /// </summary>
+    public async Task<IReadOnlyList<StorageVolumeDto>> CheckHealthAsync(
+        string? volumeId = null,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+
+        IReadOnlyList<NfsStorageProvider> targets;
+        if (!string.IsNullOrWhiteSpace(volumeId))
+        {
+            var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
+            if (!_sessions.TryGetValue(validVolumeId, out var single))
+            {
+                throw new StorageException(
+                    StorageErrorCode.VolumeNotFound,
+                    $"未找到已挂载的 NFS 存储卷 '{validVolumeId}'。",
+                    volumeId: validVolumeId);
+            }
+
+            targets = [single];
+        }
+        else
+        {
+            targets = GetMountedProviders();
+        }
+
+        var results = new List<StorageVolumeDto>(targets.Count);
+        foreach (var provider in targets)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (provider.ConnectionState != VolumeConnectionState.Reconnecting)
+            {
+                await provider.ProbeHealthAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            results.Add(provider.ToVolumeDtoSnapshot());
+        }
+
+        return results;
     }
 
     /// <summary>
@@ -256,12 +473,19 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                     volumeId: validVolumeId);
             }
 
+            provider.ConnectionStateChanged -= OnProviderConnectionStateChanged;
             _registry.Unregister(validVolumeId);
         }
         finally
         {
             _poolGate.Release();
         }
+
+        _logger.LogInformation(
+            "Unmounting NFS volume {VolumeId} ({Host}:{ExportPath})",
+            validVolumeId,
+            provider.Config.Host,
+            provider.Config.ExportPath);
 
         try
         {
@@ -271,10 +495,16 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
         {
             throw;
         }
-        catch
+        catch (Exception ex)
         {
             // Provider already disposed the underlying TCP socket in finally; allow local unmount to complete
             // even if the remote NFS server became unreachable before UMNT completed.
+            _logger.LogWarning(
+                ex,
+                "Remote UMNT failed during unmount of NFS volume {VolumeId} ({Host}:{ExportPath}); local session was disposed cleanly.",
+                validVolumeId,
+                provider.Config.Host,
+                provider.Config.ExportPath);
         }
 
         return true;
@@ -369,6 +599,18 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
             // Ignore if already disposed.
         }
 
+        if (_healthMonitorTask is not null)
+        {
+            try
+            {
+                await _healthMonitorTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ignore monitor shutdown timeout/cancellation.
+            }
+        }
+
         NfsStorageProvider[] providers;
         await _poolGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
@@ -378,6 +620,7 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
 
             foreach (var provider in providers)
             {
+                provider.ConnectionStateChanged -= OnProviderConnectionStateChanged;
                 _registry.Unregister(provider.VolumeId);
             }
         }
@@ -397,6 +640,150 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
     public void Dispose()
     {
         DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
+
+    private async Task<(INfsClientSession Session, NfsVolumeStatDto? InitialStat)> ConnectAndMountSessionAsync(
+        string volumeId,
+        NfsMountConfigDto normalizedConfig,
+        StorageErrorContext errorContext,
+        CancellationToken effectiveToken,
+        CancellationToken callerToken)
+    {
+        INfsClientSession? session = null;
+        try
+        {
+            session = _clientFactory.CreateSession(normalizedConfig);
+            await session.ConnectAsync(normalizedConfig.Host, effectiveToken).ConfigureAwait(false);
+            await session.MountDeviceAsync(normalizedConfig.ExportPath, effectiveToken).ConfigureAwait(false);
+
+            NfsVolumeStatDto? initialStat = null;
+            using (var statCts = CancellationTokenSource.CreateLinkedTokenSource(effectiveToken))
+            {
+                statCts.CancelAfter(InitialStatTimeout);
+                try
+                {
+                    var rawStat = await session.GetFileSystemStatAsync(".", statCts.Token).ConfigureAwait(false);
+                    initialStat = NfsStorageProvider.ConvertFileSystemStat(volumeId, rawStat);
+                }
+                catch (OperationCanceledException) when (effectiveToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Allow mount to succeed even if the remote server rejects, omits, or is slow on FSSTAT.
+                }
+            }
+
+            var ready = session;
+            session = null;
+            return (ready, initialStat);
+        }
+        catch (Exception ex)
+        {
+            if (session is not null)
+            {
+                await SafeTeardownSessionAsync(session).ConfigureAwait(false);
+            }
+
+            if (ex is OperationCanceledException &&
+                !callerToken.IsCancellationRequested &&
+                !_disposeCts.IsCancellationRequested)
+            {
+                var timeoutEx = new StorageException(
+                    StorageErrorCode.NetworkTimeout,
+                    $"挂载 NFS 导出 {normalizedConfig.Host}:{normalizedConfig.ExportPath} 超时（超过 {(int)MountLifecycleTimeout.TotalSeconds} 秒）。请确认网络连通性及防火墙已放行 TCP {normalizedConfig.PortmapPort}/2049 与 mountd 端口。",
+                    volumeId,
+                    normalizedConfig.ExportPath,
+                    details: $"MountLifecycleTimeout={(int)MountLifecycleTimeout.TotalSeconds}s",
+                    innerException: ex);
+                _logger.LogWarning(
+                    timeoutEx,
+                    "NFS {Operation} timed out for volume {VolumeId} ({Host}:{ExportPath})",
+                    errorContext.Operation ?? "mount",
+                    volumeId,
+                    normalizedConfig.Host,
+                    normalizedConfig.ExportPath);
+                throw timeoutEx;
+            }
+
+            if (ex is StorageException or ObjectDisposedException)
+            {
+                throw;
+            }
+
+            var mapped = StorageErrorMapper.FromException(ex, volumeId, normalizedConfig.ExportPath, errorContext);
+            _logger.LogWarning(
+                mapped,
+                "NFS {Operation} failed for volume {VolumeId} ({Host}:{ExportPath}): [{ErrorCode}] {Message}",
+                errorContext.Operation ?? "mount",
+                volumeId,
+                normalizedConfig.Host,
+                normalizedConfig.ExportPath,
+                mapped.ErrorCode,
+                mapped.Message);
+            throw mapped;
+        }
+    }
+
+    private async Task RunHealthMonitorLoopAsync(TimeSpan interval, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(interval);
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var providers = GetMountedProviders();
+                foreach (var provider in providers)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    if (provider.ConnectionState == VolumeConnectionState.Reconnecting)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        await provider.ProbeHealthAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(
+                            ex,
+                            "Background health probe error for NFS volume {VolumeId}",
+                            provider.VolumeId);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal disposal.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "NFS background health monitor exited unexpectedly.");
+        }
+    }
+
+    private void OnProviderConnectionStateChanged(NfsConnectionStateChangedEventDto evt)
+    {
+        try
+        {
+            ConnectionStateChanged?.Invoke(this, evt);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error in ConnectionStateChanged subscriber for NFS volume {VolumeId}.", evt.VolumeId);
+        }
     }
 
     private void ThrowIfDisposed()

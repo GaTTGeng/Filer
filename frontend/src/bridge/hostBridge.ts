@@ -1,5 +1,6 @@
 import {
   AppConfigSnapshot,
+  ClientErrorReport,
   ConflictResolution,
   CreateDirectoryOptions,
   CreateFileOptions,
@@ -11,6 +12,8 @@ import {
   FileNode,
   FilePreview,
   ListDirectoryOptions,
+  LogDiagnosticsInfo,
+  NfsConnectionStateChangedEvent,
   NfsDiscoverExportsRequest,
   NfsDiscoverExportsResult,
   NfsMountRequest,
@@ -36,7 +39,7 @@ import {
   WindowBounds,
 } from '../types';
 
-export type { DirectoryChangedEvent };
+export type { DirectoryChangedEvent, NfsConnectionStateChangedEvent };
 
 export interface StorageVolumesChangedEvent {
   volumeId: string;
@@ -568,6 +571,22 @@ export class HostBridgeClient {
         volumeId: address.volumeId,
         path: address.path,
       }),
+    reconnect: (volumeId: string): Promise<StorageVolume> =>
+      this.call<StorageVolume>('nfs.reconnect', { volumeId }, LONG_RUNNING_RPC_TIMEOUT_MS),
+    checkHealth: (volumeId?: string): Promise<StorageVolume[]> =>
+      this.call<StorageVolume[]>(
+        'nfs.checkHealth',
+        volumeId ? { volumeId } : undefined
+      ),
+  };
+
+  readonly diagnostics = {
+    getLogInfo: (): Promise<LogDiagnosticsInfo> =>
+      this.call<LogDiagnosticsInfo>('diagnostics.getLogInfo'),
+    openLogDirectory: (): Promise<{ opened: boolean; logDirectory: string }> =>
+      this.call<{ opened: boolean; logDirectory: string }>('diagnostics.openLogDirectory'),
+    reportClientError: (report: ClientErrorReport): Promise<{ logged: boolean }> =>
+      this.call<{ logged: boolean }>('diagnostics.reportClientError', report),
   };
 
   readonly transfer = {

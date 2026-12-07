@@ -19,6 +19,7 @@ import {
   Loader2,
   Search,
   ArrowUpLeft,
+  FolderOpen,
 } from 'lucide-react';
 import {
   DirectoryErrorState,
@@ -65,7 +66,11 @@ interface FileViewsProps {
   canGoParent?: boolean;
   canCreateFolder?: boolean;
   canEnterDemoMode?: boolean;
+  canReconnectNfs?: boolean;
+  reconnectingNfs?: boolean;
   onRetry?: () => void;
+  onReconnectNfs?: () => void;
+  onOpenLogDirectory?: () => void;
   onGoParent?: () => void;
   onClearSearch?: () => void;
   onEnterDemoMode?: () => void;
@@ -122,7 +127,11 @@ export const FileViews: React.FC<FileViewsProps> = ({
   canGoParent = false,
   canCreateFolder = true,
   canEnterDemoMode = false,
+  canReconnectNfs = false,
+  reconnectingNfs = false,
   onRetry,
+  onReconnectNfs,
+  onOpenLogDirectory,
   onGoParent,
   onClearSearch,
   onEnterDemoMode,
@@ -476,11 +485,30 @@ export const FileViews: React.FC<FileViewsProps> = ({
           </p>
         )}
         <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+          {canReconnectNfs && onReconnectNfs && (
+            <button
+              type="button"
+              disabled={reconnectingNfs}
+              onClick={onReconnectNfs}
+              className="flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-[#007AFF] hover:bg-[#0066D6] disabled:opacity-60 text-white transition-colors cursor-pointer"
+            >
+              {reconnectingNfs ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>{reconnectingNfs ? '正在重连 NFS...' : '一键重连 NFS'}</span>
+            </button>
+          )}
           {onRetry && (
             <button
               type="button"
               onClick={onRetry}
-              className="flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-[#007AFF] hover:bg-[#0066D6] text-white transition-colors cursor-pointer"
+              className={`flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium transition-colors cursor-pointer ${
+                canReconnectNfs && onReconnectNfs
+                  ? 'bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14]'
+                  : 'bg-[#007AFF] hover:bg-[#0066D6] text-white'
+              }`}
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>重试</span>
@@ -494,6 +522,16 @@ export const FileViews: React.FC<FileViewsProps> = ({
             >
               <ArrowUpLeft className="w-3.5 h-3.5" />
               <span>返回上一级</span>
+            </button>
+          )}
+          {onOpenLogDirectory && (
+            <button
+              type="button"
+              onClick={onOpenLogDirectory}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>打开日志目录</span>
             </button>
           )}
           {isSearching && onClearSearch && (

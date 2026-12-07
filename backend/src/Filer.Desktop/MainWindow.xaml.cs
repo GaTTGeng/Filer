@@ -7,11 +7,13 @@ using System.Windows.Media;
 using Filer.Desktop.Interop;
 using Filer.Host.Bridge;
 using Filer.Host.Config;
+using Filer.Host.Diagnostics;
 using Filer.Host.Host;
 using Filer.Host.Server;
 using Filer.Host.Storage;
 using Filer.Host.Storage.Local;
 using Filer.Host.Storage.Nfs;
+using Microsoft.Extensions.Logging;
 using Microsoft.Web.WebView2.Core;
 
 namespace Filer.Desktop;
@@ -19,6 +21,9 @@ namespace Filer.Desktop;
 public partial class MainWindow : Window
 {
     private readonly string[] _launchArgs;
+    private readonly FilerLogHost _logHost;
+    private readonly bool _ownsLogHost;
+    private readonly ILogger<MainWindow> _logger;
     private readonly AppConfigStore _appConfigStore;
     private readonly WpfWindowController _windowController;
     private readonly StorageRegistry _storageRegistry;
@@ -33,11 +38,15 @@ public partial class MainWindow : Window
     private FrontendTarget? _frontendTarget;
     private bool _restoreMaximizedOnInit;
 
-    public MainWindow(string[]? launchArgs = null)
+    public MainWindow(string[]? launchArgs = null, FilerLogHost? logHost = null)
     {
         InitializeComponent();
 
         _launchArgs = launchArgs ?? [];
+        _ownsLogHost = logHost is null;
+        _logHost = logHost ?? FilerLogHost.CreateRollingFile();
+        _logger = _logHost.CreateLogger<MainWindow>();
+
         _appConfigStore = new AppConfigStore();
         ApplyInitialConfig();
 
@@ -47,7 +56,11 @@ public partial class MainWindow : Window
         _storageRegistry = new StorageRegistry();
         _localVolumeManager = new LocalVolumeManager(_storageRegistry);
         _localVolumeManager.RefreshVolumes();
-        _nfsVolumeManager = new NfsVolumeManager(_storageRegistry);
+        _nfsVolumeManager = new NfsVolumeManager(
+            _storageRegistry,
+            clientFactory: new NfsSharpClientFactory(loggerFactory: _logHost.LoggerFactory),
+            loggerFactory: _logHost.LoggerFactory,
+            healthCheckInterval: NfsVolumeManager.DefaultHealthCheckInterval);
         _systemFolderResolver = new SystemFolderResolver(_localVolumeManager);
 
         _streamRegistry = new StreamContentRegistry();
@@ -58,9 +71,13 @@ public partial class MainWindow : Window
             _systemFolderResolver,
             streamRegistry: _streamRegistry,
             nfsVolumeManager: _nfsVolumeManager,
-            appConfigStore: _appConfigStore);
+            appConfigStore: _appConfigStore,
+            logHost: _logHost);
         _deviceChangeMonitor = new DeviceChangeMonitor(this, () => _localVolumeManager.ScheduleRefresh());
-        _loopbackServer = new LoopbackBridgeServer(_dispatcher, _streamRegistry);
+        _loopbackServer = new LoopbackBridgeServer(
+            _dispatcher,
+            _streamRegistry,
+            logger: _logHost.CreateLogger<LoopbackBridgeServer>());
 
         _dispatcher.EventPublished += OnBridgeEventPublished;
 
@@ -73,6 +90,13 @@ public partial class MainWindow : Window
     private void ApplyInitialConfig()
     {
         var snapshot = _appConfigStore.GetSnapshot();
+        if (snapshot.RecoveredFromCorruption)
+        {
+            _logger.LogWarning(
+                "Configuration recovered from corruption. Backup={BackupPath}, Warning={Warning}",
+                snapshot.BackupFilePath ?? "-",
+                snapshot.WarningMessage ?? "-");
+        }
 
         if (snapshot.Ui.DarkMode)
         {
@@ -142,9 +166,9 @@ public partial class MainWindow : Window
                 IsMaximized = isMaximized,
             });
         }
-        catch
+        catch (Exception ex)
         {
-            // Never block window shutdown if config save fails.
+            _logger.LogWarning(ex, "Failed to persist window bounds on shutdown.");
         }
     }
 
@@ -161,6 +185,11 @@ public partial class MainWindow : Window
             const bool isDebugBuild = false;
 #endif
             _frontendTarget = FrontendTargetResolver.Resolve(options, isDebugBuild, AppContext.BaseDirectory);
+            _logger.LogInformation(
+                "Resolved frontend target: Mode={Mode}, EntryUri={EntryUri}, UseVirtualHost={UseVirtualHost}",
+                _frontendTarget.ResolvedMode,
+                _frontendTarget.EntryUri,
+                _frontendTarget.UseVirtualHostMapping);
 
             var userDataFolder = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -178,6 +207,7 @@ public partial class MainWindow : Window
 
             core.WebMessageReceived += OnWebMessageReceivedAsync;
             core.NavigationCompleted += OnNavigationCompleted;
+            core.ProcessFailed += OnWebViewProcessFailed;
 
             var bootstrapPayload = JsonSerializer.Serialize(new
             {
@@ -197,6 +227,9 @@ public partial class MainWindow : Window
                 if (string.IsNullOrWhiteSpace(_frontendTarget.DistDirectory) ||
                     !Directory.Exists(_frontendTarget.DistDirectory))
                 {
+                    _logger.LogError(
+                        "Frontend production dist directory was not found: {DistDirectory}",
+                        _frontendTarget.DistDirectory ?? "<null>");
                     RenderStartupError(
                         "未找到前端打包产物（dist/index.html）",
                         "请先在仓库根目录执行 <code>npm run build</code>，或使用 <code>--dev</code> 启动参数连接 Vite 开发服务器。");
@@ -213,9 +246,11 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            _logger.LogCritical(ex, "Failed to initialize Filer desktop host / WebView2.");
+            _logHost.Flush();
             MessageBox.Show(
                 this,
-                $"初始化 Filer 桌面宿主失败：\n{ex.Message}",
+                $"初始化 Filer 桌面宿主失败：\n{ex.Message}\n\n诊断日志目录：{_logHost.LogDirectory}",
                 "Filer 启动错误",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
@@ -255,9 +290,12 @@ public partial class MainWindow : Window
                 WebView.CoreWebView2?.PostWebMessageAsJson(responseJson);
             });
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore errors if the window is closing during an in-flight RPC call.
+            if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+            {
+                _logger.LogWarning(ex, "Error while processing incoming WebView2 bridge message.");
+            }
         }
     }
 
@@ -281,12 +319,44 @@ public partial class MainWindow : Window
         });
     }
 
+    private void OnWebViewProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+    {
+        _logger.LogCritical(
+            "WebView2 process failed: Kind={ProcessFailedKind}, Reason={Reason}, ExitCode={ExitCode}, Source={Source}",
+            e.ProcessFailedKind,
+            e.Reason,
+            e.ExitCode,
+            e.ProcessDescription ?? "-");
+        _logHost.Flush();
+
+        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited ||
+            e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+        {
+            try
+            {
+                RenderStartupError(
+                    "界面渲染进程意外中断",
+                    $"WebView2 渲染进程已异常退出（原因：{WebUtility.HtmlEncode(e.Reason.ToString())}，日志目录：<code>{WebUtility.HtmlEncode(_logHost.LogDirectory)}</code>）。<br/>点击下方按钮即可重新加载界面，您的后台挂载与配置不受影响。");
+            }
+            catch (Exception renderEx)
+            {
+                _logger.LogError(renderEx, "Failed to render WebView2 recovery page after RenderProcessExited.");
+            }
+        }
+    }
+
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
         if (e.IsSuccess || _frontendTarget is null)
         {
             return;
         }
+
+        _logger.LogWarning(
+            "WebView2 navigation failed: Mode={Mode}, Uri={Uri}, Status={WebErrorStatus}",
+            _frontendTarget.ResolvedMode,
+            _frontendTarget.EntryUri,
+            e.WebErrorStatus);
 
         if (_frontendTarget.ResolvedMode == FrontendMode.Development)
         {
@@ -336,11 +406,13 @@ public partial class MainWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _logger.LogInformation("MainWindow closed; disposing desktop host services.");
         _dispatcher.EventPublished -= OnBridgeEventPublished;
         if (WebView.CoreWebView2 is not null)
         {
             WebView.CoreWebView2.WebMessageReceived -= OnWebMessageReceivedAsync;
             WebView.CoreWebView2.NavigationCompleted -= OnNavigationCompleted;
+            WebView.CoreWebView2.ProcessFailed -= OnWebViewProcessFailed;
         }
 
         _deviceChangeMonitor.Dispose();
@@ -349,5 +421,10 @@ public partial class MainWindow : Window
         _loopbackServer.Dispose();
         _dispatcher.Dispose();
         _windowController.Dispose();
+
+        if (_ownsLogHost)
+        {
+            _logHost.Dispose();
+        }
     }
 }
