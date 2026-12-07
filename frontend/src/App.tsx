@@ -228,9 +228,13 @@ export const App: React.FC = () => {
   const hasInitializedTabRef = useRef<boolean>(false);
 
   const [configHydrated, setConfigHydrated] = useState<boolean>(false);
+  const [autoMountInProgress, setAutoMountInProgress] = useState<boolean>(false);
   const persistedFavoritesRef = useRef<PersistedPathEntry[]>([]);
   const persistedRecentsRef = useRef<PersistedPathEntry[]>([]);
+  const favoritesRevisionRef = useRef<number>(0);
+  const recentsRevisionRef = useRef<number>(0);
   const savedNfsMountsRef = useRef<SavedNfsMount[]>([]);
+  const pendingAutoMountIdsRef = useRef<Set<string>>(new Set());
   const hasAutoMountedRef = useRef<boolean>(false);
 
   const [posixUpdatingNodeId, setPosixUpdatingNodeId] = useState<string | null>(null);
@@ -319,6 +323,7 @@ export const App: React.FC = () => {
       ...persistedRecentsRef.current.filter((item) => getPersistedEntryKey(item) !== entryKey),
     ].slice(0, 24);
     persistedRecentsRef.current = nextPersisted;
+    recentsRevisionRef.current += 1;
     void filerApi.config.setRecents(nextPersisted).catch(() => {});
   }, []);
 
@@ -361,38 +366,44 @@ export const App: React.FC = () => {
   const resolvePersistedIndexes = useCallback(
     async (notifyPruned: boolean) => {
       const favEntries = persistedFavoritesRef.current;
+      const favRevAtStart = favoritesRevisionRef.current;
       const recentEntries = persistedRecentsRef.current;
+      const recentsRevAtStart = recentsRevisionRef.current;
 
       let prunedCount = 0;
 
       if (favEntries.length > 0) {
         try {
           const favResult = await filerApi.config.resolvePaths(favEntries);
-          const nextMap = new Map<string, FileNode>();
-          for (const node of favResult.valid) {
-            nextMap.set(node.id, { ...node, starred: true });
-          }
-          setStarredNodes(nextMap);
+          // Reject stale responses if favorites changed (star/unstar/rename/move/delete) while awaiting resolution.
+          if (favoritesRevisionRef.current === favRevAtStart) {
+            const nextMap = new Map<string, FileNode>();
+            for (const node of favResult.valid) {
+              nextMap.set(node.id, { ...node, starred: true });
+            }
+            setStarredNodes(nextMap);
 
-          const starredIds = new Set(nextMap.keys());
-          setFiles((prev) =>
-            prev.map((f) =>
-              starredIds.has(f.id) ? (f.starred ? f : { ...f, starred: true }) : f
-            )
-          );
-
-          const notFoundKeys = new Set(
-            favResult.invalid
-              .filter((item) => item.reason === 'not_found')
-              .map((item) => getPersistedEntryKey(item.entry))
-          );
-          if (notFoundKeys.size > 0) {
-            prunedCount += notFoundKeys.size;
-            const cleaned = favEntries.filter(
-              (entry) => !notFoundKeys.has(getPersistedEntryKey(entry))
+            const starredIds = new Set(nextMap.keys());
+            setFiles((prev) =>
+              prev.map((f) =>
+                starredIds.has(f.id) ? (f.starred ? f : { ...f, starred: true }) : f
+              )
             );
-            persistedFavoritesRef.current = cleaned;
-            void filerApi.config.setFavorites(cleaned).catch(() => {});
+
+            const notFoundKeys = new Set(
+              favResult.invalid
+                .filter((item) => item.reason === 'not_found')
+                .map((item) => getPersistedEntryKey(item.entry))
+            );
+            if (notFoundKeys.size > 0) {
+              prunedCount += notFoundKeys.size;
+              const cleaned = persistedFavoritesRef.current.filter(
+                (entry) => !notFoundKeys.has(getPersistedEntryKey(entry))
+              );
+              persistedFavoritesRef.current = cleaned;
+              favoritesRevisionRef.current += 1;
+              void filerApi.config.setFavorites(cleaned).catch(() => {});
+            }
           }
         } catch {
           // Gracefully ignore transient resolution failures.
@@ -402,26 +413,30 @@ export const App: React.FC = () => {
       if (recentEntries.length > 0) {
         try {
           const recentResult = await filerApi.config.resolvePaths(recentEntries);
-          const starredMap = starredNodesRef.current;
-          setRecentNodes(
-            recentResult.valid.map((node) => ({
-              ...node,
-              starred: starredMap.has(node.id) ? true : node.starred,
-            }))
-          );
-
-          const notFoundKeys = new Set(
-            recentResult.invalid
-              .filter((item) => item.reason === 'not_found')
-              .map((item) => getPersistedEntryKey(item.entry))
-          );
-          if (notFoundKeys.size > 0) {
-            prunedCount += notFoundKeys.size;
-            const cleaned = recentEntries.filter(
-              (entry) => !notFoundKeys.has(getPersistedEntryKey(entry))
+          // Reject stale responses if recents changed while awaiting resolution.
+          if (recentsRevisionRef.current === recentsRevAtStart) {
+            const starredMap = starredNodesRef.current;
+            setRecentNodes(
+              recentResult.valid.map((node) => ({
+                ...node,
+                starred: starredMap.has(node.id) ? true : node.starred,
+              }))
             );
-            persistedRecentsRef.current = cleaned;
-            void filerApi.config.setRecents(cleaned).catch(() => {});
+
+            const notFoundKeys = new Set(
+              recentResult.invalid
+                .filter((item) => item.reason === 'not_found')
+                .map((item) => getPersistedEntryKey(item.entry))
+            );
+            if (notFoundKeys.size > 0) {
+              prunedCount += notFoundKeys.size;
+              const cleaned = persistedRecentsRef.current.filter(
+                (entry) => !notFoundKeys.has(getPersistedEntryKey(entry))
+              );
+              persistedRecentsRef.current = cleaned;
+              recentsRevisionRef.current += 1;
+              void filerApi.config.setRecents(cleaned).catch(() => {});
+            }
           }
         } catch {
           // Gracefully ignore transient resolution failures.
@@ -612,8 +627,10 @@ export const App: React.FC = () => {
                   : { ...tab, selectedAddresses: remainingSelected };
               }
               const volId = tab.location.address.volumeId;
-              const stillMounted = allVolumes.some((v) => v.id === volId && v.mounted);
-              if (stillMounted) {
+              const stillMountedOrPending =
+                allVolumes.some((v) => v.id === volId && v.mounted) ||
+                pendingAutoMountIdsRef.current.has(volId);
+              if (stillMountedOrPending) {
                 return remainingSelected.length === tab.selectedAddresses.length
                   ? tab
                   : { ...tab, selectedAddresses: remainingSelected };
@@ -658,24 +675,32 @@ export const App: React.FC = () => {
             (m) => m.autoMount && !activeIds.has(m.volumeId)
           );
           if (toAutoMount.length > 0) {
+            for (const saved of toAutoMount) {
+              pendingAutoMountIdsRef.current.add(saved.volumeId);
+            }
+            setAutoMountInProgress(true);
             void (async () => {
-              let mountedAny = false;
               let failedCount = 0;
-              for (const saved of toAutoMount) {
-                try {
-                  await filerApi.nfs.mount({
-                    volumeId: saved.volumeId,
-                    displayName: saved.displayName.replace(/\s*\(未挂载\)$/, ''),
-                    config: saved.config,
-                  });
-                  mountedAny = true;
-                } catch {
-                  failedCount++;
+              try {
+                for (const saved of toAutoMount) {
+                  try {
+                    await filerApi.nfs.mount({
+                      volumeId: saved.volumeId,
+                      displayName: saved.displayName.replace(/\s*\(未挂载\)$/, ''),
+                      config: saved.config,
+                    });
+                  } catch {
+                    failedCount++;
+                  } finally {
+                    pendingAutoMountIdsRef.current.delete(saved.volumeId);
+                  }
                 }
+              } finally {
+                pendingAutoMountIdsRef.current.clear();
+                setAutoMountInProgress(false);
               }
-              if (mountedAny) {
-                await syncAllVolumes(false);
-              }
+
+              await syncAllVolumes(false);
               if (failedCount > 0) {
                 showToast(`${failedCount} 个已保存的 NFS 共享暂不可达，可在侧边栏手动重新挂载`);
               }
@@ -729,7 +754,7 @@ export const App: React.FC = () => {
 
   // Persist open tabs & active tab index whenever they change after initial hydration.
   useEffect(() => {
-    if (!configHydrated || !hasInitializedTabRef.current) return;
+    if (!configHydrated || !hasInitializedTabRef.current || autoMountInProgress) return;
     const timer = window.setTimeout(() => {
       const activeIdx = Math.max(
         0,
@@ -743,7 +768,7 @@ export const App: React.FC = () => {
         .catch(() => {});
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [configHydrated, tabs, activeTabId]);
+  }, [configHydrated, autoMountInProgress, tabs, activeTabId]);
 
   // Bootstrap host bridge / demo API and subscribe to push events.
   useEffect(() => {
@@ -1774,6 +1799,62 @@ export const App: React.FC = () => {
         }
         return changed ? next : prev;
       });
+
+      const reconcilePersistedEntries = (
+        entries: PersistedPathEntry[]
+      ): { entries: PersistedPathEntry[]; changed: boolean } => {
+        if (entries.length === 0) return { entries, changed: false };
+        let changed = false;
+        const byKey = new Map<string, PersistedPathEntry>();
+        for (const entry of entries) {
+          const entryAddr: StorageAddress = { volumeId: entry.volumeId, path: entry.path };
+          const isOverwritten =
+            !isAddressWithinSubtree(entryAddr, oldAddress, oldIsNfs) &&
+            isAddressWithinSubtree(entryAddr, newAddress, newIsNfs);
+          if (isOverwritten) {
+            changed = true;
+            continue;
+          }
+
+          let nextEntry = entry;
+          if (isAddressWithinSubtree(entryAddr, oldAddress, oldIsNfs)) {
+            const rewritten = rewriteAddressPrefix(
+              entryAddr,
+              oldAddress,
+              newAddress,
+              oldIsNfs,
+              newIsNfs
+            );
+            const isExactTarget =
+              toStorageNodeId(entryAddr, oldIsNfs) === oldId;
+            nextEntry = {
+              ...entry,
+              volumeId: rewritten.volumeId,
+              path: rewritten.path,
+              displayName: isExactTarget ? movedNode.name : entry.displayName,
+              updatedAtUtc: new Date().toISOString(),
+            };
+            changed = true;
+          }
+
+          byKey.set(getPersistedEntryKey(nextEntry), nextEntry);
+        }
+        return changed ? { entries: Array.from(byKey.values()), changed: true } : { entries, changed: false };
+      };
+
+      const nextFavs = reconcilePersistedEntries(persistedFavoritesRef.current);
+      if (nextFavs.changed) {
+        persistedFavoritesRef.current = nextFavs.entries;
+        favoritesRevisionRef.current += 1;
+        void filerApi.config.setFavorites(nextFavs.entries).catch(() => {});
+      }
+
+      const nextRecents = reconcilePersistedEntries(persistedRecentsRef.current);
+      if (nextRecents.changed) {
+        persistedRecentsRef.current = nextRecents.entries;
+        recentsRevisionRef.current += 1;
+        void filerApi.config.setRecents(nextRecents.entries).catch(() => {});
+      }
       setQuickLookId((prev) => {
         if (!prev) return prev;
         if (prev === oldId) return movedNode.id;
@@ -2228,6 +2309,24 @@ export const App: React.FC = () => {
           }
           return changed ? next : prev;
         });
+
+        const nextPersistedFavs = persistedFavoritesRef.current.filter(
+          (entry) => !isDeletedAddress({ volumeId: entry.volumeId, path: entry.path })
+        );
+        if (nextPersistedFavs.length !== persistedFavoritesRef.current.length) {
+          persistedFavoritesRef.current = nextPersistedFavs;
+          favoritesRevisionRef.current += 1;
+          void filerApi.config.setFavorites(nextPersistedFavs).catch(() => {});
+        }
+
+        const nextPersistedRecents = persistedRecentsRef.current.filter(
+          (entry) => !isDeletedAddress({ volumeId: entry.volumeId, path: entry.path })
+        );
+        if (nextPersistedRecents.length !== persistedRecentsRef.current.length) {
+          persistedRecentsRef.current = nextPersistedRecents;
+          recentsRevisionRef.current += 1;
+          void filerApi.config.setRecents(nextPersistedRecents).catch(() => {});
+        }
         setQuickLookId((prev) => {
           if (!prev) return prev;
           const parsed = parseStorageNodeId(prev);
@@ -2532,6 +2631,7 @@ export const App: React.FC = () => {
             (item) => getPersistedEntryKey(item) !== entryKey
           );
       persistedFavoritesRef.current = nextPersisted;
+      favoritesRevisionRef.current += 1;
       void filerApi.config.setFavorites(nextPersisted).catch(() => {});
     },
     [allKnownNodesMap]
