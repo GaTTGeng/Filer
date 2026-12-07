@@ -9,7 +9,11 @@ import {
   FileNode,
   FinderTab,
   NfsMountConfig,
+  PersistedPathEntry,
+  PersistedTab,
   RecycleBinInfo,
+  SavedNfsMount,
+  SidebarSectionCollapsed,
   SortDirection,
   SortField,
   SpecialLocation,
@@ -140,6 +144,65 @@ function rewriteAddressPrefix(
   };
 }
 
+function toPersistedPathEntry(node: FileNode): PersistedPathEntry {
+  return {
+    volumeId: node.volumeId,
+    path: node.path ?? STORAGE_ROOT_PATH,
+    displayName: node.name,
+    kind: node.kind,
+    updatedAtUtc: new Date().toISOString(),
+  };
+}
+
+function getPersistedEntryKey(entry: Pick<PersistedPathEntry, 'volumeId' | 'path'>): string {
+  return getStorageAddressKey({ volumeId: entry.volumeId, path: entry.path });
+}
+
+function toPersistedTab(location: SpecialLocation): PersistedTab {
+  if (location.type === 'folder') {
+    return {
+      type: 'folder',
+      volumeId: location.address.volumeId,
+      path: location.address.path,
+    };
+  }
+  return { type: location.type };
+}
+
+function fromPersistedTab(tab: PersistedTab): SpecialLocation {
+  if (tab.type === 'folder' && tab.volumeId) {
+    return {
+      type: 'folder',
+      address: {
+        volumeId: tab.volumeId,
+        path: tab.path || STORAGE_ROOT_PATH,
+      },
+    };
+  }
+  if (tab.type === 'favorites' || tab.type === 'trash' || tab.type === 'recents') {
+    return { type: tab.type };
+  }
+  return { type: 'recents' };
+}
+
+function savedNfsToPlaceholderVolume(saved: SavedNfsMount): StorageVolume {
+  const cleanName = saved.displayName.replace(/\s*\(未挂载\)$/, '');
+  return {
+    id: saved.volumeId,
+    name: `${cleanName} (未挂载)`,
+    subtitle: `${saved.config.host}:${saved.config.exportPath}`,
+    category: 'nfs',
+    rootFolderId: toStorageNodeId({ volumeId: saved.volumeId, path: STORAGE_ROOT_PATH }, true),
+    rootPath: STORAGE_ROOT_PATH,
+    mounted: false,
+    readOnly: saved.config.readOnly,
+    usedBytes: 0,
+    totalBytes: 0,
+    fileSystem: saved.config.protocol || 'NFSv3 (TCP)',
+    nfsConfig: saved.config,
+  };
+}
+
 export const App: React.FC = () => {
   const isDesktopHost = filerApi.isDesktopHost;
   const isDemoMode = filerApi.isDemoMode;
@@ -164,6 +227,12 @@ export const App: React.FC = () => {
   const loadedFolderKeysRef = useRef<Set<string>>(new Set());
   const hasInitializedTabRef = useRef<boolean>(false);
 
+  const [configHydrated, setConfigHydrated] = useState<boolean>(false);
+  const persistedFavoritesRef = useRef<PersistedPathEntry[]>([]);
+  const persistedRecentsRef = useRef<PersistedPathEntry[]>([]);
+  const savedNfsMountsRef = useRef<SavedNfsMount[]>([]);
+  const hasAutoMountedRef = useRef<boolean>(false);
+
   const [posixUpdatingNodeId, setPosixUpdatingNodeId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [sortConfig, setSortConfig] = useState<{ field: SortField; direction: SortDirection }>({
@@ -183,8 +252,17 @@ export const App: React.FC = () => {
   const [searchError, setSearchError] = useState<DirectoryErrorState | null>(null);
   const [searchRetryNonce, setSearchRetryNonce] = useState(0);
 
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarSections, setSidebarSections] = useState<SidebarSectionCollapsed>({
+    favorites: false,
+    local: false,
+    cloud: false,
+    nfs: false,
+  });
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [darkMode, setDarkMode] = useState(false);
+  const [restoreTabsOnStartup, setRestoreTabsOnStartup] = useState(true);
+  const [rememberWindowBounds, setRememberWindowBounds] = useState(true);
   const [isMaximized, setIsMaximized] = useState(!isDesktopHost);
 
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -233,6 +311,15 @@ export const App: React.FC = () => {
       const filtered = prev.filter((item) => item.id !== node.id);
       return [node, ...filtered].slice(0, 24);
     });
+
+    const entry = toPersistedPathEntry(node);
+    const entryKey = getPersistedEntryKey(entry);
+    const nextPersisted = [
+      entry,
+      ...persistedRecentsRef.current.filter((item) => getPersistedEntryKey(item) !== entryKey),
+    ].slice(0, 24);
+    persistedRecentsRef.current = nextPersisted;
+    void filerApi.config.setRecents(nextPersisted).catch(() => {});
   }, []);
 
   const isNfsVolume = useCallback((volumeId?: string | null): boolean => {
@@ -271,101 +358,248 @@ export const App: React.FC = () => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
 
-  const syncAllVolumes = useCallback(async (isInitialLoad: boolean) => {
-    if (isInitialLoad) {
-      setVolumesLoading(true);
-    }
+  const resolvePersistedIndexes = useCallback(
+    async (notifyPruned: boolean) => {
+      const favEntries = persistedFavoritesRef.current;
+      const recentEntries = persistedRecentsRef.current;
 
-    try {
-      const [allVolumes, folders] = await Promise.all([
-        filerApi.storage.listVolumes(),
-        filerApi.storage.listSystemFolders(),
-      ]);
+      let prunedCount = 0;
 
-      setBootstrapError(null);
-      setSystemFolders(folders);
+      if (favEntries.length > 0) {
+        try {
+          const favResult = await filerApi.config.resolvePaths(favEntries);
+          const nextMap = new Map<string, FileNode>();
+          for (const node of favResult.valid) {
+            nextMap.set(node.id, { ...node, starred: true });
+          }
+          setStarredNodes(nextMap);
 
-      const activeIds = new Set(allVolumes.map((v) => v.id));
-      setVolumes((prev) => {
-        // Keep unmounted NFS placeholders in sidebar so user can one-click remount them.
-        const unmountedNfsPlaceholders = prev
-          .filter((v) => v.category === 'nfs' && !activeIds.has(v.id))
-          .map((v) => ({
-            ...v,
-            mounted: false,
-            name: v.name.endsWith(' (未挂载)') ? v.name : `${v.name} (未挂载)`,
-          }));
-        return [...allVolumes, ...unmountedNfsPlaceholders];
-      });
+          const starredIds = new Set(nextMap.keys());
+          setFiles((prev) =>
+            prev.map((f) =>
+              starredIds.has(f.id) ? (f.starred ? f : { ...f, starred: true }) : f
+            )
+          );
 
-      // Drop cached nodes and selections belonging to volumes that are no longer registered.
-      for (const cachedKey of Array.from(loadedFolderKeysRef.current)) {
-        const parsed = parseStorageNodeId(cachedKey);
-        if (parsed && !activeIds.has(parsed.volumeId)) {
-          loadedFolderKeysRef.current.delete(cachedKey);
+          const notFoundKeys = new Set(
+            favResult.invalid
+              .filter((item) => item.reason === 'not_found')
+              .map((item) => getPersistedEntryKey(item.entry))
+          );
+          if (notFoundKeys.size > 0) {
+            prunedCount += notFoundKeys.size;
+            const cleaned = favEntries.filter(
+              (entry) => !notFoundKeys.has(getPersistedEntryKey(entry))
+            );
+            persistedFavoritesRef.current = cleaned;
+            void filerApi.config.setFavorites(cleaned).catch(() => {});
+          }
+        } catch {
+          // Gracefully ignore transient resolution failures.
         }
       }
 
-      setFiles((prev) => prev.filter((n) => activeIds.has(n.volumeId)));
-      setSearchResults((prev) => {
-        const filtered = prev.filter((n) => activeIds.has(n.volumeId));
-        return filtered.length === prev.length ? prev : filtered;
-      });
-      setRecentNodes((prev) => {
-        const filtered = prev.filter((n) => activeIds.has(n.volumeId));
-        return filtered.length === prev.length ? prev : filtered;
-      });
-      setStarredNodes((prev) => {
-        if (prev.size === 0) return prev;
-        let changed = false;
-        const next = new Map<string, FileNode>();
-        for (const [key, node] of prev.entries()) {
-          if (activeIds.has(node.volumeId)) {
-            next.set(key, node);
-          } else {
-            changed = true;
+      if (recentEntries.length > 0) {
+        try {
+          const recentResult = await filerApi.config.resolvePaths(recentEntries);
+          const starredMap = starredNodesRef.current;
+          setRecentNodes(
+            recentResult.valid.map((node) => ({
+              ...node,
+              starred: starredMap.has(node.id) ? true : node.starred,
+            }))
+          );
+
+          const notFoundKeys = new Set(
+            recentResult.invalid
+              .filter((item) => item.reason === 'not_found')
+              .map((item) => getPersistedEntryKey(item.entry))
+          );
+          if (notFoundKeys.size > 0) {
+            prunedCount += notFoundKeys.size;
+            const cleaned = recentEntries.filter(
+              (entry) => !notFoundKeys.has(getPersistedEntryKey(entry))
+            );
+            persistedRecentsRef.current = cleaned;
+            void filerApi.config.setRecents(cleaned).catch(() => {});
+          }
+        } catch {
+          // Gracefully ignore transient resolution failures.
+        }
+      }
+
+      if (notifyPruned && prunedCount > 0) {
+        showToast(`已跳过并清理 ${prunedCount} 条已失效的收藏/最近路径`);
+      }
+    },
+    [showToast]
+  );
+
+  const syncAllVolumes = useCallback(
+    async (isInitialLoad: boolean) => {
+      if (isInitialLoad) {
+        setVolumesLoading(true);
+      }
+
+      try {
+        const [allVolumes, folders, loadedConfig] = await Promise.all([
+          filerApi.storage.listVolumes(),
+          filerApi.storage.listSystemFolders(),
+          isInitialLoad ? filerApi.config.get().catch(() => null) : Promise.resolve(null),
+        ]);
+
+        setBootstrapError(null);
+        setSystemFolders(folders);
+
+        if (isInitialLoad && loadedConfig) {
+          const ui = loadedConfig.ui;
+          setViewMode(ui.viewMode);
+          setSortConfig({ field: ui.sortField, direction: ui.sortDirection });
+          setDarkMode(ui.darkMode);
+          setSidebarCollapsed(ui.sidebarCollapsed);
+          setSidebarSections(ui.sidebarSections);
+          setInspectorOpen(ui.inspectorOpen);
+          setRestoreTabsOnStartup(ui.restoreTabsOnStartup);
+          setRememberWindowBounds(ui.rememberWindowBounds);
+
+          persistedFavoritesRef.current = loadedConfig.favorites ?? [];
+          persistedRecentsRef.current = loadedConfig.recents ?? [];
+          savedNfsMountsRef.current = loadedConfig.savedNfsMounts ?? [];
+
+          if (loadedConfig.recoveredFromCorruption && loadedConfig.warningMessage) {
+            showToast(loadedConfig.warningMessage);
           }
         }
-        return changed ? next : prev;
-      });
-      setQuickLookId((prev) => {
-        if (!prev) return prev;
-        const parsed = parseStorageNodeId(prev);
-        return parsed && !activeIds.has(parsed.volumeId) ? null : prev;
-      });
-      setClipboard((prev) => {
-        if (!prev) return prev;
-        const remaining = prev.items.filter((addr) => activeIds.has(addr.volumeId));
-        if (remaining.length === prev.items.length) return prev;
-        return remaining.length > 0
-          ? { ...prev, items: remaining, sourceVolumeId: remaining[0].volumeId }
+
+        const activeIds = new Set(allVolumes.map((v) => v.id));
+        const savedNfsList = savedNfsMountsRef.current;
+
+        setVolumes((prev) => {
+          // Keep unmounted NFS placeholders (both from previous runtime state and persisted config)
+          // so the user can one-click remount them.
+          const placeholderById = new Map<string, StorageVolume>();
+          for (const saved of savedNfsList) {
+            if (!activeIds.has(saved.volumeId)) {
+              placeholderById.set(saved.volumeId, savedNfsToPlaceholderVolume(saved));
+            }
+          }
+          for (const v of prev) {
+            if (v.category === 'nfs' && !activeIds.has(v.id) && !placeholderById.has(v.id)) {
+              placeholderById.set(v.id, {
+                ...v,
+                mounted: false,
+                name: v.name.endsWith(' (未挂载)') ? v.name : `${v.name} (未挂载)`,
+              });
+            }
+          }
+          return [...allVolumes, ...placeholderById.values()];
+        });
+
+        // Drop cached nodes and selections belonging to volumes that are no longer registered.
+        for (const cachedKey of Array.from(loadedFolderKeysRef.current)) {
+          const parsed = parseStorageNodeId(cachedKey);
+          if (parsed && !activeIds.has(parsed.volumeId)) {
+            loadedFolderKeysRef.current.delete(cachedKey);
+          }
+        }
+
+        setFiles((prev) => prev.filter((n) => activeIds.has(n.volumeId)));
+        setSearchResults((prev) => {
+          const filtered = prev.filter((n) => activeIds.has(n.volumeId));
+          return filtered.length === prev.length ? prev : filtered;
+        });
+        setRecentNodes((prev) => {
+          const filtered = prev.filter((n) => activeIds.has(n.volumeId));
+          return filtered.length === prev.length ? prev : filtered;
+        });
+        setStarredNodes((prev) => {
+          if (prev.size === 0) return prev;
+          let changed = false;
+          const next = new Map<string, FileNode>();
+          for (const [key, node] of prev.entries()) {
+            if (activeIds.has(node.volumeId)) {
+              next.set(key, node);
+            } else {
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        setQuickLookId((prev) => {
+          if (!prev) return prev;
+          const parsed = parseStorageNodeId(prev);
+          return parsed && !activeIds.has(parsed.volumeId) ? null : prev;
+        });
+        setClipboard((prev) => {
+          if (!prev) return prev;
+          const remaining = prev.items.filter((addr) => activeIds.has(addr.volumeId));
+          if (remaining.length === prev.items.length) return prev;
+          return remaining.length > 0
+            ? { ...prev, items: remaining, sourceVolumeId: remaining[0].volumeId }
+            : null;
+        });
+
+        const firstMounted =
+          allVolumes.find((v) => v.category === 'local' && v.mounted) ??
+          allVolumes.find((v) => v.mounted) ??
+          allVolumes[0];
+
+        const defaultLocation: SpecialLocation | null = firstMounted
+          ? {
+              type: 'folder',
+              address: getVolumeRootAddress(firstMounted),
+            }
           : null;
-      });
-
-      const firstMounted =
-        allVolumes.find((v) => v.category === 'local' && v.mounted) ??
-        allVolumes.find((v) => v.mounted) ??
-        allVolumes[0];
-
-      if (firstMounted) {
-        const defaultLocation: SpecialLocation = {
-          type: 'folder',
-          address: getVolumeRootAddress(firstMounted),
-        };
 
         if (!hasInitializedTabRef.current) {
-          hasInitializedTabRef.current = true;
-          setTabs([
-            {
-              id: 'tab-1',
-              location: defaultLocation,
-              history: [defaultLocation],
-              historyIndex: 0,
-              selectedAddresses: [],
-            },
-          ]);
-          setActiveTabId('tab-1');
-        } else {
+          const savedTabs = loadedConfig?.ui.restoreTabsOnStartup
+            ? loadedConfig.session.tabs
+            : [];
+
+          if (savedTabs && savedTabs.length > 0) {
+            const knownVolumeIds = new Set([
+              ...activeIds,
+              ...savedNfsList.map((m) => m.volumeId),
+            ]);
+            const restoredTabs: FinderTab[] = savedTabs.map((savedTab, idx) => {
+              let loc = fromPersistedTab(savedTab);
+              if (
+                loc.type === 'folder' &&
+                !knownVolumeIds.has(loc.address.volumeId) &&
+                defaultLocation
+              ) {
+                loc = defaultLocation;
+              }
+              return {
+                id: `tab-${idx + 1}`,
+                location: loc,
+                history: [loc],
+                historyIndex: 0,
+                selectedAddresses: [],
+              };
+            });
+
+            const activeIdx = Math.min(
+              Math.max(loadedConfig?.session.activeTabIndex ?? 0, 0),
+              restoredTabs.length - 1
+            );
+            hasInitializedTabRef.current = true;
+            setTabs(restoredTabs);
+            setActiveTabId(restoredTabs[activeIdx].id);
+          } else if (defaultLocation) {
+            hasInitializedTabRef.current = true;
+            setTabs([
+              {
+                id: 'tab-1',
+                location: defaultLocation,
+                history: [defaultLocation],
+                historyIndex: 0,
+                selectedAddresses: [],
+              },
+            ]);
+            setActiveTabId('tab-1');
+          }
+        } else if (defaultLocation) {
           // Redirect tabs pointing to a removed volume and prune removed-volume selections.
           setTabs((prev) =>
             prev.map((tab) => {
@@ -393,29 +627,123 @@ export const App: React.FC = () => {
               };
             })
           );
+        } else {
+          setTabs((prev) =>
+            prev.map((tab) => {
+              const remainingSelected = tab.selectedAddresses.filter((addr) =>
+                activeIds.has(addr.volumeId)
+              );
+              return remainingSelected.length === tab.selectedAddresses.length
+                ? tab
+                : { ...tab, selectedAddresses: remainingSelected };
+            })
+          );
         }
-      } else {
-        setTabs((prev) =>
-          prev.map((tab) => {
-            const remainingSelected = tab.selectedAddresses.filter((addr) =>
-              activeIds.has(addr.volumeId)
-            );
-            return remainingSelected.length === tab.selectedAddresses.length
-              ? tab
-              : { ...tab, selectedAddresses: remainingSelected };
-          })
-        );
+
+        if (isInitialLoad) {
+          setConfigHydrated(true);
+        }
+
+        if (
+          persistedFavoritesRef.current.length > 0 ||
+          persistedRecentsRef.current.length > 0
+        ) {
+          void resolvePersistedIndexes(isInitialLoad);
+        }
+
+        // Auto-mount saved NFS shares in the background on initial startup without blocking UI.
+        if (isInitialLoad && !hasAutoMountedRef.current && savedNfsList.length > 0) {
+          hasAutoMountedRef.current = true;
+          const toAutoMount = savedNfsList.filter(
+            (m) => m.autoMount && !activeIds.has(m.volumeId)
+          );
+          if (toAutoMount.length > 0) {
+            void (async () => {
+              let mountedAny = false;
+              let failedCount = 0;
+              for (const saved of toAutoMount) {
+                try {
+                  await filerApi.nfs.mount({
+                    volumeId: saved.volumeId,
+                    displayName: saved.displayName.replace(/\s*\(未挂载\)$/, ''),
+                    config: saved.config,
+                  });
+                  mountedAny = true;
+                } catch {
+                  failedCount++;
+                }
+              }
+              if (mountedAny) {
+                await syncAllVolumes(false);
+              }
+              if (failedCount > 0) {
+                showToast(`${failedCount} 个已保存的 NFS 共享暂不可达，可在侧边栏手动重新挂载`);
+              }
+            })();
+          }
+        }
+      } catch (err: unknown) {
+        if (isInitialLoad) {
+          setBootstrapError(extractDirectoryError(err, '无法连接到后端存储服务'));
+        }
+      } finally {
+        if (isInitialLoad) {
+          setVolumesLoading(false);
+        }
       }
-    } catch (err: unknown) {
-      if (isInitialLoad) {
-        setBootstrapError(extractDirectoryError(err, '无法连接到后端存储服务'));
-      }
-    } finally {
-      if (isInitialLoad) {
-        setVolumesLoading(false);
-      }
-    }
-  }, []);
+    },
+    [resolvePersistedIndexes, showToast]
+  );
+
+  // Persist UI preferences whenever they change after initial hydration.
+  useEffect(() => {
+    if (!configHydrated) return;
+    const timer = window.setTimeout(() => {
+      void filerApi.config
+        .updateUi({
+          viewMode,
+          sortField,
+          sortDirection,
+          darkMode,
+          sidebarCollapsed,
+          sidebarSections,
+          inspectorOpen,
+          restoreTabsOnStartup,
+          rememberWindowBounds,
+        })
+        .catch(() => {});
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [
+    configHydrated,
+    viewMode,
+    sortField,
+    sortDirection,
+    darkMode,
+    sidebarCollapsed,
+    sidebarSections,
+    inspectorOpen,
+    restoreTabsOnStartup,
+    rememberWindowBounds,
+  ]);
+
+  // Persist open tabs & active tab index whenever they change after initial hydration.
+  useEffect(() => {
+    if (!configHydrated || !hasInitializedTabRef.current) return;
+    const timer = window.setTimeout(() => {
+      const activeIdx = Math.max(
+        0,
+        tabs.findIndex((t) => t.id === activeTabId)
+      );
+      void filerApi.config
+        .updateSession({
+          tabs: tabs.map((t) => toPersistedTab(t.location)),
+          activeTabIndex: activeIdx,
+        })
+        .catch(() => {});
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [configHydrated, tabs, activeTabId]);
 
   // Bootstrap host bridge / demo API and subscribe to push events.
   useEffect(() => {
@@ -496,6 +824,19 @@ export const App: React.FC = () => {
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
     [tabs, activeTabId]
   );
+
+  // Re-validate persisted favorites/recents paths when user opens those views so externally deleted paths are handled gracefully.
+  useEffect(() => {
+    if (!configHydrated) return;
+    if (activeTab.location.type === 'favorites' || activeTab.location.type === 'recents') {
+      if (
+        persistedFavoritesRef.current.length > 0 ||
+        persistedRecentsRef.current.length > 0
+      ) {
+        void resolvePersistedIndexes(true);
+      }
+    }
+  }, [configHydrated, activeTab.location.type, resolvePersistedIndexes]);
 
   const selectedIds = useMemo(
     () => activeTab.selectedAddresses.map((addr) => getStorageAddressKey(addr)),
@@ -2177,6 +2518,21 @@ export const App: React.FC = () => {
         }
         return next;
       });
+
+      const entry = toPersistedPathEntry(target);
+      const entryKey = getPersistedEntryKey(entry);
+      const nextPersisted = nextStarred
+        ? [
+            entry,
+            ...persistedFavoritesRef.current.filter(
+              (item) => getPersistedEntryKey(item) !== entryKey
+            ),
+          ]
+        : persistedFavoritesRef.current.filter(
+            (item) => getPersistedEntryKey(item) !== entryKey
+          );
+      persistedFavoritesRef.current = nextPersisted;
+      void filerApi.config.setFavorites(nextPersisted).catch(() => {});
     },
     [allKnownNodesMap]
   );
@@ -2243,16 +2599,30 @@ export const App: React.FC = () => {
         void (async () => {
           try {
             if (!target.mounted && target.nfsConfig) {
+              const cleanName = target.name.replace(/\s*\(未挂载\)$/, '');
               const remounted = await filerApi.nfs.mount({
                 volumeId: target.id,
-                displayName: target.name.replace(' (未挂载)', ''),
+                displayName: cleanName,
                 config: target.nfsConfig,
               });
+              savedNfsMountsRef.current = [
+                ...savedNfsMountsRef.current.filter((m) => m.volumeId !== remounted.id),
+                {
+                  volumeId: remounted.id,
+                  displayName: remounted.name,
+                  config: remounted.nfsConfig ?? target.nfsConfig,
+                  autoMount: true,
+                  lastMountedAtUtc: new Date().toISOString(),
+                },
+              ];
               await syncAllVolumes(false);
               navigateTo({ type: 'folder', address: getVolumeRootAddress(remounted) });
               showToast(`已重新挂载「${remounted.name}」`);
             } else {
               await filerApi.nfs.unmount(volumeId);
+              savedNfsMountsRef.current = savedNfsMountsRef.current.map((m) =>
+                m.volumeId === volumeId ? { ...m, autoMount: false } : m
+              );
               await syncAllVolumes(false);
               showToast(`已卸载「${target.name}」`);
             }
@@ -2271,14 +2641,53 @@ export const App: React.FC = () => {
     [volumes, isDemoMode, syncAllVolumes, navigateTo, showToast]
   );
 
+  const handleRemoveSavedVolume = useCallback(
+    (volumeId: string) => {
+      void (async () => {
+        try {
+          await filerApi.config.removeNfsMount(volumeId);
+          savedNfsMountsRef.current = savedNfsMountsRef.current.filter(
+            (m) => m.volumeId !== volumeId
+          );
+          setVolumes((prev) => prev.filter((v) => v.id !== volumeId));
+          showToast('已移除保存的 NFS 挂载记录');
+        } catch (err: unknown) {
+          showToast(err instanceof Error ? err.message : '移除挂载记录失败');
+        }
+      })();
+    },
+    [showToast]
+  );
+
   const handleMountNewNfs = useCallback(
     async (displayName: string, config: NfsMountConfig) => {
       const mountedVol = await filerApi.nfs.mount({ displayName, config });
+      savedNfsMountsRef.current = [
+        ...savedNfsMountsRef.current.filter((m) => m.volumeId !== mountedVol.id),
+        {
+          volumeId: mountedVol.id,
+          displayName: mountedVol.name,
+          config: mountedVol.nfsConfig ?? config,
+          autoMount: true,
+          lastMountedAtUtc: new Date().toISOString(),
+        },
+      ];
+      if (isDemoMode) {
+        void filerApi.config
+          .saveNfsMount({
+            volumeId: mountedVol.id,
+            displayName: mountedVol.name,
+            config: mountedVol.nfsConfig ?? config,
+            autoMount: true,
+            lastMountedAtUtc: new Date().toISOString(),
+          })
+          .catch(() => {});
+      }
       await syncAllVolumes(false);
       navigateTo({ type: 'folder', address: getVolumeRootAddress(mountedVol) });
       showToast(`已通过 NfsSharp 挂载 ${config.host}:${config.exportPath}`);
     },
-    [syncAllVolumes, navigateTo, showToast]
+    [isDemoMode, syncAllVolumes, navigateTo, showToast]
   );
 
   const handleMountNewCloud = useCallback(
@@ -2372,6 +2781,9 @@ export const App: React.FC = () => {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') {
         e.preventDefault();
         setInspectorOpen((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setSidebarCollapsed((v) => !v);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
         if (selectedIds.length > 0) {
           e.preventDefault();
@@ -2484,21 +2896,28 @@ export const App: React.FC = () => {
         }`}
       >
         {/* Left Frosted Finder Sidebar */}
-        <Sidebar
-          volumes={volumes}
-          systemFolders={systemFolders}
-          volumesLoading={volumesLoading}
-          activeLocation={activeTab.location}
-          trashCount={trashCount}
-          onNavigate={navigateTo}
-          onToggleMount={handleToggleMount}
-          onOpenMountModal={(tab) => setMountModal({ open: true, tab })}
-          onDropOnVolume={(targetVolId, draggedIds) => {
-            const vol = volumes.find((v) => v.id === targetVolId);
-            if (vol) performTransferToFolder(draggedIds, getVolumeRootAddress(vol), 'copy');
-            setDraggingIds([]);
-          }}
-        />
+        {!sidebarCollapsed && (
+          <Sidebar
+            volumes={volumes}
+            systemFolders={systemFolders}
+            volumesLoading={volumesLoading}
+            activeLocation={activeTab.location}
+            trashCount={trashCount}
+            collapsedSections={sidebarSections}
+            onToggleSection={(key) =>
+              setSidebarSections((prev) => ({ ...prev, [key]: !prev[key] }))
+            }
+            onNavigate={navigateTo}
+            onToggleMount={handleToggleMount}
+            onRemoveSavedVolume={handleRemoveSavedVolume}
+            onOpenMountModal={(tab) => setMountModal({ open: true, tab })}
+            onDropOnVolume={(targetVolId, draggedIds) => {
+              const vol = volumes.find((v) => v.id === targetVolId);
+              if (vol) performTransferToFolder(draggedIds, getVolumeRootAddress(vol), 'copy');
+              setDraggingIds([]);
+            }}
+          />
+        )}
 
         {/* Right Primary Workspace */}
         <div className="flex-1 min-w-0 h-full flex flex-col">
@@ -2517,8 +2936,11 @@ export const App: React.FC = () => {
             searchOpen={searchOpen}
             searchLoading={searchLoading}
             searchScope={searchScope}
+            sidebarCollapsed={sidebarCollapsed}
             inspectorOpen={inspectorOpen}
             darkMode={darkMode}
+            restoreTabsOnStartup={restoreTabsOnStartup}
+            rememberWindowBounds={rememberWindowBounds}
             isDesktopHost={isDesktopHost}
             isDemoMode={isDemoMode}
             isMaximized={isMaximized}
@@ -2549,8 +2971,11 @@ export const App: React.FC = () => {
                 setQuickLookId(selectedIds[0]);
               }
             }}
+            onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
             onToggleInspector={() => setInspectorOpen((v) => !v)}
             onToggleDarkMode={() => setDarkMode((d) => !d)}
+            onToggleRestoreTabs={() => setRestoreTabsOnStartup((v) => !v)}
+            onToggleRememberWindowBounds={() => setRememberWindowBounds((v) => !v)}
             onMinimizeWindow={handleMinimizeWindow}
             onToggleMaximize={handleToggleMaximize}
             onCloseWindow={handleCloseWindow}

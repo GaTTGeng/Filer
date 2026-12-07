@@ -8,16 +8,19 @@ import {
 } from '../bridge/hostBridge';
 import { INITIAL_FILES, INITIAL_VOLUMES, PREVIEW_IMAGES } from '../data/initialFileSystem';
 import {
+  AppConfigSnapshot,
   CloudMountConfig,
   ConflictResolution,
   CreateDirectoryOptions,
   CreateFileOptions,
+  CredentialSummary,
   DeleteOptions,
   DirectoryErrorState,
   DirectoryListing,
   DirectoryWatchResult,
   FileNode,
   FilePreview,
+  InvalidPersistedPath,
   ListDirectoryOptions,
   NfsDiscoverExportsRequest,
   NfsDiscoverExportsResult,
@@ -25,7 +28,11 @@ import {
   NfsResolvedSymlink,
   NfsSetPosixModeRequest,
   NfsVolumeStat,
+  PersistedPathEntry,
   RecycleBinInfo,
+  ResolvePersistedPathsResult,
+  SavedNfsMount,
+  SessionState,
   StorageAddress,
   StorageCategory,
   StorageErrorCode,
@@ -35,6 +42,9 @@ import {
   SystemFolder,
   TransferEnqueueRequest,
   TransferTask,
+  UiPreferences,
+  UiPreferencesPatch,
+  WindowBounds,
 } from '../types';
 import {
   STORAGE_ROOT_PATH,
@@ -1347,6 +1357,183 @@ class FilerApiService {
     ): Promise<{ cleared: number }> => {
       if (this.isDemoMode) return this.demo.clearCompletedTransfers();
       return hostBridge.transfer.clearCompleted(includeFailedAndCancelled);
+    },
+  };
+
+  private getDemoConfig(): AppConfigSnapshot {
+    const fallback: AppConfigSnapshot = {
+      schemaVersion: 1,
+      ui: {
+        viewMode: 'list',
+        sortField: 'name',
+        sortDirection: 'asc',
+        darkMode: false,
+        sidebarCollapsed: false,
+        sidebarSections: { favorites: false, local: false, cloud: false, nfs: false },
+        inspectorOpen: true,
+        restoreTabsOnStartup: true,
+        rememberWindowBounds: true,
+      },
+      savedNfsMounts: [],
+      favorites: [],
+      recents: [],
+      session: { tabs: [], activeTabIndex: 0 },
+      credentials: [],
+      recoveredFromCorruption: false,
+    };
+
+    if (typeof window === 'undefined') return fallback;
+    try {
+      const raw = window.localStorage.getItem('filer.demo.config.v1');
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw) as Partial<AppConfigSnapshot>;
+      return {
+        ...fallback,
+        ...parsed,
+        ui: {
+          ...fallback.ui,
+          ...(parsed.ui ?? {}),
+          sidebarSections: {
+            ...fallback.ui.sidebarSections,
+            ...(parsed.ui?.sidebarSections ?? {}),
+          },
+        },
+        session: {
+          ...fallback.session,
+          ...(parsed.session ?? {}),
+        },
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  private saveDemoConfig(next: AppConfigSnapshot): void {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('filer.demo.config.v1', JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors in demo mode.
+    }
+  }
+
+  readonly config = {
+    get: async (): Promise<AppConfigSnapshot> => {
+      if (this.isDemoMode) return this.getDemoConfig();
+      return hostBridge.appConfig.get();
+    },
+    updateUi: async (patch: UiPreferencesPatch): Promise<UiPreferences> => {
+      if (this.isDemoMode) {
+        const current = this.getDemoConfig();
+        const nextUi: UiPreferences = {
+          ...current.ui,
+          ...patch,
+          sidebarSections: {
+            ...current.ui.sidebarSections,
+            ...(patch.sidebarSections ?? {}),
+          },
+        };
+        this.saveDemoConfig({ ...current, ui: nextUi });
+        return nextUi;
+      }
+      return hostBridge.appConfig.updateUi(patch);
+    },
+    saveNfsMount: async (mount: SavedNfsMount): Promise<SavedNfsMount[]> => {
+      if (this.isDemoMode) {
+        const current = this.getDemoConfig();
+        const filtered = current.savedNfsMounts.filter((m) => m.volumeId !== mount.volumeId);
+        const nextMounts = [...filtered, mount];
+        this.saveDemoConfig({ ...current, savedNfsMounts: nextMounts });
+        return nextMounts;
+      }
+      return hostBridge.appConfig.saveNfsMount(mount);
+    },
+    removeNfsMount: async (
+      volumeId: string
+    ): Promise<{ removed: boolean; volumeId: string }> => {
+      if (this.isDemoMode) {
+        const current = this.getDemoConfig();
+        const nextMounts = current.savedNfsMounts.filter((m) => m.volumeId !== volumeId);
+        const removed = nextMounts.length !== current.savedNfsMounts.length;
+        this.saveDemoConfig({ ...current, savedNfsMounts: nextMounts });
+        return { removed, volumeId };
+      }
+      return hostBridge.appConfig.removeNfsMount(volumeId);
+    },
+    setFavorites: async (entries: PersistedPathEntry[]): Promise<PersistedPathEntry[]> => {
+      if (this.isDemoMode) {
+        const current = this.getDemoConfig();
+        this.saveDemoConfig({ ...current, favorites: entries });
+        return entries;
+      }
+      return hostBridge.appConfig.setFavorites(entries);
+    },
+    setRecents: async (entries: PersistedPathEntry[]): Promise<PersistedPathEntry[]> => {
+      if (this.isDemoMode) {
+        const current = this.getDemoConfig();
+        this.saveDemoConfig({ ...current, recents: entries.slice(0, 24) });
+        return entries.slice(0, 24);
+      }
+      return hostBridge.appConfig.setRecents(entries);
+    },
+    updateSession: async (session: SessionState): Promise<SessionState> => {
+      if (this.isDemoMode) {
+        const current = this.getDemoConfig();
+        this.saveDemoConfig({ ...current, session });
+        return session;
+      }
+      return hostBridge.appConfig.updateSession(session);
+    },
+    updateWindowBounds: async (bounds: WindowBounds | null): Promise<WindowBounds | null> => {
+      if (this.isDemoMode) {
+        const current = this.getDemoConfig();
+        this.saveDemoConfig({ ...current, windowBounds: bounds ?? undefined });
+        return bounds;
+      }
+      return hostBridge.appConfig.updateWindowBounds(bounds);
+    },
+    resolvePaths: async (entries: PersistedPathEntry[]): Promise<ResolvePersistedPathsResult> => {
+      if (this.isDemoMode) {
+        const valid: FileNode[] = [];
+        const invalid: InvalidPersistedPath[] = [];
+        for (const entry of entries) {
+          try {
+            const node = this.demo.getNode({ volumeId: entry.volumeId, path: entry.path });
+            valid.push(node);
+          } catch {
+            invalid.push({
+              entry,
+              reason: 'not_found',
+              message: '演示模式下找不到该路径',
+            });
+          }
+        }
+        return { valid, invalid };
+      }
+      return hostBridge.appConfig.resolvePaths(entries);
+    },
+    setCredential: async (
+      key: string,
+      secret: string,
+      label?: string
+    ): Promise<CredentialSummary> => {
+      if (this.isDemoMode) {
+        return {
+          key,
+          label,
+          scheme: 'demo',
+          updatedAtUtc: new Date().toISOString(),
+        };
+      }
+      return hostBridge.appConfig.setCredential(key, secret, label);
+    },
+    hasCredential: async (key: string): Promise<{ key: string; exists: boolean }> => {
+      if (this.isDemoMode) return { key, exists: false };
+      return hostBridge.appConfig.hasCredential(key);
+    },
+    deleteCredential: async (key: string): Promise<{ key: string; deleted: boolean }> => {
+      if (this.isDemoMode) return { key, deleted: false };
+      return hostBridge.appConfig.deleteCredential(key);
     },
   };
 }
