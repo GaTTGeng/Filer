@@ -566,6 +566,18 @@ export const App: React.FC = () => {
             }
           : null;
 
+        const initialAutoMountTargets =
+          isInitialLoad && !hasAutoMountedRef.current && savedNfsList.length > 0
+            ? savedNfsList.filter((m) => m.autoMount && !activeIds.has(m.volumeId))
+            : [];
+
+        if (initialAutoMountTargets.length > 0) {
+          for (const saved of initialAutoMountTargets) {
+            pendingAutoMountIdsRef.current.add(saved.volumeId);
+          }
+          setAutoMountInProgress(true);
+        }
+
         if (!hasInitializedTabRef.current) {
           const savedTabs = loadedConfig?.ui.restoreTabsOnStartup
             ? loadedConfig.session.tabs
@@ -671,18 +683,11 @@ export const App: React.FC = () => {
         // Auto-mount saved NFS shares in the background on initial startup without blocking UI.
         if (isInitialLoad && !hasAutoMountedRef.current && savedNfsList.length > 0) {
           hasAutoMountedRef.current = true;
-          const toAutoMount = savedNfsList.filter(
-            (m) => m.autoMount && !activeIds.has(m.volumeId)
-          );
-          if (toAutoMount.length > 0) {
-            for (const saved of toAutoMount) {
-              pendingAutoMountIdsRef.current.add(saved.volumeId);
-            }
-            setAutoMountInProgress(true);
+          if (initialAutoMountTargets.length > 0) {
             void (async () => {
               let failedCount = 0;
               try {
-                for (const saved of toAutoMount) {
+                for (const saved of initialAutoMountTargets) {
                   try {
                     await filerApi.nfs.mount({
                       volumeId: saved.volumeId,
@@ -1252,7 +1257,13 @@ export const App: React.FC = () => {
     };
   }, [isNfsVolume, refreshDirectory, showToast, upsertTransferTask]);
 
-  // Load directory contents whenever active tab location changes.
+  const activeFolderVolumeMounted = useMemo(() => {
+    if (activeTab.location.type !== 'folder') return false;
+    const volId = activeTab.location.address.volumeId;
+    return volumes.some((v) => v.id === volId && v.mounted);
+  }, [activeTab.location, volumes]);
+
+  // Load directory contents whenever active tab location changes or its volume finishes mounting.
   useEffect(() => {
     navGenerationRef.current += 1;
     pendingRefreshRef.current = null;
@@ -1273,6 +1284,13 @@ export const App: React.FC = () => {
     const folderKey = getStorageAddressKey(address);
     activeFolderRef.current = { folderKey, address };
 
+    // Defer initial directory listing while a restored NFS share is still auto-mounting on startup.
+    if (!activeFolderVolumeMounted && pendingAutoMountIdsRef.current.has(address.volumeId)) {
+      setDirectoryLoading(true);
+      setDirectoryError(null);
+      return;
+    }
+
     void refreshDirectory(address, { silentError: false });
 
     if (isLocalVolume(address.volumeId)) {
@@ -1285,7 +1303,14 @@ export const App: React.FC = () => {
       navGenerationRef.current += 1;
       pendingRefreshRef.current = null;
     };
-  }, [activeTab.location, isLocalVolume, refreshDirectory, refreshRecycleBinInfo]);
+  }, [
+    activeTab.location,
+    activeFolderVolumeMounted,
+    autoMountInProgress,
+    isLocalVolume,
+    refreshDirectory,
+    refreshRecycleBinInfo,
+  ]);
 
   // Prefetch uncached ancestor directories when Miller Columns view is active.
   useEffect(() => {
