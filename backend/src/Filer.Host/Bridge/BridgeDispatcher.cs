@@ -467,14 +467,21 @@ public sealed class BridgeDispatcher : IDisposable
             var mounted = await _nfsVolumeManager.MountAsync(request, ct).ConfigureAwait(false);
             if (mounted.NfsConfig is not null)
             {
-                _appConfigStore.UpsertSavedNfsMount(new SavedNfsMountDto
+                try
                 {
-                    VolumeId = mounted.Id,
-                    DisplayName = mounted.Name,
-                    Config = mounted.NfsConfig,
-                    AutoMount = true,
-                    LastMountedAtUtc = DateTimeOffset.UtcNow,
-                });
+                    _appConfigStore.UpsertSavedNfsMount(new SavedNfsMountDto
+                    {
+                        VolumeId = mounted.Id,
+                        DisplayName = mounted.Name,
+                        Config = mounted.NfsConfig,
+                        AutoMount = true,
+                        LastMountedAtUtc = DateTimeOffset.UtcNow,
+                    });
+                }
+                catch
+                {
+                    // Best-effort persistence: never fail an already-completed NFS mount if config storage is unavailable.
+                }
             }
 
             return mounted;
@@ -486,7 +493,14 @@ public sealed class BridgeDispatcher : IDisposable
             var unmounted = await _nfsVolumeManager.UnmountAsync(request.VolumeId, ct).ConfigureAwait(false);
             if (unmounted)
             {
-                _appConfigStore.SetSavedNfsAutoMount(request.VolumeId, autoMount: false);
+                try
+                {
+                    _appConfigStore.SetSavedNfsAutoMount(request.VolumeId, autoMount: false);
+                }
+                catch
+                {
+                    // Best-effort persistence: never fail an already-completed NFS unmount if config storage is unavailable.
+                }
             }
 
             return new { unmounted, volumeId = request.VolumeId };
