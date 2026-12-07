@@ -361,7 +361,10 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             {
                 throw;
             }
-            catch (OperationCanceledException ex)
+            catch (Exception ex) when (
+                ex is OperationCanceledException ||
+                (ex is StorageException cancelledEx && cancelledEx.ErrorCode == StorageErrorCode.Cancelled) ||
+                (statCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested))
             {
                 // Stat probe timed out — mark volume disconnected while keeping volume listing resilient.
                 var timeoutEx = new StorageException(
@@ -372,6 +375,12 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                     retryable: true,
                     details: "VolumeInfoStatTimeout",
                     innerException: ex);
+                _logger.LogWarning(
+                    timeoutEx,
+                    "NFS volume info FSSTAT timed out on volume {VolumeId} ({Host}:{ExportPath})",
+                    VolumeId,
+                    Config.Host,
+                    Config.ExportPath);
                 MarkDisconnected(timeoutEx);
             }
             catch (StorageException ex)

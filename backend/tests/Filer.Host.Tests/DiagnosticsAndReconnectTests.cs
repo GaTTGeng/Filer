@@ -502,6 +502,95 @@ public sealed class DiagnosticsAndReconnectTests : IDisposable
         Assert.Equal(nameof(StorageErrorCode.NetworkTimeout), disconnectedEvent.ErrorCode);
     }
 
+    [Fact]
+    public void RollingFileLogger_ResumesFromHighestRetainedPart_AfterSameDayRestart()
+    {
+        var logDir = Path.Combine(_tempRoot, "logs-resume-highest");
+        var now = new DateTimeOffset(2026, 12, 6, 15, 0, 0, TimeSpan.Zero);
+        var payload = new string('B', 3500);
+
+        // Session 1: roll through part 15 so base .log and parts 1..11 are pruned, leaving 12..15.
+        using (var firstHost = FilerLogHost.CreateRollingFile(
+            new RollingFileLoggerOptions
+            {
+                LogDirectory = logDir,
+                MinimumLevel = LogLevel.Information,
+                MaxFileSizeBytes = 4 * 1024,
+                MaxRetainedFiles = 4,
+            },
+            clock: () => now))
+        {
+            var logger = firstHost.CreateLogger("Filer.Tests.Session1");
+            for (var i = 0; i < 16; i++)
+            {
+                logger.LogInformation("Session1 part {Part}: {Payload}", i, payload);
+            }
+        }
+
+        // Session 2 (same day restart): must continue from part 15/16 rather than recreating part 0.
+        using (var secondHost = FilerLogHost.CreateRollingFile(
+            new RollingFileLoggerOptions
+            {
+                LogDirectory = logDir,
+                MinimumLevel = LogLevel.Information,
+                MaxFileSizeBytes = 4 * 1024,
+                MaxRetainedFiles = 4,
+            },
+            clock: () => now.AddMinutes(5)))
+        {
+            var logger = secondHost.CreateLogger("Filer.Tests.Session2");
+            logger.LogInformation("Session2 startup marker: {Payload}", payload);
+            logger.LogInformation("Session2 follow-up marker: {Payload}", payload);
+
+            var remainingNames = Directory.GetFiles(logDir, "filer-*.log")
+                .Select(Path.GetFileName)
+                .OrderBy(n => n, StringComparer.Ordinal)
+                .ToArray();
+
+            Assert.Equal(4, remainingNames.Length);
+            Assert.DoesNotContain("filer-20261206.log", remainingNames);
+            Assert.Contains("filer-20261206.16.log", remainingNames);
+            Assert.Contains("filer-20261206.17.log", remainingNames);
+
+            var part16Text = File.ReadAllText(Path.Combine(logDir, "filer-20261206.16.log"));
+            var part17Text = File.ReadAllText(Path.Combine(logDir, "filer-20261206.17.log"));
+            Assert.Contains("Session2 startup marker", part16Text);
+            Assert.Contains("Session2 follow-up marker", part17Text);
+        }
+    }
+
+    [Fact]
+    public async Task GetVolumeInfoAsync_MarksDisconnected_WhenInternalStatProbeTimesOut()
+    {
+        var session = new StatTimeoutNfsSession();
+        var config = new NfsMountConfigDto
+        {
+            Host = "192.168.10.100",
+            Port = 2049,
+            PortmapPort = 111,
+            ExportPath = "/srv/slow-stat",
+        };
+
+        await using var provider = new NfsStorageProvider(
+            "vol-nfs-stat-timeout",
+            "Slow Stat Share",
+            config,
+            session);
+
+        var events = new List<NfsConnectionStateChangedEventDto>();
+        provider.ConnectionStateChanged += evt => events.Add(evt);
+
+        var dto = await provider.GetVolumeInfoAsync(CancellationToken.None);
+
+        Assert.Equal(VolumeConnectionState.Disconnected, dto.ConnectionState);
+        Assert.Equal(VolumeConnectionState.Disconnected, provider.ConnectionState);
+        Assert.NotNull(dto.ConnectionError);
+        Assert.Contains("超时", dto.ConnectionError);
+        var disconnectedEvent = Assert.Single(events);
+        Assert.Equal(VolumeConnectionState.Disconnected, disconnectedEvent.State);
+        Assert.Equal(nameof(StorageErrorCode.NetworkTimeout), disconnectedEvent.ErrorCode);
+    }
+
     private static async Task<RpcResponse> DispatchAsync(BridgeDispatcher dispatcher, string method, object? parameters = null)
     {
         JsonElement? paramElement = parameters is null
@@ -518,6 +607,37 @@ public sealed class DiagnosticsAndReconnectTests : IDisposable
 
     private static JsonElement ToJsonElement(object? value) =>
         JsonSerializer.SerializeToElement(value, BridgeJsonOptions.Default);
+
+    private sealed class StatTimeoutNfsSession : INfsClientSession
+    {
+        public bool IsConnected => true;
+        public bool IsMounted => true;
+        public Task ConnectAsync(string server, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<IReadOnlyList<NfsExport>> GetExportedDevicesAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task MountDeviceAsync(string exportPath, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task UnMountDeviceAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<NfsFileSystemStat> GetFileSystemStatAsync(string path = ".", CancellationToken cancellationToken = default) =>
+            Task.FromException<NfsFileSystemStat>(new OperationCanceledException("Internal volume-info stat deadline elapsed"));
+        public Task<NfsFattr> GetItemAttributesAsync(string path, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<NfsEntryPlus>> ReadDirPlusAsync(string path, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlyList<NfsEntry>> GetItemListAsync(string path, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<string> ReadLinkAsync(string path, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task ChmodAsync(string path, uint mode, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task SetAttributesAsync(string path, NfsSetAttributes attributes, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task SetAttributesGuardedAsync(string path, NfsSetAttributes attributes, NfsTimestamp guardCtime, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<NfsLookup> CreateDirectoryAsync(string path, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<NfsLookup> CreateFileAsync(string path, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task MoveAsync(string sourcePath, string targetPath, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task DeleteFileAsync(string path, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task DeleteDirectoryAsync(string path, bool recursive = false, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<NfsLookup> OpenFileAsync(string path, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<(int BytesRead, bool Eof)> ReadAtAsync(byte[] fileHandle, ulong offset, byte[] buffer, int bufferOffset, int count, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task ReadAsync(string sourceRemotePath, Stream destination, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task WriteSafelyAsync(string targetRemotePath, Stream source, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task WriteAsync(string targetRemotePath, Stream source, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task CommitAsync(string remotePath, ulong offset = 0, uint count = 0, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
 
     private sealed class FallbackTimeoutNfsSession : INfsClientSession
     {

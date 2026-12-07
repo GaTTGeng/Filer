@@ -392,23 +392,32 @@ public sealed class RollingFileLoggerProvider : ILoggerProvider, ISupportExterna
 
     private int FindResumePartIndexUnsafe(string dateStamp, int incomingByteCount)
     {
-        var partIndex = 0;
-        while (true)
+        var highestPartIndex = -1;
+        FileInfo? highestFile = null;
+
+        foreach (var file in EnumerateOwnedLogFilesUnsafe())
         {
-            var candidate = BuildLogFilePath(dateStamp, partIndex);
-            if (!File.Exists(candidate))
+            if (TryParseOwnedLogFileName(file.Name, out var fileDateStamp, out var partIndex) &&
+                string.Equals(fileDateStamp, dateStamp, StringComparison.Ordinal) &&
+                partIndex > highestPartIndex)
             {
-                return partIndex;
+                highestPartIndex = partIndex;
+                highestFile = file;
             }
-
-            var length = new FileInfo(candidate).Length;
-            if (length == 0 || (length + incomingByteCount) <= _options.MaxFileSizeBytes)
-            {
-                return partIndex;
-            }
-
-            partIndex++;
         }
+
+        if (highestPartIndex < 0 || highestFile is null)
+        {
+            return 0;
+        }
+
+        var existingLength = highestFile.Length;
+        if (existingLength == 0 || (existingLength + incomingByteCount) <= _options.MaxFileSizeBytes)
+        {
+            return highestPartIndex;
+        }
+
+        return highestPartIndex + 1;
     }
 
     private string BuildLogFilePath(string dateStamp, int partIndex)
