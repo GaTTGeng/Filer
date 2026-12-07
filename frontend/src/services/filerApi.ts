@@ -969,13 +969,13 @@ class DemoBackendStore {
 // Unified Frontend API Service Layer (Host RPC + Optional ?demo=1 Fallback)
 // ============================================================================
 
-class FilerApiService {
+export class FilerApiService {
   readonly mode: FilerApiMode;
   private demoStoreInstance: DemoBackendStore | null = null;
   private nextSearchSeq = 1;
 
-  constructor() {
-    this.mode = isDemoModeRequested() ? 'demo' : 'host';
+  constructor(modeOverride?: FilerApiMode) {
+    this.mode = modeOverride ?? (isDemoModeRequested() ? 'demo' : 'host');
   }
 
   get isDemoMode(): boolean {

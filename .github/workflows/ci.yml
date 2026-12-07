@@ -17,7 +17,7 @@ env:
 
 jobs:
   frontend:
-    name: Frontend lint and build
+    name: Frontend lint, test, and build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -38,6 +38,9 @@ jobs:
       - name: Type check
         run: npm run lint
 
+      - name: Unit tests
+        run: npm test
+
       - name: Build
         run: npm run build
 
@@ -49,7 +52,7 @@ jobs:
           if-no-files-found: error
 
   backend:
-    name: Backend build and test
+    name: Backend build and unit tests
     runs-on: ubuntu-latest
     needs: frontend
 
@@ -80,12 +83,13 @@ jobs:
       - name: Verify desktop bundles frontend dist
         run: test -f backend/src/Filer.Desktop/bin/${{ env.CONFIGURATION }}/net8.0-windows/dist/index.html
 
-      - name: Test
+      - name: Unit tests
         run: >
           dotnet test Filer.sln
           --configuration ${{ env.CONFIGURATION }}
           --no-build
           --no-restore
+          --filter "Category!=Integration"
           --logger trx
           --results-directory TestResults
 
@@ -96,3 +100,54 @@ jobs:
           name: test-results
           path: TestResults/*.trx
           if-no-files-found: ignore
+
+  nfs-v3-integration:
+    name: NFSv3 integration tests (NFS-Ganesha)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Start NFSv3 test server
+        run: docker compose -f compose.integration.yml up --build --detach --wait --wait-timeout 90
+
+      - name: Run NFSv3 integration tests
+        env:
+          FILER_RUN_NFSV3_INTEGRATION: "1"
+          FILER_NFS_SERVER: 127.0.0.1
+          FILER_NFS_PORTMAP_PORT: "111"
+          FILER_NFS_EXPORT: /export
+          FILER_NFS_EXPORT_SECONDARY: /export2
+          FILER_NFS_UID: "0"
+          FILER_NFS_GID: "0"
+        run: >
+          dotnet test backend/tests/Filer.Host.Tests/Filer.Host.Tests.csproj
+          --configuration ${{ env.CONFIGURATION }}
+          --filter "Category=Integration"
+          --logger trx
+          --results-directory TestResults/NfsV3Integration
+
+      - name: Capture NFSv3 server logs
+        if: always()
+        run: |
+          mkdir -p TestResults/NfsV3Integration
+          docker compose -f compose.integration.yml ps --all > TestResults/NfsV3Integration/compose-ps.txt
+          docker compose -f compose.integration.yml logs --no-color > TestResults/NfsV3Integration/nfs-server.log
+
+      - name: Upload NFSv3 integration results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nfs-v3-integration-results
+          path: TestResults/NfsV3Integration
+          if-no-files-found: error
+
+      - name: Stop NFSv3 test server
+        if: always()
+        run: docker compose -f compose.integration.yml down --volumes --remove-orphans
