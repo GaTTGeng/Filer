@@ -246,15 +246,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
         catch (OperationCanceledException ex)
         {
-            var timeoutEx = new StorageException(
-                StorageErrorCode.NetworkTimeout,
-                $"检测 NFS 服务端 {Config.Host} 连通性超时，请检查网络或服务端状态后一键重连。",
-                VolumeId,
-                StoragePath.Root,
-                retryable: true,
-                details: "HealthProbeTimeout",
-                innerException: ex);
-            MarkDisconnected(timeoutEx);
+            MarkProbeTimeoutDisconnected("HealthProbeTimeout", ex);
             return false;
         }
         catch (NfsException nfsEx) when (nfsEx.Status == NfsV3Status.NotSupp)
@@ -270,6 +262,16 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             {
                 throw;
             }
+            catch (OperationCanceledException ex)
+            {
+                MarkProbeTimeoutDisconnected("HealthProbeFallbackTimeout", ex);
+                return false;
+            }
+            catch (Exception fallbackEx) when (probeCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                MarkProbeTimeoutDisconnected("HealthProbeFallbackTimeout", fallbackEx);
+                return false;
+            }
             catch (Exception fallbackEx)
             {
                 var mapped = HandleNfsFailure(fallbackEx, StoragePath.Root, "healthProbe");
@@ -281,6 +283,11 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
 
                 return false;
             }
+        }
+        catch (Exception ex) when (probeCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            MarkProbeTimeoutDisconnected("HealthProbeTimeout", ex);
+            return false;
         }
         catch (Exception ex)
         {
@@ -294,6 +301,26 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
 
             return false;
         }
+    }
+
+    private void MarkProbeTimeoutDisconnected(string detailsTag, Exception innerException)
+    {
+        var timeoutEx = new StorageException(
+            StorageErrorCode.NetworkTimeout,
+            $"检测 NFS 服务端 {Config.Host} 连通性超时，请检查网络或服务端状态后一键重连。",
+            VolumeId,
+            StoragePath.Root,
+            retryable: true,
+            details: detailsTag,
+            innerException: innerException);
+        _logger.LogWarning(
+            timeoutEx,
+            "NFS health probe timed out ({DetailsTag}) on volume {VolumeId} ({Host}:{ExportPath})",
+            detailsTag,
+            VolumeId,
+            Config.Host,
+            Config.ExportPath);
+        MarkDisconnected(timeoutEx);
     }
 
     public async Task<NfsVolumeStatDto> GetVolumeStatAsync(CancellationToken cancellationToken = default)

@@ -457,16 +457,95 @@ public sealed class RollingFileLoggerProvider : ILoggerProvider, ISupportExterna
         try
         {
             var pattern = $"{_options.FilePrefix}-*.log";
-            return new DirectoryInfo(_options.LogDirectory)
-                .EnumerateFiles(pattern, SearchOption.TopDirectoryOnly)
-                .OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(f => f.LastWriteTimeUtc)
-                .ToList();
+            var matches = new List<(FileInfo File, string DateStamp, int PartIndex)>();
+
+            foreach (var file in new DirectoryInfo(_options.LogDirectory)
+                         .EnumerateFiles(pattern, SearchOption.TopDirectoryOnly))
+            {
+                if (TryParseOwnedLogFileName(file.Name, out var dateStamp, out var partIndex))
+                {
+                    matches.Add((file, dateStamp, partIndex));
+                }
+            }
+
+            matches.Sort(static (a, b) =>
+            {
+                var dateCompare = string.CompareOrdinal(a.DateStamp, b.DateStamp);
+                if (dateCompare != 0)
+                {
+                    return dateCompare;
+                }
+
+                var partCompare = a.PartIndex.CompareTo(b.PartIndex);
+                if (partCompare != 0)
+                {
+                    return partCompare;
+                }
+
+                return a.File.LastWriteTimeUtc.CompareTo(b.File.LastWriteTimeUtc);
+            });
+
+            return matches.Select(m => m.File).ToList();
         }
         catch
         {
             return new List<FileInfo>();
         }
+    }
+
+    private bool TryParseOwnedLogFileName(string fileName, out string dateStamp, out int partIndex)
+    {
+        dateStamp = string.Empty;
+        partIndex = 0;
+
+        var prefixWithDash = $"{_options.FilePrefix}-";
+        const string suffix = ".log";
+        if (!fileName.StartsWith(prefixWithDash, StringComparison.OrdinalIgnoreCase) ||
+            !fileName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var middle = fileName.AsSpan(
+            prefixWithDash.Length,
+            fileName.Length - prefixWithDash.Length - suffix.Length);
+
+        if (middle.Length < 8)
+        {
+            return false;
+        }
+
+        var dateSpan = middle[..8];
+        for (var i = 0; i < 8; i++)
+        {
+            if (!char.IsAsciiDigit(dateSpan[i]))
+            {
+                return false;
+            }
+        }
+
+        if (middle.Length == 8)
+        {
+            dateStamp = dateSpan.ToString();
+            partIndex = 0;
+            return true;
+        }
+
+        if (middle[8] != '.' || middle.Length < 10)
+        {
+            return false;
+        }
+
+        var partSpan = middle[9..];
+        if (!int.TryParse(partSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedPart) ||
+            parsedPart < 0)
+        {
+            return false;
+        }
+
+        dateStamp = dateSpan.ToString();
+        partIndex = parsedPart;
+        return true;
     }
 
     private void TryEnsureDirectoryExists()

@@ -2814,6 +2814,7 @@ export const App: React.FC = () => {
       if (!target || target.category !== 'nfs') return;
       if (reconnectingVolumeIdsRef.current.has(volumeId)) return;
 
+      const startNavGeneration = navGenerationRef.current;
       reconnectingVolumeIdsRef.current.add(volumeId);
       setVolumes((prev) =>
         prev.map((v) =>
@@ -2855,16 +2856,14 @@ export const App: React.FC = () => {
           ];
 
           await syncAllVolumes(false);
-          if (
-            activeTab.location.type === 'folder' &&
-            activeTab.location.address.volumeId === volumeId
-          ) {
+          const currentActiveFolder = activeFolderRef.current;
+          if (currentActiveFolder && currentActiveFolder.address.volumeId === volumeId) {
             setDirectoryError(null);
-            await refreshDirectory(activeTab.location.address, {
+            await refreshDirectory(currentActiveFolder.address, {
               silentError: false,
               forceLoading: true,
             });
-          } else if (!target.mounted) {
+          } else if (!target.mounted && navGenerationRef.current === startNavGeneration) {
             navigateTo({ type: 'folder', address: getVolumeRootAddress(reconnected) });
           }
           showToast(`已重新连接 NFS「${reconnected.name}」`);
@@ -2881,10 +2880,8 @@ export const App: React.FC = () => {
                 : v
             )
           );
-          if (
-            activeTab.location.type === 'folder' &&
-            activeTab.location.address.volumeId === volumeId
-          ) {
+          const currentActiveFolder = activeFolderRef.current;
+          if (currentActiveFolder && currentActiveFolder.address.volumeId === volumeId) {
             setDirectoryError(errState);
           }
           showToast(errState.message);
@@ -2893,7 +2890,7 @@ export const App: React.FC = () => {
         }
       })();
     },
-    [activeTab.location, navigateTo, refreshDirectory, showToast, syncAllVolumes]
+    [navigateTo, refreshDirectory, showToast, syncAllVolumes]
   );
 
   const handleOpenLogDirectory = useCallback(() => {
