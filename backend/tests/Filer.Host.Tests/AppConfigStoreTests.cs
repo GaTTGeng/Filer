@@ -318,4 +318,55 @@ public sealed class AppConfigStoreTests : IDisposable
             Assert.True(doc.RootElement.GetProperty("result").GetProperty("exists").GetBoolean());
         }
     }
+
+    [Fact]
+    public void TwoConcurrentStores_OnSameConfigFile_PreserveUnrelatedChanges()
+    {
+        var protector = new AesGcmFallbackSecretProtector();
+        var storeA = new AppConfigStore(_configPath, protector);
+        var storeB = new AppConfigStore(_configPath, protector);
+
+        // Instance A saves a favorite, an NFS mount, and a credential.
+        storeA.SetFavorites(
+        [
+            new PersistedPathEntryDto
+            {
+                VolumeId = "vol-local-c",
+                Path = "/Projects/Filer",
+                DisplayName = "Filer",
+                Kind = FileKind.Folder,
+            },
+        ]);
+        storeA.UpsertSavedNfsMount(new SavedNfsMountDto
+        {
+            VolumeId = "vol-nfs-shared",
+            DisplayName = "Shared NAS",
+            Config = new NfsMountConfigDto { Host = "10.0.0.5", ExportPath = "/export/shared" },
+            AutoMount = true,
+        });
+        storeA.SetCredential("nfs:shared", "top-secret");
+
+        // Instance B (opened before A's writes) saves window bounds, session tabs, and darkMode.
+        storeB.UpdateWindowBounds(new WindowBoundsDto
+        {
+            Left = 200,
+            Top = 100,
+            Width = 1280,
+            Height = 800,
+            IsMaximized = false,
+        });
+        storeB.UpdateUiPreferences(new UiPreferencesPatchDto { DarkMode = true });
+
+        // Both instances and a fresh restart must see all changes from both A and B.
+        var snapshot = new AppConfigStore(_configPath, protector).GetSnapshot();
+        Assert.True(snapshot.Ui.DarkMode);
+        Assert.NotNull(snapshot.WindowBounds);
+        Assert.Equal(200, snapshot.WindowBounds!.Left);
+        Assert.Single(snapshot.Favorites);
+        Assert.Equal("/Projects/Filer", snapshot.Favorites[0].Path);
+        Assert.Single(snapshot.SavedNfsMounts);
+        Assert.Equal("vol-nfs-shared", snapshot.SavedNfsMounts[0].VolumeId);
+        Assert.True(storeB.TryGetCredential("nfs:shared", out var secret));
+        Assert.Equal("top-secret", secret);
+    }
 }

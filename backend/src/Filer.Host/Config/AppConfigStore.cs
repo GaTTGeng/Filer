@@ -87,6 +87,8 @@ public sealed class AppConfigStore
     {
         lock (_gate)
         {
+            using var _ = AcquireCrossProcessLock();
+            ReloadLatestFromDiskUnsafe();
             return ToSnapshotUnsafe(_document);
         }
     }
@@ -95,9 +97,9 @@ public sealed class AppConfigStore
     {
         ArgumentNullException.ThrowIfNull(patch);
 
-        lock (_gate)
+        return MutateAndSave(doc =>
         {
-            var current = _document.Ui;
+            var current = doc.Ui;
             var merged = SanitizeUiPreferences(new UiPreferencesDto
             {
                 ViewMode = patch.ViewMode ?? current.ViewMode,
@@ -111,10 +113,8 @@ public sealed class AppConfigStore
                 RememberWindowBounds = patch.RememberWindowBounds ?? current.RememberWindowBounds,
             });
 
-            _document = _document with { Ui = merged };
-            SaveUnsafe();
-            return merged;
-        }
+            return (doc with { Ui = merged }, true, merged);
+        });
     }
 
     public IReadOnlyList<SavedNfsMountDto> UpsertSavedNfsMount(SavedNfsMountDto mount)
@@ -123,17 +123,16 @@ public sealed class AppConfigStore
         var sanitized = SanitizeSavedNfsMount(mount)
             ?? throw new ArgumentException("Invalid NFS mount configuration.", nameof(mount));
 
-        lock (_gate)
+        return MutateAndSave(doc =>
         {
-            var list = _document.SavedNfsMounts
+            var list = doc.SavedNfsMounts
                 .Where(m => !string.Equals(m.VolumeId, sanitized.VolumeId, StringComparison.Ordinal))
                 .ToList();
             list.Add(sanitized);
 
-            _document = _document with { SavedNfsMounts = list };
-            SaveUnsafe();
-            return _document.SavedNfsMounts;
-        }
+            var nextDoc = doc with { SavedNfsMounts = list };
+            return (nextDoc, true, nextDoc.SavedNfsMounts);
+        });
     }
 
     public bool SetSavedNfsAutoMount(string volumeId, bool autoMount)
@@ -144,11 +143,11 @@ public sealed class AppConfigStore
         }
 
         var normalizedId = volumeId.Trim();
-        lock (_gate)
+        return MutateAndSave(doc =>
         {
             var found = false;
-            var updated = new List<SavedNfsMountDto>(_document.SavedNfsMounts.Count);
-            foreach (var item in _document.SavedNfsMounts)
+            var updated = new List<SavedNfsMountDto>(doc.SavedNfsMounts.Count);
+            foreach (var item in doc.SavedNfsMounts)
             {
                 if (string.Equals(item.VolumeId, normalizedId, StringComparison.Ordinal))
                 {
@@ -163,13 +162,11 @@ public sealed class AppConfigStore
 
             if (!found)
             {
-                return false;
+                return (doc, false, false);
             }
 
-            _document = _document with { SavedNfsMounts = updated };
-            SaveUnsafe();
-            return true;
-        }
+            return (doc with { SavedNfsMounts = updated }, true, true);
+        });
     }
 
     public bool RemoveSavedNfsMount(string volumeId)
@@ -180,71 +177,50 @@ public sealed class AppConfigStore
         }
 
         var normalizedId = volumeId.Trim();
-        lock (_gate)
+        return MutateAndSave(doc =>
         {
-            var next = _document.SavedNfsMounts
+            var next = doc.SavedNfsMounts
                 .Where(m => !string.Equals(m.VolumeId, normalizedId, StringComparison.Ordinal))
                 .ToList();
 
-            if (next.Count == _document.SavedNfsMounts.Count)
+            if (next.Count == doc.SavedNfsMounts.Count)
             {
-                return false;
+                return (doc, false, false);
             }
 
-            _document = _document with { SavedNfsMounts = next };
-            SaveUnsafe();
-            return true;
-        }
+            return (doc with { SavedNfsMounts = next }, true, true);
+        });
     }
 
     public IReadOnlyList<PersistedPathEntryDto> SetFavorites(IEnumerable<PersistedPathEntryDto> entries)
     {
         ArgumentNullException.ThrowIfNull(entries);
+        var sanitized = SanitizePathEntries(entries, AppConfigSchema.MaxFavoritesCount);
 
-        lock (_gate)
-        {
-            var sanitized = SanitizePathEntries(entries, AppConfigSchema.MaxFavoritesCount);
-            _document = _document with { Favorites = sanitized };
-            SaveUnsafe();
-            return sanitized;
-        }
+        return MutateAndSave(doc => (doc with { Favorites = sanitized }, true, sanitized));
     }
 
     public IReadOnlyList<PersistedPathEntryDto> SetRecents(IEnumerable<PersistedPathEntryDto> entries)
     {
         ArgumentNullException.ThrowIfNull(entries);
+        var sanitized = SanitizePathEntries(entries, AppConfigSchema.MaxRecentsCount);
 
-        lock (_gate)
-        {
-            var sanitized = SanitizePathEntries(entries, AppConfigSchema.MaxRecentsCount);
-            _document = _document with { Recents = sanitized };
-            SaveUnsafe();
-            return sanitized;
-        }
+        return MutateAndSave(doc => (doc with { Recents = sanitized }, true, sanitized));
     }
 
     public SessionStateDto UpdateSession(SessionStateDto session)
     {
         ArgumentNullException.ThrowIfNull(session);
+        var sanitized = SanitizeSession(session);
 
-        lock (_gate)
-        {
-            var sanitized = SanitizeSession(session);
-            _document = _document with { Session = sanitized };
-            SaveUnsafe();
-            return sanitized;
-        }
+        return MutateAndSave(doc => (doc with { Session = sanitized }, true, sanitized));
     }
 
     public WindowBoundsDto? UpdateWindowBounds(WindowBoundsDto? bounds)
     {
-        lock (_gate)
-        {
-            var sanitized = SanitizeWindowBounds(bounds);
-            _document = _document with { WindowBounds = sanitized };
-            SaveUnsafe();
-            return sanitized;
-        }
+        var sanitized = SanitizeWindowBounds(bounds);
+
+        return MutateAndSave(doc => (doc with { WindowBounds = sanitized }, true, sanitized));
     }
 
     public CredentialSummaryDto SetCredential(string key, string plaintextSecret, string? label = null)
@@ -267,24 +243,23 @@ public sealed class AppConfigStore
             UpdatedAtUtc = now,
         };
 
-        lock (_gate)
+        return MutateAndSave(doc =>
         {
-            var next = new Dictionary<string, ProtectedCredentialRecord>(_document.Credentials, StringComparer.Ordinal)
+            var next = new Dictionary<string, ProtectedCredentialRecord>(doc.Credentials, StringComparer.Ordinal)
             {
                 [normalizedKey] = record,
             };
 
-            _document = _document with { Credentials = next };
-            SaveUnsafe();
-
-            return new CredentialSummaryDto
+            var summary = new CredentialSummaryDto
             {
                 Key = normalizedKey,
                 Label = record.Label,
                 Scheme = record.Scheme,
                 UpdatedAtUtc = record.UpdatedAtUtc,
             };
-        }
+
+            return (doc with { Credentials = next }, true, summary);
+        });
     }
 
     public bool TryGetCredential(string key, out string? plaintextSecret)
@@ -298,6 +273,8 @@ public sealed class AppConfigStore
         ProtectedCredentialRecord? record;
         lock (_gate)
         {
+            using var _ = AcquireCrossProcessLock();
+            ReloadLatestFromDiskUnsafe();
             if (!_document.Credentials.TryGetValue(key.Trim(), out record))
             {
                 return false;
@@ -330,6 +307,8 @@ public sealed class AppConfigStore
 
         lock (_gate)
         {
+            using var _ = AcquireCrossProcessLock();
+            ReloadLatestFromDiskUnsafe();
             return _document.Credentials.ContainsKey(key.Trim());
         }
     }
@@ -342,78 +321,168 @@ public sealed class AppConfigStore
         }
 
         var normalizedKey = key.Trim();
-        lock (_gate)
+        return MutateAndSave(doc =>
         {
-            if (!_document.Credentials.ContainsKey(normalizedKey))
+            if (!doc.Credentials.ContainsKey(normalizedKey))
             {
-                return false;
+                return (doc, false, false);
             }
 
-            var next = new Dictionary<string, ProtectedCredentialRecord>(_document.Credentials, StringComparer.Ordinal);
+            var next = new Dictionary<string, ProtectedCredentialRecord>(doc.Credentials, StringComparer.Ordinal);
             next.Remove(normalizedKey);
-            _document = _document with { Credentials = next };
-            SaveUnsafe();
-            return true;
+            return (doc with { Credentials = next }, true, true);
+        });
+    }
+
+    private TResult MutateAndSave<TResult>(
+        Func<AppConfigDocument, (AppConfigDocument Next, bool Changed, TResult Result)> mutator)
+    {
+        lock (_gate)
+        {
+            using var _ = AcquireCrossProcessLock();
+            ReloadLatestFromDiskUnsafe();
+
+            var (next, changed, result) = mutator(_document);
+            if (changed)
+            {
+                _document = next;
+                SaveUnsafe();
+            }
+
+            return result;
         }
     }
 
     private void LoadOrRecover()
     {
-        if (string.IsNullOrWhiteSpace(_configFilePath) || !File.Exists(_configFilePath))
+        if (string.IsNullOrWhiteSpace(_configFilePath))
         {
             _document = new AppConfigDocument();
+            return;
+        }
+
+        lock (_gate)
+        {
+            using var _ = AcquireCrossProcessLock();
+            if (!File.Exists(_configFilePath))
+            {
+                _document = new AppConfigDocument();
+                return;
+            }
+
+            try
+            {
+                var rawJson = File.ReadAllText(_configFilePath);
+                var parsed = ParseAndValidateConfigDocument(rawJson);
+                _document = SanitizeDocument(parsed);
+            }
+            catch (Exception ex)
+            {
+                var backupPath = TryBackupCorruptFile(_configFilePath);
+                _document = new AppConfigDocument();
+                _recoveredFromCorruption = true;
+                _backupFilePath = backupPath;
+                _warningMessage = backupPath is not null
+                    ? $"检测到配置文件损坏（{ex.Message}），已备份至 {Path.GetFileName(backupPath)} 并恢复默认配置。"
+                    : $"检测到配置文件损坏（{ex.Message}），已回退至默认配置。";
+
+                try
+                {
+                    SaveUnsafe();
+                }
+                catch
+                {
+                    // Never crash startup even if config directory is temporarily read-only.
+                }
+            }
+        }
+    }
+
+    private void ReloadLatestFromDiskUnsafe()
+    {
+        if (string.IsNullOrWhiteSpace(_configFilePath) || !File.Exists(_configFilePath))
+        {
             return;
         }
 
         try
         {
             var rawJson = File.ReadAllText(_configFilePath);
-            if (string.IsNullOrWhiteSpace(rawJson))
-            {
-                throw new JsonException("Configuration file is empty.");
-            }
-
-            using (var jsonDoc = JsonDocument.Parse(rawJson))
-            {
-                if (jsonDoc.RootElement.ValueKind != JsonValueKind.Object)
-                {
-                    throw new JsonException("Configuration root must be a JSON object.");
-                }
-
-                if (!jsonDoc.RootElement.TryGetProperty("schemaVersion", out var versionProp) ||
-                    versionProp.ValueKind != JsonValueKind.Number ||
-                    !versionProp.TryGetInt32(out var version) ||
-                    version < 1 ||
-                    version > AppConfigSchema.CurrentVersion)
-                {
-                    throw new JsonException(
-                        $"Unsupported or missing configuration schemaVersion (expected 1..{AppConfigSchema.CurrentVersion}).");
-                }
-            }
-
-            var parsed = JsonSerializer.Deserialize<AppConfigDocument>(rawJson, FileJsonOptions)
-                ?? throw new JsonException("Deserialized configuration document was null.");
-
+            var parsed = ParseAndValidateConfigDocument(rawJson);
             _document = SanitizeDocument(parsed);
         }
-        catch (Exception ex)
+        catch
         {
-            var backupPath = TryBackupCorruptFile(_configFilePath);
-            _document = new AppConfigDocument();
-            _recoveredFromCorruption = true;
-            _backupFilePath = backupPath;
-            _warningMessage = backupPath is not null
-                ? $"检测到配置文件损坏（{ex.Message}），已备份至 {Path.GetFileName(backupPath)} 并恢复默认配置。"
-                : $"检测到配置文件损坏（{ex.Message}），已回退至默认配置。";
+            // Keep the last known valid in-memory document if another process is mid-transition or file is unreadable.
+        }
+    }
 
-            try
+    private static AppConfigDocument ParseAndValidateConfigDocument(string rawJson)
+    {
+        if (string.IsNullOrWhiteSpace(rawJson))
+        {
+            throw new JsonException("Configuration file is empty.");
+        }
+
+        using (var jsonDoc = JsonDocument.Parse(rawJson))
+        {
+            if (jsonDoc.RootElement.ValueKind != JsonValueKind.Object)
             {
-                SaveUnsafe();
+                throw new JsonException("Configuration root must be a JSON object.");
             }
-            catch
+
+            if (!jsonDoc.RootElement.TryGetProperty("schemaVersion", out var versionProp) ||
+                versionProp.ValueKind != JsonValueKind.Number ||
+                !versionProp.TryGetInt32(out var version) ||
+                version < 1 ||
+                version > AppConfigSchema.CurrentVersion)
             {
-                // Never crash startup even if config directory is temporarily read-only.
+                throw new JsonException(
+                    $"Unsupported or missing configuration schemaVersion (expected 1..{AppConfigSchema.CurrentVersion}).");
             }
+        }
+
+        return JsonSerializer.Deserialize<AppConfigDocument>(rawJson, FileJsonOptions)
+            ?? throw new JsonException("Deserialized configuration document was null.");
+    }
+
+    private IDisposable? AcquireCrossProcessLock()
+    {
+        if (string.IsNullOrWhiteSpace(_configFilePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            var directory = Path.GetDirectoryName(_configFilePath);
+            if (!string.IsNullOrWhiteSpace(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            var lockPath = $"{_configFilePath}.lock";
+            var deadline = Environment.TickCount64 + 2000;
+            while (true)
+            {
+                try
+                {
+                    return new FileStream(
+                        lockPath,
+                        FileMode.OpenOrCreate,
+                        FileAccess.ReadWrite,
+                        FileShare.None);
+                }
+                catch (IOException) when (Environment.TickCount64 < deadline)
+                {
+                    Thread.Sleep(15);
+                }
+            }
+        }
+        catch
+        {
+            // Fall back to in-process synchronization if lock file cannot be created (e.g., read-only directory).
+            return null;
         }
     }
 
