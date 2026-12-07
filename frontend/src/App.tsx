@@ -22,6 +22,7 @@ import {
   SystemFolder,
   TransferTask,
   ViewMode,
+  VolumeConnectionState,
 } from './types';
 import { Sidebar } from './components/Sidebar';
 import { WindowHeader } from './components/WindowHeader';
@@ -237,6 +238,7 @@ export const App: React.FC = () => {
   const savedNfsMountsRef = useRef<SavedNfsMount[]>([]);
   const pendingAutoMountIdsRef = useRef<Set<string>>(new Set());
   const reconnectingVolumeIdsRef = useRef<Set<string>>(new Set());
+  const nfsConnectionStatesRef = useRef<Map<string, VolumeConnectionState>>(new Map());
   const hasAutoMountedRef = useRef<boolean>(false);
   const [logDirectoryPath, setLogDirectoryPath] = useState<string | undefined>(undefined);
 
@@ -491,6 +493,20 @@ export const App: React.FC = () => {
 
         const activeIds = new Set(allVolumes.map((v) => v.id));
         const savedNfsList = savedNfsMountsRef.current;
+
+        for (const vol of allVolumes) {
+          if (vol.category === 'nfs' && !reconnectingVolumeIdsRef.current.has(vol.id)) {
+            nfsConnectionStatesRef.current.set(
+              vol.id,
+              vol.connectionState ?? (vol.mounted ? 'connected' : 'disconnected')
+            );
+          }
+        }
+        for (const trackedId of Array.from(nfsConnectionStatesRef.current.keys())) {
+          if (!activeIds.has(trackedId) && !reconnectingVolumeIdsRef.current.has(trackedId)) {
+            nfsConnectionStatesRef.current.delete(trackedId);
+          }
+        }
 
         setVolumes((prev) => {
           // Keep unmounted NFS placeholders (both from previous runtime state and persisted config)
@@ -797,17 +813,23 @@ export const App: React.FC = () => {
     const unsubscribeNfsState = filerApi.events.onNfsConnectionStateChanged(
       (evt: NfsConnectionStateChangedEvent) => {
         if (!active || !evt?.volumeId) return;
-        let disconnectedVolName: string | null = null;
+
+        const currentVol = volumesRef.current.find((vol) => vol.id === evt.volumeId);
+        const prevState =
+          nfsConnectionStatesRef.current.get(evt.volumeId) ??
+          currentVol?.connectionState;
+        nfsConnectionStatesRef.current.set(evt.volumeId, evt.state);
+
+        const disconnectedVolName =
+          evt.state === 'disconnected' &&
+          prevState !== 'disconnected' &&
+          !reconnectingVolumeIdsRef.current.has(evt.volumeId)
+            ? currentVol?.name ?? null
+            : null;
+
         setVolumes((prev) =>
           prev.map((vol) => {
             if (vol.id !== evt.volumeId) return vol;
-            if (
-              evt.state === 'disconnected' &&
-              vol.connectionState !== 'disconnected' &&
-              !reconnectingVolumeIdsRef.current.has(vol.id)
-            ) {
-              disconnectedVolName = vol.name;
-            }
             return {
               ...vol,
               connectionState: evt.state,
@@ -816,6 +838,7 @@ export const App: React.FC = () => {
             };
           })
         );
+
         if (disconnectedVolName) {
           showToast(`NFS「${disconnectedVolName}」连接已断开，可在侧边栏一键重连`);
         }
@@ -2816,6 +2839,7 @@ export const App: React.FC = () => {
 
       const startNavGeneration = navGenerationRef.current;
       reconnectingVolumeIdsRef.current.add(volumeId);
+      nfsConnectionStatesRef.current.set(volumeId, 'reconnecting');
       setVolumes((prev) =>
         prev.map((v) =>
           v.id === volumeId
@@ -2844,6 +2868,7 @@ export const App: React.FC = () => {
             reconnected = await filerApi.nfs.reconnect(volumeId);
           }
 
+          nfsConnectionStatesRef.current.set(reconnected.id, 'connected');
           savedNfsMountsRef.current = [
             ...savedNfsMountsRef.current.filter((m) => m.volumeId !== reconnected.id),
             {
@@ -2869,6 +2894,7 @@ export const App: React.FC = () => {
           showToast(`已重新连接 NFS「${reconnected.name}」`);
         } catch (err: unknown) {
           const errState = extractDirectoryError(err, '重连 NFS 共享失败');
+          nfsConnectionStatesRef.current.set(volumeId, 'disconnected');
           setVolumes((prev) =>
             prev.map((v) =>
               v.id === volumeId
