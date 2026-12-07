@@ -160,6 +160,23 @@ public enum LocalDriveType
     Network,
 }
 
+[JsonConverter(typeof(CamelCaseEnumJsonConverter<VolumeConnectionState>))]
+public enum VolumeConnectionState
+{
+    Connected,
+    Disconnected,
+    Reconnecting,
+}
+
+public sealed record NfsConnectionStateChangedEventDto
+{
+    public string VolumeId { get; init; } = string.Empty;
+    public VolumeConnectionState State { get; init; }
+    public string? Message { get; init; }
+    public string? ErrorCode { get; init; }
+    public DateTimeOffset UpdatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+}
+
 public sealed record StorageVolumeDto
 {
     public string Id { get; init; } = string.Empty;
@@ -178,6 +195,9 @@ public sealed record StorageVolumeDto
     public NfsMountConfigDto? NfsConfig { get; init; }
     public CloudMountConfigDto? CloudConfig { get; init; }
     public StorageCapabilities Capabilities { get; init; } = new();
+    public VolumeConnectionState? ConnectionState { get; init; }
+    public string? ConnectionError { get; init; }
+    public DateTimeOffset? LastCheckedAtUtc { get; init; }
 }
 
 public sealed record SystemFolderDto

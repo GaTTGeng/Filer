@@ -2,6 +2,7 @@ import {
   BridgeRpcError,
   DirectoryChangedEvent,
   hostBridge,
+  NfsConnectionStateChangedEvent,
   PingResult,
   StorageVolumesChangedEvent,
   WindowStateSnapshot,
@@ -9,6 +10,7 @@ import {
 import { INITIAL_FILES, INITIAL_VOLUMES, PREVIEW_IMAGES } from '../data/initialFileSystem';
 import {
   AppConfigSnapshot,
+  ClientErrorReport,
   CloudMountConfig,
   ConflictResolution,
   CreateDirectoryOptions,
@@ -22,6 +24,7 @@ import {
   FilePreview,
   InvalidPersistedPath,
   ListDirectoryOptions,
+  LogDiagnosticsInfo,
   NfsDiscoverExportsRequest,
   NfsDiscoverExportsResult,
   NfsMountRequest,
@@ -79,7 +82,7 @@ export function isAbortError(error: unknown): boolean {
   if (error instanceof DOMException && error.name === 'AbortError') {
     return true;
   }
-  if (error instanceof BridgeRpcError && error.code === -32018) {
+  if (error instanceof BridgeRpcError && (error.code === -32025 || error.storageError?.errorCode === 'CANCELLED')) {
     return true;
   }
   if (error instanceof Error && error.name === 'AbortError') {
@@ -148,20 +151,40 @@ export function extractDirectoryError(
 
 function mapRpcCodeToErrorCode(code: number): StorageErrorCode {
   switch (code) {
-    case -32005:
-      return 'PERMISSION_DENIED';
-    case -32004:
-      return 'PATH_NOT_FOUND';
-    case -32002:
+    case -32010:
       return 'VOLUME_NOT_FOUND';
-    case -32003:
+    case -32011:
+      return 'VOLUME_ALREADY_REGISTERED';
+    case -32012:
       return 'VOLUME_NOT_MOUNTED';
+    case -32013:
+      return 'PATH_NOT_FOUND';
+    case -32014:
+      return 'PERMISSION_DENIED';
+    case -32015:
+      return 'READ_ONLY_VOLUME';
     case -32016:
-      return 'NETWORK_TIMEOUT';
+      return 'ALREADY_EXISTS';
     case -32017:
-      return 'NETWORK_UNREACHABLE';
+      return 'NOT_A_DIRECTORY';
     case -32018:
+      return 'IS_A_DIRECTORY';
+    case -32019:
+      return 'DIRECTORY_NOT_EMPTY';
+    case -32020:
+      return 'INVALID_OPERATION';
+    case -32021:
+      return 'UNSUPPORTED_OPERATION';
+    case -32022:
+      return 'INSUFFICIENT_SPACE';
+    case -32023:
+      return 'NETWORK_TIMEOUT';
+    case -32024:
+      return 'NETWORK_UNREACHABLE';
+    case -32025:
       return 'CANCELLED';
+    case -32026:
+      return 'IO_ERROR';
     default:
       return 'UNKNOWN';
   }
@@ -1009,6 +1032,15 @@ class FilerApiService {
       if (this.isDemoMode) return this.demo.onTransferUpdated(handler);
       return hostBridge.onEvent<TransferTask>('transfer.updated', handler);
     },
+    onNfsConnectionStateChanged: (
+      handler: (evt: NfsConnectionStateChangedEvent) => void
+    ): (() => void) => {
+      if (this.isDemoMode) return () => {};
+      return hostBridge.onEvent<NfsConnectionStateChangedEvent>(
+        'nfs.connectionStateChanged',
+        handler
+      );
+    },
   };
 
   readonly windowControls = {
@@ -1304,6 +1336,70 @@ class FilerApiService {
         };
       }
       return hostBridge.nfs.resolveSymlink(address);
+    },
+    reconnect: async (volumeId: string): Promise<StorageVolume> => {
+      if (this.isDemoMode) {
+        const vol = this.demo.getVolume(volumeId);
+        const remounted = this.demo.mountNfs({
+          volumeId: vol.id,
+          displayName: vol.name.replace(/\s*\(未挂载\)$/, ''),
+          config: vol.nfsConfig ?? {
+            host: '192.168.10.88',
+            port: 2049,
+            exportPath: '/srv/datasets',
+            protocol: 'NFSv3 (TCP)',
+            uid: 1000,
+            gid: 1000,
+            privilegedSourcePort: false,
+            directoryCache: true,
+            readOnly: false,
+            authMode: 'AUTH_SYS',
+          },
+        });
+        return { ...remounted, connectionState: 'connected', connectionError: undefined };
+      }
+      const result = await hostBridge.nfs.reconnect(volumeId);
+      syncVolumeCategories([result]);
+      return result;
+    },
+    checkHealth: async (volumeId?: string): Promise<StorageVolume[]> => {
+      if (this.isDemoMode) {
+        const list = this.demo.listVolumes('nfs');
+        return volumeId ? list.filter((v) => v.id === volumeId) : list;
+      }
+      const result = await hostBridge.nfs.checkHealth(volumeId);
+      syncVolumeCategories(result);
+      return result;
+    },
+  };
+
+  readonly diagnostics = {
+    getLogInfo: async (): Promise<LogDiagnosticsInfo> => {
+      if (this.isDemoMode || !hostBridge.isDesktopHost) {
+        return {
+          logDirectory: '%LOCALAPPDATA%\\Filer\\logs',
+          retainedFileCount: 0,
+          totalSizeBytes: 0,
+          loggingEnabled: false,
+        };
+      }
+      return hostBridge.diagnostics.getLogInfo();
+    },
+    openLogDirectory: async (): Promise<{ opened: boolean; logDirectory: string }> => {
+      if (this.isDemoMode || !hostBridge.isDesktopHost) {
+        throw new Error('仅 Windows 桌面客户端支持直接打开本地日志目录（%LOCALAPPDATA%\\Filer\\logs）');
+      }
+      return hostBridge.diagnostics.openLogDirectory();
+    },
+    reportClientError: async (report: ClientErrorReport): Promise<{ logged: boolean }> => {
+      if (this.isDemoMode || !hostBridge.isDesktopHost) {
+        return { logged: false };
+      }
+      try {
+        return await hostBridge.diagnostics.reportClientError(report);
+      } catch {
+        return { logged: false };
+      }
     },
   };
 

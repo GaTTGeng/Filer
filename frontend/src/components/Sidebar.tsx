@@ -16,6 +16,8 @@ import {
   Plus,
   Power,
   PlugZap,
+  RefreshCw,
+  Loader2,
   X,
 } from 'lucide-react';
 import {
@@ -39,6 +41,7 @@ interface SidebarProps {
   onToggleSection?: (key: keyof SidebarSectionCollapsed) => void;
   onNavigate: (loc: SpecialLocation) => void;
   onToggleMount: (volumeId: string) => void;
+  onReconnectVolume?: (volumeId: string) => void;
   onRemoveSavedVolume?: (volumeId: string) => void;
   onOpenMountModal: (defaultTab: 'nfs' | 'cloud') => void;
   onDropOnVolume: (targetVolumeId: string, draggedIds: string[]) => void;
@@ -54,6 +57,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleSection,
   onNavigate,
   onToggleMount,
+  onReconnectVolume,
   onRemoveSavedVolume,
   onOpenMountModal,
   onDropOnVolume,
@@ -140,6 +144,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const freeBytes = Math.max(0, vol.totalBytes - vol.usedBytes);
     const isDropTarget = dragOverId === vol.id;
 
+    const isNfs = vol.category === 'nfs';
+    const nfsState = isNfs
+      ? vol.connectionState ?? (vol.mounted ? 'connected' : 'disconnected')
+      : undefined;
+    const isNfsReconnecting = isNfs && nfsState === 'reconnecting';
+    const isNfsDisconnected = isNfs && vol.mounted && nfsState === 'disconnected';
+    const isNfsConnected = isNfs && vol.mounted && nfsState === 'connected';
+    const canDropOnVol = vol.mounted && !isNfsDisconnected && !isNfsReconnecting;
+
     const IconComponent =
       vol.category === 'local'
         ? vol.driveType === 'removable'
@@ -160,15 +173,43 @@ export const Sidebar: React.FC<SidebarProps> = ({
             : 'text-neutral-500 dark:text-neutral-400'
         : vol.category === 'cloud'
           ? 'text-sky-600 dark:text-sky-400'
-          : vol.mounted
-            ? 'text-[#007AFF] dark:text-[#409CFF]'
-            : 'text-neutral-400 dark:text-neutral-500';
+          : isNfsDisconnected
+            ? 'text-rose-500 dark:text-rose-400'
+            : isNfsReconnecting
+              ? 'text-amber-500 dark:text-amber-400'
+              : vol.mounted
+                ? 'text-[#007AFF] dark:text-[#409CFF]'
+                : 'text-neutral-400 dark:text-neutral-500';
+
+    const nfsStatusDot = isNfs ? (
+      isNfsReconnecting ? (
+        <span
+          className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0"
+          title="正在重连 NFS 服务端..."
+        />
+      ) : isNfsConnected ? (
+        <span
+          className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+          title="NFS 已连接"
+        />
+      ) : isNfsDisconnected ? (
+        <span
+          className="w-2 h-2 rounded-full bg-rose-500 shrink-0"
+          title={vol.connectionError || 'NFS 连接已断开'}
+        />
+      ) : (
+        <span
+          className="w-2 h-2 rounded-full bg-neutral-400 dark:bg-neutral-500 shrink-0"
+          title="未挂载"
+        />
+      )
+    ) : null;
 
     return (
       <div
         key={vol.id}
         onDragOver={(e) => {
-          if (!vol.mounted) return;
+          if (!canDropOnVol) return;
           e.preventDefault();
           setDragOverId(vol.id);
         }}
@@ -176,7 +217,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         onDrop={(e) => {
           e.preventDefault();
           setDragOverId(null);
-          if (!vol.mounted) return;
+          if (!canDropOnVol) return;
           const raw = e.dataTransfer.getData('application/x-findawin-ids');
           if (raw) {
             try {
@@ -193,8 +234,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           role="button"
           tabIndex={0}
           onClick={() => {
+            if (isNfsReconnecting) return;
             if (vol.mounted) {
               onNavigate({ type: 'folder', address: volAddress });
+            } else if (isNfs && onReconnectVolume) {
+              onReconnectVolume(vol.id);
             } else {
               onToggleMount(vol.id);
             }
@@ -202,8 +246,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
+              if (isNfsReconnecting) return;
               if (vol.mounted) {
                 onNavigate({ type: 'folder', address: volAddress });
+              } else if (isNfs && onReconnectVolume) {
+                onReconnectVolume(vol.id);
               } else {
                 onToggleMount(vol.id);
               }
@@ -211,24 +258,47 @@ export const Sidebar: React.FC<SidebarProps> = ({
           }}
           className={getItemClass(active, isDropTarget)}
         >
-          <IconComponent className={`w-4 h-4 shrink-0 ${iconTint}`} strokeWidth={1.85} />
+          <div className="relative shrink-0">
+            <IconComponent className={`w-4 h-4 ${iconTint}`} strokeWidth={1.85} />
+            {nfsStatusDot && (
+              <span className="absolute -bottom-0.5 -right-0.5 flex items-center justify-center rounded-full ring-[1.5px] ring-[#F3F4F6] dark:ring-[#1C1D20]">
+                {nfsStatusDot}
+              </span>
+            )}
+          </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-1">
               <span
                 className={`truncate ${
-                  !vol.mounted ? 'text-neutral-400 dark:text-neutral-500' : ''
+                  !vol.mounted
+                    ? 'text-neutral-400 dark:text-neutral-500'
+                    : isNfsDisconnected
+                      ? 'text-rose-700 dark:text-rose-300'
+                      : ''
                 }`}
               >
                 {vol.name}
               </span>
+              {isNfsReconnecting && (
+                <span className="shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                  重连中
+                </span>
+              )}
+              {isNfsDisconnected && (
+                <Tooltip label={vol.connectionError || 'NFS 连接已断开，点击右侧按钮一键重连'} placement="right">
+                  <span className="shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                    已断开
+                  </span>
+                </Tooltip>
+              )}
             </div>
             <div className="mt-0.5 flex items-center justify-between gap-2 text-[10.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
               <span className="truncate">{vol.subtitle}</span>
-              {vol.mounted && hasCapacity && (
+              {vol.mounted && hasCapacity && !isNfsDisconnected && (
                 <span className="shrink-0 opacity-80">{formatCapacity(freeBytes)} 空闲</span>
               )}
             </div>
-            {vol.mounted && hasCapacity && (
+            {vol.mounted && hasCapacity && !isNfsDisconnected && (
               <div className="mt-1 h-[3px] w-full rounded-full bg-black/[0.07] dark:bg-white/[0.09] overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all duration-300 ${
@@ -248,27 +318,53 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           {vol.category !== 'local' && (
             <div className="flex items-center gap-0.5 shrink-0">
-              <Tooltip label={vol.mounted ? '卸载该存储卷' : '立即挂载该存储卷'} placement="right">
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleMount(vol.id);
-                  }}
-                  className={`shrink-0 p-1 rounded-md transition-colors cursor-pointer ${
-                    vol.mounted
-                      ? 'opacity-0 group-hover:opacity-100 focus:opacity-100 text-neutral-400 hover:text-neutral-800 dark:hover:text-white hover:bg-black/[0.08] dark:hover:bg-white/[0.12]'
-                      : 'text-[#007AFF] dark:text-[#409CFF] hover:bg-[#007AFF]/12'
-                  }`}
-                >
-                  {vol.mounted ? (
-                    <Power className="w-3.5 h-3.5" />
-                  ) : (
-                    <PlugZap className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </Tooltip>
-              {!vol.mounted && vol.category === 'nfs' && onRemoveSavedVolume && (
+              {isNfs && isNfsReconnecting ? (
+                <span className="p-1 text-amber-500 dark:text-amber-400" title="正在重新连接...">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                </span>
+              ) : isNfs && isNfsDisconnected && onReconnectVolume ? (
+                <Tooltip label="一键重连 NFS（保留当前配置）" placement="right">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onReconnectVolume(vol.id);
+                    }}
+                    className="shrink-0 p-1 rounded-md text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  </button>
+                </Tooltip>
+              ) : null}
+
+              {!isNfsReconnecting && (
+                <Tooltip label={vol.mounted ? '卸载该存储卷' : '一键重新挂载该存储卷'} placement="right">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!vol.mounted && isNfs && onReconnectVolume) {
+                        onReconnectVolume(vol.id);
+                      } else {
+                        onToggleMount(vol.id);
+                      }
+                    }}
+                    className={`shrink-0 p-1 rounded-md transition-colors cursor-pointer ${
+                      vol.mounted
+                        ? 'opacity-0 group-hover:opacity-100 focus:opacity-100 text-neutral-400 hover:text-neutral-800 dark:hover:text-white hover:bg-black/[0.08] dark:hover:bg-white/[0.12]'
+                        : 'text-[#007AFF] dark:text-[#409CFF] hover:bg-[#007AFF]/12'
+                    }`}
+                  >
+                    {vol.mounted ? (
+                      <Power className="w-3.5 h-3.5" />
+                    ) : (
+                      <PlugZap className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </Tooltip>
+              )}
+
+              {!vol.mounted && !isNfsReconnecting && isNfs && onRemoveSavedVolume && (
                 <Tooltip label="移除已保存的挂载记录" placement="right">
                   <button
                     type="button"

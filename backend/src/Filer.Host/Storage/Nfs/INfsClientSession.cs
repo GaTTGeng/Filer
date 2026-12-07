@@ -183,10 +183,14 @@ public sealed class NfsSharpClientFactory : INfsClientFactory
     public static readonly TimeSpan DefaultCommandTimeout = TimeSpan.FromSeconds(20);
 
     private readonly TimeSpan _commandTimeout;
+    private readonly Microsoft.Extensions.Logging.ILoggerFactory? _loggerFactory;
 
-    public NfsSharpClientFactory(TimeSpan? commandTimeout = null)
+    public NfsSharpClientFactory(
+        TimeSpan? commandTimeout = null,
+        Microsoft.Extensions.Logging.ILoggerFactory? loggerFactory = null)
     {
         _commandTimeout = commandTimeout ?? DefaultCommandTimeout;
+        _loggerFactory = loggerFactory;
     }
 
     public INfsClientSession CreateSession(NfsMountConfigDto config)
@@ -201,6 +205,11 @@ public sealed class NfsSharpClientFactory : INfsClientFactory
             .WithPortmapPort(normalized.PortmapPort)
             .WithDirectoryCache(normalized.DirectoryCache)
             .WithCommandTimeout(_commandTimeout);
+
+        if (_loggerFactory is not null)
+        {
+            builder.WithLogger(_loggerFactory.CreateLogger("NfsSharp.Client"));
+        }
 
         return new NfsSharpClientSession(builder.Build());
     }

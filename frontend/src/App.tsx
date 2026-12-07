@@ -22,6 +22,7 @@ import {
   SystemFolder,
   TransferTask,
   ViewMode,
+  VolumeConnectionState,
 } from './types';
 import { Sidebar } from './components/Sidebar';
 import { WindowHeader } from './components/WindowHeader';
@@ -37,6 +38,7 @@ import { ConflictDialog } from './components/ConflictDialog';
 import {
   BridgeRpcError,
   DirectoryChangedEvent,
+  NfsConnectionStateChangedEvent,
   StorageVolumesChangedEvent,
   WindowStateSnapshot,
 } from './bridge/hostBridge';
@@ -235,7 +237,10 @@ export const App: React.FC = () => {
   const recentsRevisionRef = useRef<number>(0);
   const savedNfsMountsRef = useRef<SavedNfsMount[]>([]);
   const pendingAutoMountIdsRef = useRef<Set<string>>(new Set());
+  const reconnectingVolumeIdsRef = useRef<Set<string>>(new Set());
+  const nfsConnectionStatesRef = useRef<Map<string, VolumeConnectionState>>(new Map());
   const hasAutoMountedRef = useRef<boolean>(false);
+  const [logDirectoryPath, setLogDirectoryPath] = useState<string | undefined>(undefined);
 
   const [posixUpdatingNodeId, setPosixUpdatingNodeId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('list');
@@ -489,6 +494,20 @@ export const App: React.FC = () => {
         const activeIds = new Set(allVolumes.map((v) => v.id));
         const savedNfsList = savedNfsMountsRef.current;
 
+        for (const vol of allVolumes) {
+          if (vol.category === 'nfs' && !reconnectingVolumeIdsRef.current.has(vol.id)) {
+            nfsConnectionStatesRef.current.set(
+              vol.id,
+              vol.connectionState ?? (vol.mounted ? 'connected' : 'disconnected')
+            );
+          }
+        }
+        for (const trackedId of Array.from(nfsConnectionStatesRef.current.keys())) {
+          if (!activeIds.has(trackedId) && !reconnectingVolumeIdsRef.current.has(trackedId)) {
+            nfsConnectionStatesRef.current.delete(trackedId);
+          }
+        }
+
         setVolumes((prev) => {
           // Keep unmounted NFS placeholders (both from previous runtime state and persisted config)
           // so the user can one-click remount them.
@@ -640,8 +659,9 @@ export const App: React.FC = () => {
               }
               const volId = tab.location.address.volumeId;
               const stillMountedOrPending =
-                allVolumes.some((v) => v.id === volId && v.mounted) ||
-                pendingAutoMountIdsRef.current.has(volId);
+                allVolumes.some((v) => v.id === volId && (v.mounted || v.category === 'nfs')) ||
+                pendingAutoMountIdsRef.current.has(volId) ||
+                reconnectingVolumeIdsRef.current.has(volId);
               if (stillMountedOrPending) {
                 return remainingSelected.length === tab.selectedAddresses.length
                   ? tab
@@ -790,11 +810,55 @@ export const App: React.FC = () => {
       void syncAllVolumes(false);
     });
 
+    const unsubscribeNfsState = filerApi.events.onNfsConnectionStateChanged(
+      (evt: NfsConnectionStateChangedEvent) => {
+        if (!active || !evt?.volumeId) return;
+
+        const currentVol = volumesRef.current.find((vol) => vol.id === evt.volumeId);
+        const prevState =
+          nfsConnectionStatesRef.current.get(evt.volumeId) ??
+          currentVol?.connectionState;
+        nfsConnectionStatesRef.current.set(evt.volumeId, evt.state);
+
+        const disconnectedVolName =
+          evt.state === 'disconnected' &&
+          prevState !== 'disconnected' &&
+          !reconnectingVolumeIdsRef.current.has(evt.volumeId)
+            ? currentVol?.name ?? null
+            : null;
+
+        setVolumes((prev) =>
+          prev.map((vol) => {
+            if (vol.id !== evt.volumeId) return vol;
+            return {
+              ...vol,
+              connectionState: evt.state,
+              connectionError: evt.state === 'connected' ? undefined : evt.message,
+              lastCheckedAtUtc: evt.updatedAtUtc,
+            };
+          })
+        );
+
+        if (disconnectedVolName) {
+          showToast(`NFS「${disconnectedVolName}」连接已断开，可在侧边栏一键重连`);
+        }
+      }
+    );
+
     if (isDesktopHost) {
       filerApi.windowControls
         .getState()
         .then((state) => {
           if (active) setIsMaximized(state.isMaximized);
+        })
+        .catch(() => {});
+
+      filerApi.diagnostics
+        .getLogInfo()
+        .then((info) => {
+          if (active && info.logDirectory) {
+            setLogDirectoryPath(info.logDirectory);
+          }
         })
         .catch(() => {});
 
@@ -808,8 +872,9 @@ export const App: React.FC = () => {
       active = false;
       unsubscribeWindow();
       unsubscribeVolumes();
+      unsubscribeNfsState();
     };
-  }, [isDesktopHost, syncAllVolumes, refreshRecycleBinInfo]);
+  }, [isDesktopHost, syncAllVolumes, refreshRecycleBinInfo, showToast]);
 
   const handleMinimizeWindow = useCallback(() => {
     if (isDesktopHost) {
@@ -2766,6 +2831,108 @@ export const App: React.FC = () => {
     [volumes, isDemoMode, syncAllVolumes, navigateTo, showToast]
   );
 
+  const handleReconnectNfs = useCallback(
+    (volumeId: string) => {
+      const target = volumesRef.current.find((v) => v.id === volumeId);
+      if (!target || target.category !== 'nfs') return;
+      if (reconnectingVolumeIdsRef.current.has(volumeId)) return;
+
+      const startNavGeneration = navGenerationRef.current;
+      reconnectingVolumeIdsRef.current.add(volumeId);
+      nfsConnectionStatesRef.current.set(volumeId, 'reconnecting');
+      setVolumes((prev) =>
+        prev.map((v) =>
+          v.id === volumeId
+            ? {
+                ...v,
+                connectionState: 'reconnecting',
+                connectionError: undefined,
+              }
+            : v
+        )
+      );
+
+      void (async () => {
+        try {
+          let reconnected: StorageVolume;
+          if (target.mounted) {
+            reconnected = await filerApi.nfs.reconnect(volumeId);
+          } else if (target.nfsConfig) {
+            const cleanName = target.name.replace(/\s*\(未挂载\)$/, '');
+            reconnected = await filerApi.nfs.mount({
+              volumeId: target.id,
+              displayName: cleanName,
+              config: target.nfsConfig,
+            });
+          } else {
+            reconnected = await filerApi.nfs.reconnect(volumeId);
+          }
+
+          nfsConnectionStatesRef.current.set(reconnected.id, 'connected');
+          savedNfsMountsRef.current = [
+            ...savedNfsMountsRef.current.filter((m) => m.volumeId !== reconnected.id),
+            {
+              volumeId: reconnected.id,
+              displayName: reconnected.name,
+              config: reconnected.nfsConfig ?? target.nfsConfig!,
+              autoMount: true,
+              lastMountedAtUtc: new Date().toISOString(),
+            },
+          ];
+
+          await syncAllVolumes(false);
+          const currentActiveFolder = activeFolderRef.current;
+          if (currentActiveFolder && currentActiveFolder.address.volumeId === volumeId) {
+            setDirectoryError(null);
+            await refreshDirectory(currentActiveFolder.address, {
+              silentError: false,
+              forceLoading: true,
+            });
+          } else if (!target.mounted && navGenerationRef.current === startNavGeneration) {
+            navigateTo({ type: 'folder', address: getVolumeRootAddress(reconnected) });
+          }
+          showToast(`已重新连接 NFS「${reconnected.name}」`);
+        } catch (err: unknown) {
+          const errState = extractDirectoryError(err, '重连 NFS 共享失败');
+          nfsConnectionStatesRef.current.set(volumeId, 'disconnected');
+          setVolumes((prev) =>
+            prev.map((v) =>
+              v.id === volumeId
+                ? {
+                    ...v,
+                    connectionState: 'disconnected',
+                    connectionError: errState.message,
+                  }
+                : v
+            )
+          );
+          const currentActiveFolder = activeFolderRef.current;
+          if (currentActiveFolder && currentActiveFolder.address.volumeId === volumeId) {
+            setDirectoryError(errState);
+          }
+          showToast(errState.message);
+        } finally {
+          reconnectingVolumeIdsRef.current.delete(volumeId);
+        }
+      })();
+    },
+    [navigateTo, refreshDirectory, showToast, syncAllVolumes]
+  );
+
+  const handleOpenLogDirectory = useCallback(() => {
+    void (async () => {
+      try {
+        const res = await filerApi.diagnostics.openLogDirectory();
+        if (res.logDirectory) {
+          setLogDirectoryPath(res.logDirectory);
+        }
+        showToast(`已打开日志目录：${res.logDirectory}`);
+      } catch (err: unknown) {
+        showToast(err instanceof Error ? err.message : '打开日志目录失败');
+      }
+    })();
+  }, [showToast]);
+
   const handleRemoveSavedVolume = useCallback(
     (volumeId: string) => {
       void (async () => {
@@ -2997,6 +3164,20 @@ export const App: React.FC = () => {
     window.location.href = url.toString();
   }, []);
 
+  const activeNfsVolume =
+    activeTab.location.type === 'folder' && locationInfo.volume?.category === 'nfs'
+      ? locationInfo.volume
+      : undefined;
+  const canReconnectActiveNfs = Boolean(
+    activeNfsVolume &&
+      (!activeNfsVolume.mounted ||
+        activeNfsVolume.connectionState === 'disconnected' ||
+        activeError?.code === 'NETWORK_UNREACHABLE' ||
+        activeError?.code === 'NETWORK_TIMEOUT' ||
+        activeError?.code === 'VOLUME_NOT_MOUNTED')
+  );
+  const reconnectingActiveNfs = activeNfsVolume?.connectionState === 'reconnecting';
+
   const canCreateFolderInActiveDir =
     activeTab.location.type === 'folder' &&
     !locationInfo.volume?.readOnly &&
@@ -3034,6 +3215,7 @@ export const App: React.FC = () => {
             }
             onNavigate={navigateTo}
             onToggleMount={handleToggleMount}
+            onReconnectVolume={handleReconnectNfs}
             onRemoveSavedVolume={handleRemoveSavedVolume}
             onOpenMountModal={(tab) => setMountModal({ open: true, tab })}
             onDropOnVolume={(targetVolId, draggedIds) => {
@@ -3066,6 +3248,7 @@ export const App: React.FC = () => {
             darkMode={darkMode}
             restoreTabsOnStartup={restoreTabsOnStartup}
             rememberWindowBounds={rememberWindowBounds}
+            logDirectoryPath={logDirectoryPath}
             isDesktopHost={isDesktopHost}
             isDemoMode={isDemoMode}
             isMaximized={isMaximized}
@@ -3101,6 +3284,7 @@ export const App: React.FC = () => {
             onToggleDarkMode={() => setDarkMode((d) => !d)}
             onToggleRestoreTabs={() => setRestoreTabsOnStartup((v) => !v)}
             onToggleRememberWindowBounds={() => setRememberWindowBounds((v) => !v)}
+            onOpenLogDirectory={handleOpenLogDirectory}
             onMinimizeWindow={handleMinimizeWindow}
             onToggleMaximize={handleToggleMaximize}
             onCloseWindow={handleCloseWindow}
@@ -3132,7 +3316,15 @@ export const App: React.FC = () => {
               canGoParent={Boolean(activeParentAddress)}
               canCreateFolder={canCreateFolderInActiveDir}
               canEnterDemoMode={!isDesktopHost && !isDemoMode && Boolean(bootstrapError)}
+              canReconnectNfs={canReconnectActiveNfs}
+              reconnectingNfs={reconnectingActiveNfs}
               onRetry={handleRetryActiveView}
+              onReconnectNfs={
+                activeNfsVolume
+                  ? () => handleReconnectNfs(activeNfsVolume.id)
+                  : undefined
+              }
+              onOpenLogDirectory={isDesktopHost ? handleOpenLogDirectory : undefined}
               onGoParent={() => {
                 if (activeParentAddress) {
                   navigateTo({ type: 'folder', address: activeParentAddress });
