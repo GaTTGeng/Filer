@@ -16,8 +16,15 @@ import {
   Plus,
   Power,
   PlugZap,
+  X,
 } from 'lucide-react';
-import { SpecialLocation, StorageAddress, StorageVolume, SystemFolder } from '../types';
+import {
+  SidebarSectionCollapsed,
+  SpecialLocation,
+  StorageAddress,
+  StorageVolume,
+  SystemFolder,
+} from '../types';
 import { formatCapacity } from '../utils/format';
 import { STORAGE_ROOT_PATH, storageAddressesEqual } from '../utils/storagePath';
 import { Tooltip } from './Tooltip';
@@ -28,8 +35,11 @@ interface SidebarProps {
   volumesLoading?: boolean;
   activeLocation: SpecialLocation;
   trashCount: number;
+  collapsedSections?: SidebarSectionCollapsed;
+  onToggleSection?: (key: keyof SidebarSectionCollapsed) => void;
   onNavigate: (loc: SpecialLocation) => void;
   onToggleMount: (volumeId: string) => void;
+  onRemoveSavedVolume?: (volumeId: string) => void;
   onOpenMountModal: (defaultTab: 'nfs' | 'cloud') => void;
   onDropOnVolume: (targetVolumeId: string, draggedIds: string[]) => void;
 }
@@ -40,21 +50,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
   volumesLoading = false,
   activeLocation,
   trashCount,
+  collapsedSections,
+  onToggleSection,
   onNavigate,
   onToggleMount,
+  onRemoveSavedVolume,
   onOpenMountModal,
   onDropOnVolume,
 }) => {
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({
+  const [localCollapsed, setLocalCollapsed] = useState<SidebarSectionCollapsed>({
     favorites: false,
     local: false,
     cloud: false,
     nfs: false,
   });
+  const collapsed = collapsedSections ?? localCollapsed;
   const [dragOverId, setDragOverId] = useState<string | null>(null);
 
-  const toggleSection = (key: string) => {
-    setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
+  const toggleSection = (key: keyof SidebarSectionCollapsed) => {
+    if (onToggleSection) {
+      onToggleSection(key);
+    } else {
+      setLocalCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
+    }
   };
 
   const localVolumes = volumes.filter((v) => v.category === 'local');
@@ -77,7 +95,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }`;
 
   const renderSectionHeader = (
-    key: string,
+    key: keyof SidebarSectionCollapsed,
     label: string,
     onQuickAdd?: () => void,
     addTitle?: string
@@ -229,26 +247,42 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
 
           {vol.category !== 'local' && (
-            <Tooltip label={vol.mounted ? '卸载该存储卷' : '立即挂载该存储卷'} placement="right">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleMount(vol.id);
-                }}
-                className={`shrink-0 p-1 rounded-md transition-colors cursor-pointer ${
-                  vol.mounted
-                    ? 'opacity-0 group-hover:opacity-100 focus:opacity-100 text-neutral-400 hover:text-neutral-800 dark:hover:text-white hover:bg-black/[0.08] dark:hover:bg-white/[0.12]'
-                    : 'text-[#007AFF] dark:text-[#409CFF] hover:bg-[#007AFF]/12'
-                }`}
-              >
-                {vol.mounted ? (
-                  <Power className="w-3.5 h-3.5" />
-                ) : (
-                  <PlugZap className="w-3.5 h-3.5" />
-                )}
-              </button>
-            </Tooltip>
+            <div className="flex items-center gap-0.5 shrink-0">
+              <Tooltip label={vol.mounted ? '卸载该存储卷' : '立即挂载该存储卷'} placement="right">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleMount(vol.id);
+                  }}
+                  className={`shrink-0 p-1 rounded-md transition-colors cursor-pointer ${
+                    vol.mounted
+                      ? 'opacity-0 group-hover:opacity-100 focus:opacity-100 text-neutral-400 hover:text-neutral-800 dark:hover:text-white hover:bg-black/[0.08] dark:hover:bg-white/[0.12]'
+                      : 'text-[#007AFF] dark:text-[#409CFF] hover:bg-[#007AFF]/12'
+                  }`}
+                >
+                  {vol.mounted ? (
+                    <Power className="w-3.5 h-3.5" />
+                  ) : (
+                    <PlugZap className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </Tooltip>
+              {!vol.mounted && vol.category === 'nfs' && onRemoveSavedVolume && (
+                <Tooltip label="移除已保存的挂载记录" placement="right">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemoveSavedVolume(vol.id);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 focus:opacity-100 shrink-0 p-1 rounded-md text-neutral-400 hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </Tooltip>
+              )}
+            </div>
           )}
         </div>
       </div>

@@ -1,9 +1,12 @@
+using System.ComponentModel;
 using System.IO;
 using System.Net;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Media;
 using Filer.Desktop.Interop;
 using Filer.Host.Bridge;
+using Filer.Host.Config;
 using Filer.Host.Host;
 using Filer.Host.Server;
 using Filer.Host.Storage;
@@ -16,6 +19,7 @@ namespace Filer.Desktop;
 public partial class MainWindow : Window
 {
     private readonly string[] _launchArgs;
+    private readonly AppConfigStore _appConfigStore;
     private readonly WpfWindowController _windowController;
     private readonly StorageRegistry _storageRegistry;
     private readonly LocalVolumeManager _localVolumeManager;
@@ -27,12 +31,16 @@ public partial class MainWindow : Window
     private readonly LoopbackBridgeServer _loopbackServer;
 
     private FrontendTarget? _frontendTarget;
+    private bool _restoreMaximizedOnInit;
 
     public MainWindow(string[]? launchArgs = null)
     {
         InitializeComponent();
 
         _launchArgs = launchArgs ?? [];
+        _appConfigStore = new AppConfigStore();
+        ApplyInitialConfig();
+
         Win32WindowInterop.AttachWorkAreaMaximizationHook(this);
 
         _windowController = new WpfWindowController(this);
@@ -49,14 +57,95 @@ public partial class MainWindow : Window
             _localVolumeManager,
             _systemFolderResolver,
             streamRegistry: _streamRegistry,
-            nfsVolumeManager: _nfsVolumeManager);
+            nfsVolumeManager: _nfsVolumeManager,
+            appConfigStore: _appConfigStore);
         _deviceChangeMonitor = new DeviceChangeMonitor(this, () => _localVolumeManager.ScheduleRefresh());
         _loopbackServer = new LoopbackBridgeServer(_dispatcher, _streamRegistry);
 
         _dispatcher.EventPublished += OnBridgeEventPublished;
 
+        SourceInitialized += OnSourceInitialized;
         Loaded += OnLoadedAsync;
+        Closing += OnClosing;
         Closed += OnClosed;
+    }
+
+    private void ApplyInitialConfig()
+    {
+        var snapshot = _appConfigStore.GetSnapshot();
+
+        if (snapshot.Ui.DarkMode)
+        {
+            Background = new SolidColorBrush(Color.FromRgb(0x1E, 0x1E, 0x1E));
+        }
+
+        if (!snapshot.Ui.RememberWindowBounds || snapshot.WindowBounds is not { } bounds)
+        {
+            return;
+        }
+
+        var virtualLeft = SystemParameters.VirtualScreenLeft;
+        var virtualTop = SystemParameters.VirtualScreenTop;
+        var virtualWidth = Math.Max(SystemParameters.VirtualScreenWidth, MinWidth);
+        var virtualHeight = Math.Max(SystemParameters.VirtualScreenHeight, MinHeight);
+
+        var width = Math.Clamp(bounds.Width, MinWidth, virtualWidth);
+        var height = Math.Clamp(bounds.Height, MinHeight, virtualHeight);
+        var maxLeft = virtualLeft + virtualWidth - Math.Min(width, 200);
+        var maxTop = virtualTop + virtualHeight - Math.Min(height, 120);
+        var left = Math.Clamp(bounds.Left, virtualLeft, Math.Max(virtualLeft, maxLeft));
+        var top = Math.Clamp(bounds.Top, virtualTop, Math.Max(virtualTop, maxTop));
+
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Left = left;
+        Top = top;
+        Width = width;
+        Height = height;
+        _restoreMaximizedOnInit = bounds.IsMaximized;
+    }
+
+    private void OnSourceInitialized(object? sender, EventArgs e)
+    {
+        if (_restoreMaximizedOnInit)
+        {
+            _restoreMaximizedOnInit = false;
+            WindowState = WindowState.Maximized;
+        }
+    }
+
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        try
+        {
+            var snapshot = _appConfigStore.GetSnapshot();
+            if (!snapshot.Ui.RememberWindowBounds)
+            {
+                return;
+            }
+
+            var isMaximized = WindowState == WindowState.Maximized;
+            var rect = WindowState == WindowState.Normal
+                ? new Rect(Left, Top, ActualWidth > 0 ? ActualWidth : Width, ActualHeight > 0 ? ActualHeight : Height)
+                : RestoreBounds;
+
+            if (rect.IsEmpty || rect.Width < 400 || rect.Height < 300)
+            {
+                return;
+            }
+
+            _appConfigStore.UpdateWindowBounds(new WindowBoundsDto
+            {
+                Left = Math.Round(rect.Left, 1),
+                Top = Math.Round(rect.Top, 1),
+                Width = Math.Round(rect.Width, 1),
+                Height = Math.Round(rect.Height, 1),
+                IsMaximized = isMaximized,
+            });
+        }
+        catch
+        {
+            // Never block window shutdown if config save fails.
+        }
     }
 
     private async void OnLoadedAsync(object sender, RoutedEventArgs e)

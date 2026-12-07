@@ -385,3 +385,99 @@ export interface ContextMenuState {
   y: number;
   targetNodeId: string | null; // null means empty canvas area
 }
+
+export interface SidebarSectionCollapsed {
+  favorites: boolean;
+  local: boolean;
+  cloud: boolean;
+  nfs: boolean;
+}
+
+export interface UiPreferences {
+  viewMode: ViewMode;
+  sortField: SortField;
+  sortDirection: SortDirection;
+  darkMode: boolean;
+  sidebarCollapsed: boolean;
+  sidebarSections: SidebarSectionCollapsed;
+  inspectorOpen: boolean;
+  restoreTabsOnStartup: boolean;
+  rememberWindowBounds: boolean;
+}
+
+export type UiPreferencesPatch = Partial<UiPreferences>;
+
+export interface SavedNfsMount {
+  volumeId: string;
+  displayName: string;
+  config: NfsMountConfig;
+  autoMount: boolean;
+  credentialKey?: string;
+  lastMountedAtUtc?: string;
+}
+
+export interface PersistedPathEntry {
+  volumeId: string;
+  path: string;
+  displayName?: string;
+  kind?: FileKind;
+  updatedAtUtc?: string;
+}
+
+export interface PersistedTab {
+  type: 'folder' | 'recents' | 'favorites' | 'trash';
+  volumeId?: string;
+  path?: string;
+}
+
+export interface SessionState {
+  tabs: PersistedTab[];
+  activeTabIndex: number;
+}
+
+export interface WindowBounds {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  isMaximized: boolean;
+}
+
+export interface CredentialSummary {
+  key: string;
+  label?: string;
+  scheme: string;
+  updatedAtUtc: string;
+}
+
+export interface AppConfigSnapshot {
+  schemaVersion: number;
+  ui: UiPreferences;
+  savedNfsMounts: SavedNfsMount[];
+  favorites: PersistedPathEntry[];
+  recents: PersistedPathEntry[];
+  session: SessionState;
+  windowBounds?: WindowBounds;
+  credentials: CredentialSummary[];
+  recoveredFromCorruption: boolean;
+  backupFilePath?: string;
+  warningMessage?: string;
+}
+
+export type InvalidPersistedPathReason =
+  | 'volume_not_mounted'
+  | 'not_found'
+  | 'permission_denied'
+  | 'error';
+
+export interface InvalidPersistedPath {
+  entry: PersistedPathEntry;
+  reason: InvalidPersistedPathReason;
+  message?: string;
+}
+
+export interface ResolvePersistedPathsResult {
+  valid: FileNode[];
+  invalid: InvalidPersistedPath[];
+}
+

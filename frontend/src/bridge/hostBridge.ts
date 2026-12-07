@@ -1,7 +1,9 @@
 import {
+  AppConfigSnapshot,
   ConflictResolution,
   CreateDirectoryOptions,
   CreateFileOptions,
+  CredentialSummary,
   DeleteOptions,
   DirectoryChangedEvent,
   DirectoryListing,
@@ -15,7 +17,11 @@ import {
   NfsResolvedSymlink,
   NfsSetPosixModeRequest,
   NfsVolumeStat,
+  PersistedPathEntry,
   RecycleBinInfo,
+  ResolvePersistedPathsResult,
+  SavedNfsMount,
+  SessionState,
   StorageAddress,
   StorageCategory,
   StorageErrorPayload,
@@ -25,6 +31,9 @@ import {
   SystemFolder,
   TransferEnqueueRequest,
   TransferTask,
+  UiPreferences,
+  UiPreferencesPatch,
+  WindowBounds,
 } from '../types';
 
 export type { DirectoryChangedEvent };
@@ -584,6 +593,45 @@ export class HostBridgeClient {
       this.call<{ cleared: number }>('transfer.clearCompleted', {
         includeFailedAndCancelled,
       }),
+  };
+
+  readonly appConfig = {
+    get: (): Promise<AppConfigSnapshot> =>
+      this.call<AppConfigSnapshot>('config.get'),
+    updateUi: (patch: UiPreferencesPatch): Promise<UiPreferences> =>
+      this.call<UiPreferences>('config.updateUi', patch),
+    saveNfsMount: (mount: SavedNfsMount): Promise<SavedNfsMount[]> =>
+      this.call<SavedNfsMount[]>('config.saveNfsMount', mount),
+    removeNfsMount: (
+      volumeId: string
+    ): Promise<{ removed: boolean; volumeId: string }> =>
+      this.call<{ removed: boolean; volumeId: string }>('config.removeNfsMount', {
+        volumeId,
+      }),
+    setFavorites: (entries: PersistedPathEntry[]): Promise<PersistedPathEntry[]> =>
+      this.call<PersistedPathEntry[]>('config.setFavorites', { entries }),
+    setRecents: (entries: PersistedPathEntry[]): Promise<PersistedPathEntry[]> =>
+      this.call<PersistedPathEntry[]>('config.setRecents', { entries }),
+    updateSession: (session: SessionState): Promise<SessionState> =>
+      this.call<SessionState>('config.updateSession', session),
+    updateWindowBounds: (bounds: WindowBounds | null): Promise<WindowBounds | null> =>
+      this.call<WindowBounds | null>('config.updateWindowBounds', bounds),
+    resolvePaths: (entries: PersistedPathEntry[]): Promise<ResolvePersistedPathsResult> =>
+      this.call<ResolvePersistedPathsResult>('config.resolvePaths', { entries }),
+    setCredential: (
+      key: string,
+      secret: string,
+      label?: string
+    ): Promise<CredentialSummary> =>
+      this.call<CredentialSummary>('config.setCredential', {
+        key,
+        secret,
+        ...(label ? { label } : {}),
+      }),
+    hasCredential: (key: string): Promise<{ key: string; exists: boolean }> =>
+      this.call<{ key: string; exists: boolean }>('config.hasCredential', { key }),
+    deleteCredential: (key: string): Promise<{ key: string; deleted: boolean }> =>
+      this.call<{ key: string; deleted: boolean }>('config.deleteCredential', { key }),
   };
 }
 

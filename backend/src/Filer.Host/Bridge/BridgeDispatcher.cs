@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Filer.Host.Config;
 using Filer.Host.Server;
 using Filer.Host.Storage;
 using Filer.Host.Storage.Local;
@@ -26,6 +27,8 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly FilePreviewService _filePreviewService;
     private readonly StorageSearchService _storageSearchService;
     private readonly TransferManager _transferManager;
+    private readonly AppConfigStore _appConfigStore;
+    private readonly PersistedPathResolver _persistedPathResolver;
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeSearches = new(StringComparer.Ordinal);
     private readonly bool _ownsDirectoryWatcherManager;
     private readonly bool _ownsNfsVolumeManager;
@@ -39,6 +42,7 @@ public sealed class BridgeDispatcher : IDisposable
     public LocalDirectoryWatcherManager DirectoryWatcherManager => _directoryWatcherManager;
     public IStreamContentRegistry StreamRegistry => _streamRegistry;
     public TransferManager TransferManager => _transferManager;
+    public AppConfigStore AppConfigStore => _appConfigStore;
 
     public BridgeDispatcher(
         IWindowController? windowController = null,
@@ -49,7 +53,8 @@ public sealed class BridgeDispatcher : IDisposable
         ILocalShellFileOperations? shellFileOperations = null,
         IStreamContentRegistry? streamRegistry = null,
         NfsVolumeManager? nfsVolumeManager = null,
-        TransferManager? transferManager = null)
+        TransferManager? transferManager = null,
+        AppConfigStore? appConfigStore = null)
     {
         _windowController = windowController ?? new NoOpWindowController();
         _storageRegistry = storageRegistry ?? new StorageRegistry();
@@ -66,6 +71,8 @@ public sealed class BridgeDispatcher : IDisposable
         _storageSearchService = new StorageSearchService(_storageRegistry);
         _ownsTransferManager = transferManager is null;
         _transferManager = transferManager ?? new TransferManager(_storageRegistry);
+        _appConfigStore = appConfigStore ?? AppConfigStore.CreateInMemory();
+        _persistedPathResolver = new PersistedPathResolver(_storageRegistry);
         _windowController.StateChanged += OnWindowStateChanged;
         _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
         _directoryWatcherManager.DirectoryChanged += OnDirectoryChanged;
@@ -190,6 +197,8 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.nfs.preview",
                     "storage.transfer",
                     "storage.search",
+                    "app.config",
+                    "app.credentials.dpapi",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -233,6 +242,7 @@ public sealed class BridgeDispatcher : IDisposable
         });
 
         RegisterStorageHandlers();
+        RegisterConfigHandlers();
     }
 
     private void RegisterStorageHandlers()
@@ -454,13 +464,45 @@ public sealed class BridgeDispatcher : IDisposable
                     "Missing required 'config' parameter for RPC method 'nfs.mount'.");
             }
 
-            return await _nfsVolumeManager.MountAsync(request, ct).ConfigureAwait(false);
+            var mounted = await _nfsVolumeManager.MountAsync(request, ct).ConfigureAwait(false);
+            if (mounted.NfsConfig is not null)
+            {
+                try
+                {
+                    _appConfigStore.UpsertSavedNfsMount(new SavedNfsMountDto
+                    {
+                        VolumeId = mounted.Id,
+                        DisplayName = mounted.Name,
+                        Config = mounted.NfsConfig,
+                        AutoMount = true,
+                        LastMountedAtUtc = DateTimeOffset.UtcNow,
+                    });
+                }
+                catch
+                {
+                    // Best-effort persistence: never fail an already-completed NFS mount if config storage is unavailable.
+                }
+            }
+
+            return mounted;
         });
 
         Register("nfs.unmount", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "nfs.unmount");
             var unmounted = await _nfsVolumeManager.UnmountAsync(request.VolumeId, ct).ConfigureAwait(false);
+            if (unmounted)
+            {
+                try
+                {
+                    _appConfigStore.SetSavedNfsAutoMount(request.VolumeId, autoMount: false);
+                }
+                catch
+                {
+                    // Best-effort persistence: never fail an already-completed NFS unmount if config storage is unavailable.
+                }
+            }
+
             return new { unmounted, volumeId = request.VolumeId };
         });
 
@@ -578,6 +620,98 @@ public sealed class BridgeDispatcher : IDisposable
             }
 
             return Task.FromResult<object?>(new { cancelled, searchId = searchId ?? string.Empty });
+        });
+    }
+
+    private void RegisterConfigHandlers()
+    {
+        Register("config.get", (_, _) =>
+            Task.FromResult<object?>(_appConfigStore.GetSnapshot()));
+
+        Register("config.updateUi", (parameters, _) =>
+        {
+            var patch = DeserializeRequiredParams<UiPreferencesPatchDto>(parameters, "config.updateUi");
+            return Task.FromResult<object?>(_appConfigStore.UpdateUiPreferences(patch));
+        });
+
+        Register("config.saveNfsMount", (parameters, _) =>
+        {
+            var mount = DeserializeRequiredParams<SavedNfsMountDto>(parameters, "config.saveNfsMount");
+            try
+            {
+                return Task.FromResult<object?>(_appConfigStore.UpsertSavedNfsMount(mount));
+            }
+            catch (ArgumentException ex)
+            {
+                throw new BridgeException(RpcErrorCodes.InvalidParams, ex.Message);
+            }
+        });
+
+        Register("config.removeNfsMount", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "config.removeNfsMount");
+            var removed = _appConfigStore.RemoveSavedNfsMount(request.VolumeId);
+            return Task.FromResult<object?>(new { removed, volumeId = request.VolumeId });
+        });
+
+        Register("config.setFavorites", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<PersistedEntriesParams>(parameters, "config.setFavorites");
+            return Task.FromResult<object?>(_appConfigStore.SetFavorites(request.Entries ?? Array.Empty<PersistedPathEntryDto>()));
+        });
+
+        Register("config.setRecents", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<PersistedEntriesParams>(parameters, "config.setRecents");
+            return Task.FromResult<object?>(_appConfigStore.SetRecents(request.Entries ?? Array.Empty<PersistedPathEntryDto>()));
+        });
+
+        Register("config.updateSession", (parameters, _) =>
+        {
+            var session = DeserializeRequiredParams<SessionStateDto>(parameters, "config.updateSession");
+            return Task.FromResult<object?>(_appConfigStore.UpdateSession(session));
+        });
+
+        Register("config.updateWindowBounds", (parameters, _) =>
+        {
+            var bounds = DeserializeOptionalParams<WindowBoundsDto>(parameters);
+            return Task.FromResult<object?>(_appConfigStore.UpdateWindowBounds(bounds));
+        });
+
+        Register("config.resolvePaths", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<PersistedEntriesParams>(parameters, "config.resolvePaths");
+            return await _persistedPathResolver
+                .ResolveAsync(request.Entries ?? Array.Empty<PersistedPathEntryDto>(), ct)
+                .ConfigureAwait(false);
+        });
+
+        Register("config.setCredential", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<SetCredentialParams>(parameters, "config.setCredential");
+            if (string.IsNullOrWhiteSpace(request.Key) || request.Secret is null)
+            {
+                throw new BridgeException(
+                    RpcErrorCodes.InvalidParams,
+                    "Both 'key' and 'secret' are required for RPC method 'config.setCredential'.");
+            }
+
+            return Task.FromResult<object?>(_appConfigStore.SetCredential(request.Key, request.Secret, request.Label));
+        });
+
+        Register("config.hasCredential", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<CredentialKeyParams>(parameters, "config.hasCredential");
+            var key = request.Key?.Trim() ?? string.Empty;
+            return Task.FromResult<object?>(new { key, exists = _appConfigStore.HasCredential(key) });
+        });
+
+        Register("config.deleteCredential", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<CredentialKeyParams>(parameters, "config.deleteCredential");
+            var key = request.Key?.Trim() ?? string.Empty;
+            var deleted = _appConfigStore.DeleteCredential(key);
+            return Task.FromResult<object?>(new { key, deleted });
         });
     }
 
@@ -717,4 +851,7 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record TransferRetryParams(string TaskId, ConflictResolution? ConflictResolution);
     private sealed record TransferClearParams(bool? IncludeFailedAndCancelled);
     private sealed record CancelSearchParams(string? SearchId);
+    private sealed record PersistedEntriesParams(IReadOnlyList<PersistedPathEntryDto>? Entries);
+    private sealed record SetCredentialParams(string? Key, string? Secret, string? Label);
+    private sealed record CredentialKeyParams(string? Key);
 }
