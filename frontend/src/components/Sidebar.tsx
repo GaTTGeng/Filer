@@ -477,8 +477,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </>
         )}
 
-        {/* NFS Shares (NfsSharp) */}
-        {renderSectionHeader('nfs', 'NFS 共享盘', () => onOpenMountModal(), '通过 NfsSharp 挂载 NFS 导出')}
+        {/* NFS Shares */}
+        {renderSectionHeader('nfs', 'NFS 共享盘', () => onOpenMountModal(), '挂载 NFS 导出')}
         {!collapsed.nfs && (
           <div className="space-y-1">
             {nfsVolumes.length === 0 ? (

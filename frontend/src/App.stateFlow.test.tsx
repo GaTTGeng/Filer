@@ -477,18 +477,20 @@ describe('App core state flows', () => {
     fireEvent.click(mountButton);
 
     await waitFor(() => {
-      expect(screen.getByText('通过 NfsSharp 挂载')).toBeTruthy();
+      expect(screen.getByText('挂载 NFS')).toBeTruthy();
     });
 
     // Unimplemented cloud tab and drive-letter dropdown are absent in v1.0
     expect(screen.queryByText('云盘 / 对象存储')).toBeNull();
     expect(screen.queryByText('映射盘符')).toBeNull();
     expect(screen.queryByText('W:\\ (规划中)')).toBeNull();
+    expect(screen.queryByText('NfsSharp')).toBeNull();
+    expect(screen.queryByText(/查看对应 NfsSharp C# 调用代码/)).toBeNull();
 
     // Pressing Escape closes the modal
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
-      expect(screen.queryByText('通过 NfsSharp 挂载')).toBeNull();
+      expect(screen.queryByText('挂载 NFS')).toBeNull();
     });
   });
 

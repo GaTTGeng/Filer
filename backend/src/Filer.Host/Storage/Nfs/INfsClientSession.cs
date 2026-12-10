@@ -330,7 +330,7 @@ public static class NfsConfigValidator
         {
             throw new StorageException(
                 StorageErrorCode.UnsupportedOperation,
-                "当前版本仅正式支持 NFSv3 (TCP)。NfsSharp 的 NFSv4.1 仍处于实验阶段（仅提供底层 COMPOUND 原语，暂未支持 mountd 导出探测与完整文件系统语义），请切换为 NFSv3 (TCP)。",
+                "当前版本仅正式支持 NFSv3 (TCP)，NFSv4.1 暂未开放挂载支持，请切换为 NFSv3 (TCP)。",
                 volumeId: volumeId,
                 details: $"UnsupportedProtocol={trimmed}");
         }
@@ -353,7 +353,7 @@ public static class NfsConfigValidator
         var trimmed = authMode.Trim();
         throw new StorageException(
             StorageErrorCode.UnsupportedOperation,
-            $"当前版本仅支持 AUTH_SYS 身份认证（NfsSharp 的 RPCSEC_GSS/Kerberos 仅支持 Linux MIT GSSAPI，暂不支持 Windows 桌面端），收到：{trimmed}。",
+            $"当前版本仅支持 AUTH_SYS 身份认证（暂不支持 RPCSEC_GSS/Kerberos），收到：{trimmed}。",
             volumeId: volumeId,
             details: $"UnsupportedAuthMode={trimmed}");
     }

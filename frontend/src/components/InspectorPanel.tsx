@@ -237,7 +237,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </dl>
             </div>
 
-            {/* Protocol-Specific Details: NFS (NfsSharp) */}
+            {/* Protocol-Specific Details: NFS */}
             {nodeVolume?.category === 'nfs' && (() => {
               const isNfsReadOnly = Boolean(
                 nodeVolume.readOnly || nodeVolume.nfsConfig?.readOnly
@@ -248,7 +248,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <div className="flex items-center justify-between mb-2.5">
                     <h4 className="text-[11.5px] font-semibold text-neutral-500 dark:text-neutral-400 flex items-center gap-1.5">
                       <Server className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
-                      <span>NFS 协议属性 (NfsSharp)</span>
+                      <span>NFS 协议属性</span>
                     </h4>
                     <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
                       {hasKnownPosixMode ? formatPosixOctal(singleNode.posixMode) : '----'}
