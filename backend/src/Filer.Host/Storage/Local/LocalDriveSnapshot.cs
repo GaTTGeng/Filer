@@ -210,22 +210,31 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
                 {
                     results.Add(task.Result);
                 }
+
+                continue;
             }
-            else if (!task.IsCompleted)
+
+            // Synchronize with ProbeDriveAndCache so a probe that completed right after the check
+            // above is still captured, while a still-running probe preserves its cached snapshot
+            // and registers for late-completion notification without any TOCTOU gap.
+            lock (_probeLock)
             {
-                // Synchronize with ProbeDriveAndCache so we either observe a just-completed snapshot
-                // or register for late-completion notification without a race window.
-                lock (_probeLock)
+                var status = task.Status;
+                if (status == TaskStatus.RanToCompletion)
+                {
+                    if (task.Result is not null)
+                    {
+                        results.Add(task.Result);
+                    }
+                }
+                else if (status is not (TaskStatus.Faulted or TaskStatus.Canceled))
                 {
                     if (_lastKnownSnapshots.TryGetValue(candidate.VolumeId, out var cached))
                     {
                         results.Add(cached);
                     }
 
-                    if (!task.IsCompleted)
-                    {
-                        _timedOutVolumeIds.Add(candidate.VolumeId);
-                    }
+                    _timedOutVolumeIds.Add(candidate.VolumeId);
                 }
             }
         }
