@@ -8,7 +8,12 @@
     <AssemblyName>Filer.Desktop</AssemblyName>
     <RootNamespace>Filer.Desktop</RootNamespace>
     <Description>Windows desktop host shell (WPF + WebView2) for Filer.</Description>
+    <ApplicationIcon>Assets\filer.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\filer.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3179.45" />
