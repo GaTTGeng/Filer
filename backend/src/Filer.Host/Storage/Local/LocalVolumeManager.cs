@@ -99,10 +99,12 @@ public sealed class LocalVolumeManager : IDisposable
                 }
                 else
                 {
+                    var rootNativePath = snapshot.RootNativePath;
                     var provider = new LocalStorageProvider(
                         snapshot,
-                        () => FindDriveSnapshot(volumeId),
-                        _shellOperations);
+                        () => FindDriveSnapshot(volumeId, rootNativePath),
+                        _shellOperations,
+                        snapshotCacheTtl: LocalStorageProvider.DefaultSnapshotCacheTtl);
 
                     _managedProviders[volumeId] = provider;
                     _registry.Register(provider, replaceExisting: true);
@@ -192,21 +194,9 @@ public sealed class LocalVolumeManager : IDisposable
         return true;
     }
 
-    private LocalDriveSnapshot? FindDriveSnapshot(string volumeId)
+    private LocalDriveSnapshot? FindDriveSnapshot(string volumeId, string rootNativePath)
     {
-        foreach (var drive in _driveEnumerator.GetDrives())
-        {
-            var id = string.IsNullOrWhiteSpace(drive.VolumeId)
-                ? LocalVolumeId.FromDriveRoot(drive.RootNativePath)
-                : drive.VolumeId;
-
-            if (string.Equals(id, volumeId, StringComparison.Ordinal))
-            {
-                return drive with { VolumeId = volumeId };
-            }
-        }
-
-        return null;
+        return _driveEnumerator.GetDrive(volumeId, rootNativePath);
     }
 
     private void OnDebounceTimerElapsed(object? state)

@@ -55,7 +55,12 @@ public partial class MainWindow : Window
         _windowController = new WpfWindowController(this);
         _storageRegistry = new StorageRegistry();
         _localVolumeManager = new LocalVolumeManager(_storageRegistry);
-        _localVolumeManager.RefreshVolumes();
+        var refreshSw = System.Diagnostics.Stopwatch.StartNew();
+        var initialRefresh = _localVolumeManager.RefreshVolumes();
+        _logger.LogInformation(
+            "Initial local volume discovery completed in {ElapsedMs}ms. Discovered={Count}",
+            refreshSw.ElapsedMilliseconds,
+            initialRefresh.AddedVolumeIds.Count);
         _nfsVolumeManager = new NfsVolumeManager(
             _storageRegistry,
             clientFactory: new NfsSharpClientFactory(loggerFactory: _logHost.LoggerFactory),

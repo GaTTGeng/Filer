@@ -26,6 +26,23 @@ public sealed record LocalDriveSnapshot
 public interface ILocalDriveEnumerator
 {
     IReadOnlyList<LocalDriveSnapshot> GetDrives();
+
+    LocalDriveSnapshot? GetDrive(string volumeId, string rootNativePath)
+    {
+        foreach (var drive in GetDrives())
+        {
+            var id = string.IsNullOrWhiteSpace(drive.VolumeId)
+                ? LocalVolumeId.FromDriveRoot(drive.RootNativePath)
+                : drive.VolumeId;
+
+            if (string.Equals(id, volumeId, StringComparison.Ordinal))
+            {
+                return drive with { VolumeId = volumeId };
+            }
+        }
+
+        return null;
+    }
 }
 
 public static class LocalVolumeId
@@ -73,6 +90,16 @@ public static class LocalVolumeId
 
 public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
 {
+    public static readonly TimeSpan DefaultPerDriveTimeout = TimeSpan.FromSeconds(2);
+
+    private readonly TimeSpan _perDriveTimeout;
+
+    public SystemLocalDriveEnumerator(TimeSpan? perDriveTimeout = null)
+    {
+        var timeout = perDriveTimeout ?? DefaultPerDriveTimeout;
+        _perDriveTimeout = timeout <= TimeSpan.Zero ? DefaultPerDriveTimeout : timeout;
+    }
+
     public IReadOnlyList<LocalDriveSnapshot> GetDrives()
     {
         DriveInfo[] drives;
@@ -85,67 +112,173 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
             return Array.Empty<LocalDriveSnapshot>();
         }
 
-        var results = new List<LocalDriveSnapshot>(drives.Length);
+        var candidates = new List<(DriveInfo Drive, LocalDriveType MappedType)>(drives.Length);
         foreach (var drive in drives)
         {
-            var mappedType = MapDriveType(drive.DriveType);
-            if (!mappedType.HasValue)
+            LocalDriveType? mappedType;
+            try
+            {
+                mappedType = MapDriveType(drive.DriveType);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DriveNotFoundException)
             {
                 continue;
             }
 
-            try
+            if (mappedType.HasValue)
             {
-                if (!drive.IsReady)
-                {
-                    continue;
-                }
-
-                var rootPath = drive.RootDirectory.FullName;
-                if (string.IsNullOrWhiteSpace(rootPath))
-                {
-                    continue;
-                }
-
-                // On non-Windows platforms, filter out pseudo/virtual mount points when enumerating.
-                if (!OperatingSystem.IsWindows() && ShouldSkipUnixMount(rootPath, drive.DriveFormat))
-                {
-                    continue;
-                }
-
-                var totalBytes = SafeGetLong(() => drive.TotalSize);
-                var freeBytes = SafeGetLong(() => drive.TotalFreeSpace);
-                var availableFreeBytes = SafeGetLong(() => drive.AvailableFreeSpace);
-                var label = SafeGetString(() => drive.VolumeLabel);
-                var format = SafeGetString(() => drive.DriveFormat);
-                var driveLetter = LocalVolumeId.ExtractDriveLetter(rootPath)
-                    ?? LocalVolumeId.ExtractDriveLetter(drive.Name);
-
-                results.Add(new LocalDriveSnapshot
-                {
-                    VolumeId = LocalVolumeId.FromDriveRoot(rootPath),
-                    Name = drive.Name,
-                    RootNativePath = rootPath,
-                    DriveLetter = driveLetter,
-                    VolumeLabel = label,
-                    DriveType = mappedType.Value,
-                    FileSystem = format,
-                    TotalBytes = totalBytes,
-                    FreeBytes = freeBytes,
-                    AvailableFreeBytes = availableFreeBytes,
-                    IsReady = true,
-                    IsReadOnly = false,
-                });
+                candidates.Add((drive, mappedType.Value));
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DriveNotFoundException)
+        }
+
+        if (candidates.Count == 0)
+        {
+            return Array.Empty<LocalDriveSnapshot>();
+        }
+
+        // Probe candidate drives concurrently with a bounded timeout so a single slow or
+        // disconnected network/removable drive cannot stall discovery for the entire machine.
+        var probeTasks = new Task<LocalDriveSnapshot?>[candidates.Count];
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            var (drive, mappedType) = candidates[i];
+            probeTasks[i] = Task.Run(() => ProbeDrive(drive, mappedType));
+        }
+
+        try
+        {
+            Task.WhenAll(probeTasks).Wait(_perDriveTimeout);
+        }
+        catch
+        {
+            // Individual task states are inspected below.
+        }
+
+        var results = new List<LocalDriveSnapshot>(candidates.Count);
+        foreach (var task in probeTasks)
+        {
+            if (task.IsCompletedSuccessfully)
             {
-                // Skip drives that disconnect or fail readiness checks during enumeration.
+                if (task.Result is not null)
+                {
+                    results.Add(task.Result);
+                }
+            }
+            else if (!task.IsCompleted)
+            {
+                ObserveLaterFault(task);
             }
         }
 
         return results
             .OrderBy(d => d.DriveLetter ?? d.RootNativePath, StringComparer.OrdinalIgnoreCase)
             .ToArray();
+    }
+
+    public LocalDriveSnapshot? GetDrive(string volumeId, string rootNativePath)
+    {
+        if (string.IsNullOrWhiteSpace(rootNativePath))
+        {
+            return null;
+        }
+
+        DriveInfo drive;
+        LocalDriveType? mappedType;
+        try
+        {
+            drive = new DriveInfo(rootNativePath);
+            mappedType = MapDriveType(drive.DriveType);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or DriveNotFoundException)
+        {
+            return null;
+        }
+
+        if (!mappedType.HasValue)
+        {
+            return null;
+        }
+
+        var probeTask = Task.Run(() => ProbeDrive(drive, mappedType.Value));
+        try
+        {
+            if (probeTask.Wait(_perDriveTimeout) && probeTask.IsCompletedSuccessfully && probeTask.Result is { } snapshot)
+            {
+                return snapshot with { VolumeId = volumeId };
+            }
+        }
+        catch
+        {
+            return null;
+        }
+
+        if (!probeTask.IsCompleted)
+        {
+            ObserveLaterFault(probeTask);
+        }
+
+        return null;
+    }
+
+    private static LocalDriveSnapshot? ProbeDrive(DriveInfo drive, LocalDriveType mappedType)
+    {
+        try
+        {
+            if (!drive.IsReady)
+            {
+                return null;
+            }
+
+            var rootPath = drive.RootDirectory.FullName;
+            if (string.IsNullOrWhiteSpace(rootPath))
+            {
+                return null;
+            }
+
+            // On non-Windows platforms, filter out pseudo/virtual mount points when enumerating.
+            if (!OperatingSystem.IsWindows() && ShouldSkipUnixMount(rootPath, drive.DriveFormat))
+            {
+                return null;
+            }
+
+            var totalBytes = SafeGetLong(() => drive.TotalSize);
+            var freeBytes = SafeGetLong(() => drive.TotalFreeSpace);
+            var availableFreeBytes = SafeGetLong(() => drive.AvailableFreeSpace);
+            var label = SafeGetString(() => drive.VolumeLabel);
+            var format = SafeGetString(() => drive.DriveFormat);
+            var driveLetter = LocalVolumeId.ExtractDriveLetter(rootPath)
+                ?? LocalVolumeId.ExtractDriveLetter(drive.Name);
+
+            return new LocalDriveSnapshot
+            {
+                VolumeId = LocalVolumeId.FromDriveRoot(rootPath),
+                Name = drive.Name,
+                RootNativePath = rootPath,
+                DriveLetter = driveLetter,
+                VolumeLabel = label,
+                DriveType = mappedType,
+                FileSystem = format,
+                TotalBytes = totalBytes,
+                FreeBytes = freeBytes,
+                AvailableFreeBytes = availableFreeBytes,
+                IsReady = true,
+                IsReadOnly = false,
+            };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DriveNotFoundException)
+        {
+            // Skip drives that disconnect or fail readiness checks during enumeration.
+            return null;
+        }
+    }
+
+    private static void ObserveLaterFault(Task task)
+    {
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     internal static LocalDriveType? MapDriveType(DriveType driveType) => driveType switch

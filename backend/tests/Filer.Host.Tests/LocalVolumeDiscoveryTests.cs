@@ -434,16 +434,126 @@ public sealed class LocalVolumeDiscoveryTests
         Assert.Equal(StorageErrorCode.InvalidPath, ex.ErrorCode);
     }
 
+    [Fact]
+    public async Task LocalStorageProvider_GetVolumeInfoAsync_FallsBackToCachedSnapshot_WhenRefreshStalls()
+    {
+        using var gate = new ManualResetEventSlim(false);
+        var refreshInvocations = 0;
+
+        var provider = new LocalStorageProvider(
+            new LocalDriveSnapshot
+            {
+                VolumeId = "vol-local-z",
+                RootNativePath = @"Z:\",
+                DriveLetter = "Z:",
+                VolumeLabel = "Mapped Share",
+                DriveType = LocalDriveType.Network,
+                FileSystem = "NTFS",
+                TotalBytes = 1000 * GiB,
+                FreeBytes = 400 * GiB,
+                IsReady = true,
+            },
+            snapshotRefresher: () =>
+            {
+                Interlocked.Increment(ref refreshInvocations);
+                gate.Wait(TimeSpan.FromSeconds(10));
+                return null;
+            },
+            refreshTimeout: TimeSpan.FromMilliseconds(150));
+
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            // Concurrent calls should coalesce onto the single in-flight refresh and return promptly.
+            var results = await Task.WhenAll(
+                provider.GetVolumeInfoAsync(),
+                provider.GetVolumeInfoAsync());
+            sw.Stop();
+
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Expected bounded fallback, took {sw.Elapsed}.");
+            Assert.Equal(1, Volatile.Read(ref refreshInvocations));
+            Assert.All(results, dto =>
+            {
+                Assert.Equal("vol-local-z", dto.Id);
+                Assert.Equal(600 * GiB, dto.UsedBytes);
+            });
+        }
+        finally
+        {
+            gate.Set();
+        }
+    }
+
+    [Fact]
+    public async Task LocalVolumeManager_ListVolumesAfterRefresh_DoesNotReEnumerateAllDrivesPerVolume()
+    {
+        var drives = new List<LocalDriveSnapshot>
+        {
+            new()
+            {
+                RootNativePath = @"C:\",
+                DriveLetter = "C:",
+                VolumeLabel = "System",
+                DriveType = LocalDriveType.Fixed,
+                FileSystem = "NTFS",
+                TotalBytes = 512 * GiB,
+                FreeBytes = 200 * GiB,
+                IsReady = true,
+            },
+            new()
+            {
+                RootNativePath = @"D:\",
+                DriveLetter = "D:",
+                VolumeLabel = "Data",
+                DriveType = LocalDriveType.Fixed,
+                FileSystem = "NTFS",
+                TotalBytes = 1024 * GiB,
+                FreeBytes = 600 * GiB,
+                IsReady = true,
+            },
+            new()
+            {
+                RootNativePath = @"Z:\",
+                DriveLetter = "Z:",
+                VolumeLabel = "Slow Share",
+                DriveType = LocalDriveType.Network,
+                FileSystem = "NTFS",
+                TotalBytes = 2048 * GiB,
+                FreeBytes = 1000 * GiB,
+                IsReady = true,
+            },
+        };
+
+        var enumerator = new FakeDriveEnumerator(() => drives);
+        var registry = new StorageRegistry();
+        using var manager = new LocalVolumeManager(registry, enumerator);
+
+        manager.RefreshVolumes();
+        Assert.Equal(1, enumerator.GetDrivesCallCount);
+
+        var listed = await registry.ListVolumesAsync();
+        Assert.Equal(3, listed.Count);
+        // Should reuse the freshly populated snapshots rather than calling GetDrives() N more times.
+        Assert.Equal(1, enumerator.GetDrivesCallCount);
+    }
+
     private sealed class FakeDriveEnumerator : ILocalDriveEnumerator
     {
         private readonly Func<IReadOnlyList<LocalDriveSnapshot>> _provider;
+        private int _getDrivesCallCount;
 
         public FakeDriveEnumerator(Func<IReadOnlyList<LocalDriveSnapshot>> provider)
         {
             _provider = provider;
         }
 
-        public IReadOnlyList<LocalDriveSnapshot> GetDrives() => _provider().ToArray();
+        public int GetDrivesCallCount => Volatile.Read(ref _getDrivesCallCount);
+
+        public IReadOnlyList<LocalDriveSnapshot> GetDrives()
+        {
+            Interlocked.Increment(ref _getDrivesCallCount);
+            return _provider().ToArray();
+        }
     }
 
     private sealed class FakeSystemFolderPathProvider : ISystemFolderPathProvider
