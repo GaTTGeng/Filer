@@ -49,6 +49,8 @@ public interface ILocalDriveEnumerator
 
         return null;
     }
+
+    bool IsDriveStillEligible(string volumeId, string rootNativePath) => true;
 }
 
 public static class LocalVolumeId
@@ -110,6 +112,8 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
     private readonly Dictionary<string, Task<LocalDriveSnapshot?>> _inFlightProbes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, LocalDriveSnapshot> _lastKnownSnapshots = new(StringComparer.Ordinal);
     private readonly HashSet<string> _timedOutVolumeIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _activeCandidateIds = new(StringComparer.Ordinal);
+    private bool _hasCandidateSnapshot;
 
     public SystemLocalDriveEnumerator(TimeSpan? perDriveTimeout = null)
         : this(
@@ -153,6 +157,13 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
         // Purge cached snapshots and pending late-notifications for drives confirmed absent from the OS drive table.
         lock (_probeLock)
         {
+            _hasCandidateSnapshot = true;
+            _activeCandidateIds.Clear();
+            foreach (var id in candidateIds)
+            {
+                _activeCandidateIds.Add(id);
+            }
+
             foreach (var knownId in _lastKnownSnapshots.Keys.ToArray())
             {
                 if (!candidateIds.Contains(knownId))
@@ -273,6 +284,19 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
         }
     }
 
+    public bool IsDriveStillEligible(string volumeId, string rootNativePath)
+    {
+        lock (_probeLock)
+        {
+            if (_hasCandidateSnapshot && !_activeCandidateIds.Contains(volumeId))
+            {
+                return false;
+            }
+
+            return _lastKnownSnapshots.ContainsKey(volumeId);
+        }
+    }
+
     private Task<LocalDriveSnapshot?> GetOrStartProbeTask(DriveCandidate candidate)
     {
         lock (_probeLock)
@@ -308,6 +332,14 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
         LocalDriveSnapshot? lateNotification = null;
         lock (_probeLock)
         {
+            if (_hasCandidateSnapshot && !_activeCandidateIds.Contains(candidate.VolumeId))
+            {
+                // Drive was confirmed removed by a newer discovery pass while this probe was running.
+                _lastKnownSnapshots.Remove(candidate.VolumeId);
+                _timedOutVolumeIds.Remove(candidate.VolumeId);
+                return null;
+            }
+
             if (snapshot is not null)
             {
                 var normalized = snapshot with { VolumeId = candidate.VolumeId };

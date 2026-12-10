@@ -303,6 +303,11 @@ public sealed class LocalVolumeManager : IDisposable
                 : StoragePath.ValidateVolumeId(snapshot.VolumeId);
             var normalized = snapshot with { VolumeId = volumeId };
 
+            if (!_driveEnumerator.IsDriveStillEligible(volumeId, normalized.RootNativePath))
+            {
+                return;
+            }
+
             if (_managedProviders.TryGetValue(volumeId, out var existing))
             {
                 var previous = existing.CurrentSnapshot;

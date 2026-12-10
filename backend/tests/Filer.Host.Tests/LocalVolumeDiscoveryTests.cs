@@ -759,6 +759,82 @@ public sealed class LocalVolumeDiscoveryTests
         }
     }
 
+    [Fact]
+    public async Task LocalVolumeManager_RejectsStaleLateProbeNotification_AfterRemovalRefresh()
+    {
+        var candidates = new List<SystemLocalDriveEnumerator.DriveCandidate>
+        {
+            new("vol-local-c", @"C:\", LocalDriveType.Fixed),
+            new("vol-local-z", @"Z:\", LocalDriveType.Network),
+        };
+
+        using var slowProbeStarted = new ManualResetEventSlim(false);
+        using var releaseSlowProbe = new ManualResetEventSlim(false);
+        var lateEventCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var enumerator = new SystemLocalDriveEnumerator(
+            perDriveTimeout: TimeSpan.FromMilliseconds(250),
+            candidateProvider: () => candidates.ToArray(),
+            singleCandidateResolver: (id, _) => candidates.FirstOrDefault(c => c.VolumeId == id),
+            driveProber: candidate =>
+            {
+                if (candidate.VolumeId == "vol-local-z")
+                {
+                    slowProbeStarted.Set();
+                    releaseSlowProbe.Wait(TimeSpan.FromSeconds(5));
+                }
+
+                return new LocalDriveSnapshot
+                {
+                    VolumeId = candidate.VolumeId,
+                    Name = candidate.RootNativePath,
+                    RootNativePath = candidate.RootNativePath,
+                    DriveLetter = LocalVolumeId.ExtractDriveLetter(candidate.RootNativePath),
+                    VolumeLabel = candidate.VolumeId == "vol-local-z" ? "Removed Share" : "System",
+                    DriveType = candidate.DriveType,
+                    FileSystem = "NTFS",
+                    TotalBytes = 1000 * GiB,
+                    FreeBytes = 500 * GiB,
+                    IsReady = true,
+                };
+            });
+
+        var registry = new StorageRegistry();
+        LocalVolumeManager? managerRef = null;
+
+        // Registered before LocalVolumeManager so it runs right after ProbeDriveAndCache has captured
+        // the late notification and right before LocalVolumeManager.OnLateDriveProbeCompleted executes,
+        // reproducing the exact race where a removal refresh runs while the late notification is queued.
+        enumerator.DriveProbeCompletedLate += _ =>
+        {
+            candidates.RemoveAll(c => c.VolumeId == "vol-local-z");
+            managerRef!.RefreshVolumes();
+        };
+
+        using var manager = new LocalVolumeManager(registry, enumerator);
+        managerRef = manager;
+
+        enumerator.DriveProbeCompletedLate += _ => lateEventCompleted.TrySetResult();
+
+        try
+        {
+            var initial = manager.RefreshVolumes();
+            Assert.True(slowProbeStarted.Wait(TimeSpan.FromSeconds(2)));
+            Assert.Equal(["vol-local-c"], initial.AddedVolumeIds);
+
+            releaseSlowProbe.Set();
+            await lateEventCompleted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+            Assert.False(registry.TryGetProvider("vol-local-z", out _));
+            var listed = await registry.ListVolumesAsync(StorageCategory.Local);
+            Assert.Single(listed, v => v.Id == "vol-local-c");
+        }
+        finally
+        {
+            releaseSlowProbe.Set();
+        }
+    }
+
     private sealed class FakeDriveEnumerator : ILocalDriveEnumerator
     {
         private readonly Func<IReadOnlyList<LocalDriveSnapshot>> _provider;
