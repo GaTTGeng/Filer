@@ -92,42 +92,64 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
 {
     public static readonly TimeSpan DefaultPerDriveTimeout = TimeSpan.FromSeconds(2);
 
+    internal sealed record DriveCandidate(string VolumeId, string RootNativePath, LocalDriveType DriveType);
+
     private readonly TimeSpan _perDriveTimeout;
+    private readonly Func<IReadOnlyList<DriveCandidate>> _candidateProvider;
+    private readonly Func<string, string, DriveCandidate?> _singleCandidateResolver;
+    private readonly Func<DriveCandidate, LocalDriveSnapshot?> _driveProber;
+    private readonly object _probeLock = new();
+    private readonly Dictionary<string, Task<LocalDriveSnapshot?>> _inFlightProbes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, LocalDriveSnapshot> _lastKnownSnapshots = new(StringComparer.Ordinal);
 
     public SystemLocalDriveEnumerator(TimeSpan? perDriveTimeout = null)
+        : this(
+            perDriveTimeout ?? DefaultPerDriveTimeout,
+            GetOsDriveCandidates,
+            ResolveOsDriveCandidate,
+            ProbeOsDrive)
     {
-        var timeout = perDriveTimeout ?? DefaultPerDriveTimeout;
-        _perDriveTimeout = timeout <= TimeSpan.Zero ? DefaultPerDriveTimeout : timeout;
+    }
+
+    internal SystemLocalDriveEnumerator(
+        TimeSpan perDriveTimeout,
+        Func<IReadOnlyList<DriveCandidate>> candidateProvider,
+        Func<string, string, DriveCandidate?> singleCandidateResolver,
+        Func<DriveCandidate, LocalDriveSnapshot?> driveProber)
+    {
+        _perDriveTimeout = perDriveTimeout <= TimeSpan.Zero ? DefaultPerDriveTimeout : perDriveTimeout;
+        _candidateProvider = candidateProvider ?? throw new ArgumentNullException(nameof(candidateProvider));
+        _singleCandidateResolver = singleCandidateResolver ?? throw new ArgumentNullException(nameof(singleCandidateResolver));
+        _driveProber = driveProber ?? throw new ArgumentNullException(nameof(driveProber));
     }
 
     public IReadOnlyList<LocalDriveSnapshot> GetDrives()
     {
-        DriveInfo[] drives;
+        IReadOnlyList<DriveCandidate> candidates;
         try
         {
-            drives = DriveInfo.GetDrives();
+            candidates = _candidateProvider();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return Array.Empty<LocalDriveSnapshot>();
         }
 
-        var candidates = new List<(DriveInfo Drive, LocalDriveType MappedType)>(drives.Length);
-        foreach (var drive in drives)
+        var candidateIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var candidate in candidates)
         {
-            LocalDriveType? mappedType;
-            try
-            {
-                mappedType = MapDriveType(drive.DriveType);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DriveNotFoundException)
-            {
-                continue;
-            }
+            candidateIds.Add(candidate.VolumeId);
+        }
 
-            if (mappedType.HasValue)
+        // Purge cached snapshots only for drives confirmed absent from the OS drive table.
+        lock (_probeLock)
+        {
+            foreach (var knownId in _lastKnownSnapshots.Keys.ToArray())
             {
-                candidates.Add((drive, mappedType.Value));
+                if (!candidateIds.Contains(knownId))
+                {
+                    _lastKnownSnapshots.Remove(knownId);
+                }
             }
         }
 
@@ -136,13 +158,16 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
             return Array.Empty<LocalDriveSnapshot>();
         }
 
-        // Probe candidate drives concurrently with a bounded timeout so a single slow or
-        // disconnected network/removable drive cannot stall discovery for the entire machine.
+        // Probe candidate drives concurrently, reusing any still-running probe per volumeId so
+        // a stalled drive never accumulates duplicate blocked workers.
+        var probeEntries = new (DriveCandidate Candidate, Task<LocalDriveSnapshot?> Task)[candidates.Count];
         var probeTasks = new Task<LocalDriveSnapshot?>[candidates.Count];
         for (var i = 0; i < candidates.Count; i++)
         {
-            var (drive, mappedType) = candidates[i];
-            probeTasks[i] = Task.Run(() => ProbeDrive(drive, mappedType));
+            var candidate = candidates[i];
+            var task = GetOrStartProbeTask(candidate);
+            probeEntries[i] = (candidate, task);
+            probeTasks[i] = task;
         }
 
         try
@@ -155,7 +180,7 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
         }
 
         var results = new List<LocalDriveSnapshot>(candidates.Count);
-        foreach (var task in probeTasks)
+        foreach (var (candidate, task) in probeEntries)
         {
             if (task.IsCompletedSuccessfully)
             {
@@ -166,7 +191,12 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
             }
             else if (!task.IsCompleted)
             {
-                ObserveLaterFault(task);
+                // Probe timed out while the drive is still present in the OS drive table:
+                // preserve the last known snapshot so callers do not treat a slow drive as removed.
+                if (TryGetLastKnownSnapshot(candidate.VolumeId, out var cached))
+                {
+                    results.Add(cached);
+                }
             }
         }
 
@@ -182,29 +212,25 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
             return null;
         }
 
-        DriveInfo drive;
-        LocalDriveType? mappedType;
-        try
+        var candidate = _singleCandidateResolver(volumeId, rootNativePath);
+        if (candidate is null)
         {
-            drive = new DriveInfo(rootNativePath);
-            mappedType = MapDriveType(drive.DriveType);
-        }
-        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or DriveNotFoundException)
-        {
-            return null;
-        }
-
-        if (!mappedType.HasValue)
-        {
-            return null;
-        }
-
-        var probeTask = Task.Run(() => ProbeDrive(drive, mappedType.Value));
-        try
-        {
-            if (probeTask.Wait(_perDriveTimeout) && probeTask.IsCompletedSuccessfully && probeTask.Result is { } snapshot)
+            lock (_probeLock)
             {
-                return snapshot with { VolumeId = volumeId };
+                _lastKnownSnapshots.Remove(volumeId);
+            }
+
+            return null;
+        }
+
+        var probeTask = GetOrStartProbeTask(candidate);
+        try
+        {
+            if (probeTask.Wait(_perDriveTimeout) && probeTask.IsCompletedSuccessfully)
+            {
+                return probeTask.Result is { } snapshot
+                    ? snapshot with { VolumeId = volumeId }
+                    : null;
             }
         }
         catch
@@ -212,18 +238,124 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
             return null;
         }
 
-        if (!probeTask.IsCompleted)
-        {
-            ObserveLaterFault(probeTask);
-        }
-
-        return null;
+        // Probe is still running: keep the single underlying worker alive so its late result
+        // updates _lastKnownSnapshots, and return the cached snapshot for now.
+        return TryGetLastKnownSnapshot(volumeId, out var cached)
+            ? cached with { VolumeId = volumeId }
+            : null;
     }
 
-    private static LocalDriveSnapshot? ProbeDrive(DriveInfo drive, LocalDriveType mappedType)
+    private Task<LocalDriveSnapshot?> GetOrStartProbeTask(DriveCandidate candidate)
+    {
+        lock (_probeLock)
+        {
+            if (_inFlightProbes.TryGetValue(candidate.VolumeId, out var existing) && !existing.IsCompleted)
+            {
+                return existing;
+            }
+
+            var task = Task.Run(() => ProbeDriveAndCache(candidate));
+            _inFlightProbes[candidate.VolumeId] = task;
+            return task;
+        }
+    }
+
+    private LocalDriveSnapshot? ProbeDriveAndCache(DriveCandidate candidate)
+    {
+        LocalDriveSnapshot? snapshot;
+        try
+        {
+            snapshot = _driveProber(candidate);
+        }
+        catch
+        {
+            return null;
+        }
+
+        lock (_probeLock)
+        {
+            if (snapshot is not null)
+            {
+                var normalized = snapshot with { VolumeId = candidate.VolumeId };
+                _lastKnownSnapshots[candidate.VolumeId] = normalized;
+                return normalized;
+            }
+
+            _lastKnownSnapshots.Remove(candidate.VolumeId);
+            return null;
+        }
+    }
+
+    private bool TryGetLastKnownSnapshot(string volumeId, out LocalDriveSnapshot snapshot)
+    {
+        lock (_probeLock)
+        {
+            return _lastKnownSnapshots.TryGetValue(volumeId, out snapshot!);
+        }
+    }
+
+    private static IReadOnlyList<DriveCandidate> GetOsDriveCandidates()
+    {
+        var drives = DriveInfo.GetDrives();
+        var candidates = new List<DriveCandidate>(drives.Length);
+        foreach (var drive in drives)
+        {
+            try
+            {
+                var mappedType = MapDriveType(drive.DriveType);
+                if (!mappedType.HasValue)
+                {
+                    continue;
+                }
+
+                var rootPath = drive.RootDirectory.FullName;
+                if (string.IsNullOrWhiteSpace(rootPath))
+                {
+                    continue;
+                }
+
+                var volumeId = LocalVolumeId.FromDriveRoot(rootPath);
+                candidates.Add(new DriveCandidate(volumeId, rootPath, mappedType.Value));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DriveNotFoundException)
+            {
+                // Skip drives that fail basic root/type inspection.
+            }
+        }
+
+        return candidates;
+    }
+
+    private static DriveCandidate? ResolveOsDriveCandidate(string volumeId, string rootNativePath)
     {
         try
         {
+            var drive = new DriveInfo(rootNativePath);
+            var mappedType = MapDriveType(drive.DriveType);
+            if (!mappedType.HasValue)
+            {
+                return null;
+            }
+
+            var rootPath = drive.RootDirectory.FullName;
+            if (string.IsNullOrWhiteSpace(rootPath))
+            {
+                return null;
+            }
+
+            return new DriveCandidate(volumeId, rootPath, mappedType.Value);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or DriveNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private static LocalDriveSnapshot? ProbeOsDrive(DriveCandidate candidate)
+    {
+        try
+        {
+            var drive = new DriveInfo(candidate.RootNativePath);
             if (!drive.IsReady)
             {
                 return null;
@@ -251,12 +383,12 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
 
             return new LocalDriveSnapshot
             {
-                VolumeId = LocalVolumeId.FromDriveRoot(rootPath),
+                VolumeId = candidate.VolumeId,
                 Name = drive.Name,
                 RootNativePath = rootPath,
                 DriveLetter = driveLetter,
                 VolumeLabel = label,
-                DriveType = mappedType,
+                DriveType = candidate.DriveType,
                 FileSystem = format,
                 TotalBytes = totalBytes,
                 FreeBytes = freeBytes,
@@ -270,15 +402,6 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
             // Skip drives that disconnect or fail readiness checks during enumeration.
             return null;
         }
-    }
-
-    private static void ObserveLaterFault(Task task)
-    {
-        _ = task.ContinueWith(
-            static t => _ = t.Exception,
-            CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
     }
 
     internal static LocalDriveType? MapDriveType(DriveType driveType) => driveType switch

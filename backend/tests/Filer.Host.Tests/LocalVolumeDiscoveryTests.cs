@@ -537,6 +537,152 @@ public sealed class LocalVolumeDiscoveryTests
         Assert.Equal(1, enumerator.GetDrivesCallCount);
     }
 
+    [Fact]
+    public void SystemLocalDriveEnumerator_PreservesPreviouslyDiscoveredDrive_WhenSubsequentProbeTimesOut()
+    {
+        var candidates = new List<SystemLocalDriveEnumerator.DriveCandidate>
+        {
+            new("vol-local-c", @"C:\", LocalDriveType.Fixed),
+            new("vol-local-z", @"Z:\", LocalDriveType.Network),
+        };
+
+        var stallNetworkDrive = false;
+        using var releaseStalledProbe = new ManualResetEventSlim(false);
+        var zFreeBytes = 400 * GiB;
+
+        var enumerator = new SystemLocalDriveEnumerator(
+            perDriveTimeout: TimeSpan.FromMilliseconds(250),
+            candidateProvider: () => candidates.ToArray(),
+            singleCandidateResolver: (id, root) => candidates.FirstOrDefault(c => c.VolumeId == id),
+            driveProber: candidate =>
+            {
+                if (candidate.VolumeId == "vol-local-z" && Volatile.Read(ref stallNetworkDrive))
+                {
+                    releaseStalledProbe.Wait(TimeSpan.FromSeconds(5));
+                }
+
+                return new LocalDriveSnapshot
+                {
+                    VolumeId = candidate.VolumeId,
+                    Name = candidate.RootNativePath,
+                    RootNativePath = candidate.RootNativePath,
+                    DriveLetter = LocalVolumeId.ExtractDriveLetter(candidate.RootNativePath),
+                    DriveType = candidate.DriveType,
+                    FileSystem = "NTFS",
+                    TotalBytes = 1000 * GiB,
+                    FreeBytes = candidate.VolumeId == "vol-local-z" ? Volatile.Read(ref zFreeBytes) : 500 * GiB,
+                    IsReady = true,
+                };
+            });
+
+        var registry = new StorageRegistry();
+        using var manager = new LocalVolumeManager(registry, enumerator);
+
+        try
+        {
+            var initial = manager.RefreshVolumes();
+            Assert.Equal(2, initial.AddedVolumeIds.Count);
+            Assert.True(registry.TryGetProvider("vol-local-z", out _));
+
+            // Simulate Z:\ stalling during a subsequent device-change refresh.
+            Volatile.Write(ref stallNetworkDrive, true);
+            var duringStall = manager.RefreshVolumes();
+            Assert.Empty(duringStall.RemovedVolumeIds);
+            Assert.True(registry.TryGetProvider("vol-local-z", out _));
+
+            // Confirm that actually removing Z:\ from OS drive candidates still unregisters it.
+            candidates.RemoveAll(c => c.VolumeId == "vol-local-z");
+            var afterRemoval = manager.RefreshVolumes();
+            Assert.Equal(["vol-local-z"], afterRemoval.RemovedVolumeIds);
+            Assert.False(registry.TryGetProvider("vol-local-z", out _));
+        }
+        finally
+        {
+            releaseStalledProbe.Set();
+        }
+    }
+
+    [Fact]
+    public async Task SystemLocalDriveEnumerator_RetainsSingleInFlightProbe_AndCapturesLateCompletion()
+    {
+        var candidate = new SystemLocalDriveEnumerator.DriveCandidate("vol-local-z", @"Z:\", LocalDriveType.Network);
+        using var probeStarted = new ManualResetEventSlim(false);
+        using var releaseProbe = new ManualResetEventSlim(false);
+        var probeCount = 0;
+
+        var enumerator = new SystemLocalDriveEnumerator(
+            perDriveTimeout: TimeSpan.FromMilliseconds(250),
+            candidateProvider: () => [candidate],
+            singleCandidateResolver: (_, _) => candidate,
+            driveProber: c =>
+            {
+                var attempt = Interlocked.Increment(ref probeCount);
+                if (attempt == 1)
+                {
+                    return new LocalDriveSnapshot
+                    {
+                        VolumeId = c.VolumeId,
+                        Name = c.RootNativePath,
+                        RootNativePath = c.RootNativePath,
+                        DriveLetter = "Z:",
+                        DriveType = c.DriveType,
+                        FileSystem = "NTFS",
+                        TotalBytes = 1000 * GiB,
+                        FreeBytes = 400 * GiB,
+                        IsReady = true,
+                    };
+                }
+
+                probeStarted.Set();
+                releaseProbe.Wait(TimeSpan.FromSeconds(5));
+                return new LocalDriveSnapshot
+                {
+                    VolumeId = c.VolumeId,
+                    Name = c.RootNativePath,
+                    RootNativePath = c.RootNativePath,
+                    DriveLetter = "Z:",
+                    DriveType = c.DriveType,
+                    FileSystem = "NTFS",
+                    TotalBytes = 1000 * GiB,
+                    FreeBytes = 250 * GiB,
+                    IsReady = true,
+                };
+            });
+
+        try
+        {
+            // Seed cached snapshot.
+            var first = enumerator.GetDrive("vol-local-z", @"Z:\");
+            Assert.NotNull(first);
+            Assert.Equal(400 * GiB, first!.FreeBytes);
+            Assert.Equal(1, Volatile.Read(ref probeCount));
+
+            // Subsequent calls while the 2nd probe is stalled must reuse the single in-flight probe
+            // instead of spawning additional blocked workers, and return the cached snapshot.
+            var timedOut1 = enumerator.GetDrive("vol-local-z", @"Z:\");
+            Assert.True(probeStarted.Wait(TimeSpan.FromSeconds(2)));
+            var timedOut2 = enumerator.GetDrive("vol-local-z", @"Z:\");
+            var timedOut3 = enumerator.GetDrive("vol-local-z", @"Z:\");
+
+            Assert.Equal(2, Volatile.Read(ref probeCount));
+            Assert.Equal(400 * GiB, timedOut1!.FreeBytes);
+            Assert.Equal(400 * GiB, timedOut2!.FreeBytes);
+            Assert.Equal(400 * GiB, timedOut3!.FreeBytes);
+
+            // Let the stalled probe finish and verify its late result updates the cache.
+            releaseProbe.Set();
+            await Task.Delay(50);
+
+            var afterCompletion = enumerator.GetDrive("vol-local-z", @"Z:\");
+            Assert.NotNull(afterCompletion);
+            Assert.Equal(250 * GiB, afterCompletion!.FreeBytes);
+        }
+        finally
+        {
+            releaseProbe.Set();
+        }
+    }
+
     private sealed class FakeDriveEnumerator : ILocalDriveEnumerator
     {
         private readonly Func<IReadOnlyList<LocalDriveSnapshot>> _provider;
