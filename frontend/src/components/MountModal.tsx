@@ -3,9 +3,6 @@ import {
   X,
   Server,
   Search,
-  Code2,
-  Copy,
-  Check,
   Loader2,
   FolderCheck,
   AlertTriangle,
@@ -42,8 +39,6 @@ export const MountModal: React.FC<MountModalProps> = ({
   const [discoverError, setDiscoverError] = useState<string | null>(null);
   const [mounting, setMounting] = useState(false);
   const [mountError, setMountError] = useState<string | null>(null);
-  const [showCode, setShowCode] = useState(false);
-  const [copiedCode, setCopiedCode] = useState(false);
 
   const isExperimentalV4 = protocol === 'NFSv4.1 (实验)';
 
@@ -114,26 +109,6 @@ export const MountModal: React.FC<MountModalProps> = ({
     }
   };
 
-  const generatedCSharp = `using NfsSharp.Client;
-
-await using var client = new NfsClientBuilder()
-    .WithVersion(NfsVersion.V3)
-    .WithCredentials(userId: ${parseNonNegativeInt(uid, 0)}, groupId: ${parseNonNegativeInt(gid, 0)})
-    .WithPrivilegedSourcePort(${privilegedSourcePort ? 'true' : 'false'})
-    .WithDirectoryCache(${directoryCache ? 'true' : 'false'})
-    .Build();
-
-await client.ConnectAsync("${host.trim() || 'nfs.example.internal'}");
-var exports = await client.GetExportedDevicesAsync();
-await client.MountDeviceAsync("${exportPath.trim() || '/srv/data'}");
-var stat = await client.GetFileSystemStatAsync(".");`;
-
-  const handleCopyCode = () => {
-    navigator.clipboard?.writeText(generatedCSharp);
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 1600);
-  };
-
   const handleSubmitNfs = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!host.trim() || !exportPath.trim() || isExperimentalV4 || mounting) return;
@@ -183,9 +158,6 @@ var stat = await client.GetFileSystemStatAsync(".");`;
             <h2 className="text-[14.5px] font-semibold text-neutral-900 dark:text-white">
               挂载 NFS 共享盘
             </h2>
-            <span className="px-1.5 py-0.5 rounded bg-[#007AFF]/10 text-[#007AFF] dark:text-[#409CFF] text-[10.5px] font-medium">
-              NfsSharp
-            </span>
           </div>
           <button
             type="button"
@@ -363,9 +335,8 @@ var stat = await client.GetFileSystemStatAsync(".");`;
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
                   <div className="flex-1 space-y-1.5">
                     <p>
-                      当前版本主推成熟的 <span className="font-semibold">NFSv3 (TCP)</span>。根据{' '}
-                      <code className="font-mono text-[11px]">NfsSharp</code> 协议现状，NFSv4.1 仍为实验性
-                      COMPOUND 接口（暂未提供 mountd 导出探测与完整文件系统语义），已在 v1.0 中隔离挂载入口。
+                      当前版本推荐使用成熟的 <span className="font-semibold">NFSv3 (TCP)</span>。NFSv4.1
+                      目前仍为实验性支持，暂未开放挂载入口。
                     </p>
                     <button
                       type="button"
@@ -384,7 +355,7 @@ var stat = await client.GetFileSystemStatAsync(".");`;
                 </div>
               )}
 
-              {/* NfsClientBuilder Flags */}
+              {/* Mount Options */}
               <div className="pt-1 flex flex-wrap gap-x-5 gap-y-2 text-[12.5px] text-neutral-700 dark:text-neutral-300">
                 <label className="inline-flex items-center gap-2 cursor-pointer">
                   <input
@@ -414,44 +385,6 @@ var stat = await client.GetFileSystemStatAsync(".");`;
                   <span>只读挂载</span>
                 </label>
               </div>
-
-              {/* Generated NfsSharp C# Code Preview */}
-              <div className="pt-2 border-t border-neutral-200/80 dark:border-white/[0.08]">
-                <div className="flex items-center justify-between">
-                  <button
-                    type="button"
-                    onClick={() => setShowCode((s) => !s)}
-                    className="flex items-center gap-1.5 text-[12px] font-medium text-neutral-600 dark:text-neutral-300 hover:text-[#007AFF] dark:hover:text-[#409CFF] cursor-pointer"
-                  >
-                    <Code2 className="w-3.5 h-3.5" />
-                    <span>{showCode ? '隐藏 NfsSharp C# 调用代码' : '查看对应 NfsSharp C# 调用代码'}</span>
-                  </button>
-                  {showCode && (
-                    <button
-                      type="button"
-                      onClick={handleCopyCode}
-                      className="flex items-center gap-1 text-[11.5px] text-neutral-500 hover:text-neutral-800 dark:hover:text-white cursor-pointer"
-                    >
-                      {copiedCode ? (
-                        <Check className="w-3 h-3 text-emerald-500" />
-                      ) : (
-                        <Copy className="w-3 h-3" />
-                      )}
-                      <span>{copiedCode ? '已复制' : '复制'}</span>
-                    </button>
-                  )}
-                </div>
-
-                {showCode && (
-                  <pre className="mt-2 p-3 rounded-lg bg-[#141518] text-neutral-200 text-[11.5px] leading-relaxed font-mono overflow-x-auto border border-white/[0.08]">
-                    {generatedCSharp}
-                  </pre>
-                )}
-              </div>
-
-              <p className="text-[11px] text-neutral-400 dark:text-neutral-500 leading-relaxed">
-                说明：v1.0 专注于本地磁盘与 NFSv3 (TCP) 挂载；Windows 系统盘符映射及云盘 / 对象存储将在后续版本中提供。
-              </p>
             </form>
         </div>
 
@@ -472,7 +405,7 @@ var stat = await client.GetFileSystemStatAsync(".");`;
             className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {mounting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            <span>{mounting ? '正在挂载 NFS...' : '通过 NfsSharp 挂载'}</span>
+            <span>{mounting ? '正在挂载 NFS...' : '挂载 NFS'}</span>
           </button>
         </div>
       </div>

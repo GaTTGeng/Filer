@@ -2965,7 +2965,7 @@ export const App: React.FC = () => {
       }
       await syncAllVolumes(false);
       navigateTo({ type: 'folder', address: getVolumeRootAddress(mountedVol) });
-      showToast(`已通过 NfsSharp 挂载 ${config.host}:${config.exportPath}`);
+      showToast(`已挂载 ${config.host}:${config.exportPath}`);
     },
     [isDemoMode, syncAllVolumes, navigateTo, showToast]
   );
