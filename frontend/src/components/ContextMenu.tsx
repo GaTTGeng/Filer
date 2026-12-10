@@ -25,6 +25,7 @@ interface ContextMenuProps {
   canCreateFolder: boolean;
   canRevealInExplorer: boolean;
   canCopyPath: boolean;
+  canMoveToTrash?: boolean;
   onClose: () => void;
   onOpen: (node: FileNode) => void;
   onOpenInNewTab: (address: StorageAddress) => void;
@@ -50,6 +51,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   canCreateFolder,
   canRevealInExplorer,
   canCopyPath,
+  canMoveToTrash = true,
   onClose,
   onOpen,
   onOpenInNewTab,
@@ -264,25 +266,27 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               >
                 <span className="flex items-center gap-2">
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>移到废纸篓</span>
+                  <span>{canMoveToTrash ? '移到废纸篓' : '删除…'}</span>
                 </span>
                 <span className="text-[11px] opacity-70">Del</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  onPermanentDelete();
-                  onClose();
-                }}
-                className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer"
-              >
-                <span className="flex items-center gap-2">
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>永久删除…</span>
-                </span>
-                <span className="text-[11px] opacity-70">Shift+Del</span>
-              </button>
+              {canMoveToTrash && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onPermanentDelete();
+                    onClose();
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>永久删除…</span>
+                  </span>
+                  <span className="text-[11px] opacity-70">Shift+Del</span>
+                </button>
+              )}
             </>
           ) : (
             <>

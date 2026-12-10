@@ -2,7 +2,6 @@ import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react'
 import {
   BreadcrumbItem,
   ClipboardState,
-  CloudMountConfig,
   ConflictResolution,
   ContextMenuState,
   DirectoryErrorState,
@@ -279,10 +278,7 @@ export const App: React.FC = () => {
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
   const [quickLookId, setQuickLookId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [mountModal, setMountModal] = useState<{ open: boolean; tab: 'nfs' | 'cloud' }>({
-    open: false,
-    tab: 'nfs',
-  });
+  const [mountModalOpen, setMountModalOpen] = useState(false);
   const [transfers, setTransfers] = useState<TransferTask[]>([]);
   const [transferPopoverOpen, setTransferPopoverOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -2772,14 +2768,6 @@ export const App: React.FC = () => {
     [allKnownNodesMap, isNfsVolume, volumes, updateNodeAcrossStores, showToast]
   );
 
-  const handleToggleCloudShare = useCallback((id: string) => {
-    setFiles((prev) =>
-      prev.map((f) =>
-        f.id === id ? { ...f, cloudShareEnabled: !f.cloudShareEnabled } : f
-      )
-    );
-  }, []);
-
   const handleToggleMount = useCallback(
     (volumeId: string) => {
       const target = volumes.find((v) => v.id === volumeId);
@@ -2982,20 +2970,6 @@ export const App: React.FC = () => {
     [isDemoMode, syncAllVolumes, navigateTo, showToast]
   );
 
-  const handleMountNewCloud = useCallback(
-    (displayName: string, config: CloudMountConfig) => {
-      if (!isDemoMode) {
-        showToast('云盘存储直连挂载将在后续版本提供，当前请优先使用本地磁盘与 NFSv3 挂载');
-        return;
-      }
-      const mountedVol = filerApi.cloud.mountDemo(displayName, config);
-      void syncAllVolumes(false);
-      navigateTo({ type: 'folder', address: getVolumeRootAddress(mountedVol) });
-      showToast(`已连接云盘「${displayName}」`);
-    },
-    [isDemoMode, syncAllVolumes, navigateTo, showToast]
-  );
-
   // Tab Actions
   const handleNewTab = useCallback(
     (initialLoc?: SpecialLocation) => {
@@ -3051,9 +3025,30 @@ export const App: React.FC = () => {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
-      if (inInput || mountModal.open || confirmDialog || conflictPrompt) return;
+      if (inInput || mountModalOpen || confirmDialog || conflictPrompt) return;
 
-      if (e.key === ' ' && !quickLookId) {
+      const onFileItem = Boolean(
+        typeof target?.closest === 'function' && target.closest('[data-file-item="true"]')
+      );
+      const onInteractiveControl = Boolean(
+        !onFileItem &&
+          typeof target?.closest === 'function' &&
+          target.closest('button, a, [role="button"], [role="tab"], [role="menuitem"]')
+      );
+
+      if (
+        e.key === 'Enter' &&
+        !onInteractiveControl &&
+        !quickLookId &&
+        !renamingId &&
+        selectedIds.length === 1
+      ) {
+        const targetNode = allKnownNodesMap.get(selectedIds[0]);
+        if (targetNode) {
+          e.preventDefault();
+          handleOpenNode(targetNode);
+        }
+      } else if (e.key === ' ' && !quickLookId && !onInteractiveControl) {
         if (selectedIds.length > 0) {
           e.preventDefault();
           const first = allKnownNodesMap.get(selectedIds[0]);
@@ -3106,11 +3101,13 @@ export const App: React.FC = () => {
     selectedIds,
     allKnownNodesMap,
     quickLookId,
-    mountModal.open,
+    renamingId,
+    mountModalOpen,
     confirmDialog,
     conflictPrompt,
     clipboard,
     recordRecentNode,
+    handleOpenNode,
     handleCopy,
     handleCut,
     handlePaste,
@@ -3217,7 +3214,7 @@ export const App: React.FC = () => {
             onToggleMount={handleToggleMount}
             onReconnectVolume={handleReconnectNfs}
             onRemoveSavedVolume={handleRemoveSavedVolume}
-            onOpenMountModal={(tab) => setMountModal({ open: true, tab })}
+            onOpenMountModal={() => setMountModalOpen(true)}
             onDropOnVolume={(targetVolId, draggedIds) => {
               const vol = volumes.find((v) => v.id === targetVolId);
               if (vol) performTransferToFolder(draggedIds, getVolumeRootAddress(vol), 'copy');
@@ -3374,7 +3371,6 @@ export const App: React.FC = () => {
                 onClose={() => setInspectorOpen(false)}
                 onToggleStar={handleToggleStar}
                 onUpdatePosixBit={handleUpdatePosixBit}
-                onToggleCloudShare={handleToggleCloudShare}
                 onQuickLook={(node) => {
                   recordRecentNode(node);
                   setQuickLookId(node.id);
@@ -3436,11 +3432,9 @@ export const App: React.FC = () => {
       />
 
       <MountModal
-        open={mountModal.open}
-        initialTab={mountModal.tab}
-        onClose={() => setMountModal((m) => ({ ...m, open: false }))}
+        open={mountModalOpen}
+        onClose={() => setMountModalOpen(false)}
         onMountNfs={handleMountNewNfs}
-        onMountCloud={handleMountNewCloud}
       />
 
       <ContextMenu
@@ -3463,6 +3457,9 @@ export const App: React.FC = () => {
         )}
         canCopyPath={Boolean(
           contextMenuTargetNode || activeTab.location.type === 'folder'
+        )}
+        canMoveToTrash={Boolean(
+          contextMenuTargetNode && volumeSupportsRecycleBin(contextMenuTargetNode.volumeId)
         )}
         onClose={() => setContextMenu(null)}
         onOpen={handleOpenNode}

@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import {
   X,
   Server,
-  Cloud,
   Search,
   Code2,
   Copy,
@@ -11,26 +10,20 @@ import {
   FolderCheck,
   AlertTriangle,
 } from 'lucide-react';
-import { CloudMountConfig, NfsExportInfo, NfsMountConfig } from '../types';
+import { NfsExportInfo, NfsMountConfig } from '../types';
 import { filerApi } from '../services/filerApi';
 
 interface MountModalProps {
   open: boolean;
-  initialTab: 'nfs' | 'cloud';
   onClose: () => void;
   onMountNfs: (displayName: string, config: NfsMountConfig) => Promise<void> | void;
-  onMountCloud: (displayName: string, config: CloudMountConfig) => void;
 }
 
 export const MountModal: React.FC<MountModalProps> = ({
   open,
-  initialTab,
   onClose,
   onMountNfs,
-  onMountCloud,
 }) => {
-  const [tab, setTab] = useState<'nfs' | 'cloud'>(initialTab);
-
   // NFS form state
   const [host, setHost] = useState('192.168.10.88');
   const [port, setPort] = useState(2049);
@@ -39,7 +32,6 @@ export const MountModal: React.FC<MountModalProps> = ({
   const [protocol, setProtocol] = useState<'NFSv3 (TCP)' | 'NFSv4.1 (实验)'>('NFSv3 (TCP)');
   const [uid, setUid] = useState(1000);
   const [gid, setGid] = useState(1000);
-  const [driveLetter, setDriveLetter] = useState('');
   const [privilegedSourcePort, setPrivilegedSourcePort] = useState(false);
   const [directoryCache, setDirectoryCache] = useState(true);
   const [readOnly, setReadOnly] = useState(false);
@@ -53,26 +45,29 @@ export const MountModal: React.FC<MountModalProps> = ({
   const [showCode, setShowCode] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  // Cloud form state
-  const [cloudProvider, setCloudProvider] = useState<CloudMountConfig['provider']>('WebDAV');
-  const [cloudName, setCloudName] = useState('私有网盘 WebDAV');
-  const [cloudEndpoint, setCloudEndpoint] = useState('https://dav.studio.internal:8443');
-  const [cloudBucket, setCloudBucket] = useState('/workspace');
-  const [cloudAccount, setCloudAccount] = useState('genggatt@gmail.com');
-  const [cloudSyncMode, setCloudSyncMode] = useState<CloudMountConfig['syncMode']>('直连挂载');
-
   const isExperimentalV4 = protocol === 'NFSv4.1 (实验)';
 
   React.useEffect(() => {
     if (open) {
-      setTab(initialTab);
       setDiscoveredExports([]);
       setDiscoverNotice(null);
       setDiscoverError(null);
       setMountError(null);
       setMounting(false);
     }
-  }, [open, initialTab]);
+  }, [open]);
+
+  React.useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !mounting) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [open, mounting, onClose]);
 
   if (!open) return null;
 
@@ -157,7 +152,6 @@ var stat = await client.GetFileSystemStatAsync(".");`;
         directoryCache,
         readOnly,
         authMode: 'AUTH_SYS',
-        driveLetter: driveLetter || undefined,
       });
       onClose();
     } catch (err: unknown) {
@@ -168,26 +162,15 @@ var stat = await client.GetFileSystemStatAsync(".");`;
     }
   };
 
-  const handleSubmitCloud = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!cloudName.trim() || !cloudEndpoint.trim()) return;
-    onMountCloud(cloudName.trim(), {
-      provider: cloudProvider,
-      endpoint: cloudEndpoint.trim(),
-      bucketOrRoot: cloudBucket.trim() || '/',
-      account: cloudAccount.trim() || '默认账号',
-      syncMode: cloudSyncMode,
-    });
-    onClose();
-  };
-
   const inputClass =
     'w-full px-3 py-1.5 text-[13px] rounded-[7px] bg-white dark:bg-[#141518] text-neutral-900 dark:text-neutral-100 border border-neutral-200 dark:border-white/[0.12] focus:border-[#007AFF] focus:outline-none transition-colors';
 
   return (
     <div
       className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
-      onClick={onClose}
+      onClick={() => {
+        if (!mounting) onClose();
+      }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -195,52 +178,29 @@ var stat = await client.GetFileSystemStatAsync(".");`;
       >
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-neutral-200/90 dark:border-white/[0.08] flex items-center justify-between">
-          <h2 className="text-[14.5px] font-semibold text-neutral-900 dark:text-white">
-            挂载远程存储卷
-          </h2>
+          <div className="flex items-center gap-2">
+            <Server className="w-4 h-4 text-[#007AFF] dark:text-[#409CFF]" />
+            <h2 className="text-[14.5px] font-semibold text-neutral-900 dark:text-white">
+              挂载 NFS 共享盘
+            </h2>
+            <span className="px-1.5 py-0.5 rounded bg-[#007AFF]/10 text-[#007AFF] dark:text-[#409CFF] text-[10.5px] font-medium">
+              NfsSharp
+            </span>
+          </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded-md text-neutral-400 hover:text-neutral-800 dark:hover:text-white hover:bg-black/[0.06] dark:hover:bg-white/[0.08] cursor-pointer"
+            disabled={mounting}
+            aria-label="关闭挂载弹窗"
+            className="p-1 rounded-md text-neutral-400 hover:text-neutral-800 dark:hover:text-white hover:bg-black/[0.06] dark:hover:bg-white/[0.08] cursor-pointer disabled:opacity-50"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Segmented Tabs */}
-        <div className="px-5 pt-4">
-          <div className="grid grid-cols-2 p-1 rounded-[9px] bg-black/[0.055] dark:bg-white/[0.06]">
-            <button
-              type="button"
-              onClick={() => setTab('nfs')}
-              className={`flex items-center justify-center gap-2 py-1.5 rounded-[7px] text-[12.5px] font-medium transition-all cursor-pointer ${
-                tab === 'nfs'
-                  ? 'bg-white dark:bg-[#2F3137] text-neutral-900 dark:text-white shadow-xs'
-                  : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
-              }`}
-            >
-              <Server className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
-              <span>NFS 共享盘 (NfsSharp)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('cloud')}
-              className={`flex items-center justify-center gap-2 py-1.5 rounded-[7px] text-[12.5px] font-medium transition-all cursor-pointer ${
-                tab === 'cloud'
-                  ? 'bg-white dark:bg-[#2F3137] text-neutral-900 dark:text-white shadow-xs'
-                  : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
-              }`}
-            >
-              <Cloud className="w-3.5 h-3.5 text-sky-500" />
-              <span>云盘 / 对象存储</span>
-            </button>
-          </div>
-        </div>
-
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4">
-          {tab === 'nfs' ? (
-            <form id="mount-nfs-form" onSubmit={handleSubmitNfs} className="space-y-3.5">
+          <form id="mount-nfs-form" onSubmit={handleSubmitNfs} className="space-y-3.5">
               <div className="grid grid-cols-3 gap-3">
                 <div className="col-span-2">
                   <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
@@ -340,34 +300,16 @@ var stat = await client.GetFileSystemStatAsync(".");`;
                 )}
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
-                <div className="col-span-2">
-                  <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
-                    显示名称
-                  </label>
-                  <input
-                    type="text"
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    className={inputClass}
-                  />
-                </div>
-                <div>
-                  <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
-                    映射盘符
-                  </label>
-                  <select
-                    value={driveLetter}
-                    onChange={(e) => setDriveLetter(e.target.value)}
-                    className={inputClass}
-                  >
-                    <option value="">不分配盘符</option>
-                    <option value="W:">W:\ (规划中)</option>
-                    <option value="V:">V:\ (规划中)</option>
-                    <option value="U:">U:\ (规划中)</option>
-                    <option value="T:">T:\ (规划中)</option>
-                  </select>
-                </div>
+              <div>
+                <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
+                  显示名称
+                </label>
+                <input
+                  type="text"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  className={inputClass}
+                />
               </div>
 
               {/* Protocol + AUTH_SYS */}
@@ -506,115 +448,11 @@ var stat = await client.GetFileSystemStatAsync(".");`;
                   </pre>
                 )}
               </div>
+
+              <p className="text-[11px] text-neutral-400 dark:text-neutral-500 leading-relaxed">
+                说明：v1.0 专注于本地磁盘与 NFSv3 (TCP) 挂载；Windows 系统盘符映射及云盘 / 对象存储将在后续版本中提供。
+              </p>
             </form>
-          ) : (
-            <form id="mount-cloud-form" onSubmit={handleSubmitCloud} className="space-y-3.5">
-              <div>
-                <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1.5">
-                  云盘 / 协议类型
-                </label>
-                <div className="grid grid-cols-4 gap-2">
-                  {(['OneDrive', 'AliyunDrive', 'S3', 'WebDAV'] as const).map((prov) => (
-                    <button
-                      key={prov}
-                      type="button"
-                      onClick={() => {
-                        setCloudProvider(prov);
-                        if (prov === 'OneDrive') {
-                          setCloudName('OneDrive 个人盘');
-                          setCloudEndpoint('https://graph.microsoft.com/v1.0/me/drive');
-                        } else if (prov === 'AliyunDrive') {
-                          setCloudName('阿里云盘 · 资源库');
-                          setCloudEndpoint('https://dav.aliyundrive.local:8443');
-                        } else if (prov === 'S3') {
-                          setCloudName('S3 归档存储桶');
-                          setCloudEndpoint('https://s3.cn-east-1.internal');
-                        } else {
-                          setCloudName('私有网盘 WebDAV');
-                          setCloudEndpoint('https://dav.studio.internal:8443');
-                        }
-                      }}
-                      className={`py-2 px-2 rounded-[8px] text-[12px] font-medium border transition-colors cursor-pointer ${
-                        cloudProvider === prov
-                          ? 'bg-[#007AFF]/10 border-[#007AFF] text-[#007AFF] dark:text-[#409CFF]'
-                          : 'bg-white dark:bg-[#141518] border-neutral-200 dark:border-white/[0.1] text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-white/[0.05]'
-                      }`}
-                    >
-                      {prov === 'AliyunDrive' ? '阿里云盘' : prov}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
-                  挂载名称
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={cloudName}
-                  onChange={(e) => setCloudName(e.target.value)}
-                  className={inputClass}
-                />
-              </div>
-
-              <div>
-                <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
-                  服务端点 (Endpoint / URL)
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={cloudEndpoint}
-                  onChange={(e) => setCloudEndpoint(e.target.value)}
-                  className={`${inputClass} font-mono`}
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
-                    根目录 / Bucket
-                  </label>
-                  <input
-                    type="text"
-                    value={cloudBucket}
-                    onChange={(e) => setCloudBucket(e.target.value)}
-                    className={`${inputClass} font-mono`}
-                  />
-                </div>
-                <div>
-                  <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
-                    缓存与同步模式
-                  </label>
-                  <select
-                    value={cloudSyncMode}
-                    onChange={(e) =>
-                      setCloudSyncMode(e.target.value as CloudMountConfig['syncMode'])
-                    }
-                    className={inputClass}
-                  >
-                    <option value="按需同步">按需同步 (占位文件)</option>
-                    <option value="直连挂载">直连挂载 (零本地占用)</option>
-                    <option value="离线镜像">离线镜像</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
-                  连接账号 / Access Key 标识
-                </label>
-                <input
-                  type="text"
-                  value={cloudAccount}
-                  onChange={(e) => setCloudAccount(e.target.value)}
-                  className={inputClass}
-                />
-              </div>
-            </form>
-          )}
         </div>
 
         {/* Footer */}
@@ -629,18 +467,12 @@ var stat = await client.GetFileSystemStatAsync(".");`;
           </button>
           <button
             type="submit"
-            form={tab === 'nfs' ? 'mount-nfs-form' : 'mount-cloud-form'}
-            disabled={tab === 'nfs' && (mounting || isExperimentalV4)}
+            form="mount-nfs-form"
+            disabled={mounting || isExperimentalV4}
             className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            {tab === 'nfs' && mounting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            <span>
-              {tab === 'nfs'
-                ? mounting
-                  ? '正在挂载 NFS...'
-                  : '通过 NfsSharp 挂载'
-                : '连接并挂载云盘'}
-            </span>
+            {mounting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>{mounting ? '正在挂载 NFS...' : '通过 NfsSharp 挂载'}</span>
           </button>
         </div>
       </div>

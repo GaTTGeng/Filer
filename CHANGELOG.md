@@ -6,13 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-10
+
+First stable release of **Filer** — a macOS Finder-inspired unified file manager for Windows managing local drives and remote NFSv3 shares via [`NfsSharp.Client`](https://github.com/GaTTGeng/NfsSharp).
+
 ### Added
 
-- Windows desktop host shell (`Filer.Desktop`, WPF + WebView2) and cross-platform JSON-RPC / loopback HTTP+WebSocket bridge (`Filer.Host`) with unit tests (`Filer.Host.Tests`).
-- React + TypeScript + Tailwind CSS Finder-inspired desktop UI with WebView2/Loopback host bridge integration and native window controls.
+- **Desktop Host & Unified Storage Bridge (M1)**
+  - Windows WPF + WebView2 desktop host (`Filer.Desktop`) with frameless `WindowChrome`, native window controls, and virtual host mapping for packaged frontend assets.
+  - Cross-platform JSON-RPC 2.0 `BridgeDispatcher` and session-authenticated `LoopbackBridgeServer` (`/health`, `/rpc`, `/ws`, `/stream/{id}` with HTTP Range support) in `Filer.Host`.
+  - Unified `IStorageProvider` abstraction and typed frontend-backend contracts (`StorageAddress`, `StorageVolume`, `FileNode`, `StorageError`).
+- **Windows Local Storage & Shell Integration (M2)**
+  - Automatic Windows volume discovery, capacity reporting, and system folder mapping (Desktop, Documents, Downloads).
+  - Real-time directory metadata listing and debounced `FileSystemWatcher` directory change notifications.
+  - Local create/rename/move/copy/delete operations with Windows Recycle Bin integration (`Microsoft.VisualBasic.FileIO` / Shell).
+  - Local QuickLook previews (text/code, images, audio/video streaming) and Windows Shell actions ("Open with default app", "Reveal in Explorer", native path resolution).
+- **Native NFSv3 Support via NfsSharp (M3)**
+  - NFSv3 (TCP) connection management, Portmap (`rpcbind`) export discovery, and mount/unmount lifecycle.
+  - Remote directory browsing, symlink target resolution, and interactive POSIX permission (`SETATTR`) editing in the Inspector panel.
+  - Remote file/folder mutations (create, rename, move, delete with non-reversible confirmation) and chunked/range-streamed QuickLook previews over NFS.
+- **Unified Async Transfer Engine & Full Backend Integration (M4)**
+  - Unified asynchronous transfer queue supporting `Local ↔ Local`, `Local ↔ NFS`, and `NFS ↔ NFS` streaming copy/move with live byte/speed progress, conflict resolution prompts (Overwrite / Keep Both / Skip / Apply to All), cancellation, and retry.
+  - Removed frontend prototype mocks in favor of live backend state across volumes, directories, async search, favorites, recents, and trash views.
+- **Persistence, Diagnostics, Testing, Packaging & Release Docs (M5)**
+  - Persistent user configuration (UI preferences, open tabs, window bounds, saved NFS mounts with auto-mount on startup) and DPAPI-protected credential storage.
+  - Global frontend/backend error handling, structured rolling log files (`%LOCALAPPDATA%\Filer\logs`) with toolbar shortcut to open the log directory, and NFS disconnect detection with one-click reconnect.
+  - Automated unit test suites (xUnit + Vitest) and Docker-backed NFSv3 end-to-end integration tests (`tests/Filer.IntegrationTests`, `compose.integration.yml`).
+  - Windows `win-x64` release pipeline: Inno Setup 6 installer (`setup.exe`), portable archive (`.zip`), `SHA256SUMS.txt`, multi-size Windows app icon, WebView2 Runtime startup probe, and tag-triggered GitHub Release Draft CI workflow.
+  - User and release documentation: updated bilingual `README.md` / `README.zh-CN.md`, [NFSv3 Connection & Troubleshooting Guide](docs/nfs-troubleshooting.md), and [v1.0.0 Release Checklist](docs/release-checklist.md).
 
 ### Changed
 
-- Reorganized the repository to separate `frontend/` and `backend/` into dedicated directories managed by `Filer.sln`.
-- Replaced embedded `NfsSharp` source projects with a NuGet `PackageReference` to `NfsSharp.Client`.
-- Replaced migrated `NfsSharp` documentation, CI workflows, and GitHub templates with Filer-specific ones.
+- Reorganized the repository into `frontend/` and `backend/` managed by `Filer.sln`, consuming `NfsSharp.Client` via NuGet instead of embedded source projects.
+- Converged v1.0 UI scope by hiding unimplemented Cloud / Object Storage mount tabs, Windows drive-letter placeholders, and in-memory-only cloud share toggles, and ensuring all keyboard shortcuts (`Enter`, `Space`, `F2`, `Del`, `Shift+Del`, `Ctrl+C/X/V/F/I/B/T`, `Esc`, `←/→`) and context menu actions map to real operations.
+
+[Unreleased]: https://github.com/GaTTGeng/Filer/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/GaTTGeng/Filer/releases/tag/v1.0.0
