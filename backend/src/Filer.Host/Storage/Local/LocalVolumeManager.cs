@@ -35,6 +35,7 @@ public sealed class LocalVolumeManager : IDisposable
         _registry = registry ?? throw new ArgumentNullException(nameof(registry));
         _driveEnumerator = driveEnumerator ?? new SystemLocalDriveEnumerator();
         _shellOperations = shellOperations ?? WindowsShellFileOperations.Instance;
+        _driveEnumerator.DriveProbeCompletedLate += OnLateDriveProbeCompleted;
     }
 
     public LocalVolumeRefreshResult RefreshVolumes()
@@ -283,6 +284,49 @@ public sealed class LocalVolumeManager : IDisposable
         return normalizedPath[normalizedRoot.Length..];
     }
 
+    private void OnLateDriveProbeCompleted(LocalDriveSnapshot snapshot)
+    {
+        if (snapshot is null || !snapshot.IsReady || string.IsNullOrWhiteSpace(snapshot.RootNativePath))
+        {
+            return;
+        }
+
+        lock (_syncLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var volumeId = string.IsNullOrWhiteSpace(snapshot.VolumeId)
+                ? LocalVolumeId.FromDriveRoot(snapshot.RootNativePath)
+                : StoragePath.ValidateVolumeId(snapshot.VolumeId);
+            var normalized = snapshot with { VolumeId = volumeId };
+
+            if (_managedProviders.TryGetValue(volumeId, out var existing))
+            {
+                var previous = existing.CurrentSnapshot;
+                existing.UpdateSnapshot(normalized);
+                if (HasVolumeMetadataChanged(previous, normalized))
+                {
+                    _registry.Register(existing, replaceExisting: true);
+                }
+            }
+            else
+            {
+                var rootNativePath = normalized.RootNativePath;
+                var provider = new LocalStorageProvider(
+                    normalized,
+                    () => FindDriveSnapshot(volumeId, rootNativePath),
+                    _shellOperations,
+                    snapshotCacheTtl: LocalStorageProvider.DefaultSnapshotCacheTtl);
+
+                _managedProviders[volumeId] = provider;
+                _registry.Register(provider, replaceExisting: true);
+            }
+        }
+    }
+
     public void Dispose()
     {
         lock (_syncLock)
@@ -293,6 +337,7 @@ public sealed class LocalVolumeManager : IDisposable
             }
 
             _disposed = true;
+            _driveEnumerator.DriveProbeCompletedLate -= OnLateDriveProbeCompleted;
             _debounceTimer?.Dispose();
             _debounceTimer = null;
         }

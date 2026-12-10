@@ -25,6 +25,12 @@ public sealed record LocalDriveSnapshot
 
 public interface ILocalDriveEnumerator
 {
+    event Action<LocalDriveSnapshot>? DriveProbeCompletedLate
+    {
+        add { }
+        remove { }
+    }
+
     IReadOnlyList<LocalDriveSnapshot> GetDrives();
 
     LocalDriveSnapshot? GetDrive(string volumeId, string rootNativePath)
@@ -94,6 +100,8 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
 
     internal sealed record DriveCandidate(string VolumeId, string RootNativePath, LocalDriveType DriveType);
 
+    public event Action<LocalDriveSnapshot>? DriveProbeCompletedLate;
+
     private readonly TimeSpan _perDriveTimeout;
     private readonly Func<IReadOnlyList<DriveCandidate>> _candidateProvider;
     private readonly Func<string, string, DriveCandidate?> _singleCandidateResolver;
@@ -101,6 +109,7 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
     private readonly object _probeLock = new();
     private readonly Dictionary<string, Task<LocalDriveSnapshot?>> _inFlightProbes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, LocalDriveSnapshot> _lastKnownSnapshots = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _timedOutVolumeIds = new(StringComparer.Ordinal);
 
     public SystemLocalDriveEnumerator(TimeSpan? perDriveTimeout = null)
         : this(
@@ -141,7 +150,7 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
             candidateIds.Add(candidate.VolumeId);
         }
 
-        // Purge cached snapshots only for drives confirmed absent from the OS drive table.
+        // Purge cached snapshots and pending late-notifications for drives confirmed absent from the OS drive table.
         lock (_probeLock)
         {
             foreach (var knownId in _lastKnownSnapshots.Keys.ToArray())
@@ -151,6 +160,8 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
                     _lastKnownSnapshots.Remove(knownId);
                 }
             }
+
+            _timedOutVolumeIds.RemoveWhere(id => !candidateIds.Contains(id));
         }
 
         if (candidates.Count == 0)
@@ -191,11 +202,19 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
             }
             else if (!task.IsCompleted)
             {
-                // Probe timed out while the drive is still present in the OS drive table:
-                // preserve the last known snapshot so callers do not treat a slow drive as removed.
-                if (TryGetLastKnownSnapshot(candidate.VolumeId, out var cached))
+                // Synchronize with ProbeDriveAndCache so we either observe a just-completed snapshot
+                // or register for late-completion notification without a race window.
+                lock (_probeLock)
                 {
-                    results.Add(cached);
+                    if (_lastKnownSnapshots.TryGetValue(candidate.VolumeId, out var cached))
+                    {
+                        results.Add(cached);
+                    }
+
+                    if (!task.IsCompleted)
+                    {
+                        _timedOutVolumeIds.Add(candidate.VolumeId);
+                    }
                 }
             }
         }
@@ -218,6 +237,7 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
             lock (_probeLock)
             {
                 _lastKnownSnapshots.Remove(volumeId);
+                _timedOutVolumeIds.Remove(volumeId);
             }
 
             return null;
@@ -239,10 +259,18 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
         }
 
         // Probe is still running: keep the single underlying worker alive so its late result
-        // updates _lastKnownSnapshots, and return the cached snapshot for now.
-        return TryGetLastKnownSnapshot(volumeId, out var cached)
-            ? cached with { VolumeId = volumeId }
-            : null;
+        // updates _lastKnownSnapshots and notifies listeners, and return the cached snapshot for now.
+        lock (_probeLock)
+        {
+            if (!probeTask.IsCompleted)
+            {
+                _timedOutVolumeIds.Add(volumeId);
+            }
+
+            return _lastKnownSnapshots.TryGetValue(volumeId, out var cached)
+                ? cached with { VolumeId = volumeId }
+                : null;
+        }
     }
 
     private Task<LocalDriveSnapshot?> GetOrStartProbeTask(DriveCandidate candidate)
@@ -269,29 +297,48 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
         }
         catch
         {
+            lock (_probeLock)
+            {
+                _timedOutVolumeIds.Remove(candidate.VolumeId);
+            }
+
             return null;
         }
 
+        LocalDriveSnapshot? lateNotification = null;
         lock (_probeLock)
         {
             if (snapshot is not null)
             {
                 var normalized = snapshot with { VolumeId = candidate.VolumeId };
                 _lastKnownSnapshots[candidate.VolumeId] = normalized;
-                return normalized;
+                if (_timedOutVolumeIds.Remove(candidate.VolumeId))
+                {
+                    lateNotification = normalized;
+                }
+
+                snapshot = normalized;
             }
-
-            _lastKnownSnapshots.Remove(candidate.VolumeId);
-            return null;
+            else
+            {
+                _lastKnownSnapshots.Remove(candidate.VolumeId);
+                _timedOutVolumeIds.Remove(candidate.VolumeId);
+            }
         }
-    }
 
-    private bool TryGetLastKnownSnapshot(string volumeId, out LocalDriveSnapshot snapshot)
-    {
-        lock (_probeLock)
+        if (lateNotification is not null)
         {
-            return _lastKnownSnapshots.TryGetValue(volumeId, out snapshot!);
+            try
+            {
+                DriveProbeCompletedLate?.Invoke(lateNotification);
+            }
+            catch
+            {
+                // Isolate subscriber exceptions so background probe completion never faults.
+            }
         }
+
+        return snapshot;
     }
 
     private static IReadOnlyList<DriveCandidate> GetOsDriveCandidates()
