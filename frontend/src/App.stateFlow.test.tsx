@@ -455,4 +455,92 @@ describe('App core state flows', () => {
       expect(transferBtn?.textContent).toContain('1');
     });
   });
+
+  it('hides unimplemented cloud storage and drive-letter placeholders in v1.0 UI', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Lab NFS')).toBeTruthy();
+    });
+
+    // Cloud storage section is hidden when no cloud volumes exist
+    expect(screen.queryByText('云盘存储')).toBeNull();
+
+    // Bottom sidebar mount button is scoped to NFS
+    const mountButton = screen.getByRole('button', { name: '挂载 NFS 共享盘' });
+    fireEvent.click(mountButton);
+
+    await waitFor(() => {
+      expect(screen.getByText('通过 NfsSharp 挂载')).toBeTruthy();
+    });
+
+    // Unimplemented cloud tab and drive-letter dropdown are absent in v1.0
+    expect(screen.queryByText('云盘 / 对象存储')).toBeNull();
+    expect(screen.queryByText('映射盘符')).toBeNull();
+    expect(screen.queryByText('W:\\ (规划中)')).toBeNull();
+
+    // Pressing Escape closes the modal
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByText('通过 NfsSharp 挂载')).toBeNull();
+    });
+  });
+
+  it('binds Enter key to open the selected folder and shows accurate delete action on NFS context menu', async () => {
+    listDirectoryMock.mockImplementation(async (address: StorageAddress): Promise<DirectoryListing> => {
+      if (address.volumeId === 'vol-nfs-lab') {
+        return {
+          address,
+          entries: [
+            {
+              id: 'vol-nfs-lab:/remote.log',
+              volumeId: 'vol-nfs-lab',
+              parentId: 'vol-nfs-lab:/',
+              path: '/remote.log',
+              parentPath: '/',
+              name: 'remote.log',
+              kind: 'document',
+              kindLabel: '文本文档',
+              extension: 'log',
+              sizeBytes: 64,
+              modifiedAt: '2026-12-03T10:00:00Z',
+              createdAt: '2026-12-03T10:00:00Z',
+            },
+          ],
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: address.path === '/Projects' ? projectsEntries : rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // Single-click selects Projects, then pressing Enter opens it
+    fireEvent.click(screen.getByText('Projects'));
+    fireEvent.keyDown(window, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(screen.getByText('filer-spec.txt')).toBeTruthy();
+    });
+
+    // Navigate to NFS volume and open context menu on an NFS file
+    fireEvent.click(screen.getByText('Lab NFS'));
+    await waitFor(() => {
+      expect(screen.getByText('remote.log')).toBeTruthy();
+    });
+
+    fireEvent.contextMenu(screen.getByText('remote.log'));
+    await waitFor(() => {
+      expect(screen.getByText('删除…')).toBeTruthy();
+    });
+    expect(screen.queryByText('移到废纸篓')).toBeNull();
+  });
 });

@@ -2,82 +2,156 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Filer** is a macOS Finder-inspired unified file manager for Windows, built with a **.NET 8 + WPF + WebView2** desktop host and a **React + TypeScript + Tailwind CSS** frontend. It manages local Windows volumes and remote NFS shares in one workspace, using [`NfsSharp.Client`](https://github.com/GaTTGeng/NfsSharp) via NuGet for managed NFS protocol access.
+**Filer** is a macOS Finder-inspired unified file manager for Windows, built with a **.NET 8 + WPF + WebView2** desktop host and a **React + TypeScript + Tailwind CSS** frontend. It lets you browse, preview, and transfer files across **Windows local drives** and **remote Linux / NAS NFSv3 shares** inside one clean, multi-tabbed workspace.
 
 > [!NOTE]
-> Filer consumes [`NfsSharp.Client`](https://www.nuget.org/packages/NfsSharp.Client) as a NuGet dependency. The NFS protocol library itself is developed and maintained in the separate [GaTTGeng/NfsSharp](https://github.com/GaTTGeng/NfsSharp) repository.
+> **Filer vs. NfsSharp:**
+> - **Filer** (this repository) is the end-user **Windows desktop application**.
+> - **[NfsSharp](https://github.com/GaTTGeng/NfsSharp)** is the underlying managed .NET NFS client SDK (`NfsSharp.Client` on [NuGet](https://www.nuget.org/packages/NfsSharp.Client)) that Filer consumes for NFSv3 protocol access. If you only need a .NET NFS client library in your own code, head to [GaTTGeng/NfsSharp](https://github.com/GaTTGeng/NfsSharp).
 
-## Repository Structure
+---
+
+## Features (v1.0)
+
+- **Windows Local Storage & Shell Integration**: Automatic discovery of fixed/removable/network drives with capacity stats, quick access to Desktop/Documents/Downloads, real-time `FileSystemWatcher` directory refresh, Windows Recycle Bin integration, "Open with default app", and "Reveal in File Explorer".
+- **Native NFSv3 (TCP) via NfsSharp**: Portmap (`rpcbind`) export discovery, `AUTH_SYS` UID/GID credentials, privileged/non-privileged source port toggle, symlink target resolution, interactive POSIX permission (`SETATTR`) matrix, and automatic disconnect detection with one-click reconnect.
+- **Unified Async Transfer Engine**: Streaming copy and move across `Local ↔ Local`, `Local ↔ NFS`, and `NFS ↔ NFS`, with conflict resolution prompts (Overwrite / Keep Both / Skip / Apply to All), live progress & speed telemetry, and task cancel/retry.
+- **QuickLook Preview (`Space`)**: Instant preview for text/code files (with safe truncation for large files), images, and audio/video via HTTP Range streaming.
+- **Finder-Inspired Workspace**: Multi-tab browsing, 4 view modes (Icons, List, Miller Columns, Gallery), async search (current folder or all mounted volumes), light/dark themes, keyboard shortcuts, and persisted UI/session/mount preferences.
+- **Diagnostics & Reliability**: Startup WebView2 Runtime probe with guided download, structured rolling logs (`%LOCALAPPDATA%\Filer\logs`) accessible directly from the toolbar.
+
+### Planned Beyond v1.0
+
+- Mapping NFS mounts to Windows drive letters (e.g. `W:\`, tracked in [#19](https://github.com/GaTTGeng/Filer/issues/19))
+- Full NFSv4.1 mounting semantics
+- Direct cloud & object storage providers (OneDrive / S3 / WebDAV)
+
+---
+
+## Installation (Windows End Users)
+
+### System Requirements
+
+- **Windows 10 / Windows 11 (64-bit)**
+- **[Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)** (pre-installed on Windows 11; Filer automatically checks on startup and guides installation if missing)
+
+### Download from GitHub Releases
+
+Visit the [GitHub Releases](https://github.com/GaTTGeng/Filer/releases) page and choose one of the two packages:
+
+1. **Standard Installer (Recommended):** `Filer-<version>-win-x64-setup.exe`
+   - Supports per-user (no admin required) or system-wide installation, Start Menu / optional Desktop shortcut, and clean uninstall.
+2. **Portable Archive:** `Filer-<version>-win-x64-portable.zip`
+   - Extract anywhere and run `Filer.Desktop.exe` directly without installation.
+3. **Verify Integrity (Optional):** Check the downloaded file against `SHA256SUMS.txt` in PowerShell:
+   ```powershell
+   Get-FileHash .\Filer-1.0.0-win-x64-setup.exe -Algorithm SHA256
+   ```
+
+---
+
+## Quick Start: Connecting to an NFSv3 Server
+
+1. On your Linux / NAS NFSv3 server, ensure `rpcbind` (port `111`), `nfsd` (port `2049`), and `mountd` are running and `/etc/exports` allows your Windows subnet with `insecure` (or enable privileged source port in Filer):
+   ```text
+   /srv/datasets 192.168.10.0/24(rw,sync,no_subtree_check,insecure,all_squash,anonuid=1000,anongid=1000)
+   ```
+   Apply with `sudo exportfs -ra`.
+2. Open **Filer**, click **「挂载 NFS 共享盘」** at the bottom-left of the sidebar.
+3. Enter your server IP/hostname, click **「探测导出目录」** to discover exports via Portmap, choose an export path, set matching `AUTH_SYS UID/GID`, and click **「通过 NfsSharp 挂载」**.
+
+> Encountering firewall, `insecure`, UID/GID, or `rpcbind` port issues? See the [NFSv3 Connection & Troubleshooting Guide](docs/nfs-troubleshooting.md).
+
+---
+
+## Building from Source (Developers)
+
+### Prerequisites
+
+- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [Node.js 22+](https://nodejs.org/) and `npm`
+- Windows 10/11 + WebView2 Runtime (to run `Filer.Desktop`; `Filer.Host` and `Filer.Host.Tests` build and test cross-platform)
+- Optional: [Inno Setup 6](https://jrsoftware.org/isinfo.php) (for building `setup.exe` on Windows)
+
+### Repository Structure
 
 ```text
 Filer/
-├── Filer.sln                        # .NET solution for backend and desktop host
+├── Filer.sln                        # .NET solution for backend, desktop host, and tests
 ├── NuGet.config                     # NuGet package sources
-├── frontend/                        # React + Vite + TypeScript UI
-│   ├── index.html
-│   ├── package.json
-│   ├── tsconfig.json
-│   ├── vite.config.ts
+├── compose.integration.yml          # Dockerized NFSv3 server for integration tests
+├── frontend/                        # React 19 + Vite + TypeScript UI
 │   └── src/
 │       ├── bridge/                  # WebView2 / Loopback HTTP+WS RPC client
 │       ├── components/              # Finder-style UI components
-│       ├── data/                    # Initial/mock workspace data (being replaced in M2-M4)
-│       ├── assets/                  # Static preview assets
-│       └── utils/
-├── backend/                         # .NET 8 desktop host and bridge services
-│   ├── Directory.Build.props
+│       ├── services/                # Typed RPC API client & demo fallback
+│       └── utils/                   # Path normalization & formatting helpers
+├── backend/                         # .NET 8 host and Windows desktop shell
+│   ├── Directory.Build.props        # Shared version (1.0.0) & build settings
 │   ├── src/
-│   │   ├── Filer.Host/              # Cross-platform JSON-RPC dispatcher, loopback HTTP/WS server, host helpers
+│   │   ├── Filer.Host/              # Cross-platform RPC dispatcher, storage/NFS/transfer/config/diagnostics
 │   │   └── Filer.Desktop/           # Windows WPF + WebView2 desktop shell
 │   └── tests/
-│       └── Filer.Host.Tests/        # xUnit tests for host & bridge core
-└── docs/                            # Project documentation
+│       └── Filer.Host.Tests/        # xUnit unit tests
+├── tests/                           # End-to-end integration tests (Local + NFSv3)
+├── packaging/windows/Filer.iss      # Inno Setup 6 Windows installer script
+├── scripts/                         # Unified release scripts (build-release.ps1 / .sh)
+└── docs/                            # User guides, NFS troubleshooting & release checklist
 ```
-
-## Prerequisites
-
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) (for building `Filer.Host`, `Filer.Desktop`, and running backend tests)
-- [Node.js 22+](https://nodejs.org/) and `npm` (for developing and building the frontend)
-- Windows 10/11 with Microsoft Edge WebView2 Runtime (required to run `Filer.Desktop`; `Filer.Host` and `Filer.Host.Tests` run cross-platform)
-
-## Quick Start
 
 ### 1. Frontend
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev      # Start Vite dev server at http://localhost:3000
 npm run lint     # TypeScript type-check (tsc --noEmit)
+npm test         # Run Vitest unit tests
 npm run build    # Production build -> frontend/dist/
 ```
 
-### 2. Backend & Desktop Host
+### 2. Backend & Unit Tests
 
 ```bash
 dotnet restore Filer.sln
 dotnet build Filer.sln --configuration Release --no-restore
-dotnet test Filer.sln --configuration Release --no-build --no-restore
+dotnet test Filer.sln --configuration Release --no-build --no-restore --filter "Category!=Integration"
 ```
 
 When `frontend/dist/index.html` exists, building `backend/src/Filer.Desktop` automatically bundles `frontend/dist/` into the desktop output directory (`dist/`).
 
-### 3. Running `Filer.Desktop` on Windows
+### 3. Packaging a Windows Release
 
-- **Development mode** (Debug build default, or `--dev` / `FILER_UI_MODE=dev`): loads the Vite dev server at `http://localhost:3000` (override with `--dev-url` or `FILER_DEV_SERVER_URL`).
-- **Production mode** (Release build default, or `--prod` / `FILER_UI_MODE=prod`): serves `dist/` via WebView2 virtual host mapping (`https://app.filer.local/index.html`, override with `--dist-dir` or `FILER_DIST_DIR`).
+```powershell
+# On Windows (builds frontend, win-x64 self-contained desktop app, portable .zip, setup.exe, and SHA256SUMS.txt)
+pwsh -File scripts/build-release.ps1 -Version 1.0.0
+```
+
+```bash
+# On Linux/macOS (builds frontend, win-x64 portable .zip, and SHA256SUMS.txt)
+./scripts/build-release.sh 1.0.0
+```
+
+### 4. Running `Filer.Desktop` on Windows
+
+- **Development mode** (Debug build default, or `--dev` / `FILER_UI_MODE=dev`): loads Vite dev server at `http://localhost:3000` (override via `--dev-url` or `FILER_DEV_SERVER_URL`).
+- **Production mode** (Release build default, or `--prod` / `FILER_UI_MODE=prod`): serves `dist/` via WebView2 virtual host mapping (`https://app.filer.local/index.html`, override via `--dist-dir` or `FILER_DIST_DIR`).
+
+---
 
 ## Documentation
 
-- [Documentation index](docs/README.md)
-- [Contributing guide](CONTRIBUTING.md)
+- [Documentation Index](docs/README.md)
+- [NFSv3 Connection & Troubleshooting Guide](docs/nfs-troubleshooting.md)
+- [v1.0.0 Release Notes & Checklist](docs/release-checklist.md)
+- [Contributing Guide](CONTRIBUTING.md)
 - [Support](SUPPORT.md)
-- [Security policy](SECURITY.md)
+- [Security Policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)
 
 ## Related Projects
 
-- [NfsSharp](https://github.com/GaTTGeng/NfsSharp) — Managed .NET NFS client SDK (`NfsSharp.Client` / `NfsSharp.Protocol`) used by Filer for NFSv3/NFSv4 connectivity.
+- [NfsSharp](https://github.com/GaTTGeng/NfsSharp) — Managed .NET NFS client SDK (`NfsSharp.Client` / `NfsSharp.Protocol`) used by Filer.
 
 ## License
 

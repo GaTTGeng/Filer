@@ -661,7 +661,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                 ? recycleBinInfo.itemCount > 0
                   ? `共占用 ${formatBytes(recycleBinInfo.totalBytes)}。从本地磁盘删除的文件已安全移入 Windows 系统回收站，可直接打开系统回收站查看并还原。`
                   : '本地磁盘执行普通删除后，文件会安全移入 Windows 系统回收站并支持随时还原。'
-                : '删除的文件会暂存于此，可随时还原至原本地磁盘、云盘或 NFS 共享目录。'
+                : '从本地磁盘删除的文件会移入系统回收站并可随时还原；NFS 共享目录不支持回收站，删除操作将直接从服务端移除。'
               : isRecents
                 ? '打开或预览文件后，它们会自动出现在「最近使用」列表中。'
                 : isFavorites

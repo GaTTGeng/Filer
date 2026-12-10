@@ -6,7 +6,6 @@ import {
   Server,
   Cloud,
   HardDrive,
-  Share2,
   ShieldCheck,
   ArrowUpRight,
 } from 'lucide-react';
@@ -29,7 +28,6 @@ interface InspectorPanelProps {
   onClose: () => void;
   onToggleStar: (nodeId: string) => void;
   onUpdatePosixBit: (nodeId: string, bitMask: number) => void;
-  onToggleCloudShare: (nodeId: string) => void;
   onQuickLook: (node: FileNode) => void;
   onFollowSymlink?: (node: FileNode) => void;
 }
@@ -42,7 +40,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onClose,
   onToggleStar,
   onUpdatePosixBit,
-  onToggleCloudShare,
   onQuickLook,
   onFollowSymlink,
 }) => {
@@ -393,21 +390,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </div>
                   )}
                 </dl>
-
-                <button
-                  type="button"
-                  onClick={() => onToggleCloudShare(singleNode.id)}
-                  className={`w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-[7px] text-[12px] font-medium border transition-colors cursor-pointer ${
-                    singleNode.cloudShareEnabled
-                      ? 'bg-[#007AFF]/10 border-[#007AFF]/35 text-[#007AFF] dark:text-[#409CFF]'
-                      : 'bg-white dark:bg-white/[0.07] border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.12]'
-                  }`}
-                >
-                  <Share2 className="w-3.5 h-3.5" />
-                  <span>
-                    {singleNode.cloudShareEnabled ? '已开启只读外链共享' : '生成云端外链共享'}
-                  </span>
-                </button>
               </div>
             )}
           </>
@@ -421,7 +403,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               总计大小：{formatBytes(totalSelectedBytes)}
             </p>
             <p className="text-[12px] text-neutral-400 dark:text-neutral-500 leading-relaxed">
-              可直接拖拽所选项目至左侧任意本地磁盘、云盘或 NFS 共享盘，执行跨协议流式复制。
+              可直接拖拽所选项目至左侧任意本地磁盘或 NFS 共享盘，执行跨协议流式复制。
             </p>
           </div>
         ) : currentVolume ? (
