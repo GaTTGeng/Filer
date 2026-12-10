@@ -1,19 +1,31 @@
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Threading;
 using Filer.Host.Diagnostics;
+using Filer.Host.Host;
 using Filer.Host.Storage.Local;
 using Microsoft.Extensions.Logging;
+using Microsoft.Web.WebView2.Core;
 
 namespace Filer.Desktop;
 
 public partial class App : Application
 {
+    /// <summary>
+    /// Named mutex referenced by the Windows installer (Inno Setup AppMutex) to detect running instances
+    /// during upgrade and uninstall so no residual process remains.
+    /// </summary>
+    public const string RunningInstanceMutexName = "Filer.Desktop.Running";
+
+    private Mutex? _runningInstanceMutex;
     private FilerLogHost? _logHost;
     private ILogger<App>? _logger;
     private int _isShowingFatalDialog;
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        _runningInstanceMutex = new Mutex(initiallyOwned: false, name: RunningInstanceMutexName);
+
         _logHost = FilerLogHost.CreateRollingFile(new RollingFileLoggerOptions
         {
             LogDirectory = FilerLogging.DefaultLogDirectory,
@@ -24,11 +36,17 @@ public partial class App : Application
         RegisterGlobalExceptionHandlers();
         _logger.LogInformation(
             "Filer desktop starting. Version={Version}, LogDirectory={LogDirectory}, Args={Args}",
-            typeof(App).Assembly.GetName().Version?.ToString() ?? "0.1.0",
+            typeof(App).Assembly.GetName().Version?.ToString() ?? "1.0.0",
             _logHost.LogDirectory,
             string.Join(' ', e.Args));
 
         base.OnStartup(e);
+
+        if (!EnsureWebView2RuntimeAvailable())
+        {
+            Shutdown(2);
+            return;
+        }
 
         try
         {
@@ -54,7 +72,53 @@ public partial class App : Application
         _logHost?.Flush();
         _logHost?.Dispose();
         _logHost = null;
+        _runningInstanceMutex?.Dispose();
+        _runningInstanceMutex = null;
         base.OnExit(e);
+    }
+
+    private bool EnsureWebView2RuntimeAvailable()
+    {
+        var status = WebView2RuntimeProbe.Check(() => CoreWebView2Environment.GetAvailableBrowserVersionString());
+        if (status.IsAvailable)
+        {
+            _logger?.LogInformation(
+                "Detected Microsoft Edge WebView2 Runtime version: {WebView2Version}",
+                status.InstalledVersion);
+            return true;
+        }
+
+        _logger?.LogCritical(
+            "Microsoft Edge WebView2 Runtime was not found: {ErrorMessage}",
+            status.ErrorMessage ?? "<none>");
+        _logHost?.Flush();
+
+        PromptInstallWebView2Runtime(status.ErrorMessage);
+        return false;
+    }
+
+    internal static void PromptInstallWebView2Runtime(string? detail = null, ILogger? logger = null)
+    {
+        var result = MessageBox.Show(
+            WebView2RuntimeProbe.BuildMissingRuntimeMessage(detail),
+            WebView2RuntimeProbe.BuildMissingRuntimeTitle(),
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+
+        if (result == MessageBoxResult.Yes)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(WebView2RuntimeProbe.OfficialDownloadPageUrl)
+                {
+                    UseShellExecute = true,
+                });
+            }
+            catch (Exception ex)
+            {
+                logger?.LogWarning(ex, "Failed to open Microsoft Edge WebView2 Runtime download page.");
+            }
+        }
     }
 
     private void RegisterGlobalExceptionHandlers()

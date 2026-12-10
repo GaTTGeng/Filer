@@ -244,6 +244,13 @@ public partial class MainWindow : Window
 
             core.Navigate(_frontendTarget.EntryUri.ToString());
         }
+        catch (WebView2RuntimeNotFoundException ex)
+        {
+            _logger.LogCritical(ex, "Microsoft Edge WebView2 Runtime is not installed.");
+            _logHost.Flush();
+            App.PromptInstallWebView2Runtime(ex.Message, _logger);
+            Close();
+        }
         catch (Exception ex)
         {
             _logger.LogCritical(ex, "Failed to initialize Filer desktop host / WebView2.");
@@ -415,6 +422,7 @@ public partial class MainWindow : Window
             WebView.CoreWebView2.ProcessFailed -= OnWebViewProcessFailed;
         }
 
+        WebView.Dispose();
         _deviceChangeMonitor.Dispose();
         _localVolumeManager.Dispose();
         _nfsVolumeManager.Dispose();

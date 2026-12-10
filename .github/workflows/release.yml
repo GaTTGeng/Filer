@@ -1,0 +1,207 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0) for manual dry-run build"
+        required: false
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  CONFIGURATION: Release
+
+jobs:
+  verify:
+    name: Verify frontend and backend unit tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Frontend install, lint, test, and build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run lint
+          npm test
+          npm run build
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Backend build and unit tests
+        run: |
+          dotnet restore Filer.sln
+          dotnet build Filer.sln --configuration ${{ env.CONFIGURATION }} --no-restore
+          dotnet test Filer.sln --configuration ${{ env.CONFIGURATION }} --no-build --no-restore --filter "Category!=Integration"
+
+  build-windows:
+    name: Build Windows installer and portable package (win-x64)
+    runs-on: windows-latest
+    needs: verify
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            $tag = "${{ github.ref_name }}"
+            $ver = $tag.TrimStart("v", "V")
+          } else {
+            $ver = "${{ inputs.version }}".TrimStart("v", "V")
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.0" }
+            $tag = "v$ver"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved Tag=$tag Version=$ver"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build Windows release artifacts
+        shell: pwsh
+        run: |
+          pwsh -File scripts/build-release.ps1 `
+            -Version "${{ steps.version.outputs.version }}" `
+            -Configuration "${{ env.CONFIGURATION }}" `
+            -Runtime "win-x64"
+
+      - name: Verify release artifacts and checksums
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          $releaseDir = "artifacts/release"
+          $setupExe = Join-Path $releaseDir "Filer-$ver-win-x64-setup.exe"
+          $portableZip = Join-Path $releaseDir "Filer-$ver-win-x64-portable.zip"
+          $sumsFile = Join-Path $releaseDir "SHA256SUMS.txt"
+
+          foreach ($path in @($setupExe, $portableZip, $sumsFile)) {
+            if (-not (Test-Path $path)) {
+              throw "Missing release artifact: $path"
+            }
+          }
+
+          # Verify SHA256SUMS.txt matches produced files
+          foreach ($line in (Get-Content $sumsFile)) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line -split "\s+", 2
+            $expected = $parts[0].ToLowerInvariant()
+            $fileName = $parts[1].Trim()
+            $actual = (Get-FileHash -Path (Join-Path $releaseDir $fileName) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              throw "SHA256 mismatch for ${fileName}: expected $expected, got $actual"
+            }
+            Write-Host "Verified SHA256 OK: $fileName"
+          }
+
+          # Verify portable zip contains Filer.Desktop.exe and dist/index.html
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $portableZip))
+          try {
+            $entries = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
+            if (-not ($entries | Where-Object { $_ -like "*/Filer.Desktop.exe" })) {
+              throw "Portable ZIP is missing Filer.Desktop.exe"
+            }
+            if (-not ($entries | Where-Object { $_ -like "*/dist/index.html" })) {
+              throw "Portable ZIP is missing dist/index.html"
+            }
+            Write-Host "Verified portable ZIP contents ($($entries.Count) files)."
+          } finally {
+            $zip.Dispose()
+          }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: filer-windows-release-${{ steps.version.outputs.version }}
+          path: artifacts/release/*
+          if-no-files-found: error
+
+  release-draft:
+    name: Create GitHub Release Draft
+    runs-on: ubuntu-latest
+    needs: [verify, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+      - name: Download Windows release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: filer-windows-release-${{ needs.build-windows.outputs.version }}
+          path: release-assets
+
+      - name: Generate release notes
+        env:
+          TAG: ${{ needs.build-windows.outputs.tag }}
+          VERSION: ${{ needs.build-windows.outputs.version }}
+        run: |
+          {
+            echo "## Filer ${TAG} (Windows x64)"
+            echo ""
+            echo "### Downloads"
+            echo "- **Installer (Recommended):** \`Filer-${VERSION}-win-x64-setup.exe\` — Standard Windows installer with Start Menu shortcut and clean uninstaller."
+            echo "- **Portable Archive:** \`Filer-${VERSION}-win-x64-portable.zip\` — Extract and run \`Filer.Desktop.exe\` directly without installation."
+            echo "- **Checksums:** \`SHA256SUMS.txt\`"
+            echo ""
+            echo "### System Requirements"
+            echo "- Windows 10 / Windows 11 (64-bit)"
+            echo "- [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (pre-installed on Windows 11; Filer automatically checks and guides installation on startup if missing)"
+            echo ""
+            echo "### SHA256 Checksums"
+            echo '```text'
+            cat release-assets/SHA256SUMS.txt
+            echo '```'
+          } > release-notes.md
+
+      - name: Create or update GitHub Release Draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build-windows.outputs.tag }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+            gh release edit "${TAG}" --draft --title "Filer ${TAG}" --notes-file release-notes.md
+          else
+            gh release create "${TAG}" release-assets/* \
+              --draft \
+              --title "Filer ${TAG}" \
+              --notes-file release-notes.md
+          fi
