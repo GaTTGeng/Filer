@@ -3027,8 +3027,12 @@ export const App: React.FC = () => {
 
       if (inInput || mountModalOpen || confirmDialog || conflictPrompt) return;
 
+      const onFileItem = Boolean(
+        typeof target?.closest === 'function' && target.closest('[data-file-item="true"]')
+      );
       const onInteractiveControl = Boolean(
-        typeof target?.closest === 'function' &&
+        !onFileItem &&
+          typeof target?.closest === 'function' &&
           target.closest('button, a, [role="button"], [role="tab"], [role="menuitem"]')
       );
 

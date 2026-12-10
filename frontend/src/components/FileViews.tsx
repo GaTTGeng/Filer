@@ -1547,6 +1547,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
             <button
               key={node.id}
               type="button"
+              data-file-item="true"
               draggable={!isTrashView}
               onDragStart={(e) => handleDragStart(e, node)}
               onDragEnd={handleDragEnd}

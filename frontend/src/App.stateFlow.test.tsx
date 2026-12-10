@@ -219,7 +219,13 @@ vi.mock('./services/filerApi', async (importOriginal) => {
           folderId: 'vol-local-c:/',
         }),
         unwatchDirectory: vi.fn().mockResolvedValue({ unwatched: true, watchKey: 'active' }),
-        getPreview: vi.fn(),
+        getPreview: vi.fn().mockResolvedValue({
+          kind: 'text',
+          textContent: '# Filer README',
+          bytesRead: 14,
+          truncated: false,
+          encoding: 'UTF-8',
+        }),
         releasePreview: vi.fn().mockResolvedValue({ released: true }),
         openWithDefaultApp: vi.fn().mockResolvedValue({ opened: true, nativePath: 'C:\\readme.md' }),
         revealInExplorer: vi.fn().mockResolvedValue({ revealed: true, nativePath: 'C:\\readme.md' }),
@@ -542,5 +548,37 @@ describe('App core state flows', () => {
       expect(screen.getByText('删除…')).toBeTruthy();
     });
     expect(screen.queryByText('移到废纸篓')).toBeNull();
+  });
+
+  it('preserves Space QuickLook when a Gallery filmstrip button is focused', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('readme.md')).toBeTruthy();
+    });
+
+    // Switch to Gallery view via toolbar view-mode switcher
+    const viewSwitcher = Array.from(document.querySelectorAll('button')).find(
+      (btn) => btn.querySelector('.lucide-list') !== null
+    );
+    expect(viewSwitcher).toBeTruthy();
+    fireEvent.click(viewSwitcher!);
+    fireEvent.click(screen.getByRole('button', { name: '画廊' }));
+
+    // Click and focus the Gallery filmstrip button for readme.md
+    const filmstripButtons = Array.from(
+      document.querySelectorAll('button[data-file-item="true"]')
+    ) as HTMLButtonElement[];
+    const readmeBtn = filmstripButtons.find((btn) => btn.textContent?.includes('readme.md'));
+    expect(readmeBtn).toBeTruthy();
+
+    fireEvent.click(readmeBtn!);
+    readmeBtn!.focus();
+
+    // Pressing Space while focus is on the filmstrip button opens QuickLook
+    fireEvent.keyDown(readmeBtn!, { key: ' ' });
+    await waitFor(() => {
+      expect(screen.getByText(/修改于/)).toBeTruthy();
+    });
   });
 });
