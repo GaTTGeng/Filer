@@ -127,12 +127,13 @@ public sealed class WebDavStorageProvider
         var subtitle = !string.IsNullOrWhiteSpace(config.Account)
             ? $"{config.Account}@{hostLabel}"
             : hostLabel;
+        var managed = CredentialKey == CloudWebDavGatewayService.ManagedCredentialKey;
 
         return new StorageVolumeDto
         {
             Id = VolumeId,
             Name = DisplayName,
-            Subtitle = subtitle,
+            Subtitle = managed ? config.SyncMode : subtitle,
             Category = StorageCategory.Cloud,
             RootFolderId = StorageAddress.Create(VolumeId, StoragePath.Root).ToNodeId(),
             RootPath = StoragePath.Root,
@@ -140,7 +141,7 @@ public sealed class WebDavStorageProvider
             ReadOnly = Capabilities.IsReadOnly,
             UsedBytes = usedBytes,
             TotalBytes = totalBytes,
-            FileSystem = "WebDAV (RFC 4918)",
+            FileSystem = managed ? "云盘" : "WebDAV (RFC 4918)",
             CloudConfig = config,
             Capabilities = Capabilities,
             ConnectionState = state,

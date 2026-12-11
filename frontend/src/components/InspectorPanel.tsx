@@ -385,7 +385,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <div className="flex justify-between gap-2">
                     <dt className="text-neutral-500 dark:text-neutral-400">服务商</dt>
                     <dd className="text-neutral-800 dark:text-neutral-200">
-                      {nodeVolume.cloudConfig?.provider}
+                      {nodeVolume.fileSystem === '云盘' ? nodeVolume.name : nodeVolume.cloudConfig?.provider}
                     </dd>
                   </div>
                   <div className="flex justify-between gap-2">
@@ -513,12 +513,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               )}
               {currentVolume.cloudConfig && (
                 <>
-                  <div className="flex justify-between">
-                    <dt className="text-neutral-500 dark:text-neutral-400">接入账号</dt>
-                    <dd className="text-neutral-800 dark:text-neutral-200 truncate max-w-[160px]">
-                      {currentVolume.cloudConfig.account}
-                    </dd>
-                  </div>
+                  {currentVolume.fileSystem !== '云盘' && (
+                    <div className="flex justify-between">
+                      <dt className="text-neutral-500 dark:text-neutral-400">接入账号</dt>
+                      <dd className="text-neutral-800 dark:text-neutral-200 truncate max-w-[160px]">
+                        {currentVolume.cloudConfig.account}
+                      </dd>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <dt className="text-neutral-500 dark:text-neutral-400">挂载模式</dt>
                     <dd className="text-neutral-800 dark:text-neutral-200">

@@ -692,6 +692,13 @@ public sealed class BridgeDispatcher : IDisposable
             return await _cloudVolumeManager.StartWebLoginAsync(request, ct).ConfigureAwait(false);
         });
 
+        Register("cloud.signInAndMount", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<CloudSignInParams>(parameters, "cloud.signInAndMount");
+            var volume = await _cloudVolumeManager.SignInAndMountAsync(request.PresetId, ct).ConfigureAwait(false);
+            return new { volume };
+        });
+
         Register("cloud.testConnection", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<CloudTestConnectionRequest>(parameters, "cloud.testConnection");
@@ -744,9 +751,6 @@ public sealed class BridgeDispatcher : IDisposable
                 .EnsureRunningAsync(request?.AutoInstall ?? true, ct)
                 .ConfigureAwait(false);
         });
-
-        Register("cloud.gateway.openAdmin", async (_, ct) =>
-            await _cloudGatewayService.OpenAdminUiAsync(ct).ConfigureAwait(false));
 
         Register("cloud.gateway.updatePreferences", (parameters, _) =>
         {
@@ -902,20 +906,11 @@ public sealed class BridgeDispatcher : IDisposable
             }
         });
 
-        Register("config.removeCloudMount", (parameters, _) =>
+        Register("config.removeCloudMount", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "config.removeCloudMount");
-            var existing = _appConfigStore.GetSnapshot().SavedCloudMounts
-                .FirstOrDefault(m => string.Equals(m.VolumeId, request.VolumeId, StringComparison.Ordinal));
-            var removed = _appConfigStore.RemoveSavedCloudMount(request.VolumeId);
-            if (removed &&
-                !string.IsNullOrWhiteSpace(existing?.CredentialKey) &&
-                !string.Equals(existing.CredentialKey, CloudWebDavGatewayService.ManagedCredentialKey, StringComparison.Ordinal))
-            {
-                _appConfigStore.DeleteCredential(existing.CredentialKey);
-            }
-
-            return Task.FromResult<object?>(new { removed, volumeId = request.VolumeId });
+            var removed = await _cloudVolumeManager.UnmountAsync(request.VolumeId, removeSaved: true, ct).ConfigureAwait(false);
+            return new { removed, volumeId = request.VolumeId };
         });
 
         Register("config.setFavorites", (parameters, _) =>
@@ -1235,6 +1230,7 @@ public sealed class BridgeDispatcher : IDisposable
 
     private sealed record ListVolumesParams(StorageCategory? Category);
     private sealed record VolumeIdParams(string VolumeId);
+    private sealed record CloudSignInParams(string PresetId);
     private sealed record CloudUnmountParams(string VolumeId, bool? RemoveSaved);
     private sealed record OptionalVolumeIdParams(string? VolumeId);
     private sealed record StorageAddressParams(string VolumeId, string? Path);

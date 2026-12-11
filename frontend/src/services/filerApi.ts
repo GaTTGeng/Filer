@@ -11,7 +11,6 @@ import { INITIAL_FILES, INITIAL_VOLUMES, PREVIEW_IMAGES } from '../data/initialF
 import {
   AppConfigSnapshot,
   ClientErrorReport,
-  CloudGatewayOpenAdminResult,
   CloudGatewayProgressEvent,
   CloudGatewayStatus,
   CloudMountConfig,
@@ -1439,28 +1438,34 @@ export class FilerApiService {
   };
 
   readonly cloud = {
+    signInAndMount: async (presetId: string): Promise<{ volume?: StorageVolume | null }> => {
+      if (this.isDemoMode) {
+        const { presets } = await this.cloud.getPresets();
+        const preset = presets.find((item) => item.id === presetId && item.usesBuiltInGateway);
+        if (!preset) throw new Error('请选择要登录的云盘');
+        return {
+          volume: await this.cloud.mount({
+            displayName: preset.defaultDisplayName,
+            config: {
+              provider: 'WebDAV',
+              endpoint: '',
+              bucketOrRoot: `/${preset.id}`,
+              account: '',
+              syncMode: '直连挂载',
+              readOnly: false,
+              allowInsecureTls: false,
+            },
+            autoMount: true,
+          }),
+        };
+      }
+      return hostBridge.cloud.signInAndMount(presetId);
+    },
     getPresets: async (): Promise<CloudPresetsResponse> => {
       if (this.isDemoMode) {
         return {
           webLoginSupported: true,
           presets: [
-            {
-              id: 'builtin-gateway',
-              name: '内置云盘网关',
-              badge: '内置服务',
-              description: '内置 OpenList 网关，统一管理百度网盘、阿里云盘、OneDrive 等多个云盘',
-              defaultDisplayName: '内置云盘',
-              defaultEndpoint: '',
-              endpointPlaceholder: '由内置 WebDAV 服务自动分配',
-              requiresEndpointConfiguration: false,
-              usesBuiltInGateway: true,
-              defaultRoot: '/',
-              defaultLoginUrl: '',
-              supportsWebLogin: false,
-              preferredAuthMode: 'builtin_gateway',
-              captureCookieNames: [],
-              captureTokenKeys: [],
-            },
             {
               id: 'jianguoyun',
               name: '坚果云',
@@ -1481,53 +1486,53 @@ export class FilerApiService {
             {
               id: 'baidu',
               name: '百度网盘',
-              badge: '内置服务',
-              description: '通过内置 WebDAV 网关连接百度网盘，无需外部部署',
+              badge: '账号登录',
+              description: '登录百度网盘账号后自动挂载',
               defaultDisplayName: '百度网盘',
               defaultEndpoint: '',
-              endpointPlaceholder: '由内置 WebDAV 服务自动分配',
+              endpointPlaceholder: '',
               requiresEndpointConfiguration: false,
               usesBuiltInGateway: true,
               defaultRoot: '/',
-              defaultLoginUrl: 'https://pan.baidu.com/',
-              supportsWebLogin: false,
+              defaultLoginUrl: '',
+              supportsWebLogin: true,
               preferredAuthMode: 'builtin_gateway',
-              captureCookieNames: ['BDUSS', 'STOKEN'],
-              captureTokenKeys: ['token', 'access_token'],
+              captureCookieNames: [],
+              captureTokenKeys: [],
             },
             {
               id: 'aliyun',
               name: '阿里云盘',
-              badge: '内置服务',
-              description: '通过内置 WebDAV 网关连接阿里云盘，无需外部部署',
+              badge: '账号登录',
+              description: '登录阿里云盘账号后自动挂载',
               defaultDisplayName: '阿里云盘',
               defaultEndpoint: '',
-              endpointPlaceholder: '由内置 WebDAV 服务自动分配',
+              endpointPlaceholder: '',
               requiresEndpointConfiguration: false,
               usesBuiltInGateway: true,
               defaultRoot: '/',
-              defaultLoginUrl: 'https://www.alipan.com/sign/in',
-              supportsWebLogin: false,
+              defaultLoginUrl: '',
+              supportsWebLogin: true,
               preferredAuthMode: 'builtin_gateway',
-              captureCookieNames: ['token', 'session'],
-              captureTokenKeys: ['token', 'access_token'],
+              captureCookieNames: [],
+              captureTokenKeys: [],
             },
             {
               id: 'onedrive',
               name: 'OneDrive',
-              badge: '内置服务',
-              description: '通过内置 WebDAV 网关连接 OneDrive，无需外部部署',
+              badge: '账号登录',
+              description: '登录OneDrive账号后自动挂载',
               defaultDisplayName: 'OneDrive',
               defaultEndpoint: '',
-              endpointPlaceholder: '由内置 WebDAV 服务自动分配',
+              endpointPlaceholder: '',
               requiresEndpointConfiguration: false,
               usesBuiltInGateway: true,
               defaultRoot: '/',
-              defaultLoginUrl: 'https://onedrive.live.com/',
-              supportsWebLogin: false,
+              defaultLoginUrl: '',
+              supportsWebLogin: true,
               preferredAuthMode: 'builtin_gateway',
-              captureCookieNames: ['FedAuth', 'rtFa'],
-              captureTokenKeys: ['token', 'access_token'],
+              captureCookieNames: [],
+              captureTokenKeys: [],
             },
             {
               id: 'nextcloud',
@@ -1678,19 +1683,6 @@ export class FilerApiService {
           return this.cloud.gateway.getStatus();
         }
         return hostBridge.cloud.gateway.ensureRunning(autoInstall);
-      },
-      openAdmin: async (): Promise<CloudGatewayOpenAdminResult> => {
-        if (this.isDemoMode) {
-          const status = await this.cloud.gateway.getStatus();
-          return {
-            opened: true,
-            url: status.webUiUrl,
-            adminUsername: 'admin',
-            adminPassword: 'demo-gateway-password',
-            status,
-          };
-        }
-        return hostBridge.cloud.gateway.openAdmin();
       },
     },
     mountDemo: (displayName: string, config: CloudMountConfig): StorageVolume => {

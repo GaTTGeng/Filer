@@ -211,10 +211,11 @@ function savedNfsToPlaceholderVolume(saved: SavedNfsMount): StorageVolume {
 
 function savedCloudToPlaceholderVolume(saved: SavedCloudMount): StorageVolume {
   const cleanName = saved.displayName.replace(/\s*\(未挂载\)$/, '');
+  const managed = saved.credentialKey === 'cloud:gateway:admin';
   return {
     id: saved.volumeId,
     name: `${cleanName} (未挂载)`,
-    subtitle: saved.config.account || saved.config.endpoint,
+    subtitle: managed ? saved.config.syncMode : saved.config.account || saved.config.endpoint,
     category: 'cloud',
     rootFolderId: toStorageNodeId({ volumeId: saved.volumeId, path: STORAGE_ROOT_PATH }, false),
     rootPath: STORAGE_ROOT_PATH,
@@ -222,7 +223,7 @@ function savedCloudToPlaceholderVolume(saved: SavedCloudMount): StorageVolume {
     readOnly: saved.config.readOnly,
     usedBytes: 0,
     totalBytes: 0,
-    fileSystem: 'WebDAV',
+    fileSystem: managed ? '云盘' : 'WebDAV',
     cloudConfig: saved.config,
   };
 }
@@ -1915,7 +1916,7 @@ export const App: React.FC = () => {
     if (vol?.category === 'nfs' && vol.nfsConfig) {
       subtitle = `${vol.nfsConfig.host}:${vol.nfsConfig.exportPath} · ${vol.nfsConfig.protocol}`;
     } else if (vol?.category === 'cloud' && vol.cloudConfig) {
-      subtitle = `${vol.cloudConfig.provider} · ${vol.cloudConfig.syncMode}`;
+      subtitle = vol.fileSystem === '云盘' ? vol.cloudConfig.syncMode : `${vol.cloudConfig.provider} · ${vol.cloudConfig.syncMode}`;
     } else if (vol?.driveLetter) {
       subtitle = `${vol.driveLetter}\\ · ${vol.fileSystem}`;
     }
@@ -3633,15 +3634,14 @@ export const App: React.FC = () => {
     [isDemoMode, syncAllVolumes, navigateTo, showToast]
   );
 
-  const handleMountNewCloud = useCallback(
-    async (request: CloudMountRequest) => {
-      const mountedVol = await filerApi.cloud.mount(request);
+  const finishCloudMount = useCallback(
+    async (mountedVol: StorageVolume, config: CloudMountRequest['config'], credentialKey?: string) => {
       const savedRecord: SavedCloudMount = {
         volumeId: mountedVol.id,
         displayName: mountedVol.name,
-        config: mountedVol.cloudConfig ?? request.config,
+        config: mountedVol.cloudConfig ?? config,
         autoMount: true,
-        credentialKey: request.credentialKey,
+        credentialKey,
         lastMountedAtUtc: new Date().toISOString(),
       };
       savedCloudMountsRef.current = [
@@ -3657,6 +3657,18 @@ export const App: React.FC = () => {
     },
     [isDemoMode, syncAllVolumes, navigateTo, showToast]
   );
+
+  const handleMountNewCloud = async (request: CloudMountRequest) => {
+    const volume = await filerApi.cloud.mount(request);
+    await finishCloudMount(volume, request.config, request.credentialKey);
+  };
+
+  const handleSignInCloud = async (presetId: string) => {
+    const { volume } = await filerApi.cloud.signInAndMount(presetId);
+    if (!volume?.cloudConfig) return false;
+    await finishCloudMount(volume, volume.cloudConfig, isDemoMode ? undefined : 'cloud:gateway:admin');
+    return true;
+  };
 
   // Tab Actions
   const handleNewTab = useCallback(
@@ -4150,6 +4162,7 @@ export const App: React.FC = () => {
         onClose={() => setMountModalOpen(false)}
         onMountNfs={handleMountNewNfs}
         onMountCloud={handleMountNewCloud}
+        onSignInCloud={handleSignInCloud}
       />
 
       <ContextMenu

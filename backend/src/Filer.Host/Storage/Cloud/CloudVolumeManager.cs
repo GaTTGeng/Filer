@@ -15,6 +15,7 @@ namespace Filer.Host.Storage.Cloud;
 /// </summary>
 public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
 {
+    private const string ManagedVolumePrefix = "cloud-managed-";
     private static readonly JsonSerializerOptions CredentialJsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -81,6 +82,72 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
             .ToArray();
 
     public IReadOnlyList<WebDavPresetDto> GetPresets() => WebDavPresetCatalog.All;
+
+    public async Task<StorageVolumeDto?> SignInAndMountAsync(string presetId, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        if (_gatewayService is null || !_webLoginBroker.IsSupported)
+        {
+            throw new StorageException(StorageErrorCode.UnsupportedOperation, "请在 Filer 桌面客户端中登录云盘。");
+        }
+
+        var preset = WebDavPresetCatalog.FindById(presetId);
+        if (preset is not { UsesBuiltInGateway: true })
+        {
+            throw new StorageException(StorageErrorCode.InvalidOperation, "请选择要登录的云盘。");
+        }
+
+        var authorization = ManagedCloudAuthorization.ForPreset(preset.Id);
+        string? refreshToken;
+        try
+        {
+            refreshToken = await authorization.SignInAsync(_webLoginBroker, preset.Name, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException ||
+                                   (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            throw new StorageException(StorageErrorCode.NetworkUnreachable, "无法完成云盘授权，请检查网络后重试。");
+        }
+        if (refreshToken is null)
+        {
+            return null;
+        }
+
+        var root = $"/filer-{Guid.NewGuid():N}";
+        long id = 0;
+        try
+        {
+            var added = await _gatewayService.AddCloudDriveAsync(authorization, root, refreshToken, cancellationToken)
+                .ConfigureAwait(false);
+            id = added.StorageId;
+            cancellationToken.ThrowIfCancellationRequested();
+            return await MountAsync(new CloudMountRequest
+            {
+                VolumeId = $"{ManagedVolumePrefix}{id}",
+                DisplayName = preset.DefaultDisplayName,
+                CredentialKey = CloudWebDavGatewayService.ManagedCredentialKey,
+                AutoMount = true,
+                Config = new CloudMountConfigDto
+                {
+                    Endpoint = added.Status.Endpoint,
+                    BucketOrRoot = root,
+                },
+            }, verifyDirectory: true, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            if (id > 0)
+            {
+                await _gatewayService.TryRemoveCloudDriveAsync(id, root).ConfigureAwait(false);
+            }
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            _logger.LogWarning("Could not mount authorized drive {PresetId}: {ErrorType}.", preset.Id, ex.GetType().Name);
+            throw new StorageException(StorageErrorCode.IoError, $"无法挂载{preset.Name}，请检查网络和账号授权后重试。");
+        }
+    }
 
     /// <summary>
     /// Launches an in-app browser login window (WebView2 on desktop) for the selected WebDAV preset/URL,
@@ -234,9 +301,13 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         return await factory.TestConnectionAsync(context, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<StorageVolumeDto> MountAsync(
+    public Task<StorageVolumeDto> MountAsync(
         CloudMountRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        MountAsync(request, verifyDirectory: false, cancellationToken);
+
+    private async Task<StorageVolumeDto> MountAsync(
+        CloudMountRequest request, bool verifyDirectory, CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(request);
@@ -258,18 +329,14 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
 
         if (isBuiltInGatewayMount && _gatewayService is not null)
         {
-            var gatewayStatus = _gatewayService.GetStatus();
-            if (!gatewayStatus.Running && gatewayStatus.Installed)
+            if (effectiveEndpoint.Length > 0 && !_gatewayService.IsGatewayEndpoint(effectiveEndpoint))
             {
-                gatewayStatus = await _gatewayService.StartAsync(cancellationToken).ConfigureAwait(false);
+                throw new StorageException(StorageErrorCode.InvalidOperation, "云盘连接地址无效。");
             }
-
-            if (gatewayStatus.Running)
-            {
-                effectiveEndpoint = string.IsNullOrWhiteSpace(effectiveEndpoint)
-                    ? gatewayStatus.Endpoint
-                    : _gatewayService.RewriteEndpointToActivePort(effectiveEndpoint);
-            }
+            var gatewayStatus = await _gatewayService.EnsureRunningAsync(autoInstall: true, cancellationToken).ConfigureAwait(false);
+            effectiveEndpoint = string.IsNullOrWhiteSpace(effectiveEndpoint)
+                ? gatewayStatus.Endpoint
+                : _gatewayService.RewriteEndpointToActivePort(effectiveEndpoint);
         }
 
         var normalizedRoot = string.IsNullOrWhiteSpace(rawConfig.BucketOrRoot)
@@ -289,9 +356,12 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
             ThrowIfDisposed();
 
             var credentialPayload = ResolveCredentials(providerId, request.Credentials, request.CredentialKey);
-            var accountForId = !string.IsNullOrWhiteSpace(normalizedConfig.Account)
-                ? normalizedConfig.Account.Trim()
-                : credentialPayload.Username?.Trim() ?? string.Empty;
+            var accountForId = normalizedConfig.Account?.Trim();
+            if (string.IsNullOrWhiteSpace(accountForId) &&
+                !(isBuiltInGatewayMount && request.VolumeId?.StartsWith(ManagedVolumePrefix, StringComparison.Ordinal) == true))
+            {
+                accountForId = credentialPayload.Username?.Trim();
+            }
             var configWithAccount = string.IsNullOrWhiteSpace(normalizedConfig.Account) && !string.IsNullOrWhiteSpace(accountForId)
                 ? normalizedConfig with { Account = accountForId }
                 : normalizedConfig;
@@ -340,7 +410,20 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
 
             var provider = await factory.CreateAndVerifyAsync(mountContext, cancellationToken).ConfigureAwait(false);
 
-            if (hasSecret && !string.IsNullOrWhiteSpace(credentialKey))
+            if (verifyDirectory)
+            {
+                try
+                {
+                    await provider.ListDirectoryAsync(StoragePath.Root, cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    await provider.DisposeAsync().ConfigureAwait(false);
+                    throw;
+                }
+            }
+
+            if (hasSecret && !isBuiltInGatewayMount && !string.IsNullOrWhiteSpace(credentialKey))
             {
                 SaveEncryptedCredential(credentialKey, credentialPayload, $"{displayName} ({providerId})");
             }
@@ -389,6 +472,17 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            var saved = _configStore.GetSnapshot().SavedCloudMounts
+                .FirstOrDefault(m => string.Equals(m.VolumeId, validVolumeId, StringComparison.Ordinal));
+            if (removeSaved && _gatewayService is not null &&
+                saved?.CredentialKey == CloudWebDavGatewayService.ManagedCredentialKey &&
+                validVolumeId.StartsWith(ManagedVolumePrefix, StringComparison.Ordinal) &&
+                long.TryParse(validVolumeId.AsSpan(ManagedVolumePrefix.Length), out var storageId))
+            {
+                await _gatewayService.RemoveCloudDriveAsync(storageId, saved.Config.BucketOrRoot, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             ICloudStorageProvider? removedProvider = null;
             if (_providers.TryRemove(validVolumeId, out var existing))
             {
@@ -397,12 +491,10 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
                 _registry.Unregister(validVolumeId);
             }
 
-            var saved = _configStore.GetSnapshot().SavedCloudMounts
-                .FirstOrDefault(m => string.Equals(m.VolumeId, validVolumeId, StringComparison.Ordinal));
-
+            var removedSaved = false;
             if (removeSaved)
             {
-                _configStore.RemoveSavedCloudMount(validVolumeId);
+                removedSaved = _configStore.RemoveSavedCloudMount(validVolumeId);
                 var credKey = !string.IsNullOrWhiteSpace(removedProvider?.CredentialKey)
                     ? removedProvider!.CredentialKey
                     : saved?.CredentialKey;
@@ -423,7 +515,7 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
                 return true;
             }
 
-            return false;
+            return removedSaved;
         }
         finally
         {

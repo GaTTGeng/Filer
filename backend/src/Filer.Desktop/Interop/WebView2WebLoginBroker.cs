@@ -144,6 +144,10 @@ public sealed class WebView2WebLoginBroker : IWebLoginBroker
                 Cursor = System.Windows.Input.Cursors.Hand,
             };
             _captureButton.Click += async (_, _) => await TryCaptureCredentialsAsync(manualTrigger: true);
+            if (request.OAuthCallback is not null)
+            {
+                _captureButton.Visibility = Visibility.Collapsed;
+            }
             DockPanel.SetDock(_captureButton, Dock.Right);
 
             _statusText = new TextBlock
@@ -196,10 +200,41 @@ public sealed class WebView2WebLoginBroker : IWebLoginBroker
                     browserExecutableFolder: null,
                     userDataFolder: userDataFolder);
 
-                await _webView.EnsureCoreWebView2Async(env);
+                var options = _request.OAuthCallback is null ? null : env.CreateCoreWebView2ControllerOptions();
+                if (options is not null)
+                {
+                    options.IsInPrivateModeEnabled = true;
+                }
+
+                await _webView.EnsureCoreWebView2Async(env, options);
                 var core = _webView.CoreWebView2;
                 core.Settings.AreDevToolsEnabled = false;
                 core.Settings.AreDefaultContextMenusEnabled = true;
+
+                if (_request.OAuthCallback is { } callback)
+                {
+                    core.NewWindowRequested += (_, args) => args.Handled = true;
+                    core.NavigationStarting += (_, args) =>
+                    {
+                        if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+                        {
+                            args.Cancel = true;
+                            return;
+                        }
+
+                        if (!string.Equals(uri.GetLeftPart(UriPartial.Path), callback.AbsoluteUri, StringComparison.Ordinal) ||
+                            !string.IsNullOrEmpty(uri.UserInfo))
+                        {
+                            return;
+                        }
+
+                        args.Cancel = true;
+                        Result = new WebLoginCaptureOutput { FinalUrl = args.Uri };
+                        _ = Dispatcher.BeginInvoke(Close);
+                    };
+                    core.Navigate(_request.LoginUrl);
+                    return;
+                }
 
                 // Snapshot existing cookies so auto-capture only triggers on freshly established login state
                 // (or when user explicitly clicks "已完成登录，立即连接").
