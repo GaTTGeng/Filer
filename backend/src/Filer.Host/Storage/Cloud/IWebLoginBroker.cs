@@ -120,7 +120,7 @@ public static class WebDavPresetCatalog
             EndpointPlaceholder = "https://cloud.example.com/remote.php/dav/files/username",
             RequiresEndpointConfiguration = true,
             DefaultRoot = StoragePath.Root,
-            DefaultLoginUrl = "https://cloud.example.com/login",
+            DefaultLoginUrl = string.Empty,
             SupportsWebLogin = true,
             PreferredAuthMode = "web_login",
             CaptureCookieNames = ["oc_sessionPassphrase", "nc_token", "nc_username", "oc_username"],

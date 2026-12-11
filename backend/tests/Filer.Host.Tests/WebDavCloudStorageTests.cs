@@ -739,6 +739,139 @@ public sealed class WebDavCloudStorageTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task CloudVolumeManager_StartWebLogin_DerivesNextcloudLoginUrlFromEndpoint()
+    {
+        Assert.Equal(
+            "https://nas.myorg.com/nextcloud/login",
+            CloudVolumeManager.DeriveLoginUrl(
+                "nextcloud",
+                "https://nas.myorg.com/nextcloud/remote.php/dav/files/alice"));
+        Assert.Equal(
+            "https://cloud.myorg.com:8443/login",
+            CloudVolumeManager.DeriveLoginUrl(
+                "nextcloud",
+                "https://cloud.myorg.com:8443/remote.php/dav/files/alice"));
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"filer-cloud-nc-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var registry = new StorageRegistry();
+            var configStore = new AppConfigStore(
+                Path.Combine(tempDir, "config.json"),
+                new Base64TestSecretProtector());
+            var broker = new FakeWebLoginBroker(new WebLoginCaptureOutput
+            {
+                Cancelled = false,
+                CookieHeader = "nc_token=secret",
+                CookieCount = 1,
+                AccountHint = "alice",
+            });
+            using var manager = new CloudVolumeManager(registry, configStore, webLoginBroker: broker);
+
+            var result = await manager.StartWebLoginAsync(new CloudWebLoginRequest
+            {
+                PresetId = "nextcloud",
+                LoginUrl = string.Empty,
+                TargetEndpoint = "https://nas.myorg.com/sub/remote.php/dav/files/bob",
+            });
+
+            Assert.True(result.Captured);
+            Assert.NotNull(broker.LastRequest);
+            Assert.Equal("https://nas.myorg.com/sub/login", broker.LastRequest!.LoginUrl);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task CloudVolumeManager_PreservesCaseSensitiveEndpointPathsInVolumeId()
+    {
+        await using var server = new InMemoryWebDavMockServer();
+        server.SeedDirectory("/Team");
+        server.SeedDirectory("/team");
+        server.SeedFile("/Team/upper.txt", Encoding.UTF8.GetBytes("upper"));
+        server.SeedFile("/team/lower.txt", Encoding.UTF8.GetBytes("lower"));
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"filer-cloud-case-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var registry = new StorageRegistry();
+            var configStore = new AppConfigStore(
+                Path.Combine(tempDir, "config.json"),
+                new Base64TestSecretProtector());
+            using var manager = new CloudVolumeManager(registry, configStore);
+
+            var upperVolume = await manager.MountAsync(new CloudMountRequest
+            {
+                DisplayName = "Team Upper",
+                Config = new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = $"{server.BaseUrl.TrimEnd('/')}/Team",
+                    BucketOrRoot = "/",
+                },
+            });
+
+            var lowerVolume = await manager.MountAsync(new CloudMountRequest
+            {
+                DisplayName = "Team Lower",
+                Config = new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = $"{server.BaseUrl.TrimEnd('/')}/team",
+                    BucketOrRoot = "/",
+                },
+            });
+
+            Assert.NotEqual(upperVolume.Id, lowerVolume.Id);
+            Assert.True(registry.TryGetProvider(upperVolume.Id, out _));
+            Assert.True(registry.TryGetProvider(lowerVolume.Id, out _));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task CloudVolumeManager_RejectsUnsupportedOfflineMirrorSyncMode()
+    {
+        await using var server = new InMemoryWebDavMockServer();
+        var tempDir = Path.Combine(Path.GetTempPath(), $"filer-cloud-offline-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var registry = new StorageRegistry();
+            var configStore = new AppConfigStore(
+                Path.Combine(tempDir, "config.json"),
+                new Base64TestSecretProtector());
+            using var manager = new CloudVolumeManager(registry, configStore);
+
+            var ex = await Assert.ThrowsAsync<StorageException>(() => manager.MountAsync(new CloudMountRequest
+            {
+                DisplayName = "Offline Mirror Test",
+                Config = new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = server.BaseUrl,
+                    BucketOrRoot = "/",
+                    SyncMode = "离线镜像",
+                },
+            }));
+
+            Assert.Equal(StorageErrorCode.UnsupportedOperation, ex.ErrorCode);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
     private static int GetFreePort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -774,10 +907,15 @@ public sealed class WebDavCloudStorageTests : IDisposable
 
         public bool IsSupported => true;
 
+        public CloudWebLoginRequest? LastRequest { get; private set; }
+
         public Task<WebLoginCaptureOutput> CaptureAsync(
             CloudWebLoginRequest request,
-            CancellationToken cancellationToken = default) =>
-            Task.FromResult(_output);
+            CancellationToken cancellationToken = default)
+        {
+            LastRequest = request;
+            return Task.FromResult(_output);
+        }
     }
 
     private sealed class Base64TestSecretProtector : ISecretProtector

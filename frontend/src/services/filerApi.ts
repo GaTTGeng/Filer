@@ -1503,7 +1503,7 @@ export class FilerApiService {
               endpointPlaceholder: 'https://cloud.example.com/remote.php/dav/files/username',
               requiresEndpointConfiguration: true,
               defaultRoot: '/',
-              defaultLoginUrl: 'https://cloud.example.com/login',
+              defaultLoginUrl: '',
               supportsWebLogin: true,
               preferredAuthMode: 'web_login',
               captureCookieNames: ['nc_token'],

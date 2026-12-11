@@ -107,7 +107,7 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
             ? request.LoginUrl.Trim()
             : !string.IsNullOrWhiteSpace(preset?.DefaultLoginUrl)
                 ? preset!.DefaultLoginUrl
-                : effectiveTargetEndpoint;
+                : DeriveLoginUrl(preset?.Id ?? request.PresetId, effectiveTargetEndpoint);
 
         if (string.IsNullOrWhiteSpace(loginUrl) ||
             !Uri.TryCreate(loginUrl, UriKind.Absolute, out var parsedLoginUri) ||
@@ -570,9 +570,51 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         return CloudProviderIds.GetDisplayName(providerId);
     }
 
+    internal static string DeriveLoginUrl(string? presetId, string targetEndpoint)
+    {
+        if (string.IsNullOrWhiteSpace(targetEndpoint) ||
+            !Uri.TryCreate(targetEndpoint.Trim(), UriKind.Absolute, out var uri))
+        {
+            return targetEndpoint;
+        }
+
+        if (string.Equals(presetId, "nextcloud", StringComparison.OrdinalIgnoreCase))
+        {
+            var path = uri.AbsolutePath;
+            var davIdx = path.IndexOf("/remote.php/", StringComparison.OrdinalIgnoreCase);
+            var basePrefix = davIdx >= 0 ? path[..davIdx] : string.Empty;
+            var builder = new UriBuilder(uri)
+            {
+                Path = $"{basePrefix.TrimEnd('/')}/login",
+                Query = string.Empty,
+                Fragment = string.Empty,
+            };
+            return builder.Uri.AbsoluteUri;
+        }
+
+        return uri.AbsoluteUri;
+    }
+
+    internal static string NormalizeEndpointForVolumeId(string endpoint)
+    {
+        var trimmed = (endpoint ?? string.Empty).Trim().TrimEnd('/');
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        {
+            var scheme = uri.Scheme.ToLowerInvariant();
+            var host = uri.Host.ToLowerInvariant();
+            var portPart = uri.IsDefaultPort ? string.Empty : $":{uri.Port}";
+            var path = Uri.UnescapeDataString(uri.AbsolutePath).TrimEnd('/');
+            return $"{scheme}://{host}{portPart}{path}";
+        }
+
+        return trimmed;
+    }
+
     private static string BuildDeterministicVolumeId(string providerId, CloudMountConfigDto config)
     {
-        var seed = $"{providerId}|{config.Endpoint.ToLowerInvariant()}|{config.BucketOrRoot}|{config.Account.ToLowerInvariant()}";
+        var normalizedEndpoint = NormalizeEndpointForVolumeId(config.Endpoint);
+        var seed = $"{providerId}|{normalizedEndpoint}|{config.BucketOrRoot}|{config.Account.ToLowerInvariant()}";
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed));
         var shortHex = Convert.ToHexString(hash[..6]).ToLowerInvariant();
         return $"vol-cloud-{providerId.ToLowerInvariant()}-{shortHex}";

@@ -715,8 +715,7 @@ public sealed class WebDavStorageProvider
         return (total, used);
     }
 
-    private string ResolveCloudStatus() =>
-        string.Equals(Config.SyncMode, "离线镜像", StringComparison.Ordinal) ? "已同步" : "仅云端";
+    private string ResolveCloudStatus() => "仅云端";
 
     private void SetConnectionState(VolumeConnectionState nextState, string? message, string? errorCode)
     {
@@ -999,13 +998,21 @@ public sealed class WebDavProviderFactory : ICloudProviderFactory
                 ? credentials.Username.Trim()
                 : string.Empty;
 
+        var syncMode = string.IsNullOrWhiteSpace(config.SyncMode) ? "直连挂载" : config.SyncMode.Trim();
+        if (string.Equals(syncMode, "离线镜像", StringComparison.Ordinal))
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                "当前版本暂不支持「离线镜像」模式，请使用「直连挂载」。");
+        }
+
         return config with
         {
             Provider = CloudProviderIds.WebDAV,
             Endpoint = normalizedEndpoint,
             BucketOrRoot = normalizedRoot,
             Account = account,
-            SyncMode = string.IsNullOrWhiteSpace(config.SyncMode) ? "直连挂载" : config.SyncMode.Trim(),
+            SyncMode = syncMode,
         };
     }
 }

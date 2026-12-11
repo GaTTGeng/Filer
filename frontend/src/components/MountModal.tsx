@@ -97,7 +97,7 @@ const FALLBACK_PRESETS: WebDavPreset[] = [
     endpointPlaceholder: 'https://cloud.example.com/remote.php/dav/files/username',
     requiresEndpointConfiguration: true,
     defaultRoot: '/',
-    defaultLoginUrl: 'https://cloud.example.com/login',
+    defaultLoginUrl: '',
     supportsWebLogin: true,
     preferredAuthMode: 'web_login',
     captureCookieNames: ['nc_token'],
@@ -780,8 +780,6 @@ export const MountModal: React.FC<MountModalProps> = ({
                           className={inputClass}
                         >
                           <option value="直连挂载">直连挂载</option>
-                          <option value="按需同步">按需同步</option>
-                          <option value="离线镜像">离线镜像</option>
                         </select>
                       </div>
                       <div className="flex flex-col gap-1.5 text-[12px] text-neutral-700 dark:text-neutral-300 pb-0.5">
