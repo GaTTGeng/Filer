@@ -762,6 +762,43 @@ describe('App core state flows', () => {
     expect(lastMountCall?.credentials).toBeUndefined();
   });
 
+  it('uses captured browser-login credentials instead of pre-login manual credentials on immediate mount', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Lab NFS')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '挂载云盘 / NFS' }));
+    await waitFor(() => {
+      expect(screen.getByText('连接云盘存储')).toBeTruthy();
+    });
+
+    // Enter manual credentials AND toggle anonymous mode on the SAME preset before clicking web login
+    fireEvent.click(screen.getByRole('button', { name: '高级设置' }));
+    fireEvent.change(screen.getByPlaceholderText('留空则使用网页登录'), {
+      target: { value: 'stale-user' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('密码或应用密码'), {
+      target: { value: 'stale-pass' },
+    });
+    fireEvent.click(screen.getByLabelText('匿名连接（免登录）'));
+
+    // Click one-click browser login on the same preset
+    fireEvent.click(screen.getByRole('button', { name: /登录并连接 坚果云/ }));
+
+    await waitFor(() => {
+      expect(filerApi.cloud.mount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          credentialKey: 'cloud:weblogin:mock-key',
+        })
+      );
+    });
+    const lastMountCall = (filerApi.cloud.mount as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0];
+    expect(lastMountCall?.credentials).toBeUndefined();
+    expect(lastMountCall?.config.account).not.toBe('stale-user');
+  });
+
   it('binds Enter key to open the selected folder and shows accurate delete action on NFS context menu', async () => {
     listDirectoryMock.mockImplementation(async (address: StorageAddress): Promise<DirectoryListing> => {
       if (address.volumeId === 'vol-nfs-lab') {

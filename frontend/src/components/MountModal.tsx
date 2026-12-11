@@ -258,10 +258,29 @@ export const MountModal: React.FC<MountModalProps> = ({
   const parseNonNegativeInt = (value: number, fallback: number) =>
     Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : fallback;
 
-  const buildCloudMountRequest = (credentialKeyOverride?: string | null): CloudMountRequest => {
+  const buildCloudMountRequest = (webLoginOverride?: {
+    credentialKey: string;
+    accountHint?: string | null;
+  }): CloudMountRequest => {
+    if (webLoginOverride) {
+      return {
+        displayName: cloudName.trim() || selectedPreset.defaultDisplayName,
+        config: {
+          provider: 'WebDAV',
+          endpoint: cloudEndpoint.trim() || selectedPreset.defaultEndpoint,
+          bucketOrRoot: cloudRoot.trim() || '/',
+          account: webLoginOverride.accountHint?.trim() || '',
+          syncMode: cloudSyncMode,
+          readOnly: cloudReadOnly,
+          allowInsecureTls: cloudAllowInsecureTls,
+        },
+        credentialKey: webLoginOverride.credentialKey,
+        autoMount: true,
+      };
+    }
+
     const trimmedUser = cloudUsername.trim();
     const hasManualCreds = trimmedUser.length > 0 || cloudPassword.length > 0;
-    const activeCredKey = credentialKeyOverride ?? capturedCredentialKey;
 
     return {
       displayName: cloudName.trim() || selectedPreset.defaultDisplayName,
@@ -281,19 +300,22 @@ export const MountModal: React.FC<MountModalProps> = ({
               password: cloudPassword || undefined,
             },
           }
-        : !cloudAnonymous && activeCredKey
-          ? { credentialKey: activeCredKey }
+        : !cloudAnonymous && capturedCredentialKey
+          ? { credentialKey: capturedCredentialKey }
           : {}),
       autoMount: true,
     };
   };
 
-  const executeCloudMount = async (credentialKeyOverride?: string | null) => {
+  const executeCloudMount = async (webLoginOverride?: {
+    credentialKey: string;
+    accountHint?: string | null;
+  }) => {
     if (!onMountCloud) return;
     setMounting(true);
     setCloudError(null);
     try {
-      await onMountCloud(buildCloudMountRequest(credentialKeyOverride));
+      await onMountCloud(buildCloudMountRequest(webLoginOverride));
       onClose();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : '连接云盘失败';
@@ -341,7 +363,10 @@ export const MountModal: React.FC<MountModalProps> = ({
 
       if (autoConnectAfterLogin && onMountCloud) {
         setWebLoggingIn(false);
-        await executeCloudMount(res.credentialKey);
+        await executeCloudMount({
+          credentialKey: res.credentialKey,
+          accountHint: res.accountHint ?? null,
+        });
         return;
       }
     } catch (err: unknown) {

@@ -872,6 +872,71 @@ public sealed class WebDavCloudStorageTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task CloudVolumeManager_FailedRemountWithBadPassword_PreservesExistingSavedCredential()
+    {
+        await using var server = new InMemoryWebDavMockServer(
+            requiredBasicAuth: ("alice", "correct-password"));
+        server.SeedFile("/hello.txt", Encoding.UTF8.GetBytes("ok"));
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"filer-cloud-preserve-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var registry = new StorageRegistry();
+            var configStore = new AppConfigStore(
+                Path.Combine(tempDir, "config.json"),
+                new Base64TestSecretProtector());
+            using var manager = new CloudVolumeManager(registry, configStore);
+
+            // 1. Mount with valid password and persist
+            var mounted = await manager.MountAsync(new CloudMountRequest
+            {
+                DisplayName = "Protected DAV",
+                Config = new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = server.BaseUrl,
+                    BucketOrRoot = "/",
+                },
+                Credentials = new CloudCredentialsInputDto
+                {
+                    Username = "alice",
+                    Password = "correct-password",
+                },
+            });
+
+            // 2. Disconnect while keeping saved config and credential
+            await manager.UnmountAsync(mounted.Id, removeSaved: false);
+
+            // 3. Attempt to mount same endpoint + account with a wrong password (must fail)
+            await Assert.ThrowsAsync<StorageException>(() => manager.MountAsync(new CloudMountRequest
+            {
+                DisplayName = "Protected DAV",
+                Config = new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = server.BaseUrl,
+                    BucketOrRoot = "/",
+                },
+                Credentials = new CloudCredentialsInputDto
+                {
+                    Username = "alice",
+                    Password = "wrong-password",
+                },
+            }));
+
+            // 4. Reconnect using the previously saved credential must still succeed
+            var reconnected = await manager.ReconnectAsync(mounted.Id);
+            Assert.Equal(mounted.Id, reconnected.Id);
+            Assert.True(registry.TryGetProvider(mounted.Id, out _));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
     private static int GetFreePort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

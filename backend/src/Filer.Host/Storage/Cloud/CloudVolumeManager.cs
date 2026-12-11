@@ -287,12 +287,6 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
                 ? BuildDefaultDisplayName(providerId, configWithAccount)
                 : request.DisplayName.Trim();
 
-            var createdFreshCredential = hasSecret && string.IsNullOrWhiteSpace(request.CredentialKey);
-            if (hasSecret && !string.IsNullOrWhiteSpace(credentialKey))
-            {
-                SaveEncryptedCredential(credentialKey, credentialPayload, $"{displayName} ({providerId})");
-            }
-
             var mountContext = new CloudProviderMountContext
             {
                 VolumeId = volumeId,
@@ -310,19 +304,11 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
                 HttpClient = _httpClientFactory?.Invoke(),
             };
 
-            ICloudStorageProvider provider;
-            try
-            {
-                provider = await factory.CreateAndVerifyAsync(mountContext, cancellationToken).ConfigureAwait(false);
-            }
-            catch
-            {
-                if (createdFreshCredential && !string.IsNullOrWhiteSpace(credentialKey))
-                {
-                    _configStore.DeleteCredential(credentialKey);
-                }
+            var provider = await factory.CreateAndVerifyAsync(mountContext, cancellationToken).ConfigureAwait(false);
 
-                throw;
+            if (hasSecret && !string.IsNullOrWhiteSpace(credentialKey))
+            {
+                SaveEncryptedCredential(credentialKey, credentialPayload, $"{displayName} ({providerId})");
             }
 
             provider.ConnectionStateChanged += OnProviderConnectionStateChanged;
