@@ -87,9 +87,27 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         ArgumentNullException.ThrowIfNull(request);
 
         var preset = WebDavPresetCatalog.FindById(request.PresetId);
+        var effectiveTargetEndpoint = !string.IsNullOrWhiteSpace(request.TargetEndpoint)
+            ? request.TargetEndpoint.Trim()
+            : preset?.DefaultEndpoint ?? string.Empty;
+
+        if (preset?.RequiresEndpointConfiguration == true && string.IsNullOrWhiteSpace(effectiveTargetEndpoint))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                $"连接「{preset.Name}」前请先填写有效的 WebDAV 服务地址。");
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveTargetEndpoint))
+        {
+            _ = WebDavClient.ValidateAndNormalizeEndpoint(effectiveTargetEndpoint);
+        }
+
         var loginUrl = !string.IsNullOrWhiteSpace(request.LoginUrl)
             ? request.LoginUrl.Trim()
-            : preset?.DefaultLoginUrl ?? string.Empty;
+            : !string.IsNullOrWhiteSpace(preset?.DefaultLoginUrl)
+                ? preset!.DefaultLoginUrl
+                : effectiveTargetEndpoint;
 
         if (string.IsNullOrWhiteSpace(loginUrl) ||
             !Uri.TryCreate(loginUrl, UriKind.Absolute, out var parsedLoginUri) ||

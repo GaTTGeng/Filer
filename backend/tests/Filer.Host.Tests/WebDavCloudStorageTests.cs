@@ -361,6 +361,131 @@ public sealed class WebDavCloudStorageTests : IDisposable
         Assert.False(configStore.HasCredential(loginResult.CredentialKey!));
     }
 
+    [Fact]
+    public async Task WebDavStorageProvider_NonRecursiveDelete_RejectsNonEmptyDirectory_AndAllowsRecursive()
+    {
+        await using var server = new InMemoryWebDavMockServer();
+        server.SeedDirectory("/folder");
+        server.SeedFile("/folder/keep.txt", Encoding.UTF8.GetBytes("do not delete"));
+
+        var registry = new StorageRegistry();
+        var configStore = AppConfigStore.CreateInMemory();
+        using var manager = new CloudVolumeManager(registry, configStore);
+
+        var volume = await manager.MountAsync(new CloudMountRequest
+        {
+            DisplayName = "DeleteDav",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = server.BaseUrl,
+                BucketOrRoot = "/",
+            },
+        });
+
+        // Non-recursive delete on non-empty directory must fail with DirectoryNotEmpty and preserve child file
+        var ex = await Assert.ThrowsAsync<StorageException>(() =>
+            registry.DeleteAsync(
+                StorageAddress.Create(volume.Id, "/folder"),
+                new DeleteOptions { Recursive = false }));
+        Assert.Equal(StorageErrorCode.DirectoryNotEmpty, ex.ErrorCode);
+
+        var preserved = await registry.GetNodeAsync(StorageAddress.Create(volume.Id, "/folder/keep.txt"));
+        Assert.Equal("keep.txt", preserved.Name);
+
+        // Recursive delete succeeds
+        await registry.DeleteAsync(
+            StorageAddress.Create(volume.Id, "/folder"),
+            new DeleteOptions { Recursive = true });
+        var notFound = await Assert.ThrowsAsync<StorageException>(() =>
+            registry.GetNodeAsync(StorageAddress.Create(volume.Id, "/folder")));
+        Assert.Equal(StorageErrorCode.PathNotFound, notFound.ErrorCode);
+    }
+
+    [Fact]
+    public async Task WebDavClient_RejectsHtml200Response_InsteadOfSynthesizingRoot()
+    {
+        var port = GetFreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/fake-dav/");
+        listener.Start();
+
+        var serveTask = Task.Run(async () =>
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                HttpListenerContext ctx;
+                try
+                {
+                    ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    break;
+                }
+
+                var html = Encoding.UTF8.GetBytes("<!doctype html><html><body>Login Required</body></html>");
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "text/html; charset=utf-8";
+                ctx.Response.ContentLength64 = html.Length;
+                await ctx.Response.OutputStream.WriteAsync(html).ConfigureAwait(false);
+                ctx.Response.Close();
+            }
+        });
+
+        try
+        {
+            var registry = new StorageRegistry();
+            var configStore = AppConfigStore.CreateInMemory();
+            using var manager = new CloudVolumeManager(registry, configStore);
+
+            var config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = $"http://127.0.0.1:{port}/fake-dav",
+                BucketOrRoot = "/",
+            };
+
+            var testEx = await Assert.ThrowsAsync<StorageException>(() =>
+                manager.TestConnectionAsync(new CloudTestConnectionRequest { Config = config }));
+            Assert.Equal(StorageErrorCode.InvalidOperation, testEx.ErrorCode);
+
+            var mountEx = await Assert.ThrowsAsync<StorageException>(() =>
+                manager.MountAsync(new CloudMountRequest { DisplayName = "Fake", Config = config }));
+            Assert.Equal(StorageErrorCode.InvalidOperation, mountEx.ErrorCode);
+        }
+        finally
+        {
+            listener.Stop();
+            await serveTask;
+        }
+    }
+
+    [Fact]
+    public async Task CloudVolumeManager_StartWebLogin_RequiresConfiguredEndpoint_ForBridgeBackedPresets()
+    {
+        var registry = new StorageRegistry();
+        var configStore = AppConfigStore.CreateInMemory();
+        var fakeBroker = new FakeWebLoginBroker(new WebLoginCaptureOutput { Cancelled = false, BearerToken = "tok" });
+        using var manager = new CloudVolumeManager(registry, configStore, webLoginBroker: fakeBroker);
+
+        var ex = await Assert.ThrowsAsync<StorageException>(() =>
+            manager.StartWebLoginAsync(new CloudWebLoginRequest
+            {
+                PresetId = "baidu",
+                LoginUrl = "https://pan.baidu.com/",
+                TargetEndpoint = "",
+            }));
+        Assert.Equal(StorageErrorCode.InvalidOperation, ex.ErrorCode);
+    }
+
+    private static int GetFreePort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
     private static async Task<TransferTaskDto> WaitForTransferTerminalAsync(TransferManager manager, string taskId)
     {
         var deadline = DateTimeOffset.UtcNow.AddSeconds(10);

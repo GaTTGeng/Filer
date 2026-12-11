@@ -140,6 +140,8 @@ export interface WebDavPreset {
   description: string;
   defaultDisplayName: string;
   defaultEndpoint: string;
+  endpointPlaceholder?: string;
+  requiresEndpointConfiguration?: boolean;
   defaultRoot: string;
   defaultLoginUrl: string;
   supportsWebLogin: boolean;

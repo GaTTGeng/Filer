@@ -51,6 +51,9 @@ internal sealed class WebDavClient : IDisposable
         </D:propfind>
         """;
 
+    private static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan DefaultMetadataTimeout = TimeSpan.FromSeconds(60);
+
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private readonly Uri _baseUri;
@@ -86,22 +89,27 @@ internal sealed class WebDavClient : IDisposable
         }
         else
         {
-            var handler = new HttpClientHandler
+            var handler = new SocketsHttpHandler
             {
                 AllowAutoRedirect = true,
                 UseCookies = false,
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+                ConnectTimeout = DefaultConnectTimeout,
             };
 
             if (config.AllowInsecureTls)
             {
-                handler.ServerCertificateCustomValidationCallback =
-                    HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
+                handler.SslOptions = new System.Net.Security.SslClientAuthenticationOptions
+                {
+                    RemoteCertificateValidationCallback = (_, _, _, _) => true,
+                };
             }
 
             _httpClient = new HttpClient(handler, disposeHandler: true)
             {
-                Timeout = TimeSpan.FromSeconds(60),
+                // Avoid a fixed total transfer timeout so large streaming uploads/downloads
+                // via TransferManager can run to completion under caller cancellation.
+                Timeout = Timeout.InfiniteTimeSpan,
             };
             _ownsHttpClient = true;
         }
@@ -146,9 +154,19 @@ internal sealed class WebDavClient : IDisposable
             remoteRootPath,
             cancellationToken).ConfigureAwait(false);
 
-        if (response.StatusCode != HttpStatusCode.MultiStatus && !response.IsSuccessStatusCode)
+        if (response.StatusCode != HttpStatusCode.MultiStatus)
         {
-            throw MapHttpStatusToStorageException(response.StatusCode, $"WebDAV 连接探测失败", remoteRootPath);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw MapHttpStatusToStorageException(response.StatusCode, "WebDAV 连接探测失败", remoteRootPath);
+            }
+
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                $"服务端未返回有效的 WebDAV Multi-Status (207) 响应（实际状态码 HTTP {(int)response.StatusCode}），请确认地址为正确的 WebDAV 端点且已完成登录认证。",
+                _volumeId,
+                remoteRootPath,
+                retryable: false);
         }
 
         var serverBanner = response.Headers.Server?.ToString();
@@ -158,16 +176,29 @@ internal sealed class WebDavClient : IDisposable
         }
 
         var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        var entries = ParseMultistatus(xml, _basePathPrefix);
+        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries) || entries.Count == 0)
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "WebDAV 服务端返回了无效的目录响应（非标准 DAV multistatus XML），请检查服务地址与认证状态。",
+                _volumeId,
+                remoteRootPath,
+                retryable: false);
+        }
+
         var normalizedTarget = StoragePath.Normalize(remoteRootPath);
         var self = entries.FirstOrDefault(e => string.Equals(e.NormalizedRemotePath, normalizedTarget, StringComparison.Ordinal))
-            ?? entries.FirstOrDefault()
-            ?? new WebDavResourceEntry
-            {
-                NormalizedRemotePath = normalizedTarget,
-                Name = StoragePath.IsRoot(normalizedTarget) ? "/" : StoragePath.GetFileName(normalizedTarget),
-                IsCollection = true,
-            };
+            ?? entries.FirstOrDefault(e => e.IsCollection);
+
+        if (self is null)
+        {
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"WebDAV 响应中未找到有效的根目录集合 '{remoteRootPath}'。",
+                _volumeId,
+                remoteRootPath,
+                retryable: false);
+        }
 
         if (!self.IsCollection)
         {
@@ -197,13 +228,32 @@ internal sealed class WebDavClient : IDisposable
             return null;
         }
 
-        if (response.StatusCode != HttpStatusCode.MultiStatus && !response.IsSuccessStatusCode)
+        if (response.StatusCode != HttpStatusCode.MultiStatus)
         {
-            throw MapHttpStatusToStorageException(response.StatusCode, $"获取 WebDAV 属性失败", normalized);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw MapHttpStatusToStorageException(response.StatusCode, "获取 WebDAV 属性失败", normalized);
+            }
+
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                $"获取 WebDAV 属性时收到非标准响应（HTTP {(int)response.StatusCode}），请确认认证状态有效。",
+                _volumeId,
+                normalized,
+                retryable: false);
         }
 
         var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        var entries = ParseMultistatus(xml, _basePathPrefix);
+        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "无法解析 WebDAV 属性响应（非标准 DAV multistatus XML）。",
+                _volumeId,
+                normalized,
+                retryable: false);
+        }
+
         return entries.FirstOrDefault(e => string.Equals(e.NormalizedRemotePath, normalized, StringComparison.Ordinal))
             ?? entries.FirstOrDefault();
     }
@@ -219,13 +269,31 @@ internal sealed class WebDavClient : IDisposable
             normalizedDir,
             cancellationToken).ConfigureAwait(false);
 
-        if (response.StatusCode != HttpStatusCode.MultiStatus && !response.IsSuccessStatusCode)
+        if (response.StatusCode != HttpStatusCode.MultiStatus)
         {
-            throw MapHttpStatusToStorageException(response.StatusCode, $"列出 WebDAV 目录 '{normalizedDir}' 失败", normalizedDir);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw MapHttpStatusToStorageException(response.StatusCode, $"列出 WebDAV 目录 '{normalizedDir}' 失败", normalizedDir);
+            }
+
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                $"列出 WebDAV 目录 '{normalizedDir}' 时收到非标准响应（HTTP {(int)response.StatusCode}），可能已跳转至登录页或地址无效。",
+                _volumeId,
+                normalizedDir,
+                retryable: false);
         }
 
         var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        var entries = ParseMultistatus(xml, _basePathPrefix);
+        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                $"列出 WebDAV 目录 '{normalizedDir}' 时返回了无效的 DAV multistatus XML。",
+                _volumeId,
+                normalizedDir,
+                retryable: false);
+        }
 
         // Filter out the directory self entry so callers only receive direct children.
         var children = new List<WebDavResourceEntry>(Math.Max(0, entries.Count - 1));
@@ -564,9 +632,11 @@ internal sealed class WebDavClient : IDisposable
         CancellationToken cancellationToken)
     {
         using var request = requestFactory();
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(DefaultMetadataTimeout);
         try
         {
-            return await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            return await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -653,11 +723,15 @@ internal sealed class WebDavClient : IDisposable
         return null;
     }
 
-    internal static IReadOnlyList<WebDavResourceEntry> ParseMultistatus(string xmlContent, string basePathPrefix)
+    internal static bool TryParseMultistatus(
+        string xmlContent,
+        string basePathPrefix,
+        out IReadOnlyList<WebDavResourceEntry> entries)
     {
+        entries = Array.Empty<WebDavResourceEntry>();
         if (string.IsNullOrWhiteSpace(xmlContent))
         {
-            return Array.Empty<WebDavResourceEntry>();
+            return false;
         }
 
         XDocument doc;
@@ -667,9 +741,23 @@ internal sealed class WebDavClient : IDisposable
         }
         catch (Exception)
         {
-            return Array.Empty<WebDavResourceEntry>();
+            return false;
         }
 
+        if (doc.Root is null || !doc.Root.Name.LocalName.Equals("multistatus", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        entries = ParseMultistatusDocument(doc, basePathPrefix);
+        return true;
+    }
+
+    internal static IReadOnlyList<WebDavResourceEntry> ParseMultistatus(string xmlContent, string basePathPrefix) =>
+        TryParseMultistatus(xmlContent, basePathPrefix, out var entries) ? entries : Array.Empty<WebDavResourceEntry>();
+
+    private static IReadOnlyList<WebDavResourceEntry> ParseMultistatusDocument(XDocument doc, string basePathPrefix)
+    {
         var results = new List<WebDavResourceEntry>();
         var responseElements = doc.Descendants().Where(e => e.Name.LocalName.Equals("response", StringComparison.OrdinalIgnoreCase));
 

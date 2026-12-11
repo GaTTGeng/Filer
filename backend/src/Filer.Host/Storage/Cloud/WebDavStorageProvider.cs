@@ -476,7 +476,8 @@ public sealed class WebDavStorageProvider
         EnsureWritable(path);
 
         var normalizedVirtual = StoragePath.Normalize(path);
-        var entry = await _client.TryGetEntryAsync(ToRemotePath(normalizedVirtual), cancellationToken)
+        var remotePath = ToRemotePath(normalizedVirtual);
+        var entry = await _client.TryGetEntryAsync(remotePath, cancellationToken)
             .ConfigureAwait(false);
         if (entry is null)
         {
@@ -487,7 +488,21 @@ public sealed class WebDavStorageProvider
                 normalizedVirtual);
         }
 
-        await _client.DeleteAsync(ToRemotePath(normalizedVirtual), entry.IsCollection, cancellationToken)
+        if (entry.IsCollection && options?.Recursive != true)
+        {
+            var children = await _client.ListDirectoryAsync(remotePath, cancellationToken)
+                .ConfigureAwait(false);
+            if (children.Count > 0)
+            {
+                throw new StorageException(
+                    StorageErrorCode.DirectoryNotEmpty,
+                    $"目录 '{normalizedVirtual}' 非空，无法执行非递归删除。",
+                    VolumeId,
+                    normalizedVirtual);
+            }
+        }
+
+        await _client.DeleteAsync(remotePath, entry.IsCollection, cancellationToken)
             .ConfigureAwait(false);
     }
 

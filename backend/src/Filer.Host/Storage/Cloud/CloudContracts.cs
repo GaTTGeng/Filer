@@ -55,6 +55,8 @@ public sealed record WebDavPresetDto
     public string Description { get; init; } = string.Empty;
     public string DefaultDisplayName { get; init; } = string.Empty;
     public string DefaultEndpoint { get; init; } = string.Empty;
+    public string? EndpointPlaceholder { get; init; }
+    public bool RequiresEndpointConfiguration { get; init; }
     public string DefaultRoot { get; init; } = StoragePath.Root;
     public string DefaultLoginUrl { get; init; } = string.Empty;
     public bool SupportsWebLogin { get; init; } = true;

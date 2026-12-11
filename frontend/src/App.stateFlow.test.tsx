@@ -270,12 +270,30 @@ vi.mock('./services/filerApi', async (importOriginal) => {
           webLoginSupported: true,
           presets: [
             {
+              id: 'jianguoyun',
+              name: '坚果云',
+              badge: '官方直连',
+              description: '登录坚果云账号后直接连接云盘',
+              defaultDisplayName: '坚果云',
+              defaultEndpoint: 'https://dav.jianguoyun.com/dav',
+              endpointPlaceholder: 'https://dav.jianguoyun.com/dav',
+              requiresEndpointConfiguration: false,
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://www.jianguoyun.com/d/login',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['session'],
+              captureTokenKeys: ['token'],
+            },
+            {
               id: 'baidu',
               name: '百度网盘',
-              badge: '推荐',
-              description: '登录百度账号后自动连接云盘',
+              badge: '需配置服务地址',
+              description: '填写已部署的 WebDAV 服务地址后，登录账号并连接',
               defaultDisplayName: '百度网盘',
-              defaultEndpoint: 'http://127.0.0.1:5244/dav/baidu',
+              defaultEndpoint: '',
+              endpointPlaceholder: '例如 https://dav.example.com/dav/baidu',
+              requiresEndpointConfiguration: true,
               defaultRoot: '/',
               defaultLoginUrl: 'https://pan.baidu.com/',
               supportsWebLogin: true,
@@ -286,29 +304,17 @@ vi.mock('./services/filerApi', async (importOriginal) => {
             {
               id: 'aliyun',
               name: '阿里云盘',
-              badge: '常用',
-              description: '登录阿里云盘账号后自动连接',
+              badge: '需配置服务地址',
+              description: '填写已部署的 WebDAV 服务地址后，登录账号并连接',
               defaultDisplayName: '阿里云盘',
-              defaultEndpoint: 'http://127.0.0.1:5244/dav/aliyun',
+              defaultEndpoint: '',
+              endpointPlaceholder: '例如 https://dav.example.com/dav/aliyun',
+              requiresEndpointConfiguration: true,
               defaultRoot: '/',
               defaultLoginUrl: 'https://www.alipan.com/sign/in',
               supportsWebLogin: true,
               preferredAuthMode: 'web_login',
               captureCookieNames: ['token', 'session'],
-              captureTokenKeys: ['token', 'access_token'],
-            },
-            {
-              id: 'onedrive',
-              name: 'OneDrive',
-              badge: '常用',
-              description: '登录 Microsoft 账号后自动连接',
-              defaultDisplayName: 'OneDrive',
-              defaultEndpoint: 'http://127.0.0.1:5244/dav/onedrive',
-              defaultRoot: '/',
-              defaultLoginUrl: 'https://onedrive.live.com/',
-              supportsWebLogin: true,
-              preferredAuthMode: 'web_login',
-              captureCookieNames: ['FedAuth', 'rtFa'],
               captureTokenKeys: ['token', 'access_token'],
             },
           ],
@@ -620,23 +626,27 @@ describe('App core state flows', () => {
 
     await waitFor(() => {
       expect(screen.getByText('连接云盘存储')).toBeTruthy();
-      expect(screen.getByRole('button', { name: /登录并连接 百度网盘/ })).toBeTruthy();
+      expect(screen.getByRole('button', { name: /登录并连接 坚果云/ })).toBeTruthy();
     });
 
-    // Switching to another cloud drive updates the one-click login button
+    // Switching to a bridge-backed cloud drive requires entering its WebDAV endpoint first
     fireEvent.click(screen.getByRole('button', { name: /阿里云盘/ }));
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: /登录并连接 阿里云盘/ })).toBeTruthy();
-    });
+    const aliyunLoginBtn = await screen.findByRole('button', { name: /登录并连接 阿里云盘/ });
+    expect((aliyunLoginBtn as HTMLButtonElement).disabled).toBe(true);
+
+    const endpointInput = screen.getByLabelText('WebDAV 服务地址');
+    fireEvent.change(endpointInput, { target: { value: 'https://dav.example.com/dav/aliyun' } });
+    expect((aliyunLoginBtn as HTMLButtonElement).disabled).toBe(false);
 
     // Clicking login starts in-app web login and automatically mounts the cloud drive
-    fireEvent.click(screen.getByRole('button', { name: /登录并连接 阿里云盘/ }));
+    fireEvent.click(aliyunLoginBtn);
 
     await waitFor(() => {
       expect(filerApi.cloud.startWebLogin).toHaveBeenCalledWith(
         expect.objectContaining({
           presetId: 'aliyun',
           loginUrl: 'https://www.alipan.com/sign/in',
+          targetEndpoint: 'https://dav.example.com/dav/aliyun',
         })
       );
       expect(filerApi.cloud.mount).toHaveBeenCalledWith(

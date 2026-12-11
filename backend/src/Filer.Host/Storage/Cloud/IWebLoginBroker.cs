@@ -33,7 +33,9 @@ public sealed class NoOpWebLoginBroker : IWebLoginBroker
 }
 
 /// <summary>
-/// Built-in cloud drive presets for one-click WebDAV login and mounting.
+/// Built-in cloud drive presets for WebDAV login and mounting.
+/// Presets without an official public WebDAV endpoint require the user to supply their own
+/// WebDAV service URL before launching login and mounting.
 /// </summary>
 public static class WebDavPresetCatalog
 {
@@ -41,12 +43,31 @@ public static class WebDavPresetCatalog
     [
         new()
         {
+            Id = "jianguoyun",
+            Name = "坚果云",
+            Badge = "官方直连",
+            Description = "登录坚果云账号后直接连接云盘",
+            DefaultDisplayName = "坚果云",
+            DefaultEndpoint = "https://dav.jianguoyun.com/dav",
+            EndpointPlaceholder = "https://dav.jianguoyun.com/dav",
+            RequiresEndpointConfiguration = false,
+            DefaultRoot = StoragePath.Root,
+            DefaultLoginUrl = "https://www.jianguoyun.com/d/login",
+            SupportsWebLogin = true,
+            PreferredAuthMode = "web_login",
+            CaptureCookieNames = ["session", "nutstore_session"],
+            CaptureTokenKeys = ["token", "access_token"],
+        },
+        new()
+        {
             Id = "baidu",
             Name = "百度网盘",
-            Badge = "推荐",
-            Description = "登录百度账号后自动连接云盘",
+            Badge = "需配置服务地址",
+            Description = "填写已部署的 WebDAV 服务地址后，登录账号并连接",
             DefaultDisplayName = "百度网盘",
-            DefaultEndpoint = "http://127.0.0.1:5244/dav/baidu",
+            DefaultEndpoint = string.Empty,
+            EndpointPlaceholder = "例如 https://dav.example.com/dav/baidu",
+            RequiresEndpointConfiguration = true,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = "https://pan.baidu.com/",
             SupportsWebLogin = true,
@@ -58,10 +79,12 @@ public static class WebDavPresetCatalog
         {
             Id = "aliyun",
             Name = "阿里云盘",
-            Badge = "常用",
-            Description = "登录阿里云盘账号后自动连接",
+            Badge = "需配置服务地址",
+            Description = "填写已部署的 WebDAV 服务地址后，登录账号并连接",
             DefaultDisplayName = "阿里云盘",
-            DefaultEndpoint = "http://127.0.0.1:5244/dav/aliyun",
+            DefaultEndpoint = string.Empty,
+            EndpointPlaceholder = "例如 https://dav.example.com/dav/aliyun",
+            RequiresEndpointConfiguration = true,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = "https://www.alipan.com/sign/in",
             SupportsWebLogin = true,
@@ -73,10 +96,12 @@ public static class WebDavPresetCatalog
         {
             Id = "onedrive",
             Name = "OneDrive",
-            Badge = "常用",
-            Description = "登录 Microsoft 账号后自动连接",
+            Badge = "需配置服务地址",
+            Description = "填写已部署的 WebDAV 服务地址后，登录账号并连接",
             DefaultDisplayName = "OneDrive",
-            DefaultEndpoint = "http://127.0.0.1:5244/dav/onedrive",
+            DefaultEndpoint = string.Empty,
+            EndpointPlaceholder = "例如 https://dav.example.com/dav/onedrive",
+            RequiresEndpointConfiguration = true,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = "https://onedrive.live.com/",
             SupportsWebLogin = true,
@@ -86,27 +111,14 @@ public static class WebDavPresetCatalog
         },
         new()
         {
-            Id = "jianguoyun",
-            Name = "坚果云",
-            Badge = "直连",
-            Description = "登录坚果云账号后连接云盘",
-            DefaultDisplayName = "坚果云",
-            DefaultEndpoint = "https://dav.jianguoyun.com/dav",
-            DefaultRoot = StoragePath.Root,
-            DefaultLoginUrl = "https://www.jianguoyun.com/d/login",
-            SupportsWebLogin = true,
-            PreferredAuthMode = "web_login",
-            CaptureCookieNames = ["session", "nutstore_session"],
-            CaptureTokenKeys = ["token", "access_token"],
-        },
-        new()
-        {
             Id = "nextcloud",
             Name = "Nextcloud",
             Badge = "私有云",
-            Description = "登录私有云盘账号后自动连接",
+            Description = "填写 Nextcloud WebDAV 地址后，登录账号并连接",
             DefaultDisplayName = "Nextcloud",
-            DefaultEndpoint = "https://cloud.example.com/remote.php/dav/files/username",
+            DefaultEndpoint = string.Empty,
+            EndpointPlaceholder = "https://cloud.example.com/remote.php/dav/files/username",
+            RequiresEndpointConfiguration = true,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = "https://cloud.example.com/login",
             SupportsWebLogin = true,
@@ -121,9 +133,11 @@ public static class WebDavPresetCatalog
             Badge = "自定义",
             Description = "连接任意 WebDAV 网盘或 NAS",
             DefaultDisplayName = "WebDAV 云盘",
-            DefaultEndpoint = "https://dav.example.com/dav",
+            DefaultEndpoint = string.Empty,
+            EndpointPlaceholder = "https://dav.example.com/dav",
+            RequiresEndpointConfiguration = true,
             DefaultRoot = StoragePath.Root,
-            DefaultLoginUrl = "https://dav.example.com/",
+            DefaultLoginUrl = string.Empty,
             SupportsWebLogin = true,
             PreferredAuthMode = "web_login",
             CaptureCookieNames = [],

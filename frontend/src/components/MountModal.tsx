@@ -24,12 +24,30 @@ import { filerApi } from '../services/filerApi';
 
 const FALLBACK_PRESETS: WebDavPreset[] = [
   {
+    id: 'jianguoyun',
+    name: '坚果云',
+    badge: '官方直连',
+    description: '登录坚果云账号后直接连接云盘',
+    defaultDisplayName: '坚果云',
+    defaultEndpoint: 'https://dav.jianguoyun.com/dav',
+    endpointPlaceholder: 'https://dav.jianguoyun.com/dav',
+    requiresEndpointConfiguration: false,
+    defaultRoot: '/',
+    defaultLoginUrl: 'https://www.jianguoyun.com/d/login',
+    supportsWebLogin: true,
+    preferredAuthMode: 'web_login',
+    captureCookieNames: ['session'],
+    captureTokenKeys: ['token'],
+  },
+  {
     id: 'baidu',
     name: '百度网盘',
-    badge: '推荐',
-    description: '登录百度账号后自动连接云盘',
+    badge: '需配置服务地址',
+    description: '填写已部署的 WebDAV 服务地址后，登录账号并连接',
     defaultDisplayName: '百度网盘',
-    defaultEndpoint: 'http://127.0.0.1:5244/dav/baidu',
+    defaultEndpoint: '',
+    endpointPlaceholder: '例如 https://dav.example.com/dav/baidu',
+    requiresEndpointConfiguration: true,
     defaultRoot: '/',
     defaultLoginUrl: 'https://pan.baidu.com/',
     supportsWebLogin: true,
@@ -40,10 +58,12 @@ const FALLBACK_PRESETS: WebDavPreset[] = [
   {
     id: 'aliyun',
     name: '阿里云盘',
-    badge: '常用',
-    description: '登录阿里云盘账号后自动连接',
+    badge: '需配置服务地址',
+    description: '填写已部署的 WebDAV 服务地址后，登录账号并连接',
     defaultDisplayName: '阿里云盘',
-    defaultEndpoint: 'http://127.0.0.1:5244/dav/aliyun',
+    defaultEndpoint: '',
+    endpointPlaceholder: '例如 https://dav.example.com/dav/aliyun',
+    requiresEndpointConfiguration: true,
     defaultRoot: '/',
     defaultLoginUrl: 'https://www.alipan.com/sign/in',
     supportsWebLogin: true,
@@ -54,10 +74,12 @@ const FALLBACK_PRESETS: WebDavPreset[] = [
   {
     id: 'onedrive',
     name: 'OneDrive',
-    badge: '常用',
-    description: '登录 Microsoft 账号后自动连接',
+    badge: '需配置服务地址',
+    description: '填写已部署的 WebDAV 服务地址后，登录账号并连接',
     defaultDisplayName: 'OneDrive',
-    defaultEndpoint: 'http://127.0.0.1:5244/dav/onedrive',
+    defaultEndpoint: '',
+    endpointPlaceholder: '例如 https://dav.example.com/dav/onedrive',
+    requiresEndpointConfiguration: true,
     defaultRoot: '/',
     defaultLoginUrl: 'https://onedrive.live.com/',
     supportsWebLogin: true,
@@ -66,26 +88,14 @@ const FALLBACK_PRESETS: WebDavPreset[] = [
     captureTokenKeys: ['token', 'access_token'],
   },
   {
-    id: 'jianguoyun',
-    name: '坚果云',
-    badge: '直连',
-    description: '登录坚果云账号后连接云盘',
-    defaultDisplayName: '坚果云',
-    defaultEndpoint: 'https://dav.jianguoyun.com/dav',
-    defaultRoot: '/',
-    defaultLoginUrl: 'https://www.jianguoyun.com/d/login',
-    supportsWebLogin: true,
-    preferredAuthMode: 'web_login',
-    captureCookieNames: ['session'],
-    captureTokenKeys: ['token'],
-  },
-  {
     id: 'nextcloud',
     name: 'Nextcloud',
     badge: '私有云',
-    description: '登录私有云盘账号后自动连接',
+    description: '填写 Nextcloud WebDAV 地址后，登录账号并连接',
     defaultDisplayName: 'Nextcloud',
-    defaultEndpoint: 'https://cloud.example.com/remote.php/dav/files/username',
+    defaultEndpoint: '',
+    endpointPlaceholder: 'https://cloud.example.com/remote.php/dav/files/username',
+    requiresEndpointConfiguration: true,
     defaultRoot: '/',
     defaultLoginUrl: 'https://cloud.example.com/login',
     supportsWebLogin: true,
@@ -99,9 +109,11 @@ const FALLBACK_PRESETS: WebDavPreset[] = [
     badge: '自定义',
     description: '连接任意 WebDAV 网盘或 NAS',
     defaultDisplayName: 'WebDAV 云盘',
-    defaultEndpoint: 'https://dav.example.com/dav',
+    defaultEndpoint: '',
+    endpointPlaceholder: 'https://dav.example.com/dav',
+    requiresEndpointConfiguration: true,
     defaultRoot: '/',
-    defaultLoginUrl: 'https://dav.example.com/',
+    defaultLoginUrl: '',
     supportsWebLogin: true,
     preferredAuthMode: 'web_login',
     captureCookieNames: [],
@@ -128,10 +140,10 @@ export const MountModal: React.FC<MountModalProps> = ({
 
   // Cloud form state
   const [presets, setPresets] = useState<WebDavPreset[]>(FALLBACK_PRESETS);
-  const [selectedPresetId, setSelectedPresetId] = useState<string>('baidu');
-  const [cloudName, setCloudName] = useState('百度网盘');
-  const [cloudEndpoint, setCloudEndpoint] = useState('http://127.0.0.1:5244/dav/baidu');
-  const [cloudLoginUrl, setCloudLoginUrl] = useState('https://pan.baidu.com/');
+  const [selectedPresetId, setSelectedPresetId] = useState<string>('jianguoyun');
+  const [cloudName, setCloudName] = useState('坚果云');
+  const [cloudEndpoint, setCloudEndpoint] = useState('https://dav.jianguoyun.com/dav');
+  const [cloudLoginUrl, setCloudLoginUrl] = useState('https://www.jianguoyun.com/d/login');
   const [cloudRoot, setCloudRoot] = useState('/');
   const [cloudSyncMode, setCloudSyncMode] = useState<CloudMountConfig['syncMode']>('直连挂载');
   const [cloudUsername, setCloudUsername] = useState('');
@@ -170,6 +182,8 @@ export const MountModal: React.FC<MountModalProps> = ({
   const isExperimentalV4 = protocol === 'NFSv4.1 (实验)';
   const selectedPreset =
     presets.find((p) => p.id === selectedPresetId) ?? presets[0] ?? FALLBACK_PRESETS[0];
+  const needsEndpointInput =
+    Boolean(selectedPreset.requiresEndpointConfiguration) && !cloudEndpoint.trim();
 
   const applyPreset = (preset: WebDavPreset) => {
     setSelectedPresetId(preset.id);
@@ -182,8 +196,7 @@ export const MountModal: React.FC<MountModalProps> = ({
     setCloudStatusMessage(null);
     setCloudError(null);
     setCloudTestNotice(null);
-    // For custom WebDAV or Nextcloud, expand advanced settings so the user can enter their own URL easily.
-    setShowAdvancedCloud(preset.id === 'webdav' || preset.id === 'nextcloud');
+    setShowAdvancedCloud(false);
   };
 
   useEffect(() => {
@@ -550,10 +563,33 @@ export const MountModal: React.FC<MountModalProps> = ({
                   )}
                 </div>
 
+                {selectedPreset.requiresEndpointConfiguration && (
+                  <div>
+                    <label
+                      htmlFor="cloud-preset-endpoint"
+                      className="block text-[11.5px] font-medium text-neutral-600 dark:text-neutral-300 mb-1"
+                    >
+                      WebDAV 服务地址
+                    </label>
+                    <input
+                      id="cloud-preset-endpoint"
+                      type="url"
+                      required
+                      value={cloudEndpoint}
+                      onChange={(e) => {
+                        setCloudEndpoint(e.target.value);
+                        setCloudError(null);
+                      }}
+                      placeholder={selectedPreset.endpointPlaceholder || 'https://dav.example.com/dav'}
+                      className={`${inputClass} font-mono`}
+                    />
+                  </div>
+                )}
+
                 <button
                   type="button"
                   onClick={() => void handleCloudWebLogin(true)}
-                  disabled={webLoggingIn || mounting}
+                  disabled={webLoggingIn || mounting || needsEndpointInput}
                   className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-[8px] text-[13px] font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {webLoggingIn || mounting ? (
@@ -980,7 +1016,7 @@ export const MountModal: React.FC<MountModalProps> = ({
               mounting ||
               webLoggingIn ||
               (tab === 'nfs' && isExperimentalV4) ||
-              (tab === 'cloud' && !onMountCloud)
+              (tab === 'cloud' && (!onMountCloud || needsEndpointInput))
             }
             className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
