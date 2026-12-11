@@ -266,8 +266,12 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
                 ? normalizedConfig with { Account = accountForId }
                 : normalizedConfig;
 
+            var credentialDiscriminator = string.IsNullOrWhiteSpace(accountForId)
+                ? BuildCredentialDiscriminator(request.CredentialKey, credentialPayload)
+                : null;
+
             var volumeId = string.IsNullOrWhiteSpace(request.VolumeId)
-                ? BuildDeterministicVolumeId(providerId, configWithAccount)
+                ? BuildDeterministicVolumeId(providerId, configWithAccount, credentialDiscriminator)
                 : StoragePath.ValidateVolumeId(request.VolumeId);
 
             if (_providers.ContainsKey(volumeId) || _registry.TryGetProvider(volumeId, out _))
@@ -597,10 +601,33 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         return trimmed;
     }
 
-    private static string BuildDeterministicVolumeId(string providerId, CloudMountConfigDto config)
+    private static string? BuildCredentialDiscriminator(string? credentialKey, CloudCredentialPayload payload)
+    {
+        if (!string.IsNullOrWhiteSpace(credentialKey))
+        {
+            return $"credkey:{credentialKey.Trim()}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(payload.BearerToken) || !string.IsNullOrWhiteSpace(payload.CookieHeader))
+        {
+            var raw = $"{payload.BearerToken ?? string.Empty}|{payload.CookieHeader ?? string.Empty}";
+            var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw))).ToLowerInvariant();
+            return $"secret:{digest[..16]}";
+        }
+
+        return null;
+    }
+
+    private static string BuildDeterministicVolumeId(
+        string providerId,
+        CloudMountConfigDto config,
+        string? credentialDiscriminator = null)
     {
         var normalizedEndpoint = NormalizeEndpointForVolumeId(config.Endpoint);
-        var seed = $"{providerId}|{normalizedEndpoint}|{config.BucketOrRoot}|{config.Account.ToLowerInvariant()}";
+        var identity = !string.IsNullOrWhiteSpace(config.Account)
+            ? config.Account.ToLowerInvariant()
+            : (credentialDiscriminator ?? string.Empty);
+        var seed = $"{providerId}|{normalizedEndpoint}|{config.BucketOrRoot}|{identity}";
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed));
         var shortHex = Convert.ToHexString(hash[..6]).ToLowerInvariant();
         return $"vol-cloud-{providerId.ToLowerInvariant()}-{shortHex}";

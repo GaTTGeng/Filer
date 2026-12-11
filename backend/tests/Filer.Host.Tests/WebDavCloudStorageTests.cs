@@ -1281,6 +1281,82 @@ public sealed class WebDavCloudStorageTests : IDisposable
         Assert.Equal(file1.ModifiedAt, file2.ModifiedAt);
     }
 
+    [Fact]
+    public async Task CloudVolumeManager_BrowserLoginWithoutAccountHint_ProducesDistinctVolumeIdsPerCredential()
+    {
+        await using var server = new InMemoryWebDavMockServer();
+        var tempDir = Path.Combine(Path.GetTempPath(), $"filer-cloud-weblogin-ids-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var registry = new StorageRegistry();
+            var configStore = new AppConfigStore(
+                Path.Combine(tempDir, "config.json"),
+                new Base64TestSecretProtector());
+
+            var broker1 = new FakeWebLoginBroker(new WebLoginCaptureOutput
+            {
+                Cancelled = false,
+                CookieHeader = "session=account-one",
+                CookieCount = 1,
+                AccountHint = null,
+            });
+            using var manager1 = new CloudVolumeManager(registry, configStore, webLoginBroker: broker1);
+            var login1 = await manager1.StartWebLoginAsync(new CloudWebLoginRequest
+            {
+                PresetId = "jianguoyun",
+                LoginUrl = "https://www.jianguoyun.com/d/login",
+                TargetEndpoint = server.BaseUrl,
+            });
+            var vol1 = await manager1.MountAsync(new CloudMountRequest
+            {
+                DisplayName = "Account 1",
+                Config = new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = server.BaseUrl,
+                    BucketOrRoot = "/",
+                },
+                CredentialKey = login1.CredentialKey,
+            });
+
+            var broker2 = new FakeWebLoginBroker(new WebLoginCaptureOutput
+            {
+                Cancelled = false,
+                CookieHeader = "session=account-two",
+                CookieCount = 1,
+                AccountHint = null,
+            });
+            using var manager2 = new CloudVolumeManager(registry, configStore, webLoginBroker: broker2);
+            var login2 = await manager2.StartWebLoginAsync(new CloudWebLoginRequest
+            {
+                PresetId = "jianguoyun",
+                LoginUrl = "https://www.jianguoyun.com/d/login",
+                TargetEndpoint = server.BaseUrl,
+            });
+            var vol2 = await manager2.MountAsync(new CloudMountRequest
+            {
+                DisplayName = "Account 2",
+                Config = new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = server.BaseUrl,
+                    BucketOrRoot = "/",
+                },
+                CredentialKey = login2.CredentialKey,
+            });
+
+            Assert.NotEqual(vol1.Id, vol2.Id);
+            Assert.True(registry.TryGetProvider(vol1.Id, out _));
+            Assert.True(registry.TryGetProvider(vol2.Id, out _));
+            Assert.Equal(2, configStore.GetSnapshot().SavedCloudMounts.Count);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
     private sealed class NonSeekableReadStream : Stream
     {
         private readonly MemoryStream _inner;
