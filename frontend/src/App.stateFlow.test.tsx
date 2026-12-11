@@ -722,6 +722,46 @@ describe('App core state flows', () => {
     expect(filerApi.cloud.startWebLogin).not.toHaveBeenCalled();
   });
 
+  it('clears manual credentials when switching cloud presets so secrets never cross services', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Lab NFS')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '挂载云盘 / NFS' }));
+    await waitFor(() => {
+      expect(screen.getByText('连接云盘存储')).toBeTruthy();
+    });
+
+    // Enter manual credentials for the default preset
+    fireEvent.click(screen.getByRole('button', { name: '高级设置' }));
+    const userInput = screen.getByPlaceholderText('留空则使用网页登录') as HTMLInputElement;
+    const passInput = screen.getByPlaceholderText('密码或应用密码') as HTMLInputElement;
+    fireEvent.change(userInput, { target: { value: 'alice@jianguoyun' } });
+    fireEvent.change(passInput, { target: { value: 'super-secret-pass' } });
+    expect(userInput.value).toBe('alice@jianguoyun');
+    expect(passInput.value).toBe('super-secret-pass');
+
+    // Switch to another preset and verify credentials were cleared and web login uses credentialKey
+    fireEvent.click(screen.getByRole('button', { name: /阿里云盘/ }));
+    fireEvent.change(screen.getByLabelText('WebDAV 服务地址'), {
+      target: { value: 'https://dav.example.com/dav/aliyun' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /登录并连接 阿里云盘/ }));
+
+    await waitFor(() => {
+      expect(filerApi.cloud.mount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          displayName: '阿里云盘',
+          credentialKey: 'cloud:weblogin:mock-key',
+        })
+      );
+    });
+    const lastMountCall = (filerApi.cloud.mount as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0];
+    expect(lastMountCall?.credentials).toBeUndefined();
+  });
+
   it('binds Enter key to open the selected folder and shows accurate delete action on NFS context menu', async () => {
     listDirectoryMock.mockImplementation(async (address: StorageAddress): Promise<DirectoryListing> => {
       if (address.volumeId === 'vol-nfs-lab') {

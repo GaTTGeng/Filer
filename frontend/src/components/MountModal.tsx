@@ -193,6 +193,8 @@ export const MountModal: React.FC<MountModalProps> = ({
     setCloudEndpoint(preset.defaultEndpoint);
     setCloudLoginUrl(preset.defaultLoginUrl);
     setCloudRoot(preset.defaultRoot || '/');
+    setCloudUsername('');
+    setCloudPassword('');
     setCapturedCredentialKey(null);
     setCapturedAccountHint(null);
     setCloudAnonymous(false);
@@ -213,6 +215,12 @@ export const MountModal: React.FC<MountModalProps> = ({
     setCloudError(null);
     setCloudStatusMessage(null);
     setCloudTestNotice(null);
+    setCloudUsername('');
+    setCloudPassword('');
+    setCapturedCredentialKey(null);
+    setCapturedAccountHint(null);
+    setCloudAnonymous(false);
+    setAnonymousVerified(false);
     setMounting(false);
     setWebLoggingIn(false);
 
@@ -324,6 +332,9 @@ export const MountModal: React.FC<MountModalProps> = ({
         return;
       }
 
+      setCloudUsername('');
+      setCloudPassword('');
+      setCloudAnonymous(false);
       setCapturedCredentialKey(res.credentialKey);
       setCapturedAccountHint(res.accountHint ?? null);
       setCloudStatusMessage('登录成功');

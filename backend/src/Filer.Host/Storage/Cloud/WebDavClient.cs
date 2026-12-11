@@ -176,11 +176,22 @@ internal sealed class WebDavClient : IDisposable
         }
 
         var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries) || entries.Count == 0)
+        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries))
         {
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
                 "WebDAV 服务端返回了无效的目录响应（非标准 DAV multistatus XML），请检查服务地址与认证状态。",
+                _volumeId,
+                remoteRootPath,
+                retryable: false);
+        }
+
+        if (entries.Count == 0)
+        {
+            ThrowIfMultistatusHasFailures(xml, "WebDAV 连接探测", remoteRootPath);
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "WebDAV 服务端未返回有效的根目录属性，请检查服务地址与访问权限。",
                 _volumeId,
                 remoteRootPath,
                 retryable: false);
@@ -860,7 +871,20 @@ internal sealed class WebDavClient : IDisposable
                 continue;
             }
 
-            // Pick the first 200 OK propstat block (or fallback to first propstat).
+            // Honor resource-level <status> (e.g. HTTP/1.1 403 Forbidden or 404 Not Found).
+            var resourceStatusText = respEl.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("status", StringComparison.OrdinalIgnoreCase))
+                ?.Value;
+            if (!string.IsNullOrWhiteSpace(resourceStatusText) &&
+                (!TryParseHttpStatusCode(resourceStatusText, out var resourceStatusCode) ||
+                 (int)resourceStatusCode < 200 ||
+                 (int)resourceStatusCode >= 300))
+            {
+                continue;
+            }
+
+            // Require a 2xx propstat block; do not fall back to failed propstats (e.g. 403 Forbidden).
+            // Optional properties that return 404 in a separate propstat are ignored as long as a 2xx propstat exists.
             var propstats = respEl.Elements()
                 .Where(e => e.Name.LocalName.Equals("propstat", StringComparison.OrdinalIgnoreCase))
                 .ToList();
@@ -872,7 +896,9 @@ internal sealed class WebDavClient : IDisposable
                     .FirstOrDefault(e => e.Name.LocalName.Equals("status", StringComparison.OrdinalIgnoreCase))
                     ?.Value ?? string.Empty;
 
-                if (statusText.Contains(" 200 ", StringComparison.Ordinal) || statusText.EndsWith(" 200", StringComparison.Ordinal))
+                if (TryParseHttpStatusCode(statusText, out var psCode) &&
+                    (int)psCode >= 200 &&
+                    (int)psCode < 300)
                 {
                     okProp = ps.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("prop", StringComparison.OrdinalIgnoreCase));
                     if (okProp is not null)
@@ -882,9 +908,10 @@ internal sealed class WebDavClient : IDisposable
                 }
             }
 
-            okProp ??= propstats
-                .Select(ps => ps.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("prop", StringComparison.OrdinalIgnoreCase)))
-                .FirstOrDefault(p => p is not null);
+            if (okProp is null)
+            {
+                continue;
+            }
 
             var hrefPath = ExtractDecodedPathFromHref(hrefRaw);
             var relativeRemotePath = StripBasePrefix(hrefPath, basePathPrefix);

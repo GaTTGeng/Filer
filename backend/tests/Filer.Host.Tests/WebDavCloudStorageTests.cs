@@ -641,6 +641,104 @@ public sealed class WebDavCloudStorageTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task WebDavClient_Propfind_Rejects403FailedResource_AndAllowsOptional404Propstat()
+    {
+        var port = GetFreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/dav-403/");
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/dav-ok/");
+        listener.Start();
+
+        var serveTask = Task.Run(async () =>
+        {
+            while (true)
+            {
+                HttpListenerContext ctx;
+                try
+                {
+                    ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    break;
+                }
+
+                var isForbidden = ctx.Request.Url!.AbsolutePath.StartsWith("/dav-403", StringComparison.OrdinalIgnoreCase);
+                var xml = isForbidden
+                    ? """
+                      <?xml version="1.0" encoding="utf-8"?>
+                      <D:multistatus xmlns:D="DAV:">
+                        <D:response>
+                          <D:href>/dav-403/</D:href>
+                          <D:propstat>
+                            <D:prop><D:resourcetype/></D:prop>
+                            <D:status>HTTP/1.1 403 Forbidden</D:status>
+                          </D:propstat>
+                        </D:response>
+                      </D:multistatus>
+                      """
+                    : """
+                      <?xml version="1.0" encoding="utf-8"?>
+                      <D:multistatus xmlns:D="DAV:">
+                        <D:response>
+                          <D:href>/dav-ok/</D:href>
+                          <D:propstat>
+                            <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+                            <D:status>HTTP/1.1 200 OK</D:status>
+                          </D:propstat>
+                          <D:propstat>
+                            <D:prop><D:quota-used-bytes/></D:prop>
+                            <D:status>HTTP/1.1 404 Not Found</D:status>
+                          </D:propstat>
+                        </D:response>
+                      </D:multistatus>
+                      """;
+
+                var bytes = Encoding.UTF8.GetBytes(xml);
+                ctx.Response.StatusCode = 207;
+                ctx.Response.ContentType = "application/xml; charset=utf-8";
+                ctx.Response.ContentLength64 = bytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
+                ctx.Response.Close();
+            }
+        });
+
+        try
+        {
+            using var forbiddenClient = new WebDavClient(
+                "vol-403",
+                new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = $"http://127.0.0.1:{port}/dav-403",
+                    BucketOrRoot = "/",
+                },
+                new CloudCredentialPayload());
+
+            var ex = await Assert.ThrowsAsync<StorageException>(() => forbiddenClient.ProbeRootAsync("/"));
+            Assert.Equal(StorageErrorCode.PermissionDenied, ex.ErrorCode);
+
+            using var okClient = new WebDavClient(
+                "vol-ok",
+                new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = $"http://127.0.0.1:{port}/dav-ok",
+                    BucketOrRoot = "/",
+                },
+                new CloudCredentialPayload());
+
+            var (self, _) = await okClient.ProbeRootAsync("/");
+            Assert.True(self.IsCollection);
+        }
+        finally
+        {
+            listener.Stop();
+            await serveTask;
+        }
+    }
+
     private static int GetFreePort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
