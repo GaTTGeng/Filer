@@ -1262,4 +1262,123 @@ describe('App core state flows', () => {
     expect(screen.getByText('fresh.txt')).toBeTruthy();
     expect(screen.queryByText('stale.txt')).toBeNull();
   });
+
+  it('invalidates a pending expansion response when the folder is deleted before it resolves', async () => {
+    let resolveSlowExpand!: (listing: DirectoryListing) => void;
+    const slowExpandPromise = new Promise<DirectoryListing>((resolve) => {
+      resolveSlowExpand = resolve;
+    });
+
+    const staleDeletedChild: FileNode = {
+      id: 'vol-local-c:/Projects/deleted-child.txt',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/deleted-child.txt',
+      parentPath: '/Projects',
+      name: 'deleted-child.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 32,
+      modifiedAt: '2026-12-01T10:00:00Z',
+      createdAt: '2026-12-01T10:00:00Z',
+    };
+
+    const recreatedChild: FileNode = {
+      id: 'vol-local-c:/Projects/recreated-child.txt',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/recreated-child.txt',
+      parentPath: '/Projects',
+      name: 'recreated-child.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 64,
+      modifiedAt: '2026-12-05T10:00:00Z',
+      createdAt: '2026-12-05T10:00:00Z',
+    };
+
+    let rootDeleted = false;
+    let projectsCalls = 0;
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.path === '/Projects') {
+        projectsCalls += 1;
+        if (projectsCalls === 1) {
+          return slowExpandPromise;
+        }
+        return {
+          address,
+          entries: [recreatedChild],
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootDeleted ? rootEntries.filter((e) => e.name !== 'Projects') : rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // 1. Start slow expand on Projects
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+    await waitFor(() => {
+      expect(projectsCalls).toBe(1);
+    });
+
+    // 2. Delete Projects via context menu while expansion is pending
+    rootDeleted = true;
+    fireEvent.contextMenu(screen.getByText('Projects'));
+    await waitFor(() => {
+      expect(screen.getByText('移到废纸篓')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByText('移到废纸篓'));
+
+    await waitFor(() => {
+      expect(screen.queryByText('Projects')).toBeNull();
+    });
+
+    // 3. Late expansion response resolves after deletion: must be ignored
+    await act(async () => {
+      resolveSlowExpand({
+        address: { volumeId: 'vol-local-c', path: '/Projects' },
+        entries: [staleDeletedChild],
+        listedAtUtc: new Date().toISOString(),
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText('deleted-child.txt')).toBeNull();
+
+    // 4. Recreate Projects (simulated via directory change event) and verify expanding fetches fresh listing
+    rootDeleted = false;
+    await act(async () => {
+      for (const listener of listeners.directoryChanged) {
+        listener({ volumeId: 'vol-local-c', path: '/', folderId: 'vol-local-c:/' });
+      }
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // Collapse & re-expand Projects (was previously expanded before deletion)
+    const toggleBtn = screen.getByRole('button', { name: /(收起|展开) Projects/ });
+    if (toggleBtn.getAttribute('aria-expanded') === 'true') {
+      fireEvent.click(toggleBtn);
+    }
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('recreated-child.txt')).toBeTruthy();
+    });
+    expect(screen.queryByText('deleted-child.txt')).toBeNull();
+    expect(projectsCalls).toBe(2);
+  });
 });

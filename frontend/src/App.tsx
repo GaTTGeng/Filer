@@ -567,6 +567,16 @@ export const App: React.FC = () => {
             droppedKeys.push(cachedKey);
           }
         }
+        for (const pendingKey of Array.from(folderRequestGenerationRef.current.keys())) {
+          const parsed = parseStorageNodeId(pendingKey);
+          if (parsed && !activeIds.has(parsed.volumeId)) {
+            folderRequestGenerationRef.current.set(
+              pendingKey,
+              (folderRequestGenerationRef.current.get(pendingKey) ?? 0) + 1
+            );
+            expandingFolderKeysRef.current.delete(pendingKey);
+          }
+        }
         if (droppedKeys.length > 0) {
           setLoadedFolderKeys((prev) => {
             const next = { ...prev };
@@ -1111,6 +1121,16 @@ export const App: React.FC = () => {
           evictedLoadedKeys.push(cachedKey);
         }
       }
+      for (const pendingKey of Array.from(folderRequestGenerationRef.current.keys())) {
+        const parsed = parseStorageNodeId(pendingKey);
+        if (parsed && isExternallyDeletedAddress(parsed)) {
+          folderRequestGenerationRef.current.set(
+            pendingKey,
+            (folderRequestGenerationRef.current.get(pendingKey) ?? 0) + 1
+          );
+          expandingFolderKeysRef.current.delete(pendingKey);
+        }
+      }
       if (evictedLoadedKeys.length > 0) {
         setLoadedFolderKeys((prev) => {
           const next = { ...prev };
@@ -1303,13 +1323,15 @@ export const App: React.FC = () => {
         const dirErr = extractDirectoryError(err, '无法读取子目录内容');
         setExpandedFolderErrors((prev) => ({ ...prev, [folderKey]: dirErr }));
       } finally {
-        expandingFolderKeysRef.current.delete(folderKey);
-        setExpandedFolderLoading((prev) => {
-          if (!prev[folderKey]) return prev;
-          const next = { ...prev };
-          delete next[folderKey];
-          return next;
-        });
+        if (folderRequestGenerationRef.current.get(folderKey) === folderRequestGen) {
+          expandingFolderKeysRef.current.delete(folderKey);
+          setExpandedFolderLoading((prev) => {
+            if (!prev[folderKey]) return prev;
+            const next = { ...prev };
+            delete next[folderKey];
+            return next;
+          });
+        }
       }
     },
     [isDemoMode, isNfsVolume, mergeDirectoryListing]
@@ -2529,6 +2551,42 @@ export const App: React.FC = () => {
             loadedFolderKeysRef.current.delete(cachedKey);
             deletedLoadedKeys.push(cachedKey);
           }
+        }
+        const invalidatedPendingKeys: string[] = [];
+        for (const pendingKey of Array.from(folderRequestGenerationRef.current.keys())) {
+          const parsed = parseStorageNodeId(pendingKey);
+          if (parsed && isDeletedAddress(parsed)) {
+            folderRequestGenerationRef.current.set(
+              pendingKey,
+              (folderRequestGenerationRef.current.get(pendingKey) ?? 0) + 1
+            );
+            expandingFolderKeysRef.current.delete(pendingKey);
+            invalidatedPendingKeys.push(pendingKey);
+          }
+        }
+        if (invalidatedPendingKeys.length > 0) {
+          setExpandedFolderLoading((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            for (const key of invalidatedPendingKeys) {
+              if (key in next) {
+                delete next[key];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+          setExpandedFolderErrors((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            for (const key of invalidatedPendingKeys) {
+              if (key in next) {
+                delete next[key];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
         }
         if (deletedLoadedKeys.length > 0) {
           setLoadedFolderKeys((prev) => {
