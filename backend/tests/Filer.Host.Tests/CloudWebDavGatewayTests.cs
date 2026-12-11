@@ -298,6 +298,85 @@ public sealed class CloudWebDavGatewayTests : IDisposable
     }
 
     [Fact]
+    public async Task CloudVolumeManager_RebindsActiveManagedMount_WhenGatewayRestartsOnDifferentPort()
+    {
+        var env = new FakeGatewayEnvironment(_tempRoot) { NextPort = 15244 };
+        var bundledDir = Path.Combine(env.AppBaseDirectory, "gateway");
+        Directory.CreateDirectory(bundledDir);
+        await File.WriteAllTextAsync(Path.Combine(bundledDir, env.BinaryFileName), "bundled-openlist");
+
+        var configStore = AppConfigStore.CreateInMemory();
+        using var gatewayHttp = new HttpClient(new StubHttpHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("pong") }));
+        using var gateway = new CloudWebDavGatewayService(configStore, env, gatewayHttp);
+
+        var requestedEndpoints = new List<string>();
+        var davHandler = new StubHttpHandler(req =>
+        {
+            requestedEndpoints.Add(req.RequestUri!.AbsoluteUri);
+            return new HttpResponseMessage((HttpStatusCode)207)
+            {
+                Content = new StringContent(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:">
+                      <D:response>
+                        <D:href>/dav/</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:resourcetype><D:collection/></D:resourcetype>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """,
+                    Encoding.UTF8,
+                    "application/xml"),
+            };
+        });
+
+        var registry = new StorageRegistry();
+        using var manager = new CloudVolumeManager(
+            registry,
+            configStore,
+            httpClientFactory: () => new HttpClient(davHandler, disposeHandler: false),
+            gatewayService: gateway);
+
+        var initialStatus = await gateway.StartAsync();
+        Assert.Equal(15244, initialStatus.Port);
+
+        var mounted = await manager.MountAsync(new CloudMountRequest
+        {
+            DisplayName = "内置云盘",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = initialStatus.Endpoint,
+                BucketOrRoot = "/",
+                Account = "admin",
+                SyncMode = "直连挂载",
+            },
+            CredentialKey = CloudWebDavGatewayService.ManagedCredentialKey,
+        });
+        Assert.Equal("http://127.0.0.1:15244/dav", mounted.CloudConfig?.Endpoint);
+
+        // Stop gateway and restart on a new ephemeral port
+        await gateway.StopAsync();
+        env.NextPort = 16244;
+        var restarted = await gateway.StartAsync();
+        Assert.Equal(16244, restarted.Port);
+
+        // ReconnectAsync (and/or automatic StateChanged rebind) must target the new port
+        var rebound = await manager.ReconnectAsync(mounted.Id);
+        Assert.Equal("http://127.0.0.1:16244/dav", rebound.CloudConfig?.Endpoint);
+        Assert.Contains(requestedEndpoints, uri => uri.StartsWith("http://127.0.0.1:16244/dav", StringComparison.Ordinal));
+
+        var saved = Assert.Single(configStore.GetSnapshot().SavedCloudMounts, m => m.VolumeId == mounted.Id);
+        Assert.Equal("http://127.0.0.1:16244/dav", saved.Config.Endpoint);
+    }
+
+    [Fact]
     public async Task BridgeDispatcher_GatewayRpcsAndSharedCredentialProtection_WorkEndToEnd()
     {
         var env = new FakeGatewayEnvironment(_tempRoot);
@@ -402,6 +481,7 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         public List<(string FilePath, IReadOnlyList<string> Arguments)> ExecutedCommands { get; } = [];
         public List<string> OpenedUrls { get; } = [];
         public FakeManagedProcess? LastStartedProcess { get; private set; }
+        public int? NextPort { get; set; }
 
         public FakeGatewayEnvironment(string root)
         {
@@ -410,7 +490,8 @@ public sealed class CloudWebDavGatewayTests : IDisposable
             Directory.CreateDirectory(AppBaseDirectory);
         }
 
-        public int ResolveAvailableLoopbackPort(int preferredPort) => preferredPort > 0 ? preferredPort : 15244;
+        public int ResolveAvailableLoopbackPort(int preferredPort) =>
+            NextPort ?? (preferredPort > 0 ? preferredPort : 15244);
 
         public Task<GatewayCommandResult> RunCommandAsync(
             string filePath,

@@ -307,7 +307,13 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
             Directory.CreateDirectory(DataDirectory);
 
             var prefs = _configStore.GetSnapshot().CloudGateway;
-            var port = _environment.ResolveAvailableLoopbackPort(prefs.Port);
+            int preferredPort;
+            lock (_stateGate)
+            {
+                preferredPort = _activePort is >= 1024 and <= 65535 ? _activePort : prefs.Port;
+            }
+
+            var port = _environment.ResolveAvailableLoopbackPort(preferredPort);
             await EnsureGatewayConfigFileAsync(port, cancellationToken).ConfigureAwait(false);
 
             var (password, createdNewCredential) = EnsureManagedAdminPassword();
