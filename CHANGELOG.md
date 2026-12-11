@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-11
+
+### Added
+
+- Added WebDAV-based cloud storage mounting with in-app WebView2 web login auto-capture, built-in presets (Baidu Netdisk, Aliyun Drive, OneDrive, Jianguoyun, Nextcloud, and custom WebDAV), DPAPI-encrypted credential persistence, auto-reconnect on startup, range-streamed QuickLook previews, and unified cross-volume transfer support (#48, #65).
+- Added native Windows 11 DWM rounded window corners, immersive dark mode borders, and hardware-accelerated drop shadows with updated desktop frame policies.
+
 ## [1.0.2] - 2026-12-11
 
 ### Added
@@ -62,7 +69,8 @@ First stable release of **Filer** — a macOS Finder-inspired unified file manag
 - Reorganized the repository into `frontend/` and `backend/` managed by `Filer.sln`, consuming `NfsSharp.Client` via NuGet instead of embedded source projects.
 - Converged v1.0 UI scope by hiding unimplemented Cloud / Object Storage mount tabs, Windows drive-letter placeholders, and in-memory-only cloud share toggles, and ensuring all keyboard shortcuts (`Enter`, `Space`, `F2`, `Del`, `Shift+Del`, `Ctrl+C/X/V/F/I/B/T`, `Esc`, `←/→`) and context menu actions map to real operations.
 
-[Unreleased]: https://github.com/GaTTGeng/Filer/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/GaTTGeng/Filer/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/GaTTGeng/Filer/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/GaTTGeng/Filer/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/GaTTGeng/Filer/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/GaTTGeng/Filer/releases/tag/v1.0.0
