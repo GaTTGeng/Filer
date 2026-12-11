@@ -73,6 +73,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     (phase === 'ready' || Boolean(checkResult?.downloadedFilePath));
   const errorText =
     actionError || checkResult?.error || (phase === 'error' ? activeProgress?.message : null);
+  const isGitHubRelease = Boolean(release?.htmlUrl && /^https:\/\/github\.com\//i.test(release.htmlUrl));
 
   const installBadgeLabel = isInstalled
     ? installScope === 'machine'
@@ -124,7 +125,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           {checking ? (
             <div className="py-8 flex flex-col items-center justify-center gap-2.5 text-neutral-500 dark:text-neutral-400">
               <Loader2 className="w-6 h-6 animate-spin text-[#007AFF]" />
-              <div className="text-[13px]">正在检查 GitHub Releases 最新版本...</div>
+              <div className="text-[13px]">正在检查远程最新版本...</div>
             </div>
           ) : errorText && !hasUpdate ? (
             <div className="rounded-[10px] border border-rose-200 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-500/[0.08] p-3.5 flex items-start gap-2.5 text-[12.5px] text-rose-700 dark:text-rose-300">
@@ -165,7 +166,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   onClick={() => onOpenReleasePage(release.htmlUrl)}
                   className="inline-flex items-center gap-1 text-[12px] text-[#007AFF] dark:text-[#409CFF] hover:underline cursor-pointer shrink-0"
                 >
-                  <span>GitHub</span>
+                  <span>{isGitHubRelease ? 'GitHub' : '发布页'}</span>
                   <ExternalLink className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -183,7 +184,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               {/* Portable notice */}
               {!isInstalled && (
                 <div className="rounded-[9px] bg-amber-50/80 dark:bg-amber-500/[0.1] border border-amber-200/80 dark:border-amber-400/25 px-3.5 py-2.5 text-[12px] text-amber-800 dark:text-amber-200">
-                  当前为便携版（Portable），请前往 GitHub Release 页面下载新版压缩包并解压替换；您的个人配置保存在{' '}
+                  当前为便携版（Portable），请前往 Release 页面下载新版压缩包并解压替换；您的个人配置保存在{' '}
                   <code className="font-mono">%LOCALAPPDATA%\Filer</code>，不会丢失。
                 </div>
               )}
@@ -237,7 +238,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <CheckCircle2 className="w-8 h-8 text-emerald-500" />
               <div className="text-[14px] font-medium">当前已是最新版本</div>
               <div className="text-[12px] text-neutral-500 dark:text-neutral-400">
-                Filer v{currentVersion} 已与 GitHub Releases 最新正式版保持同步。
+                Filer v{currentVersion} 已与远程最新正式版保持同步。
               </div>
             </div>
           )}

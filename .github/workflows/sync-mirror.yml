@@ -1,0 +1,64 @@
+name: Sync Domestic Release Mirror
+
+on:
+  release:
+    types:
+      - published
+      - edited
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to sync (e.g. v1.0.1)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sync-tencent-mirror:
+    name: Sync release to Tencent Cloud mirror
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.release != null && github.event.release.draft == false)
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Sync release via scripts/sync-tencent-mirror.ps1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIRROR_SSH_KEY: ${{ secrets.TENCENT_MIRROR_SSH_KEY }}
+          MIRROR_HOST: ${{ vars.TENCENT_MIRROR_HOST || '124.222.25.118' }}
+          MIRROR_PORT: ${{ vars.TENCENT_MIRROR_SSH_PORT || '22' }}
+          MIRROR_USER: ${{ vars.TENCENT_MIRROR_USER || 'ubuntu' }}
+          MIRROR_BASE_URL: ${{ vars.TENCENT_MIRROR_BASE_URL || 'https://124.222.25.118:8443/filer/updates' }}
+          MIRROR_SPKI_SHA256: ${{ vars.TENCENT_MIRROR_SPKI_SHA256 || 'a199d804f898f405e6eeb61177cccb61b39f345bb81997fcdd9107aeb98b09c3' }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:MIRROR_SSH_KEY)) {
+            Write-Warning "Secret TENCENT_MIRROR_SSH_KEY is not configured; skipping mirror sync."
+            exit 0
+          }
+
+          $sshDir = Join-Path $HOME ".ssh"
+          New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
+          $keyFile = Join-Path $sshDir "filer_mirror_deploy_key"
+          [System.IO.File]::WriteAllText($keyFile, ($env:MIRROR_SSH_KEY.TrimEnd() + "`n"))
+          chmod 600 $keyFile
+
+          try {
+            pwsh -File scripts/sync-tencent-mirror.ps1 `
+              -Tag $env:RELEASE_TAG `
+              -Repo "${{ github.repository }}" `
+              -MirrorHost $env:MIRROR_HOST `
+              -MirrorSshPort ([int]$env:MIRROR_PORT) `
+              -MirrorUser $env:MIRROR_USER `
+              -IdentityFile $keyFile `
+              -PublicBaseUrl $env:MIRROR_BASE_URL `
+              -PinnedSpkiSha256 $env:MIRROR_SPKI_SHA256
+          } finally {
+            Remove-Item -Path $keyFile -Force -ErrorAction SilentlyContinue
+          }

@@ -1,5 +1,7 @@
 using System.Net.Http.Headers;
+using System.Net.Security;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Filer.Host.Config;
@@ -9,17 +11,32 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Filer.Host.Updates;
 
 /// <summary>
-/// Checks GitHub Releases for newer Filer versions, downloads installers with
-/// progress reporting, verifies SHA256 against SHA256SUMS.txt, and launches
-/// silent Inno Setup upgrades while preserving installation scope.
+/// Checks configured HTTPS update endpoints (Tencent Cloud domestic mirror with
+/// pinned SPKI first, then GitHub Releases fallback) for newer Filer versions,
+/// downloads installers with progress reporting, verifies SHA256 against
+/// SHA256SUMS.txt, and launches silent Inno Setup upgrades while preserving
+/// installation scope.
 /// </summary>
 public sealed class AppUpdateService : IDisposable
 {
     public const string DefaultRepositoryOwner = "GaTTGeng";
     public const string DefaultRepositoryName = "Filer";
-    public const string DefaultLatestReleaseUrl = "https://api.github.com/repos/GaTTGeng/Filer/releases/latest";
+    public const string DefaultDomesticMirrorHost = "124.222.25.118";
+    public const string DefaultDomesticMirrorSpkiSha256 =
+        "a199d804f898f405e6eeb61177cccb61b39f345bb81997fcdd9107aeb98b09c3";
+    public const string DefaultDomesticLatestReleaseUrl = "https://124.222.25.118:8443/filer/updates/releases/latest";
+    public const string DefaultDomesticReleasesPageUrl = "https://124.222.25.118:8443/filer/updates/releases";
+    public const string DefaultGitHubLatestReleaseUrl = "https://api.github.com/repos/GaTTGeng/Filer/releases/latest";
+    public const string DefaultLatestReleaseUrl = DefaultGitHubLatestReleaseUrl;
     public const string DefaultReleasesPageUrl = "https://github.com/GaTTGeng/Filer/releases";
 
+    public static IReadOnlyList<string> DefaultLatestReleaseUrls { get; } =
+    [
+        DefaultDomesticLatestReleaseUrl,
+        DefaultGitHubLatestReleaseUrl,
+    ];
+
+    private static readonly TimeSpan PerEndpointCheckTimeout = TimeSpan.FromSeconds(10);
     private static readonly JsonSerializerOptions GitHubJsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -29,12 +46,14 @@ public sealed class AppUpdateService : IDisposable
     private readonly IUpdateEnvironment _environment;
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
-    private readonly string _latestReleaseUrl;
+    private readonly IReadOnlyList<string> _latestReleaseUrls;
+    private readonly IReadOnlyList<Uri> _trustedReleasePagePrefixes;
     private readonly ILogger<AppUpdateService> _logger;
     private readonly object _stateGate = new();
     private readonly SemaphoreSlim _downloadLock = new(1, 1);
 
     private UpdateCheckResult? _lastCheck;
+    private string? _lastCheckEndpointUrl;
     private UpdateDownloadProgressEvent _progress = new();
     private string? _verifiedInstallerPath;
     private string? _verifiedInstallerSha256;
@@ -49,15 +68,15 @@ public sealed class AppUpdateService : IDisposable
         IUpdateEnvironment? environment = null,
         HttpClient? httpClient = null,
         string? latestReleaseUrl = null,
-        ILogger<AppUpdateService>? logger = null)
+        ILogger<AppUpdateService>? logger = null,
+        IReadOnlyList<string>? latestReleaseUrls = null)
     {
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _environment = environment ?? new DefaultUpdateEnvironment();
         _ownsHttpClient = httpClient is null;
         _httpClient = httpClient ?? CreateDefaultHttpClient(_environment.CurrentVersion);
-        _latestReleaseUrl = string.IsNullOrWhiteSpace(latestReleaseUrl)
-            ? DefaultLatestReleaseUrl
-            : latestReleaseUrl.Trim();
+        _latestReleaseUrls = ResolveEndpointUrls(latestReleaseUrl, latestReleaseUrls);
+        _trustedReleasePagePrefixes = BuildTrustedReleasePagePrefixes(_latestReleaseUrls);
         _logger = logger ?? NullLogger<AppUpdateService>.Instance;
     }
 
@@ -93,82 +112,32 @@ public sealed class AppUpdateService : IDisposable
             currentVersion = new SemanticVersion(0, 0, 0);
         }
 
-        try
+        string? lastError = null;
+        var sawDraftOrPrerelease = false;
+
+        foreach (var endpointUrl in _latestReleaseUrls)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, _latestReleaseUrl);
-            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-            request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
-            if (request.Headers.UserAgent.Count == 0)
-            {
-                request.Headers.UserAgent.Add(new ProductInfoHeaderValue("Filer", currentVersion.ToString()));
-            }
+            cancellationToken.ThrowIfCancellationRequested();
 
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
-
-            using var response = await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-            {
-                var statusError = $"检查更新失败（GitHub API 返回 HTTP {(int)response.StatusCode}）。";
-                _logger.LogWarning("Update check failed with HTTP {StatusCode}.", (int)response.StatusCode);
-                return StoreCheckResult(new UpdateCheckResult
-                {
-                    CurrentVersion = currentVersion.ToString(),
-                    InstallKind = installation.InstallKind,
-                    InstallScope = installation.InstallScope,
-                    UpdateAvailable = false,
-                    CheckedAtUtc = checkedAt,
-                    Error = statusError,
-                });
-            }
-
-            await using var stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
-            var releaseDto = await JsonSerializer
-                .DeserializeAsync<GitHubReleaseDto>(stream, GitHubJsonOptions, timeoutCts.Token)
+            var probe = await ProbeEndpointReleaseAsync(endpointUrl, currentVersion, cancellationToken)
                 .ConfigureAwait(false);
 
-            if (releaseDto is null || string.IsNullOrWhiteSpace(releaseDto.TagName))
+            if (probe.IsDraftOrPrerelease)
             {
-                return StoreCheckResult(new UpdateCheckResult
-                {
-                    CurrentVersion = currentVersion.ToString(),
-                    InstallKind = installation.InstallKind,
-                    InstallScope = installation.InstallScope,
-                    UpdateAvailable = false,
-                    CheckedAtUtc = checkedAt,
-                    Error = "无法解析 GitHub Release 元数据。",
-                });
+                sawDraftOrPrerelease = true;
+                continue;
             }
 
-            if (releaseDto.Draft || releaseDto.Prerelease)
+            if (probe.Release is null)
             {
-                RecordLastChecked(checkedAt);
-                return StoreCheckResult(new UpdateCheckResult
-                {
-                    CurrentVersion = currentVersion.ToString(),
-                    InstallKind = installation.InstallKind,
-                    InstallScope = installation.InstallScope,
-                    UpdateAvailable = false,
-                    CheckedAtUtc = checkedAt,
-                });
-            }
-
-            if (!SemanticVersion.TryParse(releaseDto.TagName, out var latestVersion))
-            {
-                return StoreCheckResult(new UpdateCheckResult
-                {
-                    CurrentVersion = currentVersion.ToString(),
-                    InstallKind = installation.InstallKind,
-                    InstallScope = installation.InstallScope,
-                    UpdateAvailable = false,
-                    CheckedAtUtc = checkedAt,
-                    Error = $"最新 Release 标签「{releaseDto.TagName}」不是有效的语义化版本号。",
-                });
+                lastError = probe.Error;
+                continue;
             }
 
             RecordLastChecked(checkedAt);
 
-            var releaseInfo = BuildReleaseInfo(releaseDto, latestVersion);
+            var releaseInfo = probe.Release;
+            var latestVersion = probe.ParsedVersion;
             var isNewer = latestVersion > currentVersion;
             var skippedVersion = _configStore.GetSnapshot().Updates.SkippedVersion;
             var isSkipped = !string.IsNullOrWhiteSpace(skippedVersion) &&
@@ -188,25 +157,24 @@ public sealed class AppUpdateService : IDisposable
                 }
             }
 
-            return StoreCheckResult(new UpdateCheckResult
-            {
-                CurrentVersion = currentVersion.ToString(),
-                InstallKind = installation.InstallKind,
-                InstallScope = installation.InstallScope,
-                UpdateAvailable = updateAvailable,
-                IsSkipped = isSkipped,
-                CheckedAtUtc = checkedAt,
-                Release = releaseInfo,
-                DownloadedFilePath = cachedFilePath,
-            });
+            return StoreCheckResult(
+                new UpdateCheckResult
+                {
+                    CurrentVersion = currentVersion.ToString(),
+                    InstallKind = installation.InstallKind,
+                    InstallScope = installation.InstallScope,
+                    UpdateAvailable = updateAvailable,
+                    IsSkipped = isSkipped,
+                    CheckedAtUtc = checkedAt,
+                    Release = releaseInfo,
+                    DownloadedFilePath = cachedFilePath,
+                },
+                endpointUrl);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+
+        if (sawDraftOrPrerelease)
         {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Update check failed due to network or parsing error: {Message}", ex.Message);
+            RecordLastChecked(checkedAt);
             return StoreCheckResult(new UpdateCheckResult
             {
                 CurrentVersion = currentVersion.ToString(),
@@ -214,9 +182,22 @@ public sealed class AppUpdateService : IDisposable
                 InstallScope = installation.InstallScope,
                 UpdateAvailable = false,
                 CheckedAtUtc = checkedAt,
-                Error = "无法连接到 GitHub Releases，请检查网络连接后重试。",
             });
         }
+
+        var errorMessage = _latestReleaseUrls.Count > 1
+            ? $"无法连接到更新服务器（已尝试国内端点与 GitHub Releases）：{lastError ?? "请检查网络连接后重试。"}"
+            : (lastError ?? "无法连接到更新服务器，请检查网络连接后重试。");
+
+        return StoreCheckResult(new UpdateCheckResult
+        {
+            CurrentVersion = currentVersion.ToString(),
+            InstallKind = installation.InstallKind,
+            InstallScope = installation.InstallScope,
+            UpdateAvailable = false,
+            CheckedAtUtc = checkedAt,
+            Error = errorMessage,
+        });
     }
 
     public async Task<UpdateDownloadResult> DownloadUpdateAsync(
@@ -226,10 +207,11 @@ public sealed class AppUpdateService : IDisposable
         await _downloadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var checkResult = GetLastCheckOrNull();
+            var (checkResult, checkedEndpointUrl) = GetLastCheckWithEndpoint();
             if (checkResult?.Release is null)
             {
                 checkResult = await CheckForUpdatesAsync(includeSkipped: true, cancellationToken).ConfigureAwait(false);
+                (_, checkedEndpointUrl) = GetLastCheckWithEndpoint();
             }
 
             var release = checkResult.Release
@@ -244,9 +226,9 @@ public sealed class AppUpdateService : IDisposable
                     $"请求下载的版本（{expectedVersion}）与最新检测到的版本（{release.Version}）不一致，请先重新检查更新。");
             }
 
-            var asset = release.InstallerAsset
+            _ = release.InstallerAsset
                 ?? throw new InvalidOperationException($"版本 v{release.Version} 未提供 Windows 安装包资产。");
-            var checksumsAsset = release.ChecksumsAsset
+            _ = release.ChecksumsAsset
                 ?? throw new InvalidOperationException($"版本 v{release.Version} 缺少 SHA256SUMS.txt 校验文件，已中止更新。");
 
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -259,176 +241,111 @@ public sealed class AppUpdateService : IDisposable
             var cacheDir = _environment.UpdatesCacheDirectory;
             Directory.CreateDirectory(cacheDir);
 
-            var targetFileName = Path.GetFileName(asset.Name);
-            var finalPath = Path.Combine(cacheDir, targetFileName);
-            var partPath = finalPath + ".part";
-
             try
             {
-                // 1. Download and parse SHA256SUMS.txt first so we never execute unverified binaries.
-                EmitProgress(new UpdateDownloadProgressEvent
+                try
                 {
-                    Version = release.Version,
-                    Phase = UpdateProgressPhases.Downloading,
-                    BytesReceived = 0,
-                    TotalBytes = asset.SizeBytes > 0 ? asset.SizeBytes : null,
-                    Percent = 0,
-                    Message = "正在获取 SHA256 校验清单...",
-                });
-
-                var sumsText = await DownloadTextAsync(checksumsAsset.DownloadUrl, ct).ConfigureAwait(false);
-                var sumsMap = Sha256SumsParser.Parse(sumsText);
-                if (!sumsMap.TryGetValue(targetFileName, out var expectedSha256))
-                {
-                    throw new InvalidOperationException(
-                        $"SHA256SUMS.txt 中未找到 {targetFileName} 的哈希记录，已中止更新。");
+                    return await DownloadAndVerifyReleaseAsync(release, cacheDir, ct).ConfigureAwait(false);
                 }
-
-                // 2. If already cached locally and matches expected SHA256, reuse it directly.
-                if (File.Exists(finalPath))
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    EmitProgress(new UpdateDownloadProgressEvent
-                    {
-                        Version = release.Version,
-                        Phase = UpdateProgressPhases.Verifying,
-                        BytesReceived = new FileInfo(finalPath).Length,
-                        TotalBytes = new FileInfo(finalPath).Length,
-                        Percent = 100,
-                        Message = "正在校验已缓存的安装包 SHA256...",
-                    });
+                    throw;
+                }
+                catch (UpdateIntegrityException integrityEx)
+                {
+                    throw new InvalidOperationException(integrityEx.Message, integrityEx);
+                }
+                catch (Exception primaryEx) when (_latestReleaseUrls.Count > 1)
+                {
+                    _logger.LogWarning(
+                        primaryEx,
+                        "Primary update download failed from {Endpoint}; attempting fallback endpoints for v{Version}.",
+                        checkedEndpointUrl ?? "unknown",
+                        release.Version);
 
-                    var existingHash = await Sha256SumsParser.ComputeFileSha256Async(finalPath, ct).ConfigureAwait(false);
-                    if (string.Equals(existingHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                    if (!SemanticVersion.TryParse(_environment.CurrentVersion, out var currentVer))
                     {
-                        var existingSize = new FileInfo(finalPath).Length;
-                        MarkVerified(release.Version, finalPath, expectedSha256, existingSize);
-                        return new UpdateDownloadResult
-                        {
-                            Version = release.Version,
-                            FilePath = finalPath,
-                            SizeBytes = existingSize,
-                            Sha256 = existingHash,
-                            Verified = true,
-                        };
+                        currentVer = new SemanticVersion(0, 0, 0);
                     }
 
-                    TryDeleteFile(finalPath);
-                }
+                    SemanticVersion.TryParse(release.Version, out var targetVersion);
+                    Exception lastFailure = primaryEx;
 
-                // 3. Stream installer download to .part file while computing SHA256 incrementally.
-                using var downloadReq = new HttpRequestMessage(HttpMethod.Get, asset.DownloadUrl);
-                downloadReq.Headers.UserAgent.Add(new ProductInfoHeaderValue("Filer", _environment.CurrentVersion));
-
-                using var response = await _httpClient
-                    .SendAsync(downloadReq, HttpCompletionOption.ResponseHeadersRead, ct)
-                    .ConfigureAwait(false);
-                response.EnsureSuccessStatusCode();
-
-                var totalBytes = response.Content.Headers.ContentLength
-                    ?? (asset.SizeBytes > 0 ? asset.SizeBytes : (long?)null);
-
-                long bytesReceived = 0;
-                var lastReportTick = Environment.TickCount64;
-
-                using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                await using (var remoteStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-                await using (var fileStream = new FileStream(
-                    partPath,
-                    FileMode.Create,
-                    FileAccess.Write,
-                    FileShare.None,
-                    bufferSize: 81920,
-                    useAsync: true))
-                {
-                    var buffer = new byte[81920];
-                    int read;
-                    while ((read = await remoteStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                    foreach (var fallbackEndpointUrl in _latestReleaseUrls)
                     {
-                        await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                        hasher.AppendData(buffer, 0, read);
-                        bytesReceived += read;
-
-                        var nowTick = Environment.TickCount64;
-                        if (nowTick - lastReportTick >= 100 || (totalBytes.HasValue && bytesReceived >= totalBytes.Value))
+                        ct.ThrowIfCancellationRequested();
+                        if (string.Equals(fallbackEndpointUrl, checkedEndpointUrl, StringComparison.OrdinalIgnoreCase))
                         {
-                            lastReportTick = nowTick;
-                            var percent = totalBytes.HasValue && totalBytes.Value > 0
-                                ? Math.Min(100, Math.Round((double)bytesReceived / totalBytes.Value * 100, 1))
-                                : 0;
+                            continue;
+                        }
 
-                            EmitProgress(new UpdateDownloadProgressEvent
+                        EmitProgress(new UpdateDownloadProgressEvent
+                        {
+                            Version = release.Version,
+                            Phase = UpdateProgressPhases.Downloading,
+                            BytesReceived = 0,
+                            TotalBytes = release.InstallerAsset?.SizeBytes > 0 ? release.InstallerAsset.SizeBytes : null,
+                            Percent = 0,
+                            Message = "当前更新端点连接异常，正在切换备用端点...",
+                        });
+
+                        var fallbackRelease = await ResolveFallbackReleaseAsync(
+                                fallbackEndpointUrl,
+                                release.TagName,
+                                targetVersion,
+                                currentVer,
+                                ct)
+                            .ConfigureAwait(false);
+                        if (fallbackRelease is null)
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            var downloadResult = await DownloadAndVerifyReleaseAsync(fallbackRelease, cacheDir, ct)
+                                .ConfigureAwait(false);
+
+                            lock (_stateGate)
                             {
-                                Version = release.Version,
-                                Phase = UpdateProgressPhases.Downloading,
-                                BytesReceived = bytesReceived,
-                                TotalBytes = totalBytes,
-                                Percent = percent,
-                                Message = "正在下载更新安装包...",
-                            });
+                                if (_lastCheck is not null && ReferenceEquals(_lastCheck.Release, release))
+                                {
+                                    _lastCheck = _lastCheck with { Release = fallbackRelease };
+                                    _lastCheckEndpointUrl = fallbackEndpointUrl;
+                                }
+                            }
+
+                            return downloadResult;
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (UpdateIntegrityException integrityEx)
+                        {
+                            throw new InvalidOperationException(integrityEx.Message, integrityEx);
+                        }
+                        catch (Exception fallbackEx)
+                        {
+                            _logger.LogWarning(
+                                fallbackEx,
+                                "Fallback update download from {Endpoint} also failed.",
+                                fallbackEndpointUrl);
+                            lastFailure = fallbackEx;
                         }
                     }
 
-                    await fileStream.FlushAsync(ct).ConfigureAwait(false);
+                    throw lastFailure;
                 }
-
-                // 4. Verify SHA256 digest before promoting .part file.
-                EmitProgress(new UpdateDownloadProgressEvent
-                {
-                    Version = release.Version,
-                    Phase = UpdateProgressPhases.Verifying,
-                    BytesReceived = bytesReceived,
-                    TotalBytes = totalBytes ?? bytesReceived,
-                    Percent = 100,
-                    Message = "正在校验安装包 SHA256 完整性...",
-                });
-
-                var actualSha256 = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
-                if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
-                {
-                    TryDeleteFile(partPath);
-                    var mismatchMessage =
-                        $"安装包 SHA256 校验失败（预期 {expectedSha256[..12]}…，实际 {actualSha256[..12]}…），已删除损坏文件并中止更新。";
-                    _logger.LogError(
-                        "Update SHA256 mismatch for {FileName}. Expected={Expected}, Actual={Actual}",
-                        targetFileName,
-                        expectedSha256,
-                        actualSha256);
-
-                    EmitProgress(new UpdateDownloadProgressEvent
-                    {
-                        Version = release.Version,
-                        Phase = UpdateProgressPhases.Error,
-                        BytesReceived = bytesReceived,
-                        TotalBytes = totalBytes,
-                        Percent = 0,
-                        Sha256Verified = false,
-                        Message = mismatchMessage,
-                    });
-
-                    throw new InvalidOperationException(mismatchMessage);
-                }
-
-                File.Move(partPath, finalPath, overwrite: true);
-                MarkVerified(release.Version, finalPath, actualSha256, bytesReceived);
-
-                return new UpdateDownloadResult
-                {
-                    Version = release.Version,
-                    FilePath = finalPath,
-                    SizeBytes = bytesReceived,
-                    Sha256 = actualSha256,
-                    Verified = true,
-                };
             }
             catch (OperationCanceledException)
             {
-                TryDeleteFile(partPath);
                 EmitProgress(new UpdateDownloadProgressEvent
                 {
                     Version = release.Version,
                     Phase = UpdateProgressPhases.Cancelled,
                     BytesReceived = 0,
-                    TotalBytes = asset.SizeBytes > 0 ? asset.SizeBytes : null,
+                    TotalBytes = release.InstallerAsset?.SizeBytes > 0 ? release.InstallerAsset.SizeBytes : null,
                     Percent = 0,
                     Message = "已取消更新下载。",
                 });
@@ -436,7 +353,6 @@ public sealed class AppUpdateService : IDisposable
             }
             catch (Exception ex)
             {
-                TryDeleteFile(partPath);
                 if (_progress.Phase != UpdateProgressPhases.Error)
                 {
                     EmitProgress(new UpdateDownloadProgressEvent
@@ -444,7 +360,7 @@ public sealed class AppUpdateService : IDisposable
                         Version = release.Version,
                         Phase = UpdateProgressPhases.Error,
                         BytesReceived = 0,
-                        TotalBytes = asset.SizeBytes > 0 ? asset.SizeBytes : null,
+                        TotalBytes = release.InstallerAsset?.SizeBytes > 0 ? release.InstallerAsset.SizeBytes : null,
                         Percent = 0,
                         Message = ex.Message,
                     });
@@ -500,7 +416,7 @@ public sealed class AppUpdateService : IDisposable
         if (!string.Equals(installation.InstallKind, UpdateInstallKinds.Installed, StringComparison.Ordinal))
         {
             throw new InvalidOperationException(
-                "当前运行的是便携版（Portable），不支持自动静默覆盖安装，请前往 GitHub Releases 页面下载新版压缩包手动替换。");
+                "当前运行的是便携版（Portable），不支持自动静默覆盖安装，请前往 Release 页面下载新版压缩包手动替换。");
         }
 
         string? installerPath;
@@ -582,10 +498,7 @@ public sealed class AppUpdateService : IDisposable
             ? GetLastCheckOrNull()?.Release?.HtmlUrl ?? DefaultReleasesPageUrl
             : url.Trim();
 
-        if (!Uri.TryCreate(target, UriKind.Absolute, out var uri) ||
-            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase) ||
-            !uri.AbsolutePath.StartsWith($"/{DefaultRepositoryOwner}/{DefaultRepositoryName}/", StringComparison.OrdinalIgnoreCase))
+        if (!IsTrustedReleasePageUrl(target))
         {
             target = DefaultReleasesPageUrl;
         }
@@ -601,13 +514,477 @@ public sealed class AppUpdateService : IDisposable
         return $"/SILENT /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /NORESTART /FILER_AUTOSTART {scopeFlag} /DIR=\"{escapedDir}\"";
     }
 
+    private async Task<UpdateReleaseInfo?> ResolveFallbackReleaseAsync(
+        string fallbackEndpointUrl,
+        string targetTagName,
+        SemanticVersion targetVersion,
+        SemanticVersion currentVersion,
+        CancellationToken cancellationToken)
+    {
+        foreach (var candidateUrl in BuildTagReleaseCandidateUrls(fallbackEndpointUrl, targetTagName, targetVersion))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var probe = await ProbeEndpointReleaseAsync(candidateUrl, currentVersion, cancellationToken)
+                .ConfigureAwait(false);
+            if (probe.Release is not null &&
+                probe.ParsedVersion == targetVersion &&
+                probe.Release.InstallerAsset is not null &&
+                probe.Release.ChecksumsAsset is not null)
+            {
+                return probe.Release;
+            }
+        }
+
+        return null;
+    }
+
+    internal static IReadOnlyList<string> BuildTagReleaseCandidateUrls(
+        string latestEndpointUrl,
+        string targetTagName,
+        SemanticVersion targetVersion)
+    {
+        var candidates = new List<string>(3);
+
+        void AddIfDistinct(string? url)
+        {
+            if (!string.IsNullOrWhiteSpace(url) &&
+                !candidates.Contains(url, StringComparer.OrdinalIgnoreCase))
+            {
+                candidates.Add(url);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(targetTagName))
+        {
+            AddIfDistinct(TryBuildTagReleaseUrl(latestEndpointUrl, targetTagName.Trim()));
+        }
+
+        AddIfDistinct(TryBuildTagReleaseUrl(latestEndpointUrl, $"v{targetVersion}"));
+        AddIfDistinct(latestEndpointUrl);
+        return candidates;
+    }
+
+    internal static string? TryBuildTagReleaseUrl(string latestEndpointUrl, string tagName)
+    {
+        if (string.IsNullOrWhiteSpace(latestEndpointUrl) || string.IsNullOrWhiteSpace(tagName))
+        {
+            return null;
+        }
+
+        var trimmed = latestEndpointUrl.Trim();
+        var escapedTag = Uri.EscapeDataString(tagName.Trim());
+
+        const string latestSuffix = "/releases/latest";
+        if (trimmed.EndsWith(latestSuffix, StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed[..^latestSuffix.Length] + "/releases/tags/" + escapedTag;
+        }
+
+        const string latestJsonSuffix = "/releases/latest.json";
+        if (trimmed.EndsWith(latestJsonSuffix, StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed[..^latestJsonSuffix.Length] + "/releases/tags/" + escapedTag + ".json";
+        }
+
+        return null;
+    }
+
+    private async Task<EndpointProbeResult> ProbeEndpointReleaseAsync(
+        string endpointUrl,
+        SemanticVersion currentVersion,
+        CancellationToken cancellationToken)
+    {
+        if (!IsHttpsUri(endpointUrl, out var reqUri))
+        {
+            _logger.LogWarning("Rejected non-HTTPS update endpoint {Endpoint}.", endpointUrl);
+            return EndpointProbeResult.Failed("已拒绝不安全的非 HTTPS 更新端点。");
+        }
+
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, reqUri);
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json", 0.9));
+            if (string.Equals(reqUri.Host, "api.github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
+            }
+
+            if (request.Headers.UserAgent.Count == 0)
+            {
+                request.Headers.UserAgent.Add(new ProductInfoHeaderValue("Filer", currentVersion.ToString()));
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(_latestReleaseUrls.Count > 1 ? PerEndpointCheckTimeout : TimeSpan.FromSeconds(15));
+
+            using var response = await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
+            if (response.RequestMessage?.RequestUri is { } finalMetadataUri &&
+                !string.Equals(finalMetadataUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return EndpointProbeResult.Failed("已拒绝重定向至非 HTTPS 的更新端点。");
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                var statusError = $"检查更新失败（端点返回 HTTP {(int)response.StatusCode}）。";
+                _logger.LogWarning(
+                    "Update check against {Endpoint} failed with HTTP {StatusCode}.",
+                    endpointUrl,
+                    (int)response.StatusCode);
+                return EndpointProbeResult.Failed(statusError);
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
+            var releaseDto = await JsonSerializer
+                .DeserializeAsync<GitHubReleaseDto>(stream, GitHubJsonOptions, timeoutCts.Token)
+                .ConfigureAwait(false);
+
+            if (releaseDto is null || string.IsNullOrWhiteSpace(releaseDto.TagName))
+            {
+                _logger.LogWarning("Update endpoint {Endpoint} returned empty or invalid release metadata.", endpointUrl);
+                return EndpointProbeResult.Failed("无法解析 Release 元数据。");
+            }
+
+            if (releaseDto.Draft || releaseDto.Prerelease)
+            {
+                return EndpointProbeResult.DraftOrPrerelease();
+            }
+
+            if (!SemanticVersion.TryParse(releaseDto.TagName, out var latestVersion))
+            {
+                return EndpointProbeResult.Failed($"最新 Release 标签「{releaseDto.TagName}」不是有效的语义化版本号。");
+            }
+
+            var releaseInfo = BuildReleaseInfo(releaseDto, latestVersion);
+            return EndpointProbeResult.Succeeded(releaseInfo, latestVersion);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Update check against {Endpoint} failed due to network or timeout error: {Message}",
+                endpointUrl,
+                ex.Message);
+            return EndpointProbeResult.Failed("无法连接到更新端点，请检查网络连接后重试。");
+        }
+    }
+
+    private async Task<UpdateDownloadResult> DownloadAndVerifyReleaseAsync(
+        UpdateReleaseInfo release,
+        string cacheDir,
+        CancellationToken ct)
+    {
+        var asset = release.InstallerAsset
+            ?? throw new InvalidOperationException($"版本 v{release.Version} 未提供 Windows 安装包资产。");
+        var checksumsAsset = release.ChecksumsAsset
+            ?? throw new InvalidOperationException($"版本 v{release.Version} 缺少 SHA256SUMS.txt 校验文件，已中止更新。");
+
+        EnsureHttpsAssetUrl(checksumsAsset.DownloadUrl, checksumsAsset.Name);
+        EnsureHttpsAssetUrl(asset.DownloadUrl, asset.Name);
+
+        var targetFileName = Path.GetFileName(asset.Name);
+        var finalPath = Path.Combine(cacheDir, targetFileName);
+        var partPath = finalPath + ".part";
+
+        try
+        {
+            // 1. Download and parse SHA256SUMS.txt first so we never execute unverified binaries.
+            EmitProgress(new UpdateDownloadProgressEvent
+            {
+                Version = release.Version,
+                Phase = UpdateProgressPhases.Downloading,
+                BytesReceived = 0,
+                TotalBytes = asset.SizeBytes > 0 ? asset.SizeBytes : null,
+                Percent = 0,
+                Message = "正在获取 SHA256 校验清单...",
+            });
+
+            var sumsText = await DownloadTextAsync(checksumsAsset.DownloadUrl, ct).ConfigureAwait(false);
+            var sumsMap = Sha256SumsParser.Parse(sumsText);
+            if (!sumsMap.TryGetValue(targetFileName, out var expectedSha256))
+            {
+                throw new UpdateIntegrityException(
+                    $"SHA256SUMS.txt 中未找到 {targetFileName} 的哈希记录，已中止更新。");
+            }
+
+            // 2. If already cached locally and matches expected SHA256, reuse it directly.
+            if (File.Exists(finalPath))
+            {
+                EmitProgress(new UpdateDownloadProgressEvent
+                {
+                    Version = release.Version,
+                    Phase = UpdateProgressPhases.Verifying,
+                    BytesReceived = new FileInfo(finalPath).Length,
+                    TotalBytes = new FileInfo(finalPath).Length,
+                    Percent = 100,
+                    Message = "正在校验已缓存的安装包 SHA256...",
+                });
+
+                var existingHash = await Sha256SumsParser.ComputeFileSha256Async(finalPath, ct).ConfigureAwait(false);
+                if (string.Equals(existingHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    var existingSize = new FileInfo(finalPath).Length;
+                    MarkVerified(release.Version, finalPath, expectedSha256, existingSize);
+                    return new UpdateDownloadResult
+                    {
+                        Version = release.Version,
+                        FilePath = finalPath,
+                        SizeBytes = existingSize,
+                        Sha256 = existingHash,
+                        Verified = true,
+                    };
+                }
+
+                TryDeleteFile(finalPath);
+            }
+
+            // 3. Stream installer download to .part file while computing SHA256 incrementally.
+            using var downloadReq = new HttpRequestMessage(HttpMethod.Get, asset.DownloadUrl);
+            downloadReq.Headers.UserAgent.Add(new ProductInfoHeaderValue("Filer", _environment.CurrentVersion));
+
+            using var response = await _httpClient
+                .SendAsync(downloadReq, HttpCompletionOption.ResponseHeadersRead, ct)
+                .ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            if (response.RequestMessage?.RequestUri is { } finalAssetUri)
+            {
+                EnsureHttpsAssetUrl(finalAssetUri.ToString(), asset.Name);
+            }
+
+            var totalBytes = response.Content.Headers.ContentLength
+                ?? (asset.SizeBytes > 0 ? asset.SizeBytes : (long?)null);
+
+            long bytesReceived = 0;
+            var lastReportTick = Environment.TickCount64;
+
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await using (var remoteStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+            await using (var fileStream = new FileStream(
+                partPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 81920,
+                useAsync: true))
+            {
+                var buffer = new byte[81920];
+                int read;
+                while ((read = await remoteStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                {
+                    await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    hasher.AppendData(buffer, 0, read);
+                    bytesReceived += read;
+
+                    var nowTick = Environment.TickCount64;
+                    if (nowTick - lastReportTick >= 100 || (totalBytes.HasValue && bytesReceived >= totalBytes.Value))
+                    {
+                        lastReportTick = nowTick;
+                        var percent = totalBytes.HasValue && totalBytes.Value > 0
+                            ? Math.Min(100, Math.Round((double)bytesReceived / totalBytes.Value * 100, 1))
+                            : 0;
+
+                        EmitProgress(new UpdateDownloadProgressEvent
+                        {
+                            Version = release.Version,
+                            Phase = UpdateProgressPhases.Downloading,
+                            BytesReceived = bytesReceived,
+                            TotalBytes = totalBytes,
+                            Percent = percent,
+                            Message = "正在下载更新安装包...",
+                        });
+                    }
+                }
+
+                await fileStream.FlushAsync(ct).ConfigureAwait(false);
+            }
+
+            // 4. Verify SHA256 digest before promoting .part file.
+            EmitProgress(new UpdateDownloadProgressEvent
+            {
+                Version = release.Version,
+                Phase = UpdateProgressPhases.Verifying,
+                BytesReceived = bytesReceived,
+                TotalBytes = totalBytes ?? bytesReceived,
+                Percent = 100,
+                Message = "正在校验安装包 SHA256 完整性...",
+            });
+
+            var actualSha256 = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+            if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDeleteFile(partPath);
+                var mismatchMessage =
+                    $"安装包 SHA256 校验失败（预期 {expectedSha256[..12]}…，实际 {actualSha256[..12]}…），已删除损坏文件并中止更新。";
+                _logger.LogError(
+                    "Update SHA256 mismatch for {FileName}. Expected={Expected}, Actual={Actual}",
+                    targetFileName,
+                    expectedSha256,
+                    actualSha256);
+
+                EmitProgress(new UpdateDownloadProgressEvent
+                {
+                    Version = release.Version,
+                    Phase = UpdateProgressPhases.Error,
+                    BytesReceived = bytesReceived,
+                    TotalBytes = totalBytes,
+                    Percent = 0,
+                    Sha256Verified = false,
+                    Message = mismatchMessage,
+                });
+
+                throw new UpdateIntegrityException(mismatchMessage);
+            }
+
+            File.Move(partPath, finalPath, overwrite: true);
+            MarkVerified(release.Version, finalPath, actualSha256, bytesReceived);
+
+            return new UpdateDownloadResult
+            {
+                Version = release.Version,
+                FilePath = finalPath,
+                SizeBytes = bytesReceived,
+                Sha256 = actualSha256,
+                Verified = true,
+            };
+        }
+        catch
+        {
+            TryDeleteFile(partPath);
+            throw;
+        }
+    }
+
     private async Task<string> DownloadTextAsync(string url, CancellationToken cancellationToken)
     {
+        EnsureHttpsAssetUrl(url, "SHA256SUMS.txt");
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
         req.Headers.UserAgent.Add(new ProductInfoHeaderValue("Filer", _environment.CurrentVersion));
         using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
+        if (resp.RequestMessage?.RequestUri is { } finalTextUri)
+        {
+            EnsureHttpsAssetUrl(finalTextUri.ToString(), "SHA256SUMS.txt");
+        }
         return await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsHttpsUri(string? rawUrl, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Uri? uri)
+    {
+        if (Uri.TryCreate(rawUrl, UriKind.Absolute, out var parsed) &&
+            string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            uri = parsed;
+            return true;
+        }
+
+        uri = null;
+        return false;
+    }
+
+    private static void EnsureHttpsAssetUrl(string url, string assetLabel)
+    {
+        if (!IsHttpsUri(url, out _))
+        {
+            throw new InvalidOperationException($"已拒绝不安全的非 HTTPS 更新资产地址（{assetLabel}）。");
+        }
+    }
+
+    private static IReadOnlyList<string> ResolveEndpointUrls(
+        string? singleUrl,
+        IReadOnlyList<string>? multipleUrls)
+    {
+        if (multipleUrls is not null)
+        {
+            var cleaned = multipleUrls
+                .Where(u => !string.IsNullOrWhiteSpace(u))
+                .Select(u => u.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (cleaned.Length > 0)
+            {
+                return cleaned;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(singleUrl))
+        {
+            return [singleUrl.Trim()];
+        }
+
+        return DefaultLatestReleaseUrls;
+    }
+
+    private static IReadOnlyList<Uri> BuildTrustedReleasePagePrefixes(IReadOnlyList<string> endpointUrls)
+    {
+        var prefixes = new List<Uri>();
+
+        if (Uri.TryCreate($"https://github.com/{DefaultRepositoryOwner}/{DefaultRepositoryName}/", UriKind.Absolute, out var ghRoot))
+        {
+            prefixes.Add(ghRoot);
+        }
+
+        if (Uri.TryCreate(DefaultDomesticReleasesPageUrl, UriKind.Absolute, out var domesticRoot))
+        {
+            prefixes.Add(domesticRoot);
+        }
+
+        foreach (var endpoint in endpointUrls)
+        {
+            if (!IsHttpsUri(endpoint, out var uri) ||
+                string.Equals(uri.Host, "api.github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var path = uri.AbsolutePath;
+            int idx = path.LastIndexOf("/releases/", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                var builder = new UriBuilder(uri)
+                {
+                    Path = path[..(idx + "/releases".Length)],
+                    Query = string.Empty,
+                    Fragment = string.Empty,
+                };
+                prefixes.Add(builder.Uri);
+            }
+        }
+
+        return prefixes;
+    }
+
+    private bool IsTrustedReleasePageUrl(string candidate)
+    {
+        if (!IsHttpsUri(candidate, out var uri))
+        {
+            return false;
+        }
+
+        foreach (var prefix in _trustedReleasePagePrefixes)
+        {
+            if (!string.Equals(uri.Scheme, prefix.Scheme, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(uri.Host, prefix.Host, StringComparison.OrdinalIgnoreCase) ||
+                uri.Port != prefix.Port)
+            {
+                continue;
+            }
+
+            var prefixPath = prefix.AbsolutePath.TrimEnd('/');
+            var candidatePath = uri.AbsolutePath;
+            if (string.Equals(candidatePath.TrimEnd('/'), prefixPath, StringComparison.OrdinalIgnoreCase) ||
+                candidatePath.StartsWith(prefixPath + "/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void RecordLastChecked(DateTimeOffset checkedAtUtc)
@@ -625,11 +1002,12 @@ public sealed class AppUpdateService : IDisposable
         }
     }
 
-    private UpdateCheckResult StoreCheckResult(UpdateCheckResult result)
+    private UpdateCheckResult StoreCheckResult(UpdateCheckResult result, string? endpointUrl = null)
     {
         lock (_stateGate)
         {
             _lastCheck = result;
+            _lastCheckEndpointUrl = endpointUrl;
         }
         return result;
     }
@@ -639,6 +1017,14 @@ public sealed class AppUpdateService : IDisposable
         lock (_stateGate)
         {
             return _lastCheck;
+        }
+    }
+
+    private (UpdateCheckResult? Result, string? EndpointUrl) GetLastCheckWithEndpoint()
+    {
+        lock (_stateGate)
+        {
+            return (_lastCheck, _lastCheckEndpointUrl);
         }
     }
 
@@ -757,12 +1143,54 @@ public sealed class AppUpdateService : IDisposable
 
     private static HttpClient CreateDefaultHttpClient(string version)
     {
-        var client = new HttpClient
+        var handler = new HttpClientHandler
+        {
+            ServerCertificateCustomValidationCallback = (request, cert, _, sslPolicyErrors) =>
+                ValidateServerCertificate(request.RequestUri?.Host, cert, sslPolicyErrors),
+        };
+
+        var client = new HttpClient(handler, disposeHandler: true)
         {
             Timeout = TimeSpan.FromMinutes(10),
         };
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("Filer", version));
         return client;
+    }
+
+    internal static bool ValidateServerCertificate(
+        string? requestHost,
+        X509Certificate2? certificate,
+        SslPolicyErrors sslPolicyErrors,
+        DateTimeOffset? nowUtcOverride = null)
+    {
+        if (certificate is null)
+        {
+            return false;
+        }
+
+        if (string.Equals(requestHost, DefaultDomesticMirrorHost, StringComparison.OrdinalIgnoreCase))
+        {
+            // Disallow missing certificates or hostname/IP SAN mismatches; only allow
+            // chain errors caused by the self-signed domestic mirror certificate when
+            // its SubjectPublicKeyInfo SHA-256 matches the compiled-in pin.
+            if ((sslPolicyErrors & ~SslPolicyErrors.RemoteCertificateChainErrors) != SslPolicyErrors.None)
+            {
+                return false;
+            }
+
+            var nowUtc = (nowUtcOverride ?? DateTimeOffset.UtcNow).UtcDateTime;
+            if (nowUtc < certificate.NotBefore.ToUniversalTime() ||
+                nowUtc > certificate.NotAfter.ToUniversalTime())
+            {
+                return false;
+            }
+
+            var expectedBytes = Convert.FromHexString(DefaultDomesticMirrorSpkiSha256);
+            var actualBytes = SHA256.HashData(certificate.PublicKey.ExportSubjectPublicKeyInfo());
+            return CryptographicOperations.FixedTimeEquals(actualBytes, expectedBytes);
+        }
+
+        return sslPolicyErrors == SslPolicyErrors.None;
     }
 
     private static void TryDeleteFile(string path)
@@ -795,6 +1223,24 @@ public sealed class AppUpdateService : IDisposable
             _httpClient.Dispose();
         }
     }
+
+    private readonly record struct EndpointProbeResult(
+        UpdateReleaseInfo? Release,
+        SemanticVersion ParsedVersion,
+        bool IsDraftOrPrerelease,
+        string? Error)
+    {
+        public static EndpointProbeResult Succeeded(UpdateReleaseInfo release, SemanticVersion version) =>
+            new(release, version, false, null);
+
+        public static EndpointProbeResult DraftOrPrerelease() =>
+            new(null, default, true, null);
+
+        public static EndpointProbeResult Failed(string error) =>
+            new(null, default, false, error);
+    }
+
+    private sealed class UpdateIntegrityException(string message) : InvalidOperationException(message);
 
     private sealed class GitHubReleaseDto
     {
