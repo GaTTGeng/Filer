@@ -2951,8 +2951,23 @@ export const App: React.FC = () => {
   useEffect(() => {
     const unsubscribe = filerApi.events.onUpdateProgress((evt) => {
       setUpdateProgress(evt);
-      if (evt.phase === 'error' && evt.message) {
-        setUpdateActionError(evt.message);
+      if (evt.phase === 'error') {
+        if (evt.message) {
+          setUpdateActionError(evt.message);
+        }
+        if (!evt.downloadedFilePath) {
+          setUpdateCheckResult((prev) =>
+            prev && (!evt.version || prev.release?.version === evt.version)
+              ? { ...prev, downloadedFilePath: null }
+              : prev
+          );
+        }
+      } else if (evt.phase === 'cancelled') {
+        setUpdateCheckResult((prev) =>
+          prev && (!evt.version || prev.release?.version === evt.version)
+            ? { ...prev, downloadedFilePath: null }
+            : prev
+        );
       } else if (evt.phase === 'ready' || evt.phase === 'downloading') {
         setUpdateActionError(null);
       }

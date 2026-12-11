@@ -517,7 +517,9 @@ public sealed class AppUpdateService : IDisposable
             string.IsNullOrWhiteSpace(expectedSha256) ||
             !File.Exists(installerPath))
         {
-            throw new InvalidOperationException("尚未下载并校验安装包，请先下载更新。");
+            const string missingMessage = "尚未下载并校验安装包，请先下载更新。";
+            InvalidateCachedInstallerState(version ?? expectedVersion, missingMessage);
+            throw new InvalidOperationException(missingMessage);
         }
 
         if (!string.IsNullOrWhiteSpace(expectedVersion) &&
@@ -535,14 +537,9 @@ public sealed class AppUpdateService : IDisposable
         if (!string.Equals(currentSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
         {
             TryDeleteFile(installerPath);
-            lock (_stateGate)
-            {
-                _verifiedInstallerPath = null;
-                _verifiedInstallerSha256 = null;
-                _verifiedInstallerVersion = null;
-            }
-
-            throw new InvalidOperationException("安装前二次 SHA256 校验失败，安装包可能已被篡改，已中止安装。");
+            const string tamperedMessage = "安装前二次 SHA256 校验失败，安装包可能已被篡改，已中止安装。";
+            InvalidateCachedInstallerState(version ?? expectedVersion, tamperedMessage);
+            throw new InvalidOperationException(tamperedMessage);
         }
 
         var isMachineScope = string.Equals(installation.InstallScope, UpdateInstallScopes.Machine, StringComparison.Ordinal);
@@ -668,6 +665,32 @@ public sealed class AppUpdateService : IDisposable
             DownloadedFilePath = filePath,
             Sha256Verified = true,
             Message = "安装包已下载并通过 SHA256 校验，可立即安装。",
+        });
+    }
+
+    private void InvalidateCachedInstallerState(string? version, string errorMessage)
+    {
+        lock (_stateGate)
+        {
+            _verifiedInstallerPath = null;
+            _verifiedInstallerSha256 = null;
+            _verifiedInstallerVersion = null;
+            if (_lastCheck is not null)
+            {
+                _lastCheck = _lastCheck with { DownloadedFilePath = null };
+            }
+        }
+
+        EmitProgress(new UpdateDownloadProgressEvent
+        {
+            Version = version ?? string.Empty,
+            Phase = UpdateProgressPhases.Error,
+            BytesReceived = 0,
+            TotalBytes = null,
+            Percent = 0,
+            DownloadedFilePath = null,
+            Sha256Verified = false,
+            Message = errorMessage,
         });
     }
 

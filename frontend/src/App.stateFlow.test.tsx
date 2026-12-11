@@ -964,4 +964,65 @@ describe('App core state flows', () => {
     expect(screen.getByRole('button', { name: '下载更新' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
   });
+
+  it('reverts from Install to Download when pre-install verification rejects a damaged installer', async () => {
+    updateCheckMock.mockResolvedValue({
+      currentVersion: '1.0.1',
+      installKind: 'installed',
+      installScope: 'user',
+      updateAvailable: true,
+      isSkipped: false,
+      checkedAtUtc: '2026-12-10T10:00:00Z',
+      downloadedFilePath: 'C:\\updates\\Filer-1.1.0-win-x64-setup.exe',
+      release: {
+        tagName: 'v1.1.0',
+        version: '1.1.0',
+        name: 'Filer v1.1.0',
+        releaseNotes: 'Release 1.1.0',
+        htmlUrl: 'https://github.com/GaTTGeng/Filer/releases/tag/v1.1.0',
+        installerAsset: {
+          name: 'Filer-1.1.0-win-x64-setup.exe',
+          downloadUrl: 'https://example.invalid/1.1.0.exe',
+          sizeBytes: 20 * 1024 * 1024,
+        },
+      },
+    });
+
+    updateInstallMock.mockImplementation(async () => {
+      for (const listener of listeners.updateProgress) {
+        listener({
+          version: '1.1.0',
+          phase: 'error',
+          bytesReceived: 0,
+          totalBytes: null,
+          percent: 0,
+          downloadedFilePath: null,
+          sha256Verified: false,
+          message: '安装前二次 SHA256 校验失败，安装包可能已被篡改，已中止安装。',
+        });
+      }
+      throw new Error('安装前二次 SHA256 校验失败，安装包可能已被篡改，已中止安装。');
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+    fireEvent.click(screen.getByText('检查更新'));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '立即安装并重启' })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '立即安装并重启' }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/安装前二次 SHA256 校验失败/)).toBeTruthy();
+      expect(screen.getByRole('button', { name: '下载更新' })).toBeTruthy();
+    });
+    expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
+  });
 });

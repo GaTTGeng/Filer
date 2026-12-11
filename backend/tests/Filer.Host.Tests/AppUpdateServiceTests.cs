@@ -215,6 +215,38 @@ public sealed class AppUpdateServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task InstallUpdate_ResetsReadinessAndEmitsErrorWhenCachedInstallerIsTampered()
+    {
+        var store = AppConfigStore.CreateInMemory();
+        var env = new FakeUpdateEnvironment("1.0.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var installerBytes = Encoding.UTF8.GetBytes("valid-installer-bytes");
+        using var httpClient = new HttpClient(CreateMockReleaseHandler("v1.2.0", installerBytes));
+        using var service = new AppUpdateService(store, env, httpClient);
+
+        await service.CheckForUpdatesAsync();
+        var downloaded = await service.DownloadUpdateAsync("1.2.0");
+        Assert.Equal(UpdateProgressPhases.Ready, service.GetStatus().Progress.Phase);
+        Assert.Equal(downloaded.FilePath, service.GetStatus().LastCheck?.DownloadedFilePath);
+
+        // Tamper with the cached installer after download
+        await File.WriteAllTextAsync(downloaded.FilePath, "tampered-bytes");
+
+        UpdateDownloadProgressEvent? lastEvent = null;
+        service.ProgressChanged += (_, evt) => lastEvent = evt;
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => service.InstallUpdateAsync("1.2.0"));
+        Assert.Contains("SHA256", ex.Message);
+        Assert.False(File.Exists(downloaded.FilePath));
+
+        var status = service.GetStatus();
+        Assert.Equal(UpdateProgressPhases.Error, status.Progress.Phase);
+        Assert.False(status.Progress.Sha256Verified);
+        Assert.Null(status.Progress.DownloadedFilePath);
+        Assert.Null(status.LastCheck?.DownloadedFilePath);
+        Assert.Equal(UpdateProgressPhases.Error, lastEvent?.Phase);
+    }
+
+    [Fact]
     public async Task InstallUpdate_RejectsPortableInstallationAndAllowsSafeReleasePageOpen()
     {
         var store = AppConfigStore.CreateInMemory();
