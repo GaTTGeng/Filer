@@ -424,6 +424,8 @@ vi.mock('./services/filerApi', async (importOriginal) => {
           openAdmin: vi.fn().mockResolvedValue({
             opened: true,
             url: 'http://127.0.0.1:15244/@manage/storages',
+            adminUsername: 'admin',
+            adminPassword: 'managed-gateway-secret',
             status: {
               state: 'running',
               installed: true,
@@ -718,10 +720,11 @@ describe('App core state flows', () => {
     fireEvent.click(screen.getByRole('button', { name: /阿里云盘/ }));
     expect(screen.queryByLabelText('WebDAV 服务地址')).toBeNull();
 
-    // Opening built-in gateway admin UI calls cloud.gateway.openAdmin
+    // Opening built-in gateway admin UI calls cloud.gateway.openAdmin and displays managed admin login handoff
     fireEvent.click(screen.getByRole('button', { name: /管理云盘账号/ }));
     await waitFor(() => {
       expect(filerApi.cloud.gateway.openAdmin).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('button', { name: /复制密码/ })).toBeTruthy();
     });
 
     // Clicking connect starts/ensures built-in gateway and mounts with managed credential & optimal defaults

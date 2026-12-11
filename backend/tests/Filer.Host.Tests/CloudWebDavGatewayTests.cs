@@ -195,19 +195,27 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         Assert.True(configStore.HasCredential(CloudWebDavGatewayService.ManagedCredentialKey));
 
         // Verify admin set command was called with managed password
-        Assert.Contains(env.ExecutedCommands, c => c.Arguments.Count >= 3 && c.Arguments[0] == "admin" && c.Arguments[1] == "set");
+        var adminSetCmd = Assert.Single(env.ExecutedCommands, c => c.Arguments.Count >= 3 && c.Arguments[0] == "admin" && c.Arguments[1] == "set");
+        var configuredPassword = adminSetCmd.Arguments[2];
+        Assert.False(string.IsNullOrWhiteSpace(configuredPassword));
 
-        // Verify config.json binds 127.0.0.1 and preserves jwt_secret
-        var configJson = await File.ReadAllTextAsync(Path.Combine(service.DataDirectory, "config.json"));
+        // Verify config.json has NO UTF-8 BOM, binds 127.0.0.1, and preserves jwt_secret
+        var configBytes = await File.ReadAllBytesAsync(Path.Combine(service.DataDirectory, "config.json"));
+        Assert.False(
+            configBytes.Length >= 3 && configBytes[0] == 0xEF && configBytes[1] == 0xBB && configBytes[2] == 0xBF,
+            "OpenList config.json must be written without a UTF-8 BOM.");
+        var configJson = Encoding.UTF8.GetString(configBytes);
         using var parsed = JsonDocument.Parse(configJson);
         Assert.Equal("keep-me-secret", parsed.RootElement.GetProperty("jwt_secret").GetString());
         Assert.Equal("127.0.0.1", parsed.RootElement.GetProperty("scheme").GetProperty("address").GetString());
         Assert.Equal(15244, parsed.RootElement.GetProperty("scheme").GetProperty("http_port").GetInt32());
 
-        // Open admin UI
+        // Open admin UI returns managed credentials for browser login handoff
         var openRes = await service.OpenAdminUiAsync();
         Assert.True(openRes.Opened);
         Assert.Equal("http://127.0.0.1:15244/@manage/storages", openRes.Url);
+        Assert.Equal("admin", openRes.AdminUsername);
+        Assert.Equal(configuredPassword, openRes.AdminPassword);
         Assert.Contains(openRes.Url, env.OpenedUrls);
 
         // Stop gateway
@@ -215,6 +223,78 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         Assert.False(stopped.Running);
         Assert.Equal("stopped", stopped.State);
         Assert.True(env.LastStartedProcess!.WasKilled);
+    }
+
+    [Fact]
+    public async Task CloudVolumeManager_DoesNotStartBuiltInGatewayOrRewritePort_ForExternalLoopbackWebDavMount()
+    {
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        var bundledDir = Path.Combine(env.AppBaseDirectory, "gateway");
+        Directory.CreateDirectory(bundledDir);
+        await File.WriteAllTextAsync(Path.Combine(bundledDir, env.BinaryFileName), "bundled-openlist");
+
+        var configStore = AppConfigStore.CreateInMemory();
+        using var gatewayHttp = new HttpClient(new StubHttpHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("pong") }));
+        using var gateway = new CloudWebDavGatewayService(configStore, env, gatewayHttp);
+        Assert.True(gateway.GetStatus().Installed);
+        Assert.False(gateway.GetStatus().Running);
+
+        string? requestedUri = null;
+        using var davHttp = new HttpClient(new StubHttpHandler(req =>
+        {
+            requestedUri = req.RequestUri?.AbsoluteUri;
+            return new HttpResponseMessage((HttpStatusCode)207)
+            {
+                Content = new StringContent(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:">
+                      <D:response>
+                        <D:href>/dav/</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:resourcetype><D:collection/></D:resourcetype>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """,
+                    Encoding.UTF8,
+                    "application/xml"),
+            };
+        }));
+
+        var registry = new StorageRegistry();
+        using var manager = new CloudVolumeManager(
+            registry,
+            configStore,
+            httpClientFactory: () => davHttp,
+            gatewayService: gateway);
+
+        var mounted = await manager.MountAsync(new CloudMountRequest
+        {
+            DisplayName = "External Local AList",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = "http://127.0.0.1:5244/dav",
+                BucketOrRoot = "/",
+                Account = "extuser",
+                SyncMode = "直连挂载",
+            },
+            Credentials = new CloudCredentialsInputDto
+            {
+                Username = "extuser",
+                Password = "extpassword",
+            },
+        });
+
+        Assert.False(gateway.GetStatus().Running);
+        Assert.Null(env.LastStartedProcess);
+        Assert.Equal("http://127.0.0.1:5244/dav", mounted.CloudConfig?.Endpoint);
+        Assert.StartsWith("http://127.0.0.1:5244/dav", requestedUri);
     }
 
     [Fact]

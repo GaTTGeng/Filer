@@ -464,11 +464,14 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
     {
         ThrowIfDisposed();
         var status = await EnsureRunningAsync(autoInstall: true, cancellationToken).ConfigureAwait(false);
+        var (password, _) = EnsureManagedAdminPassword();
         _environment.OpenUrl(status.WebUiUrl);
         return new CloudGatewayOpenAdminResult
         {
             Opened = true,
             Url = status.WebUiUrl,
+            AdminUsername = ManagedAdminUsername,
+            AdminPassword = password,
             Status = status,
         };
     }
@@ -670,7 +673,11 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
         root["scheme"] = scheme;
 
         var serialized = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(configPath, serialized, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        await File.WriteAllTextAsync(
+            configPath,
+            serialized,
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+            cancellationToken).ConfigureAwait(false);
     }
 
     private (string Password, bool CreatedNew) EnsureManagedAdminPassword()

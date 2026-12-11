@@ -13,6 +13,7 @@ import {
   Play,
   Square,
   HardDrive,
+  Copy,
 } from 'lucide-react';
 import {
   CloudGatewayProgressEvent,
@@ -171,6 +172,11 @@ export const MountModal: React.FC<MountModalProps> = ({
   const [gatewayStatus, setGatewayStatus] = useState<CloudGatewayStatus | null>(null);
   const [gatewayProgress, setGatewayProgress] = useState<CloudGatewayProgressEvent | null>(null);
   const [gatewayBusy, setGatewayBusy] = useState(false);
+  const [gatewayAdminCreds, setGatewayAdminCreds] = useState<{
+    username: string;
+    password: string;
+  } | null>(null);
+  const [copiedAdminPassword, setCopiedAdminPassword] = useState(false);
 
   const [webLoggingIn, setWebLoggingIn] = useState(false);
   const [capturedCredentialKey, setCapturedCredentialKey] = useState<string | null>(null);
@@ -228,6 +234,8 @@ export const MountModal: React.FC<MountModalProps> = ({
     setCapturedAccountHint(null);
     setGatewayProgress(null);
     setGatewayBusy(false);
+    setGatewayAdminCreds(null);
+    setCopiedAdminPassword(false);
     setMounting(false);
     setWebLoggingIn(false);
 
@@ -368,16 +376,33 @@ export const MountModal: React.FC<MountModalProps> = ({
     setGatewayBusy(true);
     setCloudError(null);
     setCloudStatusMessage(null);
+    setCopiedAdminPassword(false);
     try {
       const result = await filerApi.cloud.gateway.openAdmin();
       setGatewayStatus(result.status);
       setGatewayProgress(null);
-      setCloudStatusMessage('已打开内置云盘管理页面，添加云盘账号后即可点击连接。');
+      if (result.adminPassword) {
+        setGatewayAdminCreds({
+          username: result.adminUsername || 'admin',
+          password: result.adminPassword,
+        });
+      }
+      setCloudStatusMessage('已打开内置云盘管理页面，请使用下方管理员凭据登录并添加云盘账号。');
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : '打开内置云盘管理页面失败';
       setCloudError(message);
     } finally {
       setGatewayBusy(false);
+    }
+  };
+
+  const handleCopyAdminPassword = async () => {
+    if (!gatewayAdminCreds?.password) return;
+    try {
+      await navigator.clipboard.writeText(gatewayAdminCreds.password);
+      setCopiedAdminPassword(true);
+    } catch {
+      setCloudError('复制密码失败，请手动选中复制。');
     }
   };
 
@@ -775,6 +800,25 @@ export const MountModal: React.FC<MountModalProps> = ({
                         </span>
                       </button>
                     </div>
+
+                    {gatewayAdminCreds && (
+                      <div className="px-3 py-2 rounded-[8px] bg-[#007AFF]/[0.06] dark:bg-[#409CFF]/[0.1] border border-[#007AFF]/20 dark:border-[#409CFF]/25 flex items-center justify-between gap-2 text-[11.5px]">
+                        <div className="min-w-0 text-neutral-700 dark:text-neutral-200 truncate">
+                          <span>管理页账号：</span>
+                          <code className="font-mono font-semibold">{gatewayAdminCreds.username}</code>
+                          <span className="mx-1.5 text-neutral-400">|</span>
+                          <span>密码已就绪</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyAdminPassword()}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#007AFF] dark:text-[#409CFF] bg-white/80 dark:bg-white/[0.08] hover:bg-white dark:hover:bg-white/[0.14] border border-[#007AFF]/20 transition-colors cursor-pointer shrink-0"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>{copiedAdminPassword ? '已复制密码' : '复制密码'}</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <>

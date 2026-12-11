@@ -1682,7 +1682,13 @@ export class FilerApiService {
       openAdmin: async (): Promise<CloudGatewayOpenAdminResult> => {
         if (this.isDemoMode) {
           const status = await this.cloud.gateway.getStatus();
-          return { opened: true, url: status.webUiUrl, status };
+          return {
+            opened: true,
+            url: status.webUiUrl,
+            adminUsername: 'admin',
+            adminPassword: 'demo-gateway-password',
+            status,
+          };
         }
         return hostBridge.cloud.gateway.openAdmin();
       },

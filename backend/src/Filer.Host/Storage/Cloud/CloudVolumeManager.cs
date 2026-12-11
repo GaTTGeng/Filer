@@ -246,9 +246,10 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
 
         var rawConfig = request.Config ?? new CloudMountConfigDto { Provider = providerId };
         var effectiveEndpoint = (rawConfig.Endpoint ?? string.Empty).Trim().TrimEnd('/');
-        var isBuiltInGatewayMount =
-            string.Equals(request.CredentialKey?.Trim(), CloudWebDavGatewayService.ManagedCredentialKey, StringComparison.Ordinal) ||
-            (_gatewayService is not null && _gatewayService.IsGatewayEndpoint(effectiveEndpoint));
+        var isBuiltInGatewayMount = string.Equals(
+            request.CredentialKey?.Trim(),
+            CloudWebDavGatewayService.ManagedCredentialKey,
+            StringComparison.Ordinal);
 
         if (isBuiltInGatewayMount && _gatewayService is not null)
         {

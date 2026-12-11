@@ -190,6 +190,8 @@ export interface CloudGatewayProgressEvent {
 export interface CloudGatewayOpenAdminResult {
   opened: boolean;
   url: string;
+  adminUsername?: string;
+  adminPassword?: string | null;
   status: CloudGatewayStatus;
 }
 
