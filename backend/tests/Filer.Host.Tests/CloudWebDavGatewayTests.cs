@@ -39,10 +39,10 @@ public sealed class CloudWebDavGatewayTests : IDisposable
     public void PresetCatalog_MarksMajorCloudDrivesAsBuiltInGatewayBacked()
     {
         var presets = WebDavPresetCatalog.All;
-        Assert.Contains(presets, p => p.Id == "builtin-gateway" && p.UsesBuiltInGateway && !p.RequiresEndpointConfiguration);
-        Assert.Contains(presets, p => p.Id == "baidu" && p.UsesBuiltInGateway && !p.RequiresEndpointConfiguration);
-        Assert.Contains(presets, p => p.Id == "aliyun" && p.UsesBuiltInGateway && !p.RequiresEndpointConfiguration);
-        Assert.Contains(presets, p => p.Id == "onedrive" && p.UsesBuiltInGateway && !p.RequiresEndpointConfiguration);
+        Assert.DoesNotContain(presets, p => p.Id == "builtin-gateway");
+        Assert.Contains(presets, p => p.Id == "baidu" && p.UsesBuiltInGateway && p.SupportsWebLogin && !p.RequiresEndpointConfiguration);
+        Assert.Contains(presets, p => p.Id == "aliyun" && p.UsesBuiltInGateway && p.SupportsWebLogin && !p.RequiresEndpointConfiguration);
+        Assert.Contains(presets, p => p.Id == "onedrive" && p.UsesBuiltInGateway && p.SupportsWebLogin && !p.RequiresEndpointConfiguration);
         Assert.Contains(presets, p => p.Id == "jianguoyun" && !p.UsesBuiltInGateway && !p.RequiresEndpointConfiguration);
         Assert.Contains(presets, p => p.Id == "nextcloud" && !p.UsesBuiltInGateway && p.RequiresEndpointConfiguration);
         Assert.Contains(presets, p => p.Id == "webdav" && !p.UsesBuiltInGateway && p.RequiresEndpointConfiguration);
@@ -152,7 +152,7 @@ public sealed class CloudWebDavGatewayTests : IDisposable
     }
 
     [Fact]
-    public async Task StartStopAndOpenAdmin_ConfiguresLoopbackPortManagedCredentialsAndStopsCleanly()
+    public async Task StartStop_ConfiguresLoopbackPortManagedCredentialsAndStopsCleanly()
     {
         var env = new FakeGatewayEnvironment(_tempRoot);
         var bundledDir = Path.Combine(env.AppBaseDirectory, "gateway");
@@ -209,14 +209,6 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         Assert.Equal("keep-me-secret", parsed.RootElement.GetProperty("jwt_secret").GetString());
         Assert.Equal("127.0.0.1", parsed.RootElement.GetProperty("scheme").GetProperty("address").GetString());
         Assert.Equal(15244, parsed.RootElement.GetProperty("scheme").GetProperty("http_port").GetInt32());
-
-        // Open admin UI returns managed credentials for browser login handoff
-        var openRes = await service.OpenAdminUiAsync();
-        Assert.True(openRes.Opened);
-        Assert.Equal("http://127.0.0.1:15244/@manage/storages", openRes.Url);
-        Assert.Equal("admin", openRes.AdminUsername);
-        Assert.Equal(configuredPassword, openRes.AdminPassword);
-        Assert.Contains(openRes.Url, env.OpenedUrls);
 
         // Stop gateway
         var stopped = await service.StopAsync();
@@ -510,7 +502,6 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         public string ReleaseAssetName => "openlist-windows-amd64.zip";
 
         public List<(string FilePath, IReadOnlyList<string> Arguments)> ExecutedCommands { get; } = [];
-        public List<string> OpenedUrls { get; } = [];
         public FakeManagedProcess? LastStartedProcess { get; private set; }
         public int? NextPort { get; set; }
 
@@ -528,10 +519,12 @@ public sealed class CloudWebDavGatewayTests : IDisposable
             string filePath,
             IReadOnlyList<string> arguments,
             string workingDirectory,
+            string initialAdminPassword,
             CancellationToken cancellationToken = default)
         {
             ExecutedCommands.Add((filePath, arguments.ToArray()));
-            return Task.FromResult(new GatewayCommandResult(0, "ok", string.Empty));
+            Assert.Equal(arguments[2], initialAdminPassword);
+            return Task.FromResult(new GatewayCommandResult(0, "username: admin\n", string.Empty));
         }
 
         public IManagedGatewayProcess StartServerProcess(
@@ -548,7 +541,6 @@ public sealed class CloudWebDavGatewayTests : IDisposable
 
         public void MarkExecutable(string filePath) { }
 
-        public void OpenUrl(string url) => OpenedUrls.Add(url);
     }
 
     private sealed class FakeManagedProcess : IManagedGatewayProcess

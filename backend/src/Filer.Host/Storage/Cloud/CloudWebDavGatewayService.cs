@@ -1,6 +1,7 @@
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -316,25 +317,27 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
             var port = _environment.ResolveAvailableLoopbackPort(preferredPort);
             await EnsureGatewayConfigFileAsync(port, cancellationToken).ConfigureAwait(false);
 
-            var (password, createdNewCredential) = EnsureManagedAdminPassword();
-            var dbFilePath = Path.Combine(DataDirectory, "data.db");
-            if (createdNewCredential || !File.Exists(dbFilePath))
+            var credential = EnsureManagedAdminCredential();
+            // OpenList 4.2.10 leaves a fresh DB without an admin unless this child
+            // process receives OPENLIST_ADMIN_PASSWORD. The command also adopts
+            // databases initialized by the previous version's setup wizard.
+            var setPwdResult = await _environment.RunCommandAsync(
+                binaryPath,
+                ["admin", "set", credential.Password!, "--data", DataDirectory],
+                DataDirectory,
+                credential.Password!,
+                cancellationToken).ConfigureAwait(false);
+            const string usernamePrefix = "username:";
+            var adminUsername = setPwdResult.StandardOutput.Split('\n')
+                .FirstOrDefault(line => line.StartsWith(usernamePrefix, StringComparison.Ordinal))
+                ?.Substring(usernamePrefix.Length).Trim();
+            if (setPwdResult.ExitCode != 0 || string.IsNullOrWhiteSpace(adminUsername))
             {
-                var setPwdResult = await _environment.RunCommandAsync(
-                    binaryPath,
-                    ["admin", "set", password, "--data", DataDirectory],
-                    DataDirectory,
-                    cancellationToken).ConfigureAwait(false);
-
-                if (setPwdResult.ExitCode != 0)
-                {
-                    var detail = !string.IsNullOrWhiteSpace(setPwdResult.StandardError)
-                        ? setPwdResult.StandardError.Trim()
-                        : setPwdResult.StandardOutput.Trim();
-                    throw new StorageException(
-                        StorageErrorCode.IoError,
-                        $"初始化内置 WebDAV 服务凭据失败: {(string.IsNullOrWhiteSpace(detail) ? $"退出码 {setPwdResult.ExitCode}" : detail)}");
-                }
+                throw new StorageException(StorageErrorCode.IoError, "无法初始化云盘连接。");
+            }
+            if (credential.Username != adminUsername)
+            {
+                SaveManagedAdminCredential(credential with { Username = adminUsername });
             }
 
             lock (_stateGate)
@@ -482,21 +485,150 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
         }
     }
 
-    public async Task<CloudGatewayOpenAdminResult> OpenAdminUiAsync(CancellationToken cancellationToken = default)
+    internal async Task<(CloudGatewayStatusDto Status, long StorageId)> AddCloudDriveAsync(
+        ManagedCloudAuthorization authorization,
+        string root,
+        string refreshToken,
+        CancellationToken cancellationToken)
     {
-        ThrowIfDisposed();
         var status = await EnsureRunningAsync(autoInstall: true, cancellationToken).ConfigureAwait(false);
-        var (password, _) = EnsureManagedAdminPassword();
-        _environment.OpenUrl(status.WebUiUrl);
-        return new CloudGatewayOpenAdminResult
+        using var client = CreateLocalAdminClient(status);
+        var token = await SignInAdminAsync(client, cancellationToken).ConfigureAwait(false);
+        var addition = new Dictionary<string, object>
         {
-            Opened = true,
-            Url = status.WebUiUrl,
-            AdminUsername = ManagedAdminUsername,
-            AdminPassword = password,
-            Status = status,
+            ["refresh_token"] = refreshToken,
+            ["use_online_api"] = true,
+            ["api_url_address"] = $"https://api.oplist.org/{authorization.OAuthRoute}/renewapi",
         };
+        switch (authorization.Driver)
+        {
+            case "AliyundriveOpen":
+                addition["root_folder_id"] = "root";
+                addition["drive_type"] = "resource";
+                addition["alipan_type"] = "default";
+                addition["remove_way"] = "trash";
+                break;
+            case "Onedrive":
+                addition["root_folder_path"] = "/";
+                addition["region"] = "global";
+                addition["redirect_uri"] = "https://api.oplist.org/onedrive/callback";
+                break;
+            case "BaiduNetdisk":
+                addition["root_folder_path"] = "/";
+                addition["download_api"] = "official";
+                addition["order_by"] = "name";
+                addition["order_direction"] = "asc";
+                addition["upload_thread"] = "3";
+                addition["upload_timeout"] = 60;
+                addition["use_dynamic_upload_api"] = true;
+                break;
+        }
+
+        // Once creation is sent, read its ID so the caller can roll it back even if cancelled.
+        cancellationToken.ThrowIfCancellationRequested();
+        var result = await SendAdminAsync(client, HttpMethod.Post, "api/admin/storage/create", token, new
+        {
+            mount_path = root,
+            driver = authorization.Driver,
+            cache_expiration = 30,
+            webdav_policy = "native_proxy",
+            addition = JsonSerializer.Serialize(addition),
+        }, CancellationToken.None).ConfigureAwait(false);
+
+        var id = result.Data.ValueKind == JsonValueKind.Object &&
+            result.Data.TryGetProperty("id", out var value) && value.TryGetInt64(out var parsed) ? parsed : 0;
+        if (result.Code != 200 || id <= 0)
+        {
+            if (id > 0)
+            {
+                await TryRemoveCloudDriveAsync(id, root).ConfigureAwait(false);
+            }
+            throw new StorageException(StorageErrorCode.IoError, "无法读取云盘，请检查账号授权后重试。");
+        }
+
+        return (status, id);
     }
+
+    internal async Task RemoveCloudDriveAsync(long id, string root, CancellationToken cancellationToken)
+    {
+        var status = await EnsureRunningAsync(autoInstall: true, cancellationToken).ConfigureAwait(false);
+        using var client = CreateLocalAdminClient(status);
+        var token = await SignInAdminAsync(client, cancellationToken).ConfigureAwait(false);
+        var existing = await SendAdminAsync(client, HttpMethod.Get, $"api/admin/storage/get?id={id}", token, null, cancellationToken)
+            .ConfigureAwait(false);
+        if (existing.Code == 404 || (existing.Code == 500 && existing.Message == "record not found"))
+        {
+            return;
+        }
+        if (existing.Code != 200)
+        {
+            throw new StorageException(StorageErrorCode.IoError, "无法查询已保存的云盘账号。");
+        }
+        if (existing.Data.GetProperty("mount_path").GetString() != root)
+        {
+            return;
+        }
+
+        var deleted = await SendAdminAsync(client, HttpMethod.Post, $"api/admin/storage/delete?id={id}", token, null, cancellationToken)
+            .ConfigureAwait(false);
+        if (deleted.Code != 200)
+        {
+            throw new StorageException(StorageErrorCode.IoError, "无法移除已保存的云盘账号。");
+        }
+    }
+
+    internal async Task TryRemoveCloudDriveAsync(long id, string root)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        try
+        {
+            await RemoveCloudDriveAsync(id, root, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            _logger.LogWarning("Failed to remove incomplete cloud drive {StorageId}.", id);
+        }
+    }
+
+    private static HttpClient CreateLocalAdminClient(CloudGatewayStatusDto status) =>
+        new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false })
+        {
+            BaseAddress = new Uri($"http://127.0.0.1:{status.Port}/"),
+            Timeout = TimeSpan.FromSeconds(60),
+        };
+
+    private async Task<string> SignInAdminAsync(HttpClient client, CancellationToken cancellationToken)
+    {
+        var credential = EnsureManagedAdminCredential();
+        var login = await SendAdminAsync(client, HttpMethod.Post, "api/auth/login", null,
+            new { username = credential.Username, password = credential.Password }, cancellationToken).ConfigureAwait(false);
+        if (login.Code != 200 || login.Data.ValueKind != JsonValueKind.Object ||
+            !login.Data.TryGetProperty("token", out var token) || string.IsNullOrWhiteSpace(token.GetString()))
+        {
+            throw new StorageException(StorageErrorCode.IoError, "无法初始化云盘连接。");
+        }
+        return token.GetString()!;
+    }
+
+    private static async Task<AdminResponse> SendAdminAsync(HttpClient client, HttpMethod method, string path,
+        string? token, object? data, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(method, path);
+        if (token is not null)
+        {
+            request.Headers.TryAddWithoutValidation("Authorization", token);
+        }
+        if (data is not null)
+        {
+            request.Content = JsonContent.Create(data);
+        }
+        using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<AdminResponse>(cancellationToken).ConfigureAwait(false)
+            ?? throw new StorageException(StorageErrorCode.IoError, "云盘连接返回了无效响应。");
+    }
+
+    private sealed record AdminResponse(int Code, string? Message, JsonElement Data);
 
     public void Dispose()
     {
@@ -702,7 +834,7 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
             cancellationToken).ConfigureAwait(false);
     }
 
-    private (string Password, bool CreatedNew) EnsureManagedAdminPassword()
+    private CloudCredentialPayload EnsureManagedAdminCredential()
     {
         if (_configStore.TryGetCredential(ManagedCredentialKey, out var rawJson) &&
             !string.IsNullOrWhiteSpace(rawJson))
@@ -712,7 +844,7 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
                 var existing = JsonSerializer.Deserialize<CloudCredentialPayload>(rawJson, JsonOptions);
                 if (existing is not null && !string.IsNullOrWhiteSpace(existing.Password))
                 {
-                    return (existing.Password, false);
+                    return existing;
                 }
             }
             catch
@@ -731,10 +863,12 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
             UpdatedAtUtc = DateTimeOffset.UtcNow,
         };
 
-        var json = JsonSerializer.Serialize(payload, JsonOptions);
-        _configStore.SetCredential(ManagedCredentialKey, json, "内置 WebDAV 网关凭据");
-        return (password, true);
+        SaveManagedAdminCredential(payload);
+        return payload;
     }
+
+    private void SaveManagedAdminCredential(CloudCredentialPayload payload) =>
+        _configStore.SetCredential(ManagedCredentialKey, JsonSerializer.Serialize(payload, JsonOptions), "内置 WebDAV 网关凭据");
 
     private static string GenerateStrongPassword(int length)
     {

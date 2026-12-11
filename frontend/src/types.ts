@@ -187,14 +187,6 @@ export interface CloudGatewayProgressEvent {
   updatedAtUtc: string;
 }
 
-export interface CloudGatewayOpenAdminResult {
-  opened: boolean;
-  url: string;
-  adminUsername?: string;
-  adminPassword?: string | null;
-  status: CloudGatewayStatus;
-}
-
 export interface CloudGatewayPreferences {
   autoStart: boolean;
   port: number;

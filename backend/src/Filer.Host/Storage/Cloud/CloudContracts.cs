@@ -135,6 +135,9 @@ public sealed record CloudWebLoginRequest
     public IReadOnlyList<string>? CaptureTokenKeys { get; init; }
     public string? CredentialKey { get; init; }
     public string? Label { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Uri? OAuthCallback { get; init; }
 }
 
 /// <summary>

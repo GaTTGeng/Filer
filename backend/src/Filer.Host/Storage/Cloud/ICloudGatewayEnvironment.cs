@@ -23,7 +23,7 @@ public interface IManagedGatewayProcess : IDisposable
 public sealed record GatewayCommandResult(int ExitCode, string StandardOutput, string StandardError);
 
 /// <summary>
-/// Platform/environment abstraction for locating, installing, launching, and opening
+/// Platform/environment abstraction for locating, installing, and launching
 /// the built-in cloud WebDAV gateway (OpenList).
 /// </summary>
 public interface ICloudGatewayEnvironment
@@ -39,6 +39,7 @@ public interface ICloudGatewayEnvironment
         string filePath,
         IReadOnlyList<string> arguments,
         string workingDirectory,
+        string initialAdminPassword,
         CancellationToken cancellationToken = default);
 
     IManagedGatewayProcess StartServerProcess(
@@ -49,18 +50,13 @@ public interface ICloudGatewayEnvironment
         Action<string> onErrorLine);
 
     void MarkExecutable(string filePath);
-
-    void OpenUrl(string url);
 }
 
 public sealed class DefaultCloudGatewayEnvironment : ICloudGatewayEnvironment
 {
-    private readonly Action<string>? _openUrlAction;
-
     public DefaultCloudGatewayEnvironment(
         string? appBaseDirectory = null,
-        string? managedGatewayDirectory = null,
-        Action<string>? openUrlAction = null)
+        string? managedGatewayDirectory = null)
     {
         AppBaseDirectory = string.IsNullOrWhiteSpace(appBaseDirectory)
             ? AppContext.BaseDirectory
@@ -68,7 +64,6 @@ public sealed class DefaultCloudGatewayEnvironment : ICloudGatewayEnvironment
         ManagedGatewayDirectory = string.IsNullOrWhiteSpace(managedGatewayDirectory)
             ? Path.Combine(AppConfigStore.DefaultConfigDirectory, "gateway")
             : managedGatewayDirectory;
-        _openUrlAction = openUrlAction;
     }
 
     public string AppBaseDirectory { get; }
@@ -118,9 +113,11 @@ public sealed class DefaultCloudGatewayEnvironment : ICloudGatewayEnvironment
         string filePath,
         IReadOnlyList<string> arguments,
         string workingDirectory,
+        string initialAdminPassword,
         CancellationToken cancellationToken = default)
     {
         var startInfo = CreateStartInfo(filePath, arguments, workingDirectory);
+        startInfo.Environment["OPENLIST_ADMIN_PASSWORD"] = initialAdminPassword;
         using var process = new Process { StartInfo = startInfo };
         if (!process.Start())
         {
@@ -192,21 +189,6 @@ public sealed class DefaultCloudGatewayEnvironment : ICloudGatewayEnvironment
         {
             // Best-effort permission update on non-Windows platforms.
         }
-    }
-
-    public void OpenUrl(string url)
-    {
-        if (_openUrlAction is not null)
-        {
-            _openUrlAction(url);
-            return;
-        }
-
-        Process.Start(new ProcessStartInfo
-        {
-            FileName = url,
-            UseShellExecute = true,
-        });
     }
 
     private static bool TryBindLoopbackPort(int port)

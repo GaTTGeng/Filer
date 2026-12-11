@@ -69,12 +69,3 @@ public sealed record CloudGatewayEnsureRequest
 {
     public bool AutoInstall { get; init; } = true;
 }
-
-public sealed record CloudGatewayOpenAdminResult
-{
-    public bool Opened { get; init; }
-    public string Url { get; init; } = string.Empty;
-    public string AdminUsername { get; init; } = CloudWebDavGatewayService.ManagedAdminUsername;
-    public string? AdminPassword { get; init; }
-    public CloudGatewayStatusDto Status { get; init; } = new();
-}

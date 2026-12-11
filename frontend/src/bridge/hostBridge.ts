@@ -1,7 +1,6 @@
 import {
   AppConfigSnapshot,
   ClientErrorReport,
-  CloudGatewayOpenAdminResult,
   CloudGatewayStatus,
   CloudMountRequest,
   CloudPresetsResponse,
@@ -600,6 +599,8 @@ export class HostBridgeClient {
       this.call<CloudPresetsResponse>('cloud.getPresets'),
     startWebLogin: (request: CloudWebLoginRequest): Promise<CloudWebLoginResult> =>
       this.call<CloudWebLoginResult>('cloud.webLogin.start', request, 5 * 60 * 1000),
+    signInAndMount: (presetId: string): Promise<{ volume?: StorageVolume | null }> =>
+      this.call('cloud.signInAndMount', { presetId }, LONG_RUNNING_RPC_TIMEOUT_MS),
     testConnection: (request: CloudTestConnectionRequest): Promise<CloudTestConnectionResult> =>
       this.call<CloudTestConnectionResult>(
         'cloud.testConnection',
@@ -634,12 +635,6 @@ export class HostBridgeClient {
         this.call<CloudGatewayStatus>(
           'cloud.gateway.ensureRunning',
           { autoInstall },
-          10 * 60 * 1000
-        ),
-      openAdmin: (): Promise<CloudGatewayOpenAdminResult> =>
-        this.call<CloudGatewayOpenAdminResult>(
-          'cloud.gateway.openAdmin',
-          undefined,
           10 * 60 * 1000
         ),
     },
@@ -701,7 +696,7 @@ export class HostBridgeClient {
     ): Promise<{ removed: boolean; volumeId: string }> =>
       this.call<{ removed: boolean; volumeId: string }>('config.removeCloudMount', {
         volumeId,
-      }),
+      }, LONG_RUNNING_RPC_TIMEOUT_MS),
     setFavorites: (entries: PersistedPathEntry[]): Promise<PersistedPathEntry[]> =>
       this.call<PersistedPathEntry[]>('config.setFavorites', { entries }),
     setRecents: (entries: PersistedPathEntry[]): Promise<PersistedPathEntry[]> =>
