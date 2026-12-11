@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-11
+
+### Added
+
+- Added built-in application auto-update support with automatic and manual update checks against GitHub Releases, release notes preview, progress-tracked installer download, SHA256 verification against `SHA256SUMS.txt`, and silent Inno Setup upgrade with install-scope detection (#46, #61).
+- Added a domestic release mirror endpoint with HTTPS + SPKI public-key pinning, automatic primary/fallback failover during update checks and downloads, and a GitHub Actions workflow (`sync-mirror.yml`) to sync published releases to the mirror (#63).
+
+### Fixed
+
+- Fixed list view folder expansion arrows to lazy-load subdirectories on demand with per-folder request generation tracking, cache reconciliation across rename/move/delete/transfer operations, and proper loading/error state cleanup (#47, #59).
+- Fixed narrow-window layout issues where the right Inspector panel could be pushed out of view, and prevented WebView2 from occluding native window edge resize hit zones (#60, #62).
+
 ## [1.0.1] - 2026-12-11
 
 ### Fixed
@@ -50,6 +62,7 @@ First stable release of **Filer** — a macOS Finder-inspired unified file manag
 - Reorganized the repository into `frontend/` and `backend/` managed by `Filer.sln`, consuming `NfsSharp.Client` via NuGet instead of embedded source projects.
 - Converged v1.0 UI scope by hiding unimplemented Cloud / Object Storage mount tabs, Windows drive-letter placeholders, and in-memory-only cloud share toggles, and ensuring all keyboard shortcuts (`Enter`, `Space`, `F2`, `Del`, `Shift+Del`, `Ctrl+C/X/V/F/I/B/T`, `Esc`, `←/→`) and context menu actions map to real operations.
 
-[Unreleased]: https://github.com/GaTTGeng/Filer/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/GaTTGeng/Filer/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/GaTTGeng/Filer/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/GaTTGeng/Filer/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/GaTTGeng/Filer/releases/tag/v1.0.0
