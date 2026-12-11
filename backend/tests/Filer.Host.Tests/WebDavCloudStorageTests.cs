@@ -831,6 +831,35 @@ public sealed class WebDavCloudStorageTests : IDisposable
             Assert.NotEqual(upperVolume.Id, lowerVolume.Id);
             Assert.True(registry.TryGetProvider(upperVolume.Id, out _));
             Assert.True(registry.TryGetProvider(lowerVolume.Id, out _));
+
+            // Case-sensitive account usernames on the same endpoint must also get distinct volume IDs.
+            var upperUserVol = await manager.MountAsync(new CloudMountRequest
+            {
+                DisplayName = "User Alice",
+                Config = new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = server.BaseUrl,
+                    BucketOrRoot = "/",
+                    Account = "Alice",
+                },
+            });
+
+            var lowerUserVol = await manager.MountAsync(new CloudMountRequest
+            {
+                DisplayName = "User alice",
+                Config = new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = server.BaseUrl,
+                    BucketOrRoot = "/",
+                    Account = "alice",
+                },
+            });
+
+            Assert.NotEqual(upperUserVol.Id, lowerUserVol.Id);
+            Assert.True(registry.TryGetProvider(upperUserVol.Id, out _));
+            Assert.True(registry.TryGetProvider(lowerUserVol.Id, out _));
         }
         finally
         {

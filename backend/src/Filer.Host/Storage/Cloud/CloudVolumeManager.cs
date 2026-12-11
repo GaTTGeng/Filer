@@ -625,7 +625,7 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
     {
         var normalizedEndpoint = NormalizeEndpointForVolumeId(config.Endpoint);
         var identity = !string.IsNullOrWhiteSpace(config.Account)
-            ? config.Account.ToLowerInvariant()
+            ? config.Account.Trim()
             : (credentialDiscriminator ?? string.Empty);
         var seed = $"{providerId}|{normalizedEndpoint}|{config.BucketOrRoot}|{identity}";
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed));
