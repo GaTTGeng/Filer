@@ -10,6 +10,7 @@ import type {
   TransferTask,
 } from './types';
 import { BridgeRpcError } from './bridge/hostBridge';
+import { filerApi } from './services/filerApi';
 
 const {
   listeners,
@@ -265,6 +266,95 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         reportClientError: vi.fn().mockResolvedValue({ logged: true }),
       },
       cloud: {
+        getPresets: vi.fn().mockResolvedValue({
+          webLoginSupported: true,
+          presets: [
+            {
+              id: 'baidu',
+              name: '百度网盘',
+              badge: '推荐',
+              description: '登录百度账号后自动连接云盘',
+              defaultDisplayName: '百度网盘',
+              defaultEndpoint: 'http://127.0.0.1:5244/dav/baidu',
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://pan.baidu.com/',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['BDUSS', 'STOKEN'],
+              captureTokenKeys: ['token', 'access_token'],
+            },
+            {
+              id: 'aliyun',
+              name: '阿里云盘',
+              badge: '常用',
+              description: '登录阿里云盘账号后自动连接',
+              defaultDisplayName: '阿里云盘',
+              defaultEndpoint: 'http://127.0.0.1:5244/dav/aliyun',
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://www.alipan.com/sign/in',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['token', 'session'],
+              captureTokenKeys: ['token', 'access_token'],
+            },
+            {
+              id: 'onedrive',
+              name: 'OneDrive',
+              badge: '常用',
+              description: '登录 Microsoft 账号后自动连接',
+              defaultDisplayName: 'OneDrive',
+              defaultEndpoint: 'http://127.0.0.1:5244/dav/onedrive',
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://onedrive.live.com/',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['FedAuth', 'rtFa'],
+              captureTokenKeys: ['token', 'access_token'],
+            },
+          ],
+        }),
+        startWebLogin: vi.fn().mockResolvedValue({
+          captured: true,
+          cancelled: false,
+          credentialKey: 'cloud:weblogin:mock-key',
+          accountHint: 'user@cloud',
+          hasBearerToken: true,
+          hasCookie: true,
+          cookieCount: 2,
+          message: '登录成功',
+        }),
+        testConnection: vi.fn().mockResolvedValue({
+          reachable: true,
+          provider: 'WebDAV',
+          endpoint: 'http://127.0.0.1:5244/dav/aliyun',
+          rootPath: '/',
+          totalBytes: 1024 * 1024 * 1024,
+          usedBytes: 1024 * 1024,
+          message: '连接测试通过',
+        }),
+        mount: vi.fn().mockResolvedValue({
+          id: 'vol-cloud-aliyun',
+          name: '阿里云盘',
+          subtitle: 'user@cloud',
+          category: 'cloud',
+          rootFolderId: 'vol-cloud-aliyun:/',
+          rootPath: '/',
+          mounted: true,
+          usedBytes: 1024 * 1024,
+          totalBytes: 1024 * 1024 * 1024,
+          fileSystem: 'WebDAV (RFC 4918)',
+          cloudConfig: {
+            provider: 'WebDAV',
+            endpoint: 'http://127.0.0.1:5244/dav/aliyun',
+            bucketOrRoot: '/',
+            account: 'user@cloud',
+            syncMode: '直连挂载',
+          },
+          connectionState: 'connected',
+        }),
+        unmount: vi.fn().mockResolvedValue({ unmounted: true, volumeId: 'vol-cloud-aliyun' }),
+        reconnect: vi.fn(),
+        refreshQuota: vi.fn(),
         mountDemo: vi.fn(),
         unmountDemo: vi.fn(),
       },
@@ -282,6 +372,8 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         updateUpdates: (...args: unknown[]) => updateUpdatesConfigMock(...args),
         saveNfsMount: vi.fn().mockResolvedValue([]),
         removeNfsMount: vi.fn().mockResolvedValue({ removed: true, volumeId: 'vol-nfs-lab' }),
+        saveCloudMount: vi.fn().mockResolvedValue([]),
+        removeCloudMount: vi.fn().mockResolvedValue({ removed: true, volumeId: 'vol-cloud-aliyun' }),
         setFavorites: vi.fn().mockResolvedValue([]),
         setRecents: vi.fn().mockResolvedValue([]),
         updateSession: vi.fn().mockResolvedValue(defaultConfig.session),
@@ -512,30 +604,66 @@ describe('App core state flows', () => {
     });
   });
 
-  it('hides unimplemented cloud storage and drive-letter placeholders in v1.0 UI', async () => {
+  it('supports cloud drive selection, one-click in-app web login, and NFS tab switching in MountModal', async () => {
     render(<App />);
 
     await waitFor(() => {
       expect(screen.getByText('Lab NFS')).toBeTruthy();
     });
 
-    // Cloud storage section is hidden when no cloud volumes exist
-    expect(screen.queryByText('云盘存储')).toBeNull();
+    // Cloud storage section is visible in sidebar
+    expect(screen.getByText('云盘存储')).toBeTruthy();
 
-    // Bottom sidebar mount button is scoped to NFS
-    const mountButton = screen.getByRole('button', { name: '挂载 NFS 共享盘' });
+    // Bottom sidebar mount button opens MountModal on Cloud tab
+    const mountButton = screen.getByRole('button', { name: '挂载云盘 / NFS' });
     fireEvent.click(mountButton);
 
+    await waitFor(() => {
+      expect(screen.getByText('连接云盘存储')).toBeTruthy();
+      expect(screen.getByRole('button', { name: /登录并连接 百度网盘/ })).toBeTruthy();
+    });
+
+    // Switching to another cloud drive updates the one-click login button
+    fireEvent.click(screen.getByRole('button', { name: /阿里云盘/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /登录并连接 阿里云盘/ })).toBeTruthy();
+    });
+
+    // Clicking login starts in-app web login and automatically mounts the cloud drive
+    fireEvent.click(screen.getByRole('button', { name: /登录并连接 阿里云盘/ }));
+
+    await waitFor(() => {
+      expect(filerApi.cloud.startWebLogin).toHaveBeenCalledWith(
+        expect.objectContaining({
+          presetId: 'aliyun',
+          loginUrl: 'https://www.alipan.com/sign/in',
+        })
+      );
+      expect(filerApi.cloud.mount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          displayName: '阿里云盘',
+          credentialKey: 'cloud:weblogin:mock-key',
+        })
+      );
+    });
+
+    // Modal closes after successful mount; reopen on NFS tab and verify legacy placeholders stay absent
+    await waitFor(() => {
+      expect(screen.queryByText('连接云盘存储')).toBeNull();
+    });
+    fireEvent.click(mountButton);
+    await waitFor(() => {
+      expect(screen.getByText('连接云盘存储')).toBeTruthy();
+    });
+    const nfsButtons = screen.getAllByRole('button', { name: 'NFS 共享盘' });
+    fireEvent.click(nfsButtons[nfsButtons.length - 1]);
     await waitFor(() => {
       expect(screen.getByText('挂载 NFS')).toBeTruthy();
     });
 
-    // Unimplemented cloud tab and drive-letter dropdown are absent in v1.0
-    expect(screen.queryByText('云盘 / 对象存储')).toBeNull();
     expect(screen.queryByText('映射盘符')).toBeNull();
     expect(screen.queryByText('W:\\ (规划中)')).toBeNull();
     expect(screen.queryByText('NfsSharp')).toBeNull();
-    expect(screen.queryByText(/查看对应 NfsSharp C# 调用代码/)).toBeNull();
 
     // Pressing Escape closes the modal
     fireEvent.keyDown(window, { key: 'Escape' });

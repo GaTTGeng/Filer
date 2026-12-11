@@ -221,6 +221,83 @@ public sealed class AppConfigStore
         });
     }
 
+    public IReadOnlyList<SavedCloudMountDto> UpsertSavedCloudMount(SavedCloudMountDto mount)
+    {
+        ArgumentNullException.ThrowIfNull(mount);
+        var sanitized = SanitizeSavedCloudMount(mount)
+            ?? throw new ArgumentException("Invalid Cloud mount configuration.", nameof(mount));
+
+        return MutateAndSave(doc =>
+        {
+            var list = (doc.SavedCloudMounts ?? Array.Empty<SavedCloudMountDto>())
+                .Where(m => !string.Equals(m.VolumeId, sanitized.VolumeId, StringComparison.Ordinal))
+                .ToList();
+            list.Add(sanitized);
+
+            var nextDoc = doc with { SavedCloudMounts = list };
+            return (nextDoc, true, nextDoc.SavedCloudMounts);
+        });
+    }
+
+    public bool SetSavedCloudAutoMount(string volumeId, bool autoMount)
+    {
+        if (string.IsNullOrWhiteSpace(volumeId))
+        {
+            return false;
+        }
+
+        var normalizedId = volumeId.Trim();
+        return MutateAndSave(doc =>
+        {
+            var current = doc.SavedCloudMounts ?? Array.Empty<SavedCloudMountDto>();
+            var found = false;
+            var updated = new List<SavedCloudMountDto>(current.Count);
+            foreach (var item in current)
+            {
+                if (string.Equals(item.VolumeId, normalizedId, StringComparison.Ordinal))
+                {
+                    found = true;
+                    updated.Add(item with { AutoMount = autoMount });
+                }
+                else
+                {
+                    updated.Add(item);
+                }
+            }
+
+            if (!found)
+            {
+                return (doc, false, false);
+            }
+
+            return (doc with { SavedCloudMounts = updated }, true, true);
+        });
+    }
+
+    public bool RemoveSavedCloudMount(string volumeId)
+    {
+        if (string.IsNullOrWhiteSpace(volumeId))
+        {
+            return false;
+        }
+
+        var normalizedId = volumeId.Trim();
+        return MutateAndSave(doc =>
+        {
+            var current = doc.SavedCloudMounts ?? Array.Empty<SavedCloudMountDto>();
+            var next = current
+                .Where(m => !string.Equals(m.VolumeId, normalizedId, StringComparison.Ordinal))
+                .ToList();
+
+            if (next.Count == current.Count)
+            {
+                return (doc, false, false);
+            }
+
+            return (doc with { SavedCloudMounts = next }, true, true);
+        });
+    }
+
     public IReadOnlyList<PersistedPathEntryDto> SetFavorites(IEnumerable<PersistedPathEntryDto> entries)
     {
         ArgumentNullException.ThrowIfNull(entries);
@@ -598,6 +675,7 @@ public sealed class AppConfigStore
             Ui = doc.Ui,
             Updates = doc.Updates ?? new UpdatePreferencesDto(),
             SavedNfsMounts = doc.SavedNfsMounts,
+            SavedCloudMounts = doc.SavedCloudMounts ?? Array.Empty<SavedCloudMountDto>(),
             Favorites = doc.Favorites,
             Recents = doc.Recents,
             Session = doc.Session,
@@ -613,6 +691,14 @@ public sealed class AppConfigStore
     {
         var savedMounts = (doc.SavedNfsMounts ?? Array.Empty<SavedNfsMountDto>())
             .Select(SanitizeSavedNfsMount)
+            .Where(m => m is not null)
+            .Select(m => m!)
+            .GroupBy(m => m.VolumeId, StringComparer.Ordinal)
+            .Select(g => g.Last())
+            .ToArray();
+
+        var savedCloudMounts = (doc.SavedCloudMounts ?? Array.Empty<SavedCloudMountDto>())
+            .Select(SanitizeSavedCloudMount)
             .Where(m => m is not null)
             .Select(m => m!)
             .GroupBy(m => m.VolumeId, StringComparer.Ordinal)
@@ -641,6 +727,7 @@ public sealed class AppConfigStore
             Ui = SanitizeUiPreferences(doc.Ui),
             Updates = SanitizeUpdatePreferences(doc.Updates),
             SavedNfsMounts = savedMounts,
+            SavedCloudMounts = savedCloudMounts,
             Favorites = SanitizePathEntries(doc.Favorites ?? Array.Empty<PersistedPathEntryDto>(), AppConfigSchema.MaxFavoritesCount),
             Recents = SanitizePathEntries(doc.Recents ?? Array.Empty<PersistedPathEntryDto>(), AppConfigSchema.MaxRecentsCount),
             Session = SanitizeSession(doc.Session),
@@ -723,6 +810,63 @@ public sealed class AppConfigStore
             : mount.DisplayName.Trim();
 
         return new SavedNfsMountDto
+        {
+            VolumeId = volumeId,
+            DisplayName = displayName,
+            Config = normalizedConfig,
+            AutoMount = mount.AutoMount,
+            CredentialKey = string.IsNullOrWhiteSpace(mount.CredentialKey) ? null : mount.CredentialKey.Trim(),
+            LastMountedAtUtc = mount.LastMountedAtUtc,
+        };
+    }
+
+    private static SavedCloudMountDto? SanitizeSavedCloudMount(SavedCloudMountDto? mount)
+    {
+        if (mount is null || mount.Config is null)
+        {
+            return null;
+        }
+
+        var volumeId = string.IsNullOrWhiteSpace(mount.VolumeId)
+            ? string.Empty
+            : mount.VolumeId.Trim();
+        if (string.IsNullOrWhiteSpace(volumeId))
+        {
+            return null;
+        }
+
+        var provider = string.IsNullOrWhiteSpace(mount.Config.Provider)
+            ? "WebDAV"
+            : mount.Config.Provider.Trim();
+
+        string rootPath;
+        try
+        {
+            rootPath = string.IsNullOrWhiteSpace(mount.Config.BucketOrRoot)
+                ? StoragePath.Root
+                : StoragePath.Normalize(mount.Config.BucketOrRoot);
+        }
+        catch
+        {
+            rootPath = StoragePath.Root;
+        }
+
+        var normalizedConfig = mount.Config with
+        {
+            Provider = provider,
+            Endpoint = string.IsNullOrWhiteSpace(mount.Config.Endpoint) ? string.Empty : mount.Config.Endpoint.Trim().TrimEnd('/'),
+            BucketOrRoot = rootPath,
+            Account = string.IsNullOrWhiteSpace(mount.Config.Account) ? string.Empty : mount.Config.Account.Trim(),
+            SyncMode = string.IsNullOrWhiteSpace(mount.Config.SyncMode) ? "直连挂载" : mount.Config.SyncMode.Trim(),
+            ReadOnly = mount.Config.ReadOnly,
+            AllowInsecureTls = mount.Config.AllowInsecureTls,
+        };
+
+        var displayName = string.IsNullOrWhiteSpace(mount.DisplayName)
+            ? provider
+            : mount.DisplayName.Trim();
+
+        return new SavedCloudMountDto
         {
             VolumeId = volumeId,
             DisplayName = displayName,

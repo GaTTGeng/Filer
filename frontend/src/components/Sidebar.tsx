@@ -43,7 +43,7 @@ interface SidebarProps {
   onToggleMount: (volumeId: string) => void;
   onReconnectVolume?: (volumeId: string) => void;
   onRemoveSavedVolume?: (volumeId: string) => void;
-  onOpenMountModal: () => void;
+  onOpenMountModal: (defaultTab: 'nfs' | 'cloud') => void;
   onDropOnVolume: (targetVolumeId: string, draggedIds: string[]) => void;
 }
 
@@ -467,18 +467,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        {/* Cloud Drives (hidden by default when none are mounted) */}
-        {cloudVolumes.length > 0 && (
-          <>
-            {renderSectionHeader('cloud', '云盘存储')}
-            {!collapsed.cloud && (
-              <div className="space-y-1">{cloudVolumes.map(renderVolumeRow)}</div>
+        {/* Cloud Drives */}
+        {renderSectionHeader('cloud', '云盘存储', () => onOpenMountModal('cloud'), '连接云盘存储')}
+        {!collapsed.cloud && (
+          <div className="space-y-1">
+            {cloudVolumes.length === 0 ? (
+              <div className="px-2.5 py-1.5 text-[11.5px] text-neutral-400 dark:text-neutral-500">
+                点击 + 登录并挂载云盘
+              </div>
+            ) : (
+              cloudVolumes.map(renderVolumeRow)
             )}
-          </>
+          </div>
         )}
 
         {/* NFS Shares */}
-        {renderSectionHeader('nfs', 'NFS 共享盘', () => onOpenMountModal(), '挂载 NFS 导出')}
+        {renderSectionHeader('nfs', 'NFS 共享盘', () => onOpenMountModal('nfs'), '挂载 NFS 导出')}
         {!collapsed.nfs && (
           <div className="space-y-1">
             {nfsVolumes.length === 0 ? (
@@ -496,11 +500,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="p-2.5 border-t border-neutral-200/80 dark:border-white/[0.07]">
         <button
           type="button"
-          onClick={() => onOpenMountModal()}
+          onClick={() => onOpenMountModal('cloud')}
           className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-[8px] text-[12.5px] font-medium bg-white dark:bg-white/[0.07] hover:bg-neutral-50 dark:hover:bg-white/[0.11] text-neutral-800 dark:text-neutral-100 border border-neutral-200/90 dark:border-white/[0.1] shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition-colors cursor-pointer whitespace-nowrap"
         >
           <Plus className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
-          <span>挂载 NFS 共享盘</span>
+          <span>挂载云盘 / NFS</span>
         </button>
       </div>
     </aside>

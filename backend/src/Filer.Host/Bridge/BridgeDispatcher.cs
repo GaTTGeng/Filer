@@ -6,6 +6,7 @@ using Filer.Host.Config;
 using Filer.Host.Diagnostics;
 using Filer.Host.Server;
 using Filer.Host.Storage;
+using Filer.Host.Storage.Cloud;
 using Filer.Host.Storage.Local;
 using Filer.Host.Storage.Nfs;
 using Filer.Host.Transfer;
@@ -24,6 +25,7 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly StorageRegistry _storageRegistry;
     private readonly LocalVolumeManager? _localVolumeManager;
     private readonly NfsVolumeManager _nfsVolumeManager;
+    private readonly CloudVolumeManager _cloudVolumeManager;
     private readonly ISystemFolderResolver? _systemFolderResolver;
     private readonly LocalDirectoryWatcherManager _directoryWatcherManager;
     private readonly ILocalShellFileOperations _shellFileOperations;
@@ -40,6 +42,7 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeSearches = new(StringComparer.Ordinal);
     private readonly bool _ownsDirectoryWatcherManager;
     private readonly bool _ownsNfsVolumeManager;
+    private readonly bool _ownsCloudVolumeManager;
     private readonly bool _ownsTransferManager;
     private readonly bool _ownsUpdateService;
     private bool _disposed;
@@ -48,6 +51,7 @@ public sealed class BridgeDispatcher : IDisposable
 
     public StorageRegistry StorageRegistry => _storageRegistry;
     public NfsVolumeManager NfsVolumeManager => _nfsVolumeManager;
+    public CloudVolumeManager CloudVolumeManager => _cloudVolumeManager;
     public LocalDirectoryWatcherManager DirectoryWatcherManager => _directoryWatcherManager;
     public IStreamContentRegistry StreamRegistry => _streamRegistry;
     public TransferManager TransferManager => _transferManager;
@@ -67,7 +71,9 @@ public sealed class BridgeDispatcher : IDisposable
         TransferManager? transferManager = null,
         AppConfigStore? appConfigStore = null,
         FilerLogHost? logHost = null,
-        AppUpdateService? updateService = null)
+        AppUpdateService? updateService = null,
+        CloudVolumeManager? cloudVolumeManager = null,
+        IWebLoginBroker? webLoginBroker = null)
     {
         _logHost = logHost ?? FilerLogHost.CreateNull();
         _logger = _logHost.CreateLogger<BridgeDispatcher>();
@@ -88,6 +94,12 @@ public sealed class BridgeDispatcher : IDisposable
         _ownsTransferManager = transferManager is null;
         _transferManager = transferManager ?? new TransferManager(_storageRegistry);
         _appConfigStore = appConfigStore ?? AppConfigStore.CreateInMemory();
+        _ownsCloudVolumeManager = cloudVolumeManager is null;
+        _cloudVolumeManager = cloudVolumeManager ?? new CloudVolumeManager(
+            _storageRegistry,
+            _appConfigStore,
+            webLoginBroker: webLoginBroker,
+            loggerFactory: _logHost.LoggerFactory);
         _persistedPathResolver = new PersistedPathResolver(_storageRegistry);
         _ownsUpdateService = updateService is null;
         _updateService = updateService ?? new AppUpdateService(
@@ -97,6 +109,7 @@ public sealed class BridgeDispatcher : IDisposable
         _windowController.StateChanged += OnWindowStateChanged;
         _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
         _nfsVolumeManager.ConnectionStateChanged += OnNfsConnectionStateChanged;
+        _cloudVolumeManager.ConnectionStateChanged += OnCloudConnectionStateChanged;
         _directoryWatcherManager.DirectoryChanged += OnDirectoryChanged;
         _transferManager.TaskUpdated += OnTransferTaskUpdated;
         _updateService.ProgressChanged += OnUpdateProgressChanged;
@@ -256,6 +269,8 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.nfs.fileOps",
                     "storage.nfs.preview",
                     "storage.nfs.health",
+                    "storage.cloud",
+                    "storage.cloud.webdav",
                     "storage.transfer",
                     "storage.search",
                     "app.config",
@@ -650,6 +665,55 @@ public sealed class BridgeDispatcher : IDisposable
             return await _nfsVolumeManager.CheckHealthAsync(request?.VolumeId, ct).ConfigureAwait(false);
         });
 
+        Register("cloud.getProviders", (_, _) =>
+            Task.FromResult<object?>(_cloudVolumeManager.GetSupportedProviders()));
+
+        Register("cloud.getPresets", (_, _) =>
+            Task.FromResult<object?>(new
+            {
+                presets = _cloudVolumeManager.GetPresets(),
+                webLoginSupported = _cloudVolumeManager.IsWebLoginSupported,
+            }));
+
+        Register("cloud.webLogin.start", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<CloudWebLoginRequest>(parameters, "cloud.webLogin.start");
+            return await _cloudVolumeManager.StartWebLoginAsync(request, ct).ConfigureAwait(false);
+        });
+
+        Register("cloud.testConnection", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<CloudTestConnectionRequest>(parameters, "cloud.testConnection");
+            return await _cloudVolumeManager.TestConnectionAsync(request, ct).ConfigureAwait(false);
+        });
+
+        Register("cloud.mount", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<CloudMountRequest>(parameters, "cloud.mount");
+            return await _cloudVolumeManager.MountAsync(request, ct).ConfigureAwait(false);
+        });
+
+        Register("cloud.unmount", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<CloudUnmountParams>(parameters, "cloud.unmount");
+            var unmounted = await _cloudVolumeManager
+                .UnmountAsync(request.VolumeId, request.RemoveSaved ?? false, ct)
+                .ConfigureAwait(false);
+            return new { unmounted, volumeId = request.VolumeId };
+        });
+
+        Register("cloud.reconnect", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "cloud.reconnect");
+            return await _cloudVolumeManager.ReconnectAsync(request.VolumeId, ct).ConfigureAwait(false);
+        });
+
+        Register("cloud.refreshQuota", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "cloud.refreshQuota");
+            return await _cloudVolumeManager.RefreshQuotaAsync(request.VolumeId, ct).ConfigureAwait(false);
+        });
+
         Register("transfer.enqueue", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<TransferEnqueueRequest>(parameters, "transfer.enqueue");
@@ -782,6 +846,33 @@ public sealed class BridgeDispatcher : IDisposable
         {
             var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "config.removeNfsMount");
             var removed = _appConfigStore.RemoveSavedNfsMount(request.VolumeId);
+            return Task.FromResult<object?>(new { removed, volumeId = request.VolumeId });
+        });
+
+        Register("config.saveCloudMount", (parameters, _) =>
+        {
+            var mount = DeserializeRequiredParams<SavedCloudMountDto>(parameters, "config.saveCloudMount");
+            try
+            {
+                return Task.FromResult<object?>(_appConfigStore.UpsertSavedCloudMount(mount));
+            }
+            catch (ArgumentException ex)
+            {
+                throw new BridgeException(RpcErrorCodes.InvalidParams, ex.Message);
+            }
+        });
+
+        Register("config.removeCloudMount", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "config.removeCloudMount");
+            var existing = _appConfigStore.GetSnapshot().SavedCloudMounts
+                .FirstOrDefault(m => string.Equals(m.VolumeId, request.VolumeId, StringComparison.Ordinal));
+            var removed = _appConfigStore.RemoveSavedCloudMount(request.VolumeId);
+            if (removed && !string.IsNullOrWhiteSpace(existing?.CredentialKey))
+            {
+                _appConfigStore.DeleteCredential(existing.CredentialKey);
+            }
+
             return Task.FromResult<object?>(new { removed, volumeId = request.VolumeId });
         });
 
@@ -1011,6 +1102,11 @@ public sealed class BridgeDispatcher : IDisposable
         PublishEvent("nfs.connectionStateChanged", e);
     }
 
+    private void OnCloudConnectionStateChanged(object? sender, CloudConnectionStateChangedEventDto e)
+    {
+        PublishEvent("cloud.connectionStateChanged", e);
+    }
+
     private void OnDirectoryChanged(object? sender, DirectoryChangedEventDto e)
     {
         PublishEvent("storage.directoryChanged", e);
@@ -1053,6 +1149,7 @@ public sealed class BridgeDispatcher : IDisposable
         _windowController.StateChanged -= OnWindowStateChanged;
         _storageRegistry.VolumesChanged -= OnStorageVolumesChanged;
         _nfsVolumeManager.ConnectionStateChanged -= OnNfsConnectionStateChanged;
+        _cloudVolumeManager.ConnectionStateChanged -= OnCloudConnectionStateChanged;
         _directoryWatcherManager.DirectoryChanged -= OnDirectoryChanged;
         _transferManager.TaskUpdated -= OnTransferTaskUpdated;
         _updateService.ProgressChanged -= OnUpdateProgressChanged;
@@ -1068,6 +1165,10 @@ public sealed class BridgeDispatcher : IDisposable
         {
             _directoryWatcherManager.Dispose();
         }
+        if (_ownsCloudVolumeManager)
+        {
+            _cloudVolumeManager.Dispose();
+        }
         if (_ownsNfsVolumeManager)
         {
             _nfsVolumeManager.Dispose();
@@ -1076,6 +1177,7 @@ public sealed class BridgeDispatcher : IDisposable
 
     private sealed record ListVolumesParams(StorageCategory? Category);
     private sealed record VolumeIdParams(string VolumeId);
+    private sealed record CloudUnmountParams(string VolumeId, bool? RemoveSaved);
     private sealed record OptionalVolumeIdParams(string? VolumeId);
     private sealed record StorageAddressParams(string VolumeId, string? Path);
     private sealed record ListDirectoryParams(string VolumeId, string? Path, bool? IncludeHidden, bool? ResolveSymlinks);

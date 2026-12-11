@@ -1,0 +1,871 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Xml.Linq;
+using Filer.Host.Bridge;
+using Filer.Host.Config;
+using Filer.Host.Server;
+using Filer.Host.Storage;
+using Filer.Host.Storage.Cloud;
+using Filer.Host.Storage.Local;
+using Filer.Host.Transfer;
+using Xunit;
+
+namespace Filer.Host.Tests;
+
+public sealed class WebDavCloudStorageTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public WebDavCloudStorageTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"filer-webdav-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    [Fact]
+    public async Task WebDavStorageProvider_Crud_Browse_ChineseNames_Move_Copy_Delete_EndToEnd()
+    {
+        await using var server = new InMemoryWebDavMockServer(requiredBasicAuth: ("alice", "secret123"));
+        server.SeedDirectory("/文档");
+        server.SeedFile("/文档/说明.txt", Encoding.UTF8.GetBytes("你好，Filer WebDAV！"));
+
+        var registry = new StorageRegistry();
+        var configStore = AppConfigStore.CreateInMemory();
+        using var manager = new CloudVolumeManager(registry, configStore);
+
+        var volume = await manager.MountAsync(new CloudMountRequest
+        {
+            DisplayName = "测试云盘",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = server.BaseUrl,
+                BucketOrRoot = "/",
+                Account = "alice",
+                SyncMode = "直连挂载",
+            },
+            Credentials = new CloudCredentialsInputDto
+            {
+                Username = "alice",
+                Password = "secret123",
+            },
+        });
+
+        Assert.Equal(StorageCategory.Cloud, volume.Category);
+        Assert.True(volume.Mounted);
+        Assert.Equal("测试云盘", volume.Name);
+        Assert.True(volume.TotalBytes > 0);
+
+        // List root & Chinese subdirectory
+        var rootListing = await registry.ListDirectoryAsync(StorageAddress.Create(volume.Id, "/"));
+        Assert.Contains(rootListing.Entries, e => e.Name == "文档" && e.Kind == FileKind.Folder);
+
+        var docListing = await registry.ListDirectoryAsync(StorageAddress.Create(volume.Id, "/文档"));
+        var noteNode = Assert.Single(docListing.Entries);
+        Assert.Equal("说明.txt", noteNode.Name);
+        Assert.Equal("仅云端", noteNode.CloudStatus);
+        Assert.False(string.IsNullOrWhiteSpace(noteNode.Etag));
+
+        // Create nested directory with CreateParents
+        var createdDir = await registry.CreateDirectoryAsync(
+            StorageAddress.Create(volume.Id, "/项目/2026/报告"),
+            new CreateDirectoryOptions { CreateParents = true });
+        Assert.Equal(FileKind.Folder, createdDir.Kind);
+
+        // Create file & write via OpenWriteAsync
+        await using (var writeStream = await registry.OpenWriteAsync(
+            StorageAddress.Create(volume.Id, "/项目/2026/报告/summary.md"),
+            new WriteFileOptions { Overwrite = true }))
+        {
+            var data = Encoding.UTF8.GetBytes("# Report\nHello WebDAV");
+            await writeStream.WriteAsync(data);
+        }
+
+        // Read back via OpenReadAsync
+        await using (var readStream = await registry.OpenReadAsync(StorageAddress.Create(volume.Id, "/项目/2026/报告/summary.md")))
+        using (var reader = new StreamReader(readStream, Encoding.UTF8))
+        {
+            Assert.Equal("# Report\nHello WebDAV", await reader.ReadToEndAsync());
+        }
+
+        // Copy & Move with conflict resolution
+        var copied = await registry.CopyAsync(
+            StorageAddress.Create(volume.Id, "/项目/2026/报告/summary.md"),
+            StorageAddress.Create(volume.Id, "/项目/2026/报告/summary-copy.md"));
+        Assert.Equal("summary-copy.md", copied.Name);
+
+        var keepBoth = await registry.CopyAsync(
+            StorageAddress.Create(volume.Id, "/项目/2026/报告/summary.md"),
+            StorageAddress.Create(volume.Id, "/项目/2026/报告/summary-copy.md"),
+            ConflictResolution.KeepBoth);
+        Assert.Equal("summary-copy (1).md", keepBoth.Name);
+
+        var moved = await registry.MoveAsync(
+            StorageAddress.Create(volume.Id, "/项目/2026/报告/summary-copy.md"),
+            StorageAddress.Create(volume.Id, "/文档/renamed.md"));
+        Assert.Equal("/文档/renamed.md", moved.Path);
+
+        // Delete file & verify PathNotFound
+        await registry.DeleteAsync(StorageAddress.Create(volume.Id, "/文档/renamed.md"));
+        var ex = await Assert.ThrowsAsync<StorageException>(() =>
+            registry.GetNodeAsync(StorageAddress.Create(volume.Id, "/文档/renamed.md")));
+        Assert.Equal(StorageErrorCode.PathNotFound, ex.ErrorCode);
+    }
+
+    [Fact]
+    public async Task WebDavStorageProvider_BoundedPreview_UsesHttpRangeAndDetectsTruncation()
+    {
+        await using var server = new InMemoryWebDavMockServer();
+        var largeText = new string('A', 4096) + "TAIL_MARKER";
+        server.SeedFile("/big.log", Encoding.UTF8.GetBytes(largeText));
+
+        var registry = new StorageRegistry();
+        var configStore = AppConfigStore.CreateInMemory();
+        using var manager = new CloudVolumeManager(registry, configStore);
+
+        var volume = await manager.MountAsync(new CloudMountRequest
+        {
+            DisplayName = "PreviewDav",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = server.BaseUrl,
+                BucketOrRoot = "/",
+            },
+        });
+
+        var previewService = new FilePreviewService(registry, new StreamContentRegistry());
+        var preview = await previewService.GetPreviewAsync(
+            StorageAddress.Create(volume.Id, "/big.log"),
+            maxTextBytes: 1024);
+
+        Assert.Equal(FilePreviewKind.Text, preview.Kind);
+        Assert.True(preview.Truncated);
+        Assert.Equal(1024, preview.BytesRead);
+        Assert.Equal(new string('A', 1024), preview.TextContent);
+        Assert.True(server.SawRangeRequest);
+    }
+
+    [Fact]
+    public async Task TransferManager_LocalToWebDav_And_WebDavToLocal_CopyAndMove_EndToEnd()
+    {
+        await using var server = new InMemoryWebDavMockServer();
+        var localRoot = Path.Combine(_tempDir, "local-vol");
+        Directory.CreateDirectory(localRoot);
+        var payload = new byte[128 * 1024];
+        Random.Shared.NextBytes(payload);
+        await File.WriteAllBytesAsync(Path.Combine(localRoot, "sample.bin"), payload);
+
+        var registry = new StorageRegistry();
+        registry.Register(new LocalStorageProvider(new LocalDriveSnapshot
+        {
+            VolumeId = "vol-local-test",
+            Name = "LocalTest",
+            RootNativePath = localRoot,
+            FileSystem = "NTFS",
+            DriveType = LocalDriveType.Fixed,
+            TotalBytes = 10L * 1024 * 1024 * 1024,
+            FreeBytes = 5L * 1024 * 1024 * 1024,
+            IsReady = true,
+            IsReadOnly = false,
+        }));
+
+        var configStore = AppConfigStore.CreateInMemory();
+        using var cloudManager = new CloudVolumeManager(registry, configStore);
+        var cloudVol = await cloudManager.MountAsync(new CloudMountRequest
+        {
+            DisplayName = "TransferDav",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = server.BaseUrl,
+                BucketOrRoot = "/",
+            },
+        });
+
+        using var transferManager = new TransferManager(registry);
+
+        // 1. Local -> WebDAV upload
+        var uploadTask = await transferManager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.Create("vol-local-test", "/sample.bin"),
+            Destination = StorageAddress.Create(cloudVol.Id, "/uploaded.bin"),
+            Operation = TransferOperationKind.Copy,
+        });
+        var completedUpload = await WaitForTransferTerminalAsync(transferManager, uploadTask.Id);
+        Assert.Equal(TransferTaskStatus.Completed, completedUpload.Status);
+        Assert.Contains("上传", completedUpload.ProtocolHint);
+
+        // 2. WebDAV -> Local download
+        var downloadTask = await transferManager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.Create(cloudVol.Id, "/uploaded.bin"),
+            Destination = StorageAddress.Create("vol-local-test", "/downloaded.bin"),
+            Operation = TransferOperationKind.Copy,
+        });
+        var completedDownload = await WaitForTransferTerminalAsync(transferManager, downloadTask.Id);
+        Assert.Equal(TransferTaskStatus.Completed, completedDownload.Status);
+        Assert.Contains("下载", completedDownload.ProtocolHint);
+
+        var downloadedBytes = await File.ReadAllBytesAsync(Path.Combine(localRoot, "downloaded.bin"));
+        Assert.Equal(payload, downloadedBytes);
+    }
+
+    [Fact]
+    public async Task BridgeDispatcher_WebLoginCapture_EncryptsSecretsAndMountsWithCookieAndToken_AndReconnects()
+    {
+        const string expectedToken = "eyJhbGciOiJIUzI1NiJ9.mock-alist-jwt-token";
+        const string expectedCookie = "BDUSS=secret-bduss-value; STOKEN=secret-stoken";
+
+        await using var server = new InMemoryWebDavMockServer(
+            requiredBearerToken: expectedToken,
+            requiredCookieSubstring: "BDUSS=secret-bduss-value");
+        server.SeedFile("/welcome.txt", Encoding.UTF8.GetBytes("hello from web-login cloud"));
+
+        var configPath = Path.Combine(_tempDir, "config.json");
+        var configStore = new AppConfigStore(configPath, new Base64TestSecretProtector());
+        var fakeBroker = new FakeWebLoginBroker(new WebLoginCaptureOutput
+        {
+            Cancelled = false,
+            FinalUrl = "https://pan.baidu.com/disk/main",
+            AccountHint = "tester@baidu",
+            BearerToken = expectedToken,
+            CookieHeader = expectedCookie,
+            CookieCount = 2,
+            Message = "登录成功",
+        });
+
+        using var dispatcher = new BridgeDispatcher(
+            appConfigStore: configStore,
+            webLoginBroker: fakeBroker);
+
+        // 1. Fetch presets
+        var presetsResp = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("1"),
+            Method = "cloud.getPresets",
+        });
+        Assert.Null(presetsResp.Error);
+
+        // 2. Run in-app web login capture via RPC
+        var loginResp = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("2"),
+            Method = "cloud.webLogin.start",
+            Params = JsonSerializer.SerializeToElement(new
+            {
+                presetId = "baidu",
+                loginUrl = "https://pan.baidu.com/",
+                targetEndpoint = server.BaseUrl,
+            }),
+        });
+        Assert.Null(loginResp.Error);
+        var loginResult = Assert.IsType<CloudWebLoginResult>(loginResp.Result);
+        Assert.True(loginResult.Captured);
+        Assert.True(loginResult.HasBearerToken);
+        Assert.True(loginResult.HasCookie);
+        Assert.False(string.IsNullOrWhiteSpace(loginResult.CredentialKey));
+
+        // Ensure plaintext secrets are NEVER written to config.json on disk.
+        var rawConfigOnDisk = await File.ReadAllTextAsync(configPath);
+        Assert.DoesNotContain(expectedToken, rawConfigOnDisk);
+        Assert.DoesNotContain("secret-bduss-value", rawConfigOnDisk);
+
+        // 3. Test connection using ONLY the DPAPI credentialKey
+        var testResp = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("3"),
+            Method = "cloud.testConnection",
+            Params = JsonSerializer.SerializeToElement(new
+            {
+                config = new
+                {
+                    provider = "WebDAV",
+                    endpoint = server.BaseUrl,
+                    bucketOrRoot = "/",
+                },
+                credentialKey = loginResult.CredentialKey,
+            }),
+        });
+        Assert.Null(testResp.Error);
+        var testResult = Assert.IsType<CloudTestConnectionResult>(testResp.Result);
+        Assert.True(testResult.Reachable);
+
+        // 4. Mount using ONLY credentialKey
+        var mountResp = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("4"),
+            Method = "cloud.mount",
+            Params = JsonSerializer.SerializeToElement(new
+            {
+                displayName = "百度网盘",
+                config = new
+                {
+                    provider = "WebDAV",
+                    endpoint = server.BaseUrl,
+                    bucketOrRoot = "/",
+                },
+                credentialKey = loginResult.CredentialKey,
+            }),
+        });
+        Assert.Null(mountResp.Error);
+        var mountedVol = Assert.IsType<StorageVolumeDto>(mountResp.Result);
+        Assert.Equal("百度网盘", mountedVol.Name);
+
+        // 5. Unmount (keep saved) and reconnect seamlessly using persisted DPAPI credential
+        var unmountResp = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("5"),
+            Method = "cloud.unmount",
+            Params = JsonSerializer.SerializeToElement(new { volumeId = mountedVol.Id, removeSaved = false }),
+        });
+        Assert.Null(unmountResp.Error);
+
+        var reconnectResp = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("6"),
+            Method = "cloud.reconnect",
+            Params = JsonSerializer.SerializeToElement(new { volumeId = mountedVol.Id }),
+        });
+        Assert.Null(reconnectResp.Error);
+        var reconnectedVol = Assert.IsType<StorageVolumeDto>(reconnectResp.Result);
+        Assert.Equal(mountedVol.Id, reconnectedVol.Id);
+
+        // 6. Unmount with removeSaved=true cleans up saved mount AND encrypted credential
+        var removeResp = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("7"),
+            Method = "cloud.unmount",
+            Params = JsonSerializer.SerializeToElement(new { volumeId = mountedVol.Id, removeSaved = true }),
+        });
+        Assert.Null(removeResp.Error);
+        Assert.Empty(configStore.GetSnapshot().SavedCloudMounts);
+        Assert.False(configStore.HasCredential(loginResult.CredentialKey!));
+    }
+
+    private static async Task<TransferTaskDto> WaitForTransferTerminalAsync(TransferManager manager, string taskId)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var task = manager.GetTask(taskId);
+            if (task.Status is TransferTaskStatus.Completed or TransferTaskStatus.Failed or TransferTaskStatus.Cancelled)
+            {
+                return task;
+            }
+
+            await Task.Delay(25);
+        }
+
+        throw new TimeoutException($"Transfer task '{taskId}' did not complete in time.");
+    }
+
+    private sealed class FakeWebLoginBroker : IWebLoginBroker
+    {
+        private readonly WebLoginCaptureOutput _output;
+
+        public FakeWebLoginBroker(WebLoginCaptureOutput output)
+        {
+            _output = output;
+        }
+
+        public bool IsSupported => true;
+
+        public Task<WebLoginCaptureOutput> CaptureAsync(
+            CloudWebLoginRequest request,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(_output);
+    }
+
+    private sealed class Base64TestSecretProtector : ISecretProtector
+    {
+        public string Scheme => "test-obfuscated";
+
+        public string Protect(string plaintext)
+        {
+            var bytes = Encoding.UTF8.GetBytes(plaintext);
+            for (var i = 0; i < bytes.Length; i++)
+            {
+                bytes[i] ^= 0x5A;
+            }
+
+            return Convert.ToBase64String(bytes);
+        }
+
+        public string Unprotect(string protectedData)
+        {
+            var bytes = Convert.FromBase64String(protectedData);
+            for (var i = 0; i < bytes.Length; i++)
+            {
+                bytes[i] ^= 0x5A;
+            }
+
+            return Encoding.UTF8.GetString(bytes);
+        }
+    }
+
+    /// <summary>
+    /// Lightweight in-process RFC 4918 WebDAV server for integration testing without external dependencies.
+    /// </summary>
+    private sealed class InMemoryWebDavMockServer : IAsyncDisposable
+    {
+        private sealed class DavNode
+        {
+            public bool IsDir { get; init; }
+            public byte[] Content { get; set; } = Array.Empty<byte>();
+            public DateTimeOffset ModifiedAt { get; set; } = DateTimeOffset.UtcNow;
+            public string Etag { get; set; } = Guid.NewGuid().ToString("N")[..12];
+        }
+
+        private readonly HttpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task _loopTask;
+        private readonly ConcurrentDictionary<string, DavNode> _nodes = new(StringComparer.Ordinal);
+        private readonly (string User, string Pass)? _requiredBasicAuth;
+        private readonly string? _requiredBearerToken;
+        private readonly string? _requiredCookieSubstring;
+
+        public string BaseUrl { get; }
+        public bool SawRangeRequest { get; private set; }
+
+        public InMemoryWebDavMockServer(
+            (string User, string Pass)? requiredBasicAuth = null,
+            string? requiredBearerToken = null,
+            string? requiredCookieSubstring = null)
+        {
+            _requiredBasicAuth = requiredBasicAuth;
+            _requiredBearerToken = requiredBearerToken;
+            _requiredCookieSubstring = requiredCookieSubstring;
+
+            _nodes["/"] = new DavNode { IsDir = true };
+
+            var port = GetFreePort();
+            BaseUrl = $"http://127.0.0.1:{port}/dav";
+            _listener = new HttpListener();
+            _listener.Prefixes.Add($"http://127.0.0.1:{port}/dav/");
+            _listener.Start();
+            _loopTask = Task.Run(() => ServeLoopAsync(_cts.Token));
+        }
+
+        public void SeedDirectory(string path)
+        {
+            _nodes[StoragePath.Normalize(path)] = new DavNode { IsDir = true };
+        }
+
+        public void SeedFile(string path, byte[] data)
+        {
+            var normalized = StoragePath.Normalize(path);
+            var parent = StoragePath.GetParentPath(normalized);
+            if (!string.IsNullOrEmpty(parent) && parent != "/")
+            {
+                SeedDirectory(parent);
+            }
+
+            _nodes[normalized] = new DavNode
+            {
+                IsDir = false,
+                Content = data,
+                ModifiedAt = DateTimeOffset.UtcNow,
+                Etag = Convert.ToHexString(MD5.HashData(data)).ToLowerInvariant(),
+            };
+        }
+
+        private async Task ServeLoopAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                HttpListenerContext ctx;
+                try
+                {
+                    ctx = await _listener.GetContextAsync().WaitAsync(ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    break;
+                }
+
+                try
+                {
+                    await HandleRequestAsync(ctx).ConfigureAwait(false);
+                }
+                catch
+                {
+                    try
+                    {
+                        ctx.Response.StatusCode = 500;
+                        ctx.Response.Close();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
+        private async Task HandleRequestAsync(HttpListenerContext ctx)
+        {
+            var req = ctx.Request;
+            var resp = ctx.Response;
+
+            if (!IsAuthorized(req))
+            {
+                resp.StatusCode = 401;
+                resp.Close();
+                return;
+            }
+
+            var relPath = ExtractRelativePath(req.Url!.AbsolutePath);
+            var method = req.HttpMethod.ToUpperInvariant();
+
+            switch (method)
+            {
+                case "PROPFIND":
+                    await HandlePropfindAsync(req, resp, relPath).ConfigureAwait(false);
+                    break;
+                case "GET":
+                    await HandleGetAsync(req, resp, relPath).ConfigureAwait(false);
+                    break;
+                case "PUT":
+                    await HandlePutAsync(req, resp, relPath).ConfigureAwait(false);
+                    break;
+                case "MKCOL":
+                    HandleMkcol(resp, relPath);
+                    break;
+                case "MOVE":
+                    HandleMoveOrCopy(req, resp, relPath, isMove: true);
+                    break;
+                case "COPY":
+                    HandleMoveOrCopy(req, resp, relPath, isMove: false);
+                    break;
+                case "DELETE":
+                    HandleDelete(resp, relPath);
+                    break;
+                default:
+                    resp.StatusCode = 405;
+                    resp.Close();
+                    break;
+            }
+        }
+
+        private bool IsAuthorized(HttpListenerRequest req)
+        {
+            if (_requiredBasicAuth is { } basic)
+            {
+                var auth = req.Headers["Authorization"];
+                var expected = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes($"{basic.User}:{basic.Pass}"));
+                if (!string.Equals(auth, expected, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(_requiredBearerToken))
+            {
+                var auth = req.Headers["Authorization"];
+                if (!string.Equals(auth, $"Bearer {_requiredBearerToken}", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(_requiredCookieSubstring))
+            {
+                var cookie = req.Headers["Cookie"] ?? string.Empty;
+                if (!cookie.Contains(_requiredCookieSubstring, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private async Task HandlePropfindAsync(HttpListenerRequest req, HttpListenerResponse resp, string relPath)
+        {
+            if (!_nodes.TryGetValue(relPath, out var target))
+            {
+                resp.StatusCode = 404;
+                resp.Close();
+                return;
+            }
+
+            var depth = req.Headers["Depth"] ?? "1";
+            XNamespace dav = "DAV:";
+            var responses = new List<XElement> { BuildResponseElement(dav, relPath, target) };
+
+            if (depth != "0" && target.IsDir)
+            {
+                foreach (var kv in _nodes.OrderBy(k => k.Key, StringComparer.Ordinal))
+                {
+                    if (kv.Key == relPath) continue;
+                    var parent = StoragePath.GetParentPath(kv.Key) ?? "/";
+                    if (string.Equals(parent, relPath, StringComparison.Ordinal))
+                    {
+                        responses.Add(BuildResponseElement(dav, kv.Key, kv.Value));
+                    }
+                }
+            }
+
+            var doc = new XDocument(new XElement(dav + "multistatus", responses));
+            var bytes = Encoding.UTF8.GetBytes(doc.ToString(SaveOptions.DisableFormatting));
+            resp.StatusCode = 207;
+            resp.ContentType = "application/xml; charset=utf-8";
+            resp.Headers["DAV"] = "1, 2";
+            resp.ContentLength64 = bytes.Length;
+            await resp.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
+            resp.Close();
+        }
+
+        private static XElement BuildResponseElement(XNamespace dav, string relPath, DavNode node)
+        {
+            var encodedSegments = StoragePath.IsRoot(relPath)
+                ? string.Empty
+                : string.Join("/", StoragePath.GetSegments(relPath).Select(Uri.EscapeDataString));
+            var href = StoragePath.IsRoot(relPath)
+                ? "/dav/"
+                : $"/dav/{encodedSegments}{(node.IsDir ? "/" : "")}";
+
+            var prop = new XElement(dav + "prop",
+                new XElement(dav + "displayname", StoragePath.IsRoot(relPath) ? "dav" : StoragePath.GetFileName(relPath)),
+                new XElement(dav + "resourcetype", node.IsDir ? new XElement(dav + "collection") : null),
+                new XElement(dav + "getlastmodified", node.ModifiedAt.UtcDateTime.ToString("R")),
+                new XElement(dav + "creationdate", node.ModifiedAt.UtcDateTime.ToString("O")),
+                new XElement(dav + "getetag", $"\"{node.Etag}\""));
+
+            if (node.IsDir)
+            {
+                if (StoragePath.IsRoot(relPath))
+                {
+                    prop.Add(new XElement(dav + "quota-used-bytes", "1048576"));
+                    prop.Add(new XElement(dav + "quota-available-bytes", "10737418240"));
+                }
+            }
+            else
+            {
+                prop.Add(new XElement(dav + "getcontentlength", node.Content.Length));
+            }
+
+            return new XElement(dav + "response",
+                new XElement(dav + "href", href),
+                new XElement(dav + "propstat",
+                    prop,
+                    new XElement(dav + "status", "HTTP/1.1 200 OK")));
+        }
+
+        private async Task HandleGetAsync(HttpListenerRequest req, HttpListenerResponse resp, string relPath)
+        {
+            if (!_nodes.TryGetValue(relPath, out var node) || node.IsDir)
+            {
+                resp.StatusCode = 404;
+                resp.Close();
+                return;
+            }
+
+            var data = node.Content;
+            var rangeHeader = req.Headers["Range"];
+            if (!string.IsNullOrWhiteSpace(rangeHeader) && rangeHeader.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+            {
+                SawRangeRequest = true;
+                var parts = rangeHeader["bytes=".Length..].Split('-', 2);
+                var start = int.TryParse(parts[0], out var s) ? Math.Max(0, s) : 0;
+                var end = parts.Length > 1 && int.TryParse(parts[1], out var e)
+                    ? Math.Min(data.Length - 1, e)
+                    : data.Length - 1;
+                var len = Math.Max(0, end - start + 1);
+                resp.StatusCode = 206;
+                resp.ContentLength64 = len;
+                if (len > 0)
+                {
+                    await resp.OutputStream.WriteAsync(data.AsMemory(start, len)).ConfigureAwait(false);
+                }
+
+                resp.Close();
+                return;
+            }
+
+            resp.StatusCode = 200;
+            resp.ContentLength64 = data.Length;
+            await resp.OutputStream.WriteAsync(data).ConfigureAwait(false);
+            resp.Close();
+        }
+
+        private async Task HandlePutAsync(HttpListenerRequest req, HttpListenerResponse resp, string relPath)
+        {
+            if (string.Equals(req.Headers["If-None-Match"], "*", StringComparison.Ordinal) &&
+                _nodes.ContainsKey(relPath))
+            {
+                resp.StatusCode = 412;
+                resp.Close();
+                return;
+            }
+
+            using var ms = new MemoryStream();
+            await req.InputStream.CopyToAsync(ms).ConfigureAwait(false);
+            var bytes = ms.ToArray();
+            var existed = _nodes.ContainsKey(relPath);
+            _nodes[relPath] = new DavNode
+            {
+                IsDir = false,
+                Content = bytes,
+                ModifiedAt = DateTimeOffset.UtcNow,
+                Etag = Convert.ToHexString(MD5.HashData(bytes)).ToLowerInvariant(),
+            };
+
+            resp.StatusCode = existed ? 204 : 201;
+            resp.Close();
+        }
+
+        private void HandleMkcol(HttpListenerResponse resp, string relPath)
+        {
+            if (_nodes.ContainsKey(relPath))
+            {
+                resp.StatusCode = 405;
+                resp.Close();
+                return;
+            }
+
+            var parent = StoragePath.GetParentPath(relPath) ?? "/";
+            if (!_nodes.ContainsKey(parent))
+            {
+                resp.StatusCode = 409;
+                resp.Close();
+                return;
+            }
+
+            _nodes[relPath] = new DavNode { IsDir = true, ModifiedAt = DateTimeOffset.UtcNow };
+            resp.StatusCode = 201;
+            resp.Close();
+        }
+
+        private void HandleMoveOrCopy(HttpListenerRequest req, HttpListenerResponse resp, string sourceRel, bool isMove)
+        {
+            if (!_nodes.TryGetValue(sourceRel, out var sourceNode))
+            {
+                resp.StatusCode = 404;
+                resp.Close();
+                return;
+            }
+
+            var destHeader = req.Headers["Destination"];
+            if (string.IsNullOrWhiteSpace(destHeader) || !Uri.TryCreate(destHeader, UriKind.Absolute, out var destUri))
+            {
+                resp.StatusCode = 400;
+                resp.Close();
+                return;
+            }
+
+            var destRel = ExtractRelativePath(destUri.AbsolutePath);
+            var overwrite = !string.Equals(req.Headers["Overwrite"], "F", StringComparison.OrdinalIgnoreCase);
+            if (!overwrite && _nodes.ContainsKey(destRel))
+            {
+                resp.StatusCode = 412;
+                resp.Close();
+                return;
+            }
+
+            var existed = _nodes.ContainsKey(destRel);
+            _nodes[destRel] = new DavNode
+            {
+                IsDir = sourceNode.IsDir,
+                Content = sourceNode.Content.ToArray(),
+                ModifiedAt = DateTimeOffset.UtcNow,
+                Etag = sourceNode.Etag,
+            };
+
+            if (isMove)
+            {
+                _nodes.TryRemove(sourceRel, out _);
+            }
+
+            resp.StatusCode = existed ? 204 : 201;
+            resp.Close();
+        }
+
+        private void HandleDelete(HttpListenerResponse resp, string relPath)
+        {
+            if (!_nodes.TryRemove(relPath, out _))
+            {
+                resp.StatusCode = 404;
+                resp.Close();
+                return;
+            }
+
+            var prefix = relPath + "/";
+            foreach (var key in _nodes.Keys.ToArray())
+            {
+                if (key.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    _nodes.TryRemove(key, out _);
+                }
+            }
+
+            resp.StatusCode = 204;
+            resp.Close();
+        }
+
+        private static string ExtractRelativePath(string absolutePath)
+        {
+            var decoded = Uri.UnescapeDataString(absolutePath);
+            if (decoded.Equals("/dav", StringComparison.OrdinalIgnoreCase) ||
+                decoded.Equals("/dav/", StringComparison.OrdinalIgnoreCase))
+            {
+                return "/";
+            }
+
+            if (decoded.StartsWith("/dav/", StringComparison.OrdinalIgnoreCase))
+            {
+                return StoragePath.Normalize(decoded[4..]);
+            }
+
+            return StoragePath.Normalize(decoded);
+        }
+
+        private static int GetFreePort()
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            return ((IPEndPoint)listener.LocalEndpoint).Port;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            try
+            {
+                _listener.Stop();
+                _listener.Close();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                await _loopTask.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+
+            _cts.Dispose();
+        }
+    }
+}

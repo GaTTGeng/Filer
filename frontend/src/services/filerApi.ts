@@ -12,6 +12,12 @@ import {
   AppConfigSnapshot,
   ClientErrorReport,
   CloudMountConfig,
+  CloudMountRequest,
+  CloudPresetsResponse,
+  CloudTestConnectionRequest,
+  CloudTestConnectionResult,
+  CloudWebLoginRequest,
+  CloudWebLoginResult,
   ConflictResolution,
   CreateDirectoryOptions,
   CreateFileOptions,
@@ -34,6 +40,7 @@ import {
   PersistedPathEntry,
   RecycleBinInfo,
   ResolvePersistedPathsResult,
+  SavedCloudMount,
   SavedNfsMount,
   SessionState,
   StorageAddress,
@@ -1417,6 +1424,163 @@ export class FilerApiService {
   };
 
   readonly cloud = {
+    getPresets: async (): Promise<CloudPresetsResponse> => {
+      if (this.isDemoMode) {
+        return {
+          webLoginSupported: true,
+          presets: [
+            {
+              id: 'baidu',
+              name: '百度网盘',
+              badge: '推荐',
+              description: '登录百度账号后自动连接云盘',
+              defaultDisplayName: '百度网盘',
+              defaultEndpoint: 'http://127.0.0.1:5244/dav/baidu',
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://pan.baidu.com/',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['BDUSS', 'STOKEN'],
+              captureTokenKeys: ['token', 'access_token'],
+            },
+            {
+              id: 'aliyun',
+              name: '阿里云盘',
+              badge: '常用',
+              description: '登录阿里云盘账号后自动连接',
+              defaultDisplayName: '阿里云盘',
+              defaultEndpoint: 'http://127.0.0.1:5244/dav/aliyun',
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://www.alipan.com/sign/in',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['token', 'session'],
+              captureTokenKeys: ['token', 'access_token'],
+            },
+            {
+              id: 'onedrive',
+              name: 'OneDrive',
+              badge: '常用',
+              description: '登录 Microsoft 账号后自动连接',
+              defaultDisplayName: 'OneDrive',
+              defaultEndpoint: 'http://127.0.0.1:5244/dav/onedrive',
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://onedrive.live.com/',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['FedAuth', 'rtFa'],
+              captureTokenKeys: ['token', 'access_token'],
+            },
+            {
+              id: 'jianguoyun',
+              name: '坚果云',
+              badge: '直连',
+              description: '登录坚果云账号后连接云盘',
+              defaultDisplayName: '坚果云',
+              defaultEndpoint: 'https://dav.jianguoyun.com/dav',
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://www.jianguoyun.com/d/login',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['session'],
+              captureTokenKeys: ['token'],
+            },
+            {
+              id: 'nextcloud',
+              name: 'Nextcloud',
+              badge: '私有云',
+              description: '登录私有云盘账号后自动连接',
+              defaultDisplayName: 'Nextcloud',
+              defaultEndpoint: 'https://cloud.example.com/remote.php/dav/files/username',
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://cloud.example.com/login',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['nc_token'],
+              captureTokenKeys: ['token'],
+            },
+            {
+              id: 'webdav',
+              name: 'WebDAV',
+              badge: '自定义',
+              description: '连接任意 WebDAV 网盘或 NAS',
+              defaultDisplayName: 'WebDAV 云盘',
+              defaultEndpoint: 'https://dav.example.com/dav',
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://dav.example.com/',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: [],
+              captureTokenKeys: ['token'],
+            },
+          ],
+        };
+      }
+      return hostBridge.cloud.getPresets();
+    },
+    startWebLogin: async (request: CloudWebLoginRequest): Promise<CloudWebLoginResult> => {
+      if (this.isDemoMode) {
+        return {
+          captured: true,
+          cancelled: false,
+          credentialKey: `demo-cred-${request.presetId || 'webdav'}`,
+          accountHint: 'demo@cloud.local',
+          hasBearerToken: true,
+          hasCookie: true,
+          cookieCount: 2,
+          finalUrl: request.loginUrl,
+          message: '登录成功',
+        };
+      }
+      return hostBridge.cloud.startWebLogin(request);
+    },
+    testConnection: async (
+      request: CloudTestConnectionRequest
+    ): Promise<CloudTestConnectionResult> => {
+      if (this.isDemoMode) {
+        return {
+          reachable: true,
+          provider: request.config.provider || 'WebDAV',
+          endpoint: request.config.endpoint,
+          rootPath: request.config.bucketOrRoot || '/',
+          totalBytes: 2 * 1024 * 1024 * 1024 * 1024,
+          usedBytes: 320 * 1024 * 1024 * 1024,
+          message: '连接测试通过',
+        };
+      }
+      return hostBridge.cloud.testConnection(request);
+    },
+    mount: async (request: CloudMountRequest): Promise<StorageVolume> => {
+      if (this.isDemoMode) {
+        return this.demo.mountCloud(
+          request.displayName || request.config.provider || '云盘',
+          request.config
+        );
+      }
+      return hostBridge.cloud.mount(request);
+    },
+    unmount: async (
+      volumeId: string,
+      removeSaved: boolean = false
+    ): Promise<{ unmounted: boolean; volumeId: string }> => {
+      if (this.isDemoMode) {
+        return this.demo.unmountVolume(volumeId);
+      }
+      return hostBridge.cloud.unmount(volumeId, removeSaved);
+    },
+    reconnect: async (volumeId: string): Promise<StorageVolume> => {
+      if (this.isDemoMode) {
+        const vol = this.demo.getVolume(volumeId);
+        return { ...vol, mounted: true, connectionState: 'connected' };
+      }
+      return hostBridge.cloud.reconnect(volumeId);
+    },
+    refreshQuota: async (volumeId: string): Promise<StorageVolume> => {
+      if (this.isDemoMode) {
+        return this.demo.getVolume(volumeId);
+      }
+      return hostBridge.cloud.refreshQuota(volumeId);
+    },
     mountDemo: (displayName: string, config: CloudMountConfig): StorageVolume => {
       return this.demo.mountCloud(displayName, config);
     },
@@ -1484,6 +1648,7 @@ export class FilerApiService {
         rememberWindowBounds: true,
       },
       savedNfsMounts: [],
+      savedCloudMounts: [],
       favorites: [],
       recents: [],
       session: { tabs: [], activeTabIndex: 0 },
@@ -1586,6 +1751,30 @@ export class FilerApiService {
         return { removed, volumeId };
       }
       return hostBridge.appConfig.removeNfsMount(volumeId);
+    },
+    saveCloudMount: async (mount: SavedCloudMount): Promise<SavedCloudMount[]> => {
+      if (this.isDemoMode) {
+        const current = this.getDemoConfig();
+        const existing = current.savedCloudMounts ?? [];
+        const filtered = existing.filter((m) => m.volumeId !== mount.volumeId);
+        const nextMounts = [...filtered, mount];
+        this.saveDemoConfig({ ...current, savedCloudMounts: nextMounts });
+        return nextMounts;
+      }
+      return hostBridge.appConfig.saveCloudMount(mount);
+    },
+    removeCloudMount: async (
+      volumeId: string
+    ): Promise<{ removed: boolean; volumeId: string }> => {
+      if (this.isDemoMode) {
+        const current = this.getDemoConfig();
+        const existing = current.savedCloudMounts ?? [];
+        const nextMounts = existing.filter((m) => m.volumeId !== volumeId);
+        const removed = nextMounts.length !== existing.length;
+        this.saveDemoConfig({ ...current, savedCloudMounts: nextMounts });
+        return { removed, volumeId };
+      }
+      return hostBridge.appConfig.removeCloudMount(volumeId);
     },
     setFavorites: async (entries: PersistedPathEntry[]): Promise<PersistedPathEntry[]> => {
       if (this.isDemoMode) {

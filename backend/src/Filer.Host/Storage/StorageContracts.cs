@@ -150,6 +150,8 @@ public sealed record CloudMountConfigDto
     public string BucketOrRoot { get; init; } = StoragePath.Root;
     public string Account { get; init; } = string.Empty;
     public string SyncMode { get; init; } = "直连挂载";
+    public bool ReadOnly { get; init; }
+    public bool AllowInsecureTls { get; init; }
 }
 
 [JsonConverter(typeof(CamelCaseEnumJsonConverter<LocalDriveType>))]

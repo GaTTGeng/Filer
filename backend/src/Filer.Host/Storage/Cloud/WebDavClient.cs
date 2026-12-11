@@ -1,0 +1,956 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Xml.Linq;
+
+namespace Filer.Host.Storage.Cloud;
+
+internal sealed record WebDavResourceEntry
+{
+    public string Href { get; init; } = string.Empty;
+    public string NormalizedRemotePath { get; init; } = StoragePath.Root;
+    public string Name { get; init; } = string.Empty;
+    public bool IsCollection { get; init; }
+    public long SizeBytes { get; init; }
+    public DateTimeOffset ModifiedAt { get; init; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
+    public string? Etag { get; init; }
+    public string? ContentType { get; init; }
+    public long? QuotaUsedBytes { get; init; }
+    public long? QuotaAvailableBytes { get; init; }
+}
+
+/// <summary>
+/// RFC 4918 WebDAV HTTP client supporting PROPFIND (Depth 0/1), GET (streaming + Range),
+/// PUT (streaming), MKCOL, MOVE, COPY, DELETE, Basic/Bearer/Anonymous auth, and optional self-signed TLS.
+/// Compatible with AList/OpenList, Jianguoyun, Nextcloud, OwnCloud, Synology/fnOS NAS, and Apache/Nginx DAV.
+/// </summary>
+internal sealed class WebDavClient : IDisposable
+{
+    private static readonly HttpMethod PropfindMethod = new("PROPFIND");
+    private static readonly HttpMethod MkcolMethod = new("MKCOL");
+    private static readonly HttpMethod MoveMethod = new("MOVE");
+    private static readonly HttpMethod CopyMethod = new("COPY");
+
+    private const string PropfindRequestBody =
+        """
+        <?xml version="1.0" encoding="utf-8"?>
+        <D:propfind xmlns:D="DAV:">
+          <D:prop>
+            <D:displayname/>
+            <D:resourcetype/>
+            <D:getcontentlength/>
+            <D:getlastmodified/>
+            <D:creationdate/>
+            <D:getetag/>
+            <D:getcontenttype/>
+            <D:quota-used-bytes/>
+            <D:quota-available-bytes/>
+          </D:prop>
+        </D:propfind>
+        """;
+
+    private readonly HttpClient _httpClient;
+    private readonly bool _ownsHttpClient;
+    private readonly Uri _baseUri;
+    private readonly string _basePathPrefix;
+    private readonly string _volumeId;
+    private readonly AuthenticationHeaderValue? _authHeader;
+    private readonly string? _cookieHeader;
+    private bool _disposed;
+
+    public Uri BaseUri => _baseUri;
+
+    public WebDavClient(
+        string volumeId,
+        CloudMountConfigDto config,
+        CloudCredentialPayload credentials,
+        HttpClient? httpClient = null)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(credentials);
+
+        _volumeId = volumeId;
+        _baseUri = ValidateAndNormalizeEndpoint(config.Endpoint, volumeId);
+        _basePathPrefix = NormalizeUriPath(_baseUri.AbsolutePath);
+        _authHeader = BuildAuthHeader(credentials);
+        _cookieHeader = string.IsNullOrWhiteSpace(credentials.CookieHeader)
+            ? null
+            : credentials.CookieHeader.Trim();
+
+        if (httpClient is not null)
+        {
+            _httpClient = httpClient;
+            _ownsHttpClient = false;
+        }
+        else
+        {
+            var handler = new HttpClientHandler
+            {
+                AllowAutoRedirect = true,
+                UseCookies = false,
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            };
+
+            if (config.AllowInsecureTls)
+            {
+                handler.ServerCertificateCustomValidationCallback =
+                    HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
+            }
+
+            _httpClient = new HttpClient(handler, disposeHandler: true)
+            {
+                Timeout = TimeSpan.FromSeconds(60),
+            };
+            _ownsHttpClient = true;
+        }
+    }
+
+    public static Uri ValidateAndNormalizeEndpoint(string? endpoint, string? volumeId = null)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "请填写 WebDAV 服务地址（例如 https://dav.example.com/dav 或 http://192.168.1.10:5244/dav）。",
+                volumeId: volumeId);
+        }
+
+        var trimmed = endpoint.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                $"无效的 WebDAV 地址 '{trimmed}'，必须以 http:// 或 https:// 开头。",
+                volumeId: volumeId);
+        }
+
+        var builder = new UriBuilder(uri);
+        if (!builder.Path.EndsWith("/", StringComparison.Ordinal))
+        {
+            builder.Path += "/";
+        }
+
+        return builder.Uri;
+    }
+
+    public async Task<(WebDavResourceEntry Self, string? ServerBanner)> ProbeRootAsync(
+        string remoteRootPath,
+        CancellationToken cancellationToken = default)
+    {
+        var requestUri = BuildResourceUri(remoteRootPath, isDirectoryHint: true);
+        using var response = await SendAsync(
+            () => CreatePropfindRequest(requestUri, depth: "0"),
+            remoteRootPath,
+            cancellationToken).ConfigureAwait(false);
+
+        if (response.StatusCode != HttpStatusCode.MultiStatus && !response.IsSuccessStatusCode)
+        {
+            throw MapHttpStatusToStorageException(response.StatusCode, $"WebDAV 连接探测失败", remoteRootPath);
+        }
+
+        var serverBanner = response.Headers.Server?.ToString();
+        if (string.IsNullOrWhiteSpace(serverBanner) && response.Headers.TryGetValues("DAV", out var davValues))
+        {
+            serverBanner = $"DAV {string.Join(", ", davValues)}";
+        }
+
+        var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var entries = ParseMultistatus(xml, _basePathPrefix);
+        var normalizedTarget = StoragePath.Normalize(remoteRootPath);
+        var self = entries.FirstOrDefault(e => string.Equals(e.NormalizedRemotePath, normalizedTarget, StringComparison.Ordinal))
+            ?? entries.FirstOrDefault()
+            ?? new WebDavResourceEntry
+            {
+                NormalizedRemotePath = normalizedTarget,
+                Name = StoragePath.IsRoot(normalizedTarget) ? "/" : StoragePath.GetFileName(normalizedTarget),
+                IsCollection = true,
+            };
+
+        if (!self.IsCollection)
+        {
+            throw new StorageException(
+                StorageErrorCode.NotADirectory,
+                $"WebDAV 根目录 '{remoteRootPath}' 不是一个集合目录（Collection）。",
+                _volumeId,
+                remoteRootPath);
+        }
+
+        return (self, serverBanner);
+    }
+
+    public async Task<WebDavResourceEntry?> TryGetEntryAsync(
+        string remotePath,
+        CancellationToken cancellationToken = default)
+    {
+        var normalized = StoragePath.Normalize(remotePath);
+        var requestUri = BuildResourceUri(normalized, isDirectoryHint: StoragePath.IsRoot(normalized));
+        using var response = await SendAsync(
+            () => CreatePropfindRequest(requestUri, depth: "0"),
+            normalized,
+            cancellationToken).ConfigureAwait(false);
+
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        if (response.StatusCode != HttpStatusCode.MultiStatus && !response.IsSuccessStatusCode)
+        {
+            throw MapHttpStatusToStorageException(response.StatusCode, $"获取 WebDAV 属性失败", normalized);
+        }
+
+        var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var entries = ParseMultistatus(xml, _basePathPrefix);
+        return entries.FirstOrDefault(e => string.Equals(e.NormalizedRemotePath, normalized, StringComparison.Ordinal))
+            ?? entries.FirstOrDefault();
+    }
+
+    public async Task<IReadOnlyList<WebDavResourceEntry>> ListDirectoryAsync(
+        string remoteDirPath,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedDir = StoragePath.Normalize(remoteDirPath);
+        var requestUri = BuildResourceUri(normalizedDir, isDirectoryHint: true);
+        using var response = await SendAsync(
+            () => CreatePropfindRequest(requestUri, depth: "1"),
+            normalizedDir,
+            cancellationToken).ConfigureAwait(false);
+
+        if (response.StatusCode != HttpStatusCode.MultiStatus && !response.IsSuccessStatusCode)
+        {
+            throw MapHttpStatusToStorageException(response.StatusCode, $"列出 WebDAV 目录 '{normalizedDir}' 失败", normalizedDir);
+        }
+
+        var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var entries = ParseMultistatus(xml, _basePathPrefix);
+
+        // Filter out the directory self entry so callers only receive direct children.
+        var children = new List<WebDavResourceEntry>(Math.Max(0, entries.Count - 1));
+        foreach (var entry in entries)
+        {
+            if (string.Equals(entry.NormalizedRemotePath, normalizedDir, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            children.Add(entry);
+        }
+
+        return children;
+    }
+
+    public async Task CreateDirectoryAsync(string remotePath, CancellationToken cancellationToken = default)
+    {
+        var normalized = StoragePath.Normalize(remotePath);
+        var requestUri = BuildResourceUri(normalized, isDirectoryHint: true);
+        using var response = await SendAsync(
+            () => CreateRequest(MkcolMethod, requestUri),
+            normalized,
+            cancellationToken).ConfigureAwait(false);
+
+        if (response.IsSuccessStatusCode)
+        {
+            return;
+        }
+
+        if (response.StatusCode == HttpStatusCode.MethodNotAllowed)
+        {
+            throw new StorageException(
+                StorageErrorCode.AlreadyExists,
+                $"目标目录 '{normalized}' 已存在。",
+                _volumeId,
+                normalized);
+        }
+
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"无法创建目录 '{normalized}'：父目录不存在。",
+                _volumeId,
+                normalized);
+        }
+
+        throw MapHttpStatusToStorageException(response.StatusCode, $"创建 WebDAV 目录 '{normalized}' 失败", normalized);
+    }
+
+    public async Task PutStreamAsync(
+        string remotePath,
+        Stream source,
+        bool overwrite,
+        long? expectedLength = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        var normalized = StoragePath.Normalize(remotePath);
+        var requestUri = BuildResourceUri(normalized, isDirectoryHint: false);
+
+        using var request = CreateRequest(HttpMethod.Put, requestUri);
+        if (!overwrite)
+        {
+            request.Headers.TryAddWithoutValidation("If-None-Match", "*");
+        }
+
+        var streamContent = new StreamContent(source, 64 * 1024);
+        streamContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        if (expectedLength.HasValue && expectedLength.Value >= 0)
+        {
+            streamContent.Headers.ContentLength = expectedLength.Value;
+        }
+        else if (source.CanSeek)
+        {
+            streamContent.Headers.ContentLength = Math.Max(0, source.Length - source.Position);
+        }
+
+        request.Content = streamContent;
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new StorageException(
+                StorageErrorCode.NetworkTimeout,
+                $"上传 WebDAV 文件 '{normalized}' 超时。",
+                _volumeId,
+                normalized,
+                retryable: true);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new StorageException(
+                StorageErrorCode.NetworkUnreachable,
+                $"上传 WebDAV 文件 '{normalized}' 失败：{ex.Message}",
+                _volumeId,
+                normalized,
+                retryable: true,
+                innerException: ex);
+        }
+
+        using (response)
+        {
+            if (response.IsSuccessStatusCode)
+            {
+                return;
+            }
+
+            if (response.StatusCode == HttpStatusCode.PreconditionFailed)
+            {
+                throw new StorageException(
+                    StorageErrorCode.AlreadyExists,
+                    $"目标文件 '{normalized}' 已存在。",
+                    _volumeId,
+                    normalized);
+            }
+
+            throw MapHttpStatusToStorageException(response.StatusCode, $"上传 WebDAV 文件 '{normalized}' 失败", normalized);
+        }
+    }
+
+    public async Task<Stream> OpenGetStreamAsync(
+        string remotePath,
+        long? rangeStart = null,
+        long? rangeEnd = null,
+        CancellationToken cancellationToken = default)
+    {
+        var normalized = StoragePath.Normalize(remotePath);
+        var requestUri = BuildResourceUri(normalized, isDirectoryHint: false);
+        var request = CreateRequest(HttpMethod.Get, requestUri);
+        if (rangeStart.HasValue || rangeEnd.HasValue)
+        {
+            request.Headers.Range = new RangeHeaderValue(rangeStart ?? 0, rangeEnd);
+        }
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await _httpClient
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            request.Dispose();
+            throw new StorageException(
+                StorageErrorCode.NetworkTimeout,
+                $"读取 WebDAV 文件 '{normalized}' 超时。",
+                _volumeId,
+                normalized,
+                retryable: true);
+        }
+        catch (HttpRequestException ex)
+        {
+            request.Dispose();
+            throw new StorageException(
+                StorageErrorCode.NetworkUnreachable,
+                $"读取 WebDAV 文件 '{normalized}' 失败：{ex.Message}",
+                _volumeId,
+                normalized,
+                retryable: true,
+                innerException: ex);
+        }
+
+        if (!response.IsSuccessStatusCode)
+        {
+            var status = response.StatusCode;
+            response.Dispose();
+            request.Dispose();
+            throw MapHttpStatusToStorageException(status, $"读取 WebDAV 文件 '{normalized}' 失败", normalized);
+        }
+
+        var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        return new HttpResponseOwnedStream(contentStream, response, request);
+    }
+
+    public async Task MoveAsync(
+        string sourceRemotePath,
+        string destRemotePath,
+        bool overwrite,
+        bool isDirectory,
+        CancellationToken cancellationToken = default)
+    {
+        var normSource = StoragePath.Normalize(sourceRemotePath);
+        var normDest = StoragePath.Normalize(destRemotePath);
+        var sourceUri = BuildResourceUri(normSource, isDirectory);
+        var destUri = BuildResourceUri(normDest, isDirectory);
+
+        using var response = await SendAsync(
+            () =>
+            {
+                var req = CreateRequest(MoveMethod, sourceUri);
+                req.Headers.TryAddWithoutValidation("Destination", destUri.AbsoluteUri);
+                req.Headers.TryAddWithoutValidation("Overwrite", overwrite ? "T" : "F");
+                return req;
+            },
+            normSource,
+            cancellationToken).ConfigureAwait(false);
+
+        if (response.IsSuccessStatusCode)
+        {
+            return;
+        }
+
+        if (response.StatusCode == HttpStatusCode.PreconditionFailed)
+        {
+            throw new StorageException(
+                StorageErrorCode.AlreadyExists,
+                $"目标位置已存在同名项目 '{StoragePath.GetFileName(normDest)}'。",
+                _volumeId,
+                normDest);
+        }
+
+        throw MapHttpStatusToStorageException(response.StatusCode, $"移动/重命名 WebDAV 项目失败", normSource);
+    }
+
+    public async Task CopyAsync(
+        string sourceRemotePath,
+        string destRemotePath,
+        bool overwrite,
+        bool isDirectory,
+        CancellationToken cancellationToken = default)
+    {
+        var normSource = StoragePath.Normalize(sourceRemotePath);
+        var normDest = StoragePath.Normalize(destRemotePath);
+        var sourceUri = BuildResourceUri(normSource, isDirectory);
+        var destUri = BuildResourceUri(normDest, isDirectory);
+
+        using var response = await SendAsync(
+            () =>
+            {
+                var req = CreateRequest(CopyMethod, sourceUri);
+                req.Headers.TryAddWithoutValidation("Destination", destUri.AbsoluteUri);
+                req.Headers.TryAddWithoutValidation("Overwrite", overwrite ? "T" : "F");
+                req.Headers.TryAddWithoutValidation("Depth", "infinity");
+                return req;
+            },
+            normSource,
+            cancellationToken).ConfigureAwait(false);
+
+        if (response.IsSuccessStatusCode)
+        {
+            return;
+        }
+
+        if (response.StatusCode == HttpStatusCode.PreconditionFailed)
+        {
+            throw new StorageException(
+                StorageErrorCode.AlreadyExists,
+                $"目标位置已存在同名项目 '{StoragePath.GetFileName(normDest)}'。",
+                _volumeId,
+                normDest);
+        }
+
+        throw MapHttpStatusToStorageException(response.StatusCode, $"复制 WebDAV 项目失败", normSource);
+    }
+
+    public async Task DeleteAsync(
+        string remotePath,
+        bool isDirectory,
+        CancellationToken cancellationToken = default)
+    {
+        var normalized = StoragePath.Normalize(remotePath);
+        var requestUri = BuildResourceUri(normalized, isDirectory);
+        using var response = await SendAsync(
+            () => CreateRequest(HttpMethod.Delete, requestUri),
+            normalized,
+            cancellationToken).ConfigureAwait(false);
+
+        if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NoContent)
+        {
+            return;
+        }
+
+        throw MapHttpStatusToStorageException(response.StatusCode, $"删除 WebDAV 项目 '{normalized}' 失败", normalized);
+    }
+
+    internal Uri BuildResourceUri(string normalizedRemotePath, bool isDirectoryHint)
+    {
+        var normalized = StoragePath.Normalize(normalizedRemotePath);
+        if (StoragePath.IsRoot(normalized))
+        {
+            return _baseUri;
+        }
+
+        var segments = StoragePath.GetSegments(normalized);
+        var encodedRelative = string.Join("/", segments.Select(EscapePathSegment));
+        if (isDirectoryHint && !encodedRelative.EndsWith("/", StringComparison.Ordinal))
+        {
+            encodedRelative += "/";
+        }
+
+        return new Uri(_baseUri, encodedRelative);
+    }
+
+    private static string EscapePathSegment(string segment) =>
+        Uri.EscapeDataString(segment)
+            .Replace("%28", "(", StringComparison.Ordinal)
+            .Replace("%29", ")", StringComparison.Ordinal)
+            .Replace("%21", "!", StringComparison.Ordinal)
+            .Replace("%27", "'", StringComparison.Ordinal)
+            .Replace("%2A", "*", StringComparison.Ordinal);
+
+    private HttpRequestMessage CreateRequest(HttpMethod method, Uri uri)
+    {
+        var request = new HttpRequestMessage(method, uri);
+        if (_authHeader is not null)
+        {
+            request.Headers.Authorization = _authHeader;
+        }
+
+        if (_cookieHeader is not null)
+        {
+            request.Headers.TryAddWithoutValidation("Cookie", _cookieHeader);
+        }
+
+        return request;
+    }
+
+    private HttpRequestMessage CreatePropfindRequest(Uri uri, string depth)
+    {
+        var request = CreateRequest(PropfindMethod, uri);
+        request.Headers.TryAddWithoutValidation("Depth", depth);
+        request.Content = new StringContent(PropfindRequestBody, Encoding.UTF8, "application/xml");
+        return request;
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(
+        Func<HttpRequestMessage> requestFactory,
+        string? contextPath,
+        CancellationToken cancellationToken)
+    {
+        using var request = requestFactory();
+        try
+        {
+            return await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new StorageException(
+                StorageErrorCode.NetworkTimeout,
+                "请求 WebDAV 服务器超时，请检查网络或服务地址后重试。",
+                _volumeId,
+                contextPath,
+                retryable: true);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new StorageException(
+                StorageErrorCode.NetworkUnreachable,
+                $"无法连接 WebDAV 服务器（{ex.Message}）。",
+                _volumeId,
+                contextPath,
+                retryable: true,
+                innerException: ex);
+        }
+    }
+
+    private StorageException MapHttpStatusToStorageException(HttpStatusCode statusCode, string message, string? path) =>
+        statusCode switch
+        {
+            HttpStatusCode.Unauthorized => new StorageException(
+                StorageErrorCode.PermissionDenied,
+                $"{message}（HTTP 401）：认证失败，请检查用户名、密码或访问令牌。",
+                _volumeId,
+                path,
+                retryable: false),
+            HttpStatusCode.Forbidden => new StorageException(
+                StorageErrorCode.PermissionDenied,
+                $"{message}（HTTP 403）：当前账号无权访问该路径。",
+                _volumeId,
+                path,
+                retryable: false),
+            HttpStatusCode.NotFound => new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"{message}（HTTP 404）：找不到目标路径。",
+                _volumeId,
+                path,
+                retryable: false),
+            HttpStatusCode.InsufficientStorage => new StorageException(
+                StorageErrorCode.InsufficientSpace,
+                $"{message}（HTTP 507）：WebDAV 服务端存储空间不足。",
+                _volumeId,
+                path,
+                retryable: false),
+            HttpStatusCode.Locked => new StorageException(
+                StorageErrorCode.PermissionDenied,
+                $"{message}（HTTP 423）：目标资源已被服务端锁定。",
+                _volumeId,
+                path,
+                retryable: true),
+            HttpStatusCode.RequestTimeout or HttpStatusCode.GatewayTimeout or HttpStatusCode.TooManyRequests => new StorageException(
+                StorageErrorCode.NetworkTimeout,
+                $"{message}（HTTP {(int)statusCode}），请稍后重试。",
+                _volumeId,
+                path,
+                retryable: true),
+            _ => new StorageException(
+                StorageErrorCode.IoError,
+                $"{message}（HTTP {(int)statusCode}）。",
+                _volumeId,
+                path,
+                retryable: (int)statusCode >= 500),
+        };
+
+    private static AuthenticationHeaderValue? BuildAuthHeader(CloudCredentialPayload credentials)
+    {
+        if (!string.IsNullOrWhiteSpace(credentials.BearerToken))
+        {
+            return new AuthenticationHeaderValue("Bearer", credentials.BearerToken.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(credentials.Username) || !string.IsNullOrEmpty(credentials.Password))
+        {
+            var raw = $"{credentials.Username ?? string.Empty}:{credentials.Password ?? string.Empty}";
+            var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(raw));
+            return new AuthenticationHeaderValue("Basic", encoded);
+        }
+
+        return null;
+    }
+
+    internal static IReadOnlyList<WebDavResourceEntry> ParseMultistatus(string xmlContent, string basePathPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(xmlContent))
+        {
+            return Array.Empty<WebDavResourceEntry>();
+        }
+
+        XDocument doc;
+        try
+        {
+            doc = XDocument.Parse(xmlContent);
+        }
+        catch (Exception)
+        {
+            return Array.Empty<WebDavResourceEntry>();
+        }
+
+        var results = new List<WebDavResourceEntry>();
+        var responseElements = doc.Descendants().Where(e => e.Name.LocalName.Equals("response", StringComparison.OrdinalIgnoreCase));
+
+        foreach (var respEl in responseElements)
+        {
+            var hrefRaw = respEl.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("href", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+
+            if (string.IsNullOrWhiteSpace(hrefRaw))
+            {
+                continue;
+            }
+
+            // Pick the first 200 OK propstat block (or fallback to first propstat).
+            var propstats = respEl.Elements()
+                .Where(e => e.Name.LocalName.Equals("propstat", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            XElement? okProp = null;
+            foreach (var ps in propstats)
+            {
+                var statusText = ps.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName.Equals("status", StringComparison.OrdinalIgnoreCase))
+                    ?.Value ?? string.Empty;
+
+                if (statusText.Contains(" 200 ", StringComparison.Ordinal) || statusText.EndsWith(" 200", StringComparison.Ordinal))
+                {
+                    okProp = ps.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("prop", StringComparison.OrdinalIgnoreCase));
+                    if (okProp is not null)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            okProp ??= propstats
+                .Select(ps => ps.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("prop", StringComparison.OrdinalIgnoreCase)))
+                .FirstOrDefault(p => p is not null);
+
+            var hrefPath = ExtractDecodedPathFromHref(hrefRaw);
+            var relativeRemotePath = StripBasePrefix(hrefPath, basePathPrefix);
+
+            var resourceTypeEl = okProp?.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("resourcetype", StringComparison.OrdinalIgnoreCase));
+            var isCollection = resourceTypeEl?.Elements()
+                .Any(e => e.Name.LocalName.Equals("collection", StringComparison.OrdinalIgnoreCase)) == true
+                || hrefRaw.EndsWith("/", StringComparison.Ordinal);
+
+            var displayName = okProp?.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("displayname", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+
+            var derivedName = StoragePath.IsRoot(relativeRemotePath)
+                ? "/"
+                : StoragePath.GetFileName(relativeRemotePath);
+            var effectiveName = !string.IsNullOrWhiteSpace(derivedName) && derivedName != "/"
+                ? derivedName
+                : (!string.IsNullOrWhiteSpace(displayName) ? displayName : "/");
+
+            var sizeStr = okProp?.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("getcontentlength", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+            long.TryParse(sizeStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sizeBytes);
+
+            var modifiedStr = okProp?.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("getlastmodified", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+            var modifiedAt = TryParseDate(modifiedStr) ?? DateTimeOffset.UtcNow;
+
+            var createdStr = okProp?.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("creationdate", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+            var createdAt = TryParseDate(createdStr) ?? modifiedAt;
+
+            var rawEtag = okProp?.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("getetag", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+            var cleanedEtag = CleanEtag(rawEtag);
+
+            var contentType = okProp?.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("getcontenttype", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+
+            var quotaUsedStr = okProp?.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("quota-used-bytes", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+            long? quotaUsed = long.TryParse(quotaUsedStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var qu) && qu >= 0
+                ? qu
+                : null;
+
+            var quotaAvailStr = okProp?.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("quota-available-bytes", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+            long? quotaAvail = long.TryParse(quotaAvailStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var qa) && qa >= 0
+                ? qa
+                : null;
+
+            results.Add(new WebDavResourceEntry
+            {
+                Href = hrefRaw,
+                NormalizedRemotePath = relativeRemotePath,
+                Name = effectiveName,
+                IsCollection = isCollection,
+                SizeBytes = isCollection ? 0 : Math.Max(0, sizeBytes),
+                ModifiedAt = modifiedAt,
+                CreatedAt = createdAt,
+                Etag = cleanedEtag,
+                ContentType = contentType,
+                QuotaUsedBytes = quotaUsed,
+                QuotaAvailableBytes = quotaAvail,
+            });
+        }
+
+        return results;
+    }
+
+    private static string ExtractDecodedPathFromHref(string href)
+    {
+        var pathPart = href;
+        if ((href.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+             href.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
+            Uri.TryCreate(href, UriKind.Absolute, out var absUri))
+        {
+            pathPart = absUri.AbsolutePath;
+        }
+        else
+        {
+            var queryIdx = pathPart.IndexOf('?', StringComparison.Ordinal);
+            if (queryIdx >= 0)
+            {
+                pathPart = pathPart[..queryIdx];
+            }
+        }
+
+        var decoded = Uri.UnescapeDataString(pathPart);
+        return NormalizeUriPath(decoded);
+    }
+
+    private static string StripBasePrefix(string decodedPath, string basePathPrefix)
+    {
+        if (basePathPrefix == StoragePath.Root)
+        {
+            return StoragePath.Normalize(decodedPath);
+        }
+
+        if (string.Equals(decodedPath, basePathPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return StoragePath.Root;
+        }
+
+        var prefixWithSlash = basePathPrefix + "/";
+        if (decodedPath.StartsWith(prefixWithSlash, StringComparison.OrdinalIgnoreCase))
+        {
+            var remainder = decodedPath[basePathPrefix.Length..];
+            return StoragePath.Normalize(remainder);
+        }
+
+        return StoragePath.Normalize(decodedPath);
+    }
+
+    private static string NormalizeUriPath(string rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath) || rawPath == "/")
+        {
+            return StoragePath.Root;
+        }
+
+        var trimmed = rawPath.TrimEnd('/');
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return StoragePath.Root;
+        }
+
+        return trimmed.StartsWith("/", StringComparison.Ordinal) ? trimmed : "/" + trimmed;
+    }
+
+    private static DateTimeOffset? TryParseDate(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        if (DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
+        {
+            return parsed;
+        }
+
+        return null;
+    }
+
+    private static string? CleanEtag(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var trimmed = raw.Trim();
+        if (trimmed.StartsWith("W/", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[2..].Trim();
+        }
+
+        trimmed = trimmed.Trim('"');
+        return string.IsNullOrWhiteSpace(trimmed) ? null : trimmed;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        if (_ownsHttpClient)
+        {
+            _httpClient.Dispose();
+        }
+    }
+
+    private sealed class HttpResponseOwnedStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly HttpResponseMessage _response;
+        private readonly HttpRequestMessage _request;
+        private bool _disposed;
+
+        public HttpResponseOwnedStream(Stream inner, HttpResponseMessage response, HttpRequestMessage request)
+        {
+            _inner = inner;
+            _response = response;
+            _request = request;
+        }
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => _inner.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => _inner.Length;
+        public override long Position
+        {
+            get => _inner.Position;
+            set => _inner.Position = value;
+        }
+
+        public override void Flush() => _inner.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            _inner.ReadAsync(buffer, offset, count, cancellationToken);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            _inner.ReadAsync(buffer, cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (!_disposed && disposing)
+            {
+                _disposed = true;
+                _inner.Dispose();
+                _response.Dispose();
+                _request.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                await _inner.DisposeAsync().ConfigureAwait(false);
+                _response.Dispose();
+                _request.Dispose();
+            }
+
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+}

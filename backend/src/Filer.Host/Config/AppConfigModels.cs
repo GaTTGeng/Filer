@@ -54,6 +54,16 @@ public sealed record SavedNfsMountDto
     public DateTimeOffset? LastMountedAtUtc { get; init; }
 }
 
+public sealed record SavedCloudMountDto
+{
+    public string VolumeId { get; init; } = string.Empty;
+    public string DisplayName { get; init; } = string.Empty;
+    public CloudMountConfigDto Config { get; init; } = new();
+    public bool AutoMount { get; init; } = true;
+    public string? CredentialKey { get; init; }
+    public DateTimeOffset? LastMountedAtUtc { get; init; }
+}
+
 public sealed record PersistedPathEntryDto
 {
     public string VolumeId { get; init; } = string.Empty;
@@ -132,6 +142,7 @@ public sealed record AppConfigDocument
     public UiPreferencesDto Ui { get; init; } = new();
     public UpdatePreferencesDto Updates { get; init; } = new();
     public IReadOnlyList<SavedNfsMountDto> SavedNfsMounts { get; init; } = Array.Empty<SavedNfsMountDto>();
+    public IReadOnlyList<SavedCloudMountDto> SavedCloudMounts { get; init; } = Array.Empty<SavedCloudMountDto>();
     public IReadOnlyList<PersistedPathEntryDto> Favorites { get; init; } = Array.Empty<PersistedPathEntryDto>();
     public IReadOnlyList<PersistedPathEntryDto> Recents { get; init; } = Array.Empty<PersistedPathEntryDto>();
     public SessionStateDto Session { get; init; } = new();
@@ -148,6 +159,7 @@ public sealed record AppConfigSnapshotDto
     public UiPreferencesDto Ui { get; init; } = new();
     public UpdatePreferencesDto Updates { get; init; } = new();
     public IReadOnlyList<SavedNfsMountDto> SavedNfsMounts { get; init; } = Array.Empty<SavedNfsMountDto>();
+    public IReadOnlyList<SavedCloudMountDto> SavedCloudMounts { get; init; } = Array.Empty<SavedCloudMountDto>();
     public IReadOnlyList<PersistedPathEntryDto> Favorites { get; init; } = Array.Empty<PersistedPathEntryDto>();
     public IReadOnlyList<PersistedPathEntryDto> Recents { get; init; } = Array.Empty<PersistedPathEntryDto>();
     public SessionStateDto Session { get; init; } = new();
