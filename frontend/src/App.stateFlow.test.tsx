@@ -1025,4 +1025,608 @@ describe('App core state flows', () => {
     });
     expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
   });
+
+  it('lazily loads children on first list-view expand, supports nested & empty folders, and caches results', async () => {
+    let resolveProjects!: (listing: DirectoryListing) => void;
+    const projectsPromise = new Promise<DirectoryListing>((resolve) => {
+      resolveProjects = resolve;
+    });
+
+    const nestedEmptyFolder: FileNode = {
+      id: 'vol-local-c:/Projects/EmptySub',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/EmptySub',
+      parentPath: '/Projects',
+      name: 'EmptySub',
+      kind: 'folder',
+      kindLabel: '文件夹',
+      sizeBytes: 0,
+      modifiedAt: '2026-12-03T10:00:00Z',
+      createdAt: '2026-12-03T10:00:00Z',
+    };
+
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.path === '/Projects') {
+        return projectsPromise;
+      }
+      if (address.path === '/Projects/EmptySub') {
+        return {
+          address,
+          entries: [],
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // Clicking expand arrow triggers listDirectory('/Projects') and shows loading state
+    const expandProjectsBtn = screen.getByRole('button', { name: '展开 Projects' });
+    fireEvent.click(expandProjectsBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText('正在加载子目录...')).toBeTruthy();
+    });
+    expect(listDirectoryMock).toHaveBeenCalledWith({
+      volumeId: 'vol-local-c',
+      path: '/Projects',
+    });
+
+    // Resolve the listing with a file and a nested subfolder
+    await act(async () => {
+      resolveProjects({
+        address: { volumeId: 'vol-local-c', path: '/Projects' },
+        entries: [...projectsEntries, nestedEmptyFolder],
+        listedAtUtc: new Date().toISOString(),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('filer-spec.txt')).toBeTruthy();
+      expect(screen.getByText('EmptySub')).toBeTruthy();
+    });
+
+    // Collapse and re-expand Projects: should hit cache and not re-fetch
+    const callsBeforeToggle = listDirectoryMock.mock.calls.filter(
+      ([addr]) => addr.path === '/Projects'
+    ).length;
+    fireEvent.click(screen.getByRole('button', { name: '收起 Projects' }));
+    expect(screen.queryByText('filer-spec.txt')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+    await waitFor(() => {
+      expect(screen.getByText('filer-spec.txt')).toBeTruthy();
+    });
+    const callsAfterToggle = listDirectoryMock.mock.calls.filter(
+      ([addr]) => addr.path === '/Projects'
+    ).length;
+    expect(callsAfterToggle).toBe(callsBeforeToggle);
+
+    // Expanding nested empty folder triggers listDirectory and shows empty placeholder
+    fireEvent.click(screen.getByRole('button', { name: '展开 EmptySub' }));
+    await waitFor(() => {
+      expect(screen.getByText('空文件夹')).toBeTruthy();
+    });
+    expect(listDirectoryMock).toHaveBeenCalledWith({
+      volumeId: 'vol-local-c',
+      path: '/Projects/EmptySub',
+    });
+  });
+
+  it('shows inline error row with retry when expanding a protected folder in list view', async () => {
+    let attempts = 0;
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.path === '/Projects') {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new BridgeRpcError({
+            code: -32001,
+            message: '访问被拒绝：无权限读取该目录',
+            data: {
+              errorCode: 'PERMISSION_DENIED',
+              rpcCode: -32001,
+              message: '访问被拒绝：无权限读取该目录',
+              retryable: false,
+            },
+          });
+        }
+        return {
+          address,
+          entries: projectsEntries,
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('访问被拒绝：无权限读取该目录')).toBeTruthy();
+    });
+
+    // Clicking Retry re-fetches and renders children
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('filer-spec.txt')).toBeTruthy();
+    });
+    expect(screen.queryByText('访问被拒绝：无权限读取该目录')).toBeNull();
+  });
+
+  it('ignores a slow superseded expansion response after navigating into the same folder', async () => {
+    let resolveSlowExpand!: (listing: DirectoryListing) => void;
+    const slowExpandPromise = new Promise<DirectoryListing>((resolve) => {
+      resolveSlowExpand = resolve;
+    });
+
+    const staleFile: FileNode = {
+      id: 'vol-local-c:/Projects/stale.txt',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/stale.txt',
+      parentPath: '/Projects',
+      name: 'stale.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 64,
+      modifiedAt: '2026-12-01T10:00:00Z',
+      createdAt: '2026-12-01T10:00:00Z',
+    };
+
+    const freshFile: FileNode = {
+      id: 'vol-local-c:/Projects/fresh.txt',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/fresh.txt',
+      parentPath: '/Projects',
+      name: 'fresh.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 128,
+      modifiedAt: '2026-12-04T10:00:00Z',
+      createdAt: '2026-12-04T10:00:00Z',
+    };
+
+    let projectsCallCount = 0;
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.path === '/Projects') {
+        projectsCallCount += 1;
+        if (projectsCallCount === 1) {
+          return slowExpandPromise;
+        }
+        return {
+          address,
+          entries: [freshFile],
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // 1. Trigger slow expand request (#1) on Projects
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+    await waitFor(() => {
+      expect(projectsCallCount).toBe(1);
+    });
+
+    // 2. Before #1 finishes, double-click Projects to navigate into it (#2 resolves immediately with fresh.txt)
+    fireEvent.doubleClick(screen.getByText('Projects'));
+    await waitFor(() => {
+      expect(screen.getByText('fresh.txt')).toBeTruthy();
+    });
+
+    // 3. Now the stale expand response (#1) resolves with stale.txt
+    await act(async () => {
+      resolveSlowExpand({
+        address: { volumeId: 'vol-local-c', path: '/Projects' },
+        entries: [staleFile],
+        listedAtUtc: new Date().toISOString(),
+      });
+      await Promise.resolve();
+    });
+
+    // 4. fresh.txt must remain and stale.txt must be rejected
+    expect(screen.getByText('fresh.txt')).toBeTruthy();
+    expect(screen.queryByText('stale.txt')).toBeNull();
+
+    // 5. Navigating back to parent must not show a stuck expansion spinner
+    const backBtn = Array.from(document.querySelectorAll('button')).find(
+      (btn) => btn.querySelector('.lucide-chevron-left') !== null
+    );
+    expect(backBtn).toBeTruthy();
+    fireEvent.click(backBtn!);
+    await waitFor(() => {
+      expect(screen.getByText('readme.md')).toBeTruthy();
+      expect(screen.getByText('fresh.txt')).toBeTruthy();
+    });
+    expect(screen.queryByText('正在加载子目录...')).toBeNull();
+  });
+
+  it('invalidates a pending expansion response when the folder is deleted before it resolves', async () => {
+    let resolveSlowExpand!: (listing: DirectoryListing) => void;
+    const slowExpandPromise = new Promise<DirectoryListing>((resolve) => {
+      resolveSlowExpand = resolve;
+    });
+
+    const staleDeletedChild: FileNode = {
+      id: 'vol-local-c:/Projects/deleted-child.txt',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/deleted-child.txt',
+      parentPath: '/Projects',
+      name: 'deleted-child.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 32,
+      modifiedAt: '2026-12-01T10:00:00Z',
+      createdAt: '2026-12-01T10:00:00Z',
+    };
+
+    const recreatedChild: FileNode = {
+      id: 'vol-local-c:/Projects/recreated-child.txt',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/recreated-child.txt',
+      parentPath: '/Projects',
+      name: 'recreated-child.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 64,
+      modifiedAt: '2026-12-05T10:00:00Z',
+      createdAt: '2026-12-05T10:00:00Z',
+    };
+
+    let rootDeleted = false;
+    let projectsCalls = 0;
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.path === '/Projects') {
+        projectsCalls += 1;
+        if (projectsCalls === 1) {
+          return slowExpandPromise;
+        }
+        return {
+          address,
+          entries: [recreatedChild],
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootDeleted ? rootEntries.filter((e) => e.name !== 'Projects') : rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // 1. Start slow expand on Projects
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+    await waitFor(() => {
+      expect(projectsCalls).toBe(1);
+    });
+
+    // 2. Delete Projects via context menu while expansion is pending
+    rootDeleted = true;
+    fireEvent.contextMenu(screen.getByText('Projects'));
+    await waitFor(() => {
+      expect(screen.getByText('移到废纸篓')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByText('移到废纸篓'));
+
+    await waitFor(() => {
+      expect(screen.queryByText('Projects')).toBeNull();
+    });
+
+    // 3. Late expansion response resolves after deletion: must be ignored
+    await act(async () => {
+      resolveSlowExpand({
+        address: { volumeId: 'vol-local-c', path: '/Projects' },
+        entries: [staleDeletedChild],
+        listedAtUtc: new Date().toISOString(),
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText('deleted-child.txt')).toBeNull();
+
+    // 4. Recreate Projects (simulated via directory change event) and verify expanding fetches fresh listing
+    rootDeleted = false;
+    await act(async () => {
+      for (const listener of listeners.directoryChanged) {
+        listener({ volumeId: 'vol-local-c', path: '/', folderId: 'vol-local-c:/' });
+      }
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // Collapse & re-expand Projects (was previously expanded before deletion)
+    const toggleBtn = screen.getByRole('button', { name: /(收起|展开) Projects/ });
+    if (toggleBtn.getAttribute('aria-expanded') === 'true') {
+      fireEvent.click(toggleBtn);
+    }
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('recreated-child.txt')).toBeTruthy();
+    });
+    expect(screen.queryByText('deleted-child.txt')).toBeNull();
+    expect(projectsCalls).toBe(2);
+  });
+
+  it('invalidates expansion cache on rename so a new folder at the original path fetches fresh contents', async () => {
+    const nfsProjects: FileNode = {
+      id: 'vol-nfs-lab:/Projects',
+      volumeId: 'vol-nfs-lab',
+      parentId: 'vol-nfs-lab:/',
+      path: '/Projects',
+      parentPath: '/',
+      name: 'Projects',
+      kind: 'folder',
+      kindLabel: '文件夹',
+      sizeBytes: 0,
+      modifiedAt: '2026-12-01T10:00:00Z',
+      createdAt: '2026-12-01T10:00:00Z',
+    };
+
+    const nfsOldChild: FileNode = {
+      id: 'vol-nfs-lab:/Projects/old.txt',
+      volumeId: 'vol-nfs-lab',
+      parentId: 'vol-nfs-lab:/Projects',
+      path: '/Projects/old.txt',
+      parentPath: '/Projects',
+      name: 'old.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 100,
+      modifiedAt: '2026-12-01T10:00:00Z',
+      createdAt: '2026-12-01T10:00:00Z',
+    };
+
+    const nfsNewChild: FileNode = {
+      id: 'vol-nfs-lab:/Projects/new.txt',
+      volumeId: 'vol-nfs-lab',
+      parentId: 'vol-nfs-lab:/Projects',
+      path: '/Projects/new.txt',
+      parentPath: '/Projects',
+      name: 'new.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 200,
+      modifiedAt: '2026-12-06T10:00:00Z',
+      createdAt: '2026-12-06T10:00:00Z',
+    };
+
+    let renamed = false;
+    let recreated = false;
+    let nfsProjectsCalls = 0;
+
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.volumeId === 'vol-nfs-lab' && address.path === '/') {
+        const entries: FileNode[] = [];
+        if (renamed) {
+          entries.push({
+            ...nfsProjects,
+            id: 'vol-nfs-lab:/Projects-Old',
+            path: '/Projects-Old',
+            name: 'Projects-Old',
+          });
+        }
+        if (!renamed || recreated) {
+          entries.push(nfsProjects);
+        }
+        return { address, entries, listedAtUtc: new Date().toISOString() };
+      }
+      if (address.volumeId === 'vol-nfs-lab' && address.path === '/Projects') {
+        nfsProjectsCalls += 1;
+        return {
+          address,
+          entries: recreated ? [nfsNewChild] : [nfsOldChild],
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    const { filerApi } = await import('./services/filerApi');
+    vi.mocked(filerApi.storage.move).mockImplementation(async () => {
+      renamed = true;
+      return {
+        ...nfsProjects,
+        id: 'vol-nfs-lab:/Projects-Old',
+        path: '/Projects-Old',
+        name: 'Projects-Old',
+      };
+    });
+    createDirectoryMock.mockImplementation(async () => {
+      recreated = true;
+      return nfsProjects;
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Lab NFS')).toBeTruthy();
+    });
+
+    // Switch to NFS volume and expand /Projects
+    fireEvent.click(screen.getByText('Lab NFS'));
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+    await waitFor(() => {
+      expect(screen.getByText('old.txt')).toBeTruthy();
+    });
+    expect(nfsProjectsCalls).toBe(1);
+
+    // Rename Projects -> Projects-Old
+    fireEvent.contextMenu(screen.getByText('Projects'));
+    await waitFor(() => {
+      expect(screen.getByText('重命名')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByText('重命名'));
+
+    const renameInput = await waitFor(() => {
+      const input = document.querySelector('input[type="text"]') as HTMLInputElement | null;
+      expect(input).toBeTruthy();
+      return input!;
+    });
+    fireEvent.change(renameInput, { target: { value: 'Projects-Old' } });
+    fireEvent.keyDown(renameInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects-Old')).toBeTruthy();
+    });
+
+    // Create a new folder at /Projects (mocked via createDirectory) and expand it
+    const newFolderBtn = Array.from(document.querySelectorAll('button')).find(
+      (btn) => btn.querySelector('.lucide-folder-plus') !== null
+    );
+    expect(newFolderBtn).toBeTruthy();
+    fireEvent.click(newFolderBtn!);
+
+    // Cancel inline rename on newly created folder so its row renders normally
+    const createdRenameInput = await waitFor(() => {
+      const input = document.querySelector('input[type="text"]') as HTMLInputElement | null;
+      expect(input).toBeTruthy();
+      return input!;
+    });
+    fireEvent.keyDown(createdRenameInput, { key: 'Escape' });
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // Collapse if still expanded from prior node id, then expand to trigger fresh listDirectory
+    const toggleBtn = screen.getByRole('button', { name: /^(收起|展开) Projects$/ });
+    if (toggleBtn.getAttribute('aria-expanded') === 'true') {
+      fireEvent.click(toggleBtn);
+    }
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('new.txt')).toBeTruthy();
+    });
+    expect(nfsProjectsCalls).toBe(2);
+  });
+
+  it('refreshes an expanded destination folder after a transfer completes into it', async () => {
+    const droppedFile: FileNode = {
+      id: 'vol-local-c:/Projects/dropped.txt',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/dropped.txt',
+      parentPath: '/Projects',
+      name: 'dropped.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 42,
+      modifiedAt: '2026-12-07T10:00:00Z',
+      createdAt: '2026-12-07T10:00:00Z',
+    };
+
+    let transferred = false;
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.path === '/Projects') {
+        return {
+          address,
+          entries: transferred ? [droppedFile] : [],
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // 1. Expand initially empty Projects folder
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+    await waitFor(() => {
+      expect(screen.getByText('空文件夹')).toBeTruthy();
+    });
+
+    // 2. Simulate completed copy transfer into /Projects/dropped.txt
+    transferred = true;
+    await act(async () => {
+      for (const listener of listeners.transferUpdated) {
+        listener({
+          id: 'tx-1',
+          operation: 'copy',
+          title: 'dropped.txt',
+          sourceLabel: 'readme.md',
+          targetLabel: 'Projects',
+          source: { volumeId: 'vol-local-c', path: '/readme.md' },
+          target: { volumeId: 'vol-local-c', path: '/Projects/dropped.txt' },
+          transferredBytes: 42,
+          totalBytes: 42,
+          speedLabel: '1 KB/s',
+          protocolHint: '本地磁盘',
+          status: 'completed',
+        });
+      }
+    });
+
+    // 3. Expanded Projects folder must refresh and display dropped.txt instead of staying "空文件夹"
+    await waitFor(() => {
+      expect(screen.getByText('dropped.txt')).toBeTruthy();
+    });
+    expect(screen.queryByText('空文件夹')).toBeNull();
+  });
 });

@@ -77,6 +77,11 @@ interface FileViewsProps {
   onSelect: (ids: string[]) => void;
   onOpenNode: (node: FileNode) => void;
   onNavigateFolder: (address: StorageAddress) => void;
+  isDemoMode?: boolean;
+  loadedFolderKeys?: Record<string, boolean>;
+  expandedFolderLoading?: Record<string, boolean>;
+  expandedFolderErrors?: Record<string, DirectoryErrorState>;
+  onExpandFolder?: (address: StorageAddress, options?: { force?: boolean }) => void;
   onSortChange: (field: SortField) => void;
   onContextMenu: (e: React.MouseEvent, nodeId: string | null) => void;
   onCommitRename: (id: string, newName: string) => void;
@@ -138,6 +143,11 @@ export const FileViews: React.FC<FileViewsProps> = ({
   onSelect,
   onOpenNode,
   onNavigateFolder,
+  isDemoMode,
+  loadedFolderKeys,
+  expandedFolderLoading,
+  expandedFolderErrors,
+  onExpandFolder,
   onSortChange,
   onContextMenu,
   onCommitRename,
@@ -793,6 +803,11 @@ export const FileViews: React.FC<FileViewsProps> = ({
       const selected = selectedIds.includes(node.id);
       const isExpanded = !!expandedFolderIds[node.id];
       const vol = volumes.find((v) => v.id === node.volumeId);
+      const folderAddress = getNodeAddress(node);
+      const folderKey = getStorageAddressKey(folderAddress, isVolumePosix(node.volumeId));
+      const isFolderLoading = Boolean(expandedFolderLoading?.[folderKey]);
+      const folderError = expandedFolderErrors?.[folderKey];
+      const isFolderLoaded = Boolean(isDemoMode || loadedFolderKeys?.[folderKey]);
       const children =
         node.kind === 'folder' && isExpanded && !isTrashView
           ? allFiles
@@ -840,7 +855,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
               setDragOverFolderId(null);
               setDragOverCanvas(false);
               const ids = extractDraggedIds(e);
-              if (ids.length > 0) onDropOnFolder(getNodeAddress(node), ids);
+              if (ids.length > 0) onDropOnFolder(folderAddress, ids);
               onDragEndIds();
             }}
             onClick={(e) => handleRowClick(e, node)}
@@ -870,12 +885,18 @@ export const FileViews: React.FC<FileViewsProps> = ({
                 {node.kind === 'folder' && !isTrashView ? (
                   <button
                     type="button"
+                    aria-label={isExpanded ? `收起 ${node.name}` : `展开 ${node.name}`}
+                    aria-expanded={isExpanded}
                     onClick={(e) => {
                       e.stopPropagation();
+                      const nextExpanded = !isExpanded;
                       setExpandedFolderIds((prev) => ({
                         ...prev,
-                        [node.id]: !prev[node.id],
+                        [node.id]: nextExpanded,
                       }));
+                      if (nextExpanded) {
+                        onExpandFolder?.(folderAddress);
+                      }
                     }}
                     className={`w-4 h-4 shrink-0 flex items-center justify-center rounded cursor-pointer ${
                       selected
@@ -883,7 +904,9 @@ export const FileViews: React.FC<FileViewsProps> = ({
                         : 'text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200'
                     }`}
                   >
-                    {isExpanded ? (
+                    {isExpanded && isFolderLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : isExpanded ? (
                       <ChevronDown className="w-3.5 h-3.5" />
                     ) : (
                       <ChevronRight className="w-3.5 h-3.5" />
@@ -952,7 +975,78 @@ export const FileViews: React.FC<FileViewsProps> = ({
             </td>
           </tr>
 
-          {children.map((child) => renderListRow(child, depth + 1))}
+          {node.kind === 'folder' && isExpanded && !isTrashView && (
+            <>
+              {isFolderLoading && children.length === 0 ? (
+                <tr
+                  onClick={(e) => e.stopPropagation()}
+                  className="h-[32px] text-[12px] text-neutral-400 dark:text-neutral-500 select-none"
+                >
+                  <td colSpan={5} className="pl-3 pr-3 py-1">
+                    <div
+                      className="flex items-center gap-2"
+                      style={{ paddingLeft: `${(depth + 1) * 18 + 20}px` }}
+                    >
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>正在加载子目录...</span>
+                    </div>
+                  </td>
+                </tr>
+              ) : folderError ? (
+                <tr
+                  onClick={(e) => e.stopPropagation()}
+                  className="h-[34px] text-[12px] text-rose-600 dark:text-rose-400 bg-rose-50/60 dark:bg-rose-500/[0.06] select-none"
+                >
+                  <td colSpan={5} className="pl-3 pr-3 py-1">
+                    <div
+                      className="flex items-center gap-2 min-w-0"
+                      style={{ paddingLeft: `${(depth + 1) * 18 + 20}px` }}
+                    >
+                      {folderError.code === 'PERMISSION_DENIED' ? (
+                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                      ) : folderError.code === 'VOLUME_NOT_MOUNTED' ||
+                        folderError.code === 'NETWORK_UNREACHABLE' ||
+                        folderError.code === 'NETWORK_TIMEOUT' ? (
+                        <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span className="truncate">{folderError.message}</span>
+                      {onExpandFolder && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onExpandFolder(folderAddress, { force: true });
+                          }}
+                          className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-white/[0.08] border border-rose-200 dark:border-rose-400/30 text-[11.5px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-500/20 transition-colors cursor-pointer shrink-0"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>重试</span>
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ) : children.length > 0 ? (
+                children.map((child) => renderListRow(child, depth + 1))
+              ) : isFolderLoaded ? (
+                <tr
+                  onClick={(e) => e.stopPropagation()}
+                  className="h-[32px] text-[12px] text-neutral-400 dark:text-neutral-500 italic select-none"
+                >
+                  <td colSpan={5} className="pl-3 pr-3 py-1">
+                    <div
+                      className="flex items-center gap-2"
+                      style={{ paddingLeft: `${(depth + 1) * 18 + 20}px` }}
+                    >
+                      <span>空文件夹</span>
+                    </div>
+                  </td>
+                </tr>
+              ) : null}
+            </>
+          )}
         </React.Fragment>
       );
     };
