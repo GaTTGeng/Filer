@@ -11,6 +11,9 @@ import { INITIAL_FILES, INITIAL_VOLUMES, PREVIEW_IMAGES } from '../data/initialF
 import {
   AppConfigSnapshot,
   ClientErrorReport,
+  CloudGatewayOpenAdminResult,
+  CloudGatewayProgressEvent,
+  CloudGatewayStatus,
   CloudMountConfig,
   CloudMountRequest,
   CloudPresetsResponse,
@@ -1061,6 +1064,18 @@ export class FilerApiService {
       if (this.isDemoMode) return () => {};
       return hostBridge.onEvent<UpdateDownloadProgressEvent>('app.updateProgress', handler);
     },
+    onCloudGatewayStateChanged: (
+      handler: (status: CloudGatewayStatus) => void
+    ): (() => void) => {
+      if (this.isDemoMode) return () => {};
+      return hostBridge.onEvent<CloudGatewayStatus>('cloud.gateway.stateChanged', handler);
+    },
+    onCloudGatewayProgress: (
+      handler: (progress: CloudGatewayProgressEvent) => void
+    ): (() => void) => {
+      if (this.isDemoMode) return () => {};
+      return hostBridge.onEvent<CloudGatewayProgressEvent>('cloud.gateway.progress', handler);
+    },
   };
 
   readonly windowControls = {
@@ -1430,6 +1445,23 @@ export class FilerApiService {
           webLoginSupported: true,
           presets: [
             {
+              id: 'builtin-gateway',
+              name: '内置云盘网关',
+              badge: '内置服务',
+              description: '内置 OpenList 网关，统一管理百度网盘、阿里云盘、OneDrive 等多个云盘',
+              defaultDisplayName: '内置云盘',
+              defaultEndpoint: '',
+              endpointPlaceholder: '由内置 WebDAV 服务自动分配',
+              requiresEndpointConfiguration: false,
+              usesBuiltInGateway: true,
+              defaultRoot: '/',
+              defaultLoginUrl: '',
+              supportsWebLogin: false,
+              preferredAuthMode: 'builtin_gateway',
+              captureCookieNames: [],
+              captureTokenKeys: [],
+            },
+            {
               id: 'jianguoyun',
               name: '坚果云',
               badge: '官方直连',
@@ -1438,6 +1470,7 @@ export class FilerApiService {
               defaultEndpoint: 'https://dav.jianguoyun.com/dav',
               endpointPlaceholder: 'https://dav.jianguoyun.com/dav',
               requiresEndpointConfiguration: false,
+              usesBuiltInGateway: false,
               defaultRoot: '/',
               defaultLoginUrl: 'https://www.jianguoyun.com/d/login',
               supportsWebLogin: true,
@@ -1448,48 +1481,51 @@ export class FilerApiService {
             {
               id: 'baidu',
               name: '百度网盘',
-              badge: '需配置服务地址',
-              description: '填写已部署的 WebDAV 服务地址后，登录账号并连接',
+              badge: '内置服务',
+              description: '通过内置 WebDAV 网关连接百度网盘，无需外部部署',
               defaultDisplayName: '百度网盘',
               defaultEndpoint: '',
-              endpointPlaceholder: '例如 https://dav.example.com/dav/baidu',
-              requiresEndpointConfiguration: true,
+              endpointPlaceholder: '由内置 WebDAV 服务自动分配',
+              requiresEndpointConfiguration: false,
+              usesBuiltInGateway: true,
               defaultRoot: '/',
               defaultLoginUrl: 'https://pan.baidu.com/',
-              supportsWebLogin: true,
-              preferredAuthMode: 'web_login',
+              supportsWebLogin: false,
+              preferredAuthMode: 'builtin_gateway',
               captureCookieNames: ['BDUSS', 'STOKEN'],
               captureTokenKeys: ['token', 'access_token'],
             },
             {
               id: 'aliyun',
               name: '阿里云盘',
-              badge: '需配置服务地址',
-              description: '填写已部署的 WebDAV 服务地址后，登录账号并连接',
+              badge: '内置服务',
+              description: '通过内置 WebDAV 网关连接阿里云盘，无需外部部署',
               defaultDisplayName: '阿里云盘',
               defaultEndpoint: '',
-              endpointPlaceholder: '例如 https://dav.example.com/dav/aliyun',
-              requiresEndpointConfiguration: true,
+              endpointPlaceholder: '由内置 WebDAV 服务自动分配',
+              requiresEndpointConfiguration: false,
+              usesBuiltInGateway: true,
               defaultRoot: '/',
               defaultLoginUrl: 'https://www.alipan.com/sign/in',
-              supportsWebLogin: true,
-              preferredAuthMode: 'web_login',
+              supportsWebLogin: false,
+              preferredAuthMode: 'builtin_gateway',
               captureCookieNames: ['token', 'session'],
               captureTokenKeys: ['token', 'access_token'],
             },
             {
               id: 'onedrive',
               name: 'OneDrive',
-              badge: '需配置服务地址',
-              description: '填写已部署的 WebDAV 服务地址后，登录账号并连接',
+              badge: '内置服务',
+              description: '通过内置 WebDAV 网关连接 OneDrive，无需外部部署',
               defaultDisplayName: 'OneDrive',
               defaultEndpoint: '',
-              endpointPlaceholder: '例如 https://dav.example.com/dav/onedrive',
-              requiresEndpointConfiguration: true,
+              endpointPlaceholder: '由内置 WebDAV 服务自动分配',
+              requiresEndpointConfiguration: false,
+              usesBuiltInGateway: true,
               defaultRoot: '/',
               defaultLoginUrl: 'https://onedrive.live.com/',
-              supportsWebLogin: true,
-              preferredAuthMode: 'web_login',
+              supportsWebLogin: false,
+              preferredAuthMode: 'builtin_gateway',
               captureCookieNames: ['FedAuth', 'rtFa'],
               captureTokenKeys: ['token', 'access_token'],
             },
@@ -1502,6 +1538,7 @@ export class FilerApiService {
               defaultEndpoint: '',
               endpointPlaceholder: 'https://cloud.example.com/remote.php/dav/files/username',
               requiresEndpointConfiguration: true,
+              usesBuiltInGateway: false,
               defaultRoot: '/',
               defaultLoginUrl: '',
               supportsWebLogin: true,
@@ -1518,6 +1555,7 @@ export class FilerApiService {
               defaultEndpoint: '',
               endpointPlaceholder: 'https://dav.example.com/dav',
               requiresEndpointConfiguration: true,
+              usesBuiltInGateway: false,
               defaultRoot: '/',
               defaultLoginUrl: '',
               supportsWebLogin: true,
@@ -1592,6 +1630,68 @@ export class FilerApiService {
         return this.demo.getVolume(volumeId);
       }
       return hostBridge.cloud.refreshQuota(volumeId);
+    },
+    gateway: {
+      getStatus: async (): Promise<CloudGatewayStatus> => {
+        if (this.isDemoMode) {
+          return {
+            state: 'running',
+            installed: true,
+            running: true,
+            engineName: 'OpenList',
+            version: 'v4.2.10',
+            binaryPath: 'gateway/openlist.exe',
+            dataDirectory: 'gateway/data',
+            port: 15244,
+            endpoint: 'http://127.0.0.1:15244/dav',
+            webUiUrl: 'http://127.0.0.1:15244/@manage/storages',
+            managedCredentialKey: 'cloud:gateway:admin',
+            autoStart: true,
+            processId: 4242,
+            errorMessage: null,
+            updatedAtUtc: new Date().toISOString(),
+          };
+        }
+        return hostBridge.cloud.gateway.getStatus();
+      },
+      install: async (): Promise<CloudGatewayStatus> => {
+        if (this.isDemoMode) {
+          return this.cloud.gateway.getStatus();
+        }
+        return hostBridge.cloud.gateway.install();
+      },
+      start: async (): Promise<CloudGatewayStatus> => {
+        if (this.isDemoMode) {
+          return this.cloud.gateway.getStatus();
+        }
+        return hostBridge.cloud.gateway.start();
+      },
+      stop: async (): Promise<CloudGatewayStatus> => {
+        if (this.isDemoMode) {
+          const current = await this.cloud.gateway.getStatus();
+          return { ...current, state: 'stopped', running: false, processId: null };
+        }
+        return hostBridge.cloud.gateway.stop();
+      },
+      ensureRunning: async (autoInstall: boolean = true): Promise<CloudGatewayStatus> => {
+        if (this.isDemoMode) {
+          return this.cloud.gateway.getStatus();
+        }
+        return hostBridge.cloud.gateway.ensureRunning(autoInstall);
+      },
+      openAdmin: async (): Promise<CloudGatewayOpenAdminResult> => {
+        if (this.isDemoMode) {
+          const status = await this.cloud.gateway.getStatus();
+          return {
+            opened: true,
+            url: status.webUiUrl,
+            adminUsername: 'admin',
+            adminPassword: 'demo-gateway-password',
+            status,
+          };
+        }
+        return hostBridge.cloud.gateway.openAdmin();
+      },
     },
     mountDemo: (displayName: string, config: CloudMountConfig): StorageVolume => {
       return this.demo.mountCloud(displayName, config);

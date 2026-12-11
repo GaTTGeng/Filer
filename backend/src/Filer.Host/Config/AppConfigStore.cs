@@ -146,6 +146,30 @@ public sealed class AppConfigStore
         });
     }
 
+    public CloudGatewayPreferencesDto UpdateCloudGatewayPreferences(CloudGatewayPreferencesPatchDto patch)
+    {
+        ArgumentNullException.ThrowIfNull(patch);
+
+        return MutateAndSave(doc =>
+        {
+            var current = doc.CloudGateway ?? new CloudGatewayPreferencesDto();
+            var customBinaryPath = patch.ClearCustomBinaryPath == true
+                ? null
+                : patch.CustomBinaryPath is not null
+                    ? (string.IsNullOrWhiteSpace(patch.CustomBinaryPath) ? null : patch.CustomBinaryPath.Trim())
+                    : current.CustomBinaryPath;
+
+            var merged = SanitizeCloudGatewayPreferences(new CloudGatewayPreferencesDto
+            {
+                AutoStart = patch.AutoStart ?? current.AutoStart,
+                Port = patch.Port ?? current.Port,
+                CustomBinaryPath = customBinaryPath,
+            });
+
+            return (doc with { CloudGateway = merged }, true, merged);
+        });
+    }
+
     public IReadOnlyList<SavedNfsMountDto> UpsertSavedNfsMount(SavedNfsMountDto mount)
     {
         ArgumentNullException.ThrowIfNull(mount);
@@ -674,6 +698,7 @@ public sealed class AppConfigStore
             SchemaVersion = doc.SchemaVersion,
             Ui = doc.Ui,
             Updates = doc.Updates ?? new UpdatePreferencesDto(),
+            CloudGateway = doc.CloudGateway ?? new CloudGatewayPreferencesDto(),
             SavedNfsMounts = doc.SavedNfsMounts,
             SavedCloudMounts = doc.SavedCloudMounts ?? Array.Empty<SavedCloudMountDto>(),
             Favorites = doc.Favorites,
@@ -726,6 +751,7 @@ public sealed class AppConfigStore
             SchemaVersion = AppConfigSchema.CurrentVersion,
             Ui = SanitizeUiPreferences(doc.Ui),
             Updates = SanitizeUpdatePreferences(doc.Updates),
+            CloudGateway = SanitizeCloudGatewayPreferences(doc.CloudGateway),
             SavedNfsMounts = savedMounts,
             SavedCloudMounts = savedCloudMounts,
             Favorites = SanitizePathEntries(doc.Favorites ?? Array.Empty<PersistedPathEntryDto>(), AppConfigSchema.MaxFavoritesCount),
@@ -756,6 +782,30 @@ public sealed class AppConfigStore
             AutoCheckOnStartup = updates.AutoCheckOnStartup,
             LastCheckedAtUtc = updates.LastCheckedAtUtc,
             SkippedVersion = skipped,
+        };
+    }
+
+    private static CloudGatewayPreferencesDto SanitizeCloudGatewayPreferences(CloudGatewayPreferencesDto? prefs)
+    {
+        if (prefs is null)
+        {
+            return new CloudGatewayPreferencesDto();
+        }
+
+        var port = prefs.Port is >= 1024 and <= 65535 ? prefs.Port : 15244;
+        var customPath = string.IsNullOrWhiteSpace(prefs.CustomBinaryPath)
+            ? null
+            : prefs.CustomBinaryPath.Trim();
+        if (customPath is not null && customPath.Length > 1024)
+        {
+            customPath = customPath[..1024];
+        }
+
+        return new CloudGatewayPreferencesDto
+        {
+            AutoStart = prefs.AutoStart,
+            Port = port,
+            CustomBinaryPath = customPath,
         };
     }
 

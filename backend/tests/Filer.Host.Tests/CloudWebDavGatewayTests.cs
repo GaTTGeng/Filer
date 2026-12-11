@@ -1,0 +1,574 @@
+using System.IO.Compression;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Filer.Host.Bridge;
+using Filer.Host.Config;
+using Filer.Host.Storage;
+using Filer.Host.Storage.Cloud;
+using Xunit;
+
+namespace Filer.Host.Tests;
+
+public sealed class CloudWebDavGatewayTests : IDisposable
+{
+    private readonly string _tempRoot;
+
+    public CloudWebDavGatewayTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"filer-gateway-tests-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempRoot))
+            {
+                Directory.Delete(_tempRoot, recursive: true);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    [Fact]
+    public void PresetCatalog_MarksMajorCloudDrivesAsBuiltInGatewayBacked()
+    {
+        var presets = WebDavPresetCatalog.All;
+        Assert.Contains(presets, p => p.Id == "builtin-gateway" && p.UsesBuiltInGateway && !p.RequiresEndpointConfiguration);
+        Assert.Contains(presets, p => p.Id == "baidu" && p.UsesBuiltInGateway && !p.RequiresEndpointConfiguration);
+        Assert.Contains(presets, p => p.Id == "aliyun" && p.UsesBuiltInGateway && !p.RequiresEndpointConfiguration);
+        Assert.Contains(presets, p => p.Id == "onedrive" && p.UsesBuiltInGateway && !p.RequiresEndpointConfiguration);
+        Assert.Contains(presets, p => p.Id == "jianguoyun" && !p.UsesBuiltInGateway && !p.RequiresEndpointConfiguration);
+        Assert.Contains(presets, p => p.Id == "nextcloud" && !p.UsesBuiltInGateway && p.RequiresEndpointConfiguration);
+        Assert.Contains(presets, p => p.Id == "webdav" && !p.UsesBuiltInGateway && p.RequiresEndpointConfiguration);
+    }
+
+    [Fact]
+    public async Task InstallAsync_DownloadsVerifiesSha256AndExtractsOpenListBinary()
+    {
+        var archiveBytes = CreateZipArchive("openlist.exe", "fake-openlist-binary-v4.2.10");
+        var expectedSha = Convert.ToHexString(SHA256.HashData(archiveBytes)).ToLowerInvariant();
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        var configStore = AppConfigStore.CreateInMemory();
+
+        using var http = new HttpClient(new StubHttpHandler(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri.Contains("/releases/latest", StringComparison.Ordinal))
+            {
+                var releaseJson = JsonSerializer.Serialize(new
+                {
+                    tag_name = "v4.2.10",
+                    assets = new[]
+                    {
+                        new
+                        {
+                            name = env.ReleaseAssetName,
+                            size = (long)archiveBytes.Length,
+                            digest = $"sha256:{expectedSha}",
+                            browser_download_url = "https://downloads.example.test/openlist-windows-amd64.zip",
+                        },
+                    },
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(releaseJson, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(archiveBytes),
+            };
+        }));
+
+        using var service = new CloudWebDavGatewayService(configStore, env, http);
+        var stages = new List<string>();
+        service.ProgressChanged += (_, p) => stages.Add(p.Stage);
+
+        Assert.False(service.GetStatus().Installed);
+        Assert.Equal("not_installed", service.GetStatus().State);
+
+        var status = await service.InstallAsync();
+        Assert.True(status.Installed);
+        Assert.Equal("stopped", status.State);
+        Assert.Equal("v4.2.10", status.Version);
+        Assert.NotNull(status.BinaryPath);
+        Assert.True(File.Exists(status.BinaryPath));
+        Assert.Contains("checking", stages);
+        Assert.Contains("downloading", stages);
+        Assert.Contains("verifying", stages);
+        Assert.Contains("extracting", stages);
+        Assert.Contains("completed", stages);
+    }
+
+    [Fact]
+    public async Task InstallAsync_RejectsCorruptedArchiveOnSha256Mismatch()
+    {
+        var archiveBytes = CreateZipArchive("openlist.exe", "tampered-payload");
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        var configStore = AppConfigStore.CreateInMemory();
+
+        using var http = new HttpClient(new StubHttpHandler(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri.Contains("/releases/latest", StringComparison.Ordinal))
+            {
+                var releaseJson = JsonSerializer.Serialize(new
+                {
+                    tag_name = "v4.2.10",
+                    assets = new[]
+                    {
+                        new
+                        {
+                            name = env.ReleaseAssetName,
+                            size = (long)archiveBytes.Length,
+                            digest = "sha256:" + new string('a', 64),
+                            browser_download_url = "https://downloads.example.test/openlist-windows-amd64.zip",
+                        },
+                    },
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(releaseJson, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(archiveBytes),
+            };
+        }));
+
+        using var service = new CloudWebDavGatewayService(configStore, env, http);
+        var ex = await Assert.ThrowsAsync<StorageException>(() => service.InstallAsync());
+        Assert.Equal(StorageErrorCode.IoError, ex.ErrorCode);
+        Assert.Contains("校验失败", ex.Message);
+        Assert.Equal("error", service.GetStatus().State);
+        Assert.False(File.Exists(service.ManagedBinaryPath));
+    }
+
+    [Fact]
+    public async Task StartStopAndOpenAdmin_ConfiguresLoopbackPortManagedCredentialsAndStopsCleanly()
+    {
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        var bundledDir = Path.Combine(env.AppBaseDirectory, "gateway");
+        Directory.CreateDirectory(bundledDir);
+        var bundledBinary = Path.Combine(bundledDir, env.BinaryFileName);
+        await File.WriteAllTextAsync(bundledBinary, "bundled-openlist");
+
+        // Pre-populate config.json with an existing jwt_secret to ensure patching preserves it
+        Directory.CreateDirectory(Path.Combine(env.ManagedGatewayDirectory, "data"));
+        await File.WriteAllTextAsync(
+            Path.Combine(env.ManagedGatewayDirectory, "data", "config.json"),
+            """{"jwt_secret":"keep-me-secret","scheme":{"address":"0.0.0.0","http_port":5244}}""");
+
+        var configStore = AppConfigStore.CreateInMemory();
+        using var http = new HttpClient(new StubHttpHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/ping")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("pong"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        using var service = new CloudWebDavGatewayService(configStore, env, http);
+        var initial = service.GetStatus();
+        Assert.True(initial.Installed);
+        Assert.Equal(bundledBinary, initial.BinaryPath);
+        Assert.Equal("stopped", initial.State);
+
+        var started = await service.StartAsync();
+        Assert.True(started.Running);
+        Assert.Equal("running", started.State);
+        Assert.Equal(15244, started.Port);
+        Assert.Equal("http://127.0.0.1:15244/dav", started.Endpoint);
+        Assert.Equal("http://127.0.0.1:15244/@manage/storages", started.WebUiUrl);
+        Assert.True(configStore.HasCredential(CloudWebDavGatewayService.ManagedCredentialKey));
+
+        // Verify admin set command was called with managed password
+        var adminSetCmd = Assert.Single(env.ExecutedCommands, c => c.Arguments.Count >= 3 && c.Arguments[0] == "admin" && c.Arguments[1] == "set");
+        var configuredPassword = adminSetCmd.Arguments[2];
+        Assert.False(string.IsNullOrWhiteSpace(configuredPassword));
+
+        // Verify config.json has NO UTF-8 BOM, binds 127.0.0.1, and preserves jwt_secret
+        var configBytes = await File.ReadAllBytesAsync(Path.Combine(service.DataDirectory, "config.json"));
+        Assert.False(
+            configBytes.Length >= 3 && configBytes[0] == 0xEF && configBytes[1] == 0xBB && configBytes[2] == 0xBF,
+            "OpenList config.json must be written without a UTF-8 BOM.");
+        var configJson = Encoding.UTF8.GetString(configBytes);
+        using var parsed = JsonDocument.Parse(configJson);
+        Assert.Equal("keep-me-secret", parsed.RootElement.GetProperty("jwt_secret").GetString());
+        Assert.Equal("127.0.0.1", parsed.RootElement.GetProperty("scheme").GetProperty("address").GetString());
+        Assert.Equal(15244, parsed.RootElement.GetProperty("scheme").GetProperty("http_port").GetInt32());
+
+        // Open admin UI returns managed credentials for browser login handoff
+        var openRes = await service.OpenAdminUiAsync();
+        Assert.True(openRes.Opened);
+        Assert.Equal("http://127.0.0.1:15244/@manage/storages", openRes.Url);
+        Assert.Equal("admin", openRes.AdminUsername);
+        Assert.Equal(configuredPassword, openRes.AdminPassword);
+        Assert.Contains(openRes.Url, env.OpenedUrls);
+
+        // Stop gateway
+        var stopped = await service.StopAsync();
+        Assert.False(stopped.Running);
+        Assert.Equal("stopped", stopped.State);
+        Assert.True(env.LastStartedProcess!.WasKilled);
+    }
+
+    [Fact]
+    public async Task CloudVolumeManager_DoesNotStartBuiltInGatewayOrRewritePort_ForExternalLoopbackWebDavMount()
+    {
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        var bundledDir = Path.Combine(env.AppBaseDirectory, "gateway");
+        Directory.CreateDirectory(bundledDir);
+        await File.WriteAllTextAsync(Path.Combine(bundledDir, env.BinaryFileName), "bundled-openlist");
+
+        var configStore = AppConfigStore.CreateInMemory();
+        using var gatewayHttp = new HttpClient(new StubHttpHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("pong") }));
+        using var gateway = new CloudWebDavGatewayService(configStore, env, gatewayHttp);
+        Assert.True(gateway.GetStatus().Installed);
+        Assert.False(gateway.GetStatus().Running);
+
+        string? requestedUri = null;
+        using var davHttp = new HttpClient(new StubHttpHandler(req =>
+        {
+            requestedUri = req.RequestUri?.AbsoluteUri;
+            return new HttpResponseMessage((HttpStatusCode)207)
+            {
+                Content = new StringContent(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:">
+                      <D:response>
+                        <D:href>/dav/</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:resourcetype><D:collection/></D:resourcetype>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """,
+                    Encoding.UTF8,
+                    "application/xml"),
+            };
+        }));
+
+        var registry = new StorageRegistry();
+        using var manager = new CloudVolumeManager(
+            registry,
+            configStore,
+            httpClientFactory: () => davHttp,
+            gatewayService: gateway);
+
+        var mounted = await manager.MountAsync(new CloudMountRequest
+        {
+            DisplayName = "External Local AList",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = "http://127.0.0.1:5244/dav",
+                BucketOrRoot = "/",
+                Account = "extuser",
+                SyncMode = "直连挂载",
+            },
+            Credentials = new CloudCredentialsInputDto
+            {
+                Username = "extuser",
+                Password = "extpassword",
+            },
+        });
+
+        Assert.False(gateway.GetStatus().Running);
+        Assert.Null(env.LastStartedProcess);
+        Assert.Equal("http://127.0.0.1:5244/dav", mounted.CloudConfig?.Endpoint);
+        Assert.StartsWith("http://127.0.0.1:5244/dav", requestedUri);
+    }
+
+    [Fact]
+    public async Task CloudVolumeManager_RebindsActiveManagedMount_WhenGatewayRestartsOnDifferentPort()
+    {
+        var env = new FakeGatewayEnvironment(_tempRoot) { NextPort = 15244 };
+        var bundledDir = Path.Combine(env.AppBaseDirectory, "gateway");
+        Directory.CreateDirectory(bundledDir);
+        await File.WriteAllTextAsync(Path.Combine(bundledDir, env.BinaryFileName), "bundled-openlist");
+
+        var configStore = AppConfigStore.CreateInMemory();
+        using var gatewayHttp = new HttpClient(new StubHttpHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("pong") }));
+        using var gateway = new CloudWebDavGatewayService(configStore, env, gatewayHttp);
+
+        var requestedEndpoints = new List<string>();
+        var davHandler = new StubHttpHandler(req =>
+        {
+            requestedEndpoints.Add(req.RequestUri!.AbsoluteUri);
+            return new HttpResponseMessage((HttpStatusCode)207)
+            {
+                Content = new StringContent(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:">
+                      <D:response>
+                        <D:href>/dav/</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:resourcetype><D:collection/></D:resourcetype>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """,
+                    Encoding.UTF8,
+                    "application/xml"),
+            };
+        });
+
+        var registry = new StorageRegistry();
+        using var manager = new CloudVolumeManager(
+            registry,
+            configStore,
+            httpClientFactory: () => new HttpClient(davHandler, disposeHandler: false),
+            gatewayService: gateway);
+
+        var initialStatus = await gateway.StartAsync();
+        Assert.Equal(15244, initialStatus.Port);
+
+        var mounted = await manager.MountAsync(new CloudMountRequest
+        {
+            DisplayName = "内置云盘",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = initialStatus.Endpoint,
+                BucketOrRoot = "/",
+                Account = "admin",
+                SyncMode = "直连挂载",
+            },
+            CredentialKey = CloudWebDavGatewayService.ManagedCredentialKey,
+        });
+        Assert.Equal("http://127.0.0.1:15244/dav", mounted.CloudConfig?.Endpoint);
+
+        // Stop gateway and restart on a new ephemeral port
+        await gateway.StopAsync();
+        env.NextPort = 16244;
+        var restarted = await gateway.StartAsync();
+        Assert.Equal(16244, restarted.Port);
+
+        // ReconnectAsync (and/or automatic StateChanged rebind) must target the new port
+        var rebound = await manager.ReconnectAsync(mounted.Id);
+        Assert.Equal("http://127.0.0.1:16244/dav", rebound.CloudConfig?.Endpoint);
+        Assert.Contains(requestedEndpoints, uri => uri.StartsWith("http://127.0.0.1:16244/dav", StringComparison.Ordinal));
+
+        var saved = Assert.Single(configStore.GetSnapshot().SavedCloudMounts, m => m.VolumeId == mounted.Id);
+        Assert.Equal("http://127.0.0.1:16244/dav", saved.Config.Endpoint);
+    }
+
+    [Fact]
+    public async Task StartAsync_WhenCancelledDuringHealthCheck_KillsProcessAndRestoresStoppedState()
+    {
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        var bundledDir = Path.Combine(env.AppBaseDirectory, "gateway");
+        Directory.CreateDirectory(bundledDir);
+        await File.WriteAllTextAsync(Path.Combine(bundledDir, env.BinaryFileName), "bundled-openlist");
+
+        var configStore = AppConfigStore.CreateInMemory();
+        using var cts = new CancellationTokenSource();
+        var pingCalls = 0;
+        using var http = new HttpClient(new StubHttpHandler(_ =>
+        {
+            if (Interlocked.Increment(ref pingCalls) >= 1)
+            {
+                cts.Cancel();
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        }));
+
+        using var service = new CloudWebDavGatewayService(configStore, env, http);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.StartAsync(cts.Token));
+
+        Assert.NotNull(env.LastStartedProcess);
+        Assert.True(env.LastStartedProcess!.WasKilled);
+        var status = service.GetStatus();
+        Assert.False(status.Running);
+        Assert.Equal("stopped", status.State);
+    }
+
+    [Fact]
+    public async Task BridgeDispatcher_GatewayRpcsAndSharedCredentialProtection_WorkEndToEnd()
+    {
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        var bundledDir = Path.Combine(env.AppBaseDirectory, "gateway");
+        Directory.CreateDirectory(bundledDir);
+        await File.WriteAllTextAsync(Path.Combine(bundledDir, env.BinaryFileName), "bundled-openlist");
+
+        var configStore = AppConfigStore.CreateInMemory();
+        using var http = new HttpClient(new StubHttpHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("pong") }));
+        using var gateway = new CloudWebDavGatewayService(configStore, env, http);
+        using var dispatcher = new BridgeDispatcher(
+            appConfigStore: configStore,
+            cloudGatewayService: gateway);
+
+        var statusResp = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("1"),
+            Method = "cloud.gateway.status",
+        });
+        Assert.Null(statusResp.Error);
+        var status = Assert.IsType<CloudGatewayStatusDto>(statusResp.Result);
+        Assert.True(status.Installed);
+
+        var ensureResp = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("2"),
+            Method = "cloud.gateway.ensureRunning",
+            Params = JsonSerializer.SerializeToElement(new { autoInstall = false }),
+        });
+        Assert.Null(ensureResp.Error);
+        var runningStatus = Assert.IsType<CloudGatewayStatusDto>(ensureResp.Result);
+        Assert.True(runningStatus.Running);
+        Assert.True(configStore.HasCredential(CloudWebDavGatewayService.ManagedCredentialKey));
+
+        // Save a cloud mount referencing the shared gateway credential and remove it via config.removeCloudMount
+        configStore.UpsertSavedCloudMount(new SavedCloudMountDto
+        {
+            VolumeId = "vol-cloud-builtin-test",
+            DisplayName = "内置云盘",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = runningStatus.Endpoint,
+                BucketOrRoot = "/",
+                Account = "admin",
+                SyncMode = "直连挂载",
+            },
+            CredentialKey = CloudWebDavGatewayService.ManagedCredentialKey,
+        });
+
+        var removeResp = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("3"),
+            Method = "config.removeCloudMount",
+            Params = JsonSerializer.SerializeToElement(new { volumeId = "vol-cloud-builtin-test" }),
+        });
+        Assert.Null(removeResp.Error);
+        // Shared gateway admin credential must remain intact!
+        Assert.True(configStore.HasCredential(CloudWebDavGatewayService.ManagedCredentialKey));
+
+        var stopResp = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("4"),
+            Method = "cloud.gateway.stop",
+        });
+        Assert.Null(stopResp.Error);
+        var stoppedStatus = Assert.IsType<CloudGatewayStatusDto>(stopResp.Result);
+        Assert.False(stoppedStatus.Running);
+    }
+
+    private static byte[] CreateZipArchive(string entryName, string content)
+    {
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var entry = zip.CreateEntry(entryName);
+            using var writer = new StreamWriter(entry.Open(), Encoding.UTF8);
+            writer.Write(content);
+        }
+
+        return ms.ToArray();
+    }
+
+    private sealed class StubHttpHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _handler;
+
+        public StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) => _handler = handler;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(_handler(request));
+    }
+
+    private sealed class FakeGatewayEnvironment : ICloudGatewayEnvironment
+    {
+        public string AppBaseDirectory { get; }
+        public string ManagedGatewayDirectory { get; }
+        public string BinaryFileName => "openlist.exe";
+        public string ReleaseAssetName => "openlist-windows-amd64.zip";
+
+        public List<(string FilePath, IReadOnlyList<string> Arguments)> ExecutedCommands { get; } = [];
+        public List<string> OpenedUrls { get; } = [];
+        public FakeManagedProcess? LastStartedProcess { get; private set; }
+        public int? NextPort { get; set; }
+
+        public FakeGatewayEnvironment(string root)
+        {
+            AppBaseDirectory = Path.Combine(root, "app");
+            ManagedGatewayDirectory = Path.Combine(root, "managed-gateway");
+            Directory.CreateDirectory(AppBaseDirectory);
+        }
+
+        public int ResolveAvailableLoopbackPort(int preferredPort) =>
+            NextPort ?? (preferredPort > 0 ? preferredPort : 15244);
+
+        public Task<GatewayCommandResult> RunCommandAsync(
+            string filePath,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            CancellationToken cancellationToken = default)
+        {
+            ExecutedCommands.Add((filePath, arguments.ToArray()));
+            return Task.FromResult(new GatewayCommandResult(0, "ok", string.Empty));
+        }
+
+        public IManagedGatewayProcess StartServerProcess(
+            string filePath,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            Action<string> onOutputLine,
+            Action<string> onErrorLine)
+        {
+            ExecutedCommands.Add((filePath, arguments.ToArray()));
+            LastStartedProcess = new FakeManagedProcess();
+            return LastStartedProcess;
+        }
+
+        public void MarkExecutable(string filePath) { }
+
+        public void OpenUrl(string url) => OpenedUrls.Add(url);
+    }
+
+    private sealed class FakeManagedProcess : IManagedGatewayProcess
+    {
+        public int ProcessId => 42424;
+        public bool HasExited { get; private set; }
+        public int ExitCode { get; private set; }
+        public bool WasKilled { get; private set; }
+        public event EventHandler? Exited;
+
+        public void KillTree()
+        {
+            WasKilled = true;
+            HasExited = true;
+            ExitCode = 0;
+            Exited?.Invoke(this, EventArgs.Empty);
+        }
+
+        public Task WaitForExitAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public void Dispose() { }
+    }
+}

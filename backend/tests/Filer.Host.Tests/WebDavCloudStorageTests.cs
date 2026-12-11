@@ -462,7 +462,7 @@ public sealed class WebDavCloudStorageTests : IDisposable
     }
 
     [Fact]
-    public async Task CloudVolumeManager_StartWebLogin_RequiresConfiguredEndpoint_ForBridgeBackedPresets()
+    public async Task CloudVolumeManager_StartWebLogin_RequiresConfiguredEndpoint_ForCustomEndpointPresets()
     {
         var registry = new StorageRegistry();
         var configStore = AppConfigStore.CreateInMemory();
@@ -472,8 +472,8 @@ public sealed class WebDavCloudStorageTests : IDisposable
         var ex = await Assert.ThrowsAsync<StorageException>(() =>
             manager.StartWebLoginAsync(new CloudWebLoginRequest
             {
-                PresetId = "baidu",
-                LoginUrl = "https://pan.baidu.com/",
+                PresetId = "nextcloud",
+                LoginUrl = "https://cloud.example.com/login",
                 TargetEndpoint = "",
             }));
         Assert.Equal(StorageErrorCode.InvalidOperation, ex.ErrorCode);

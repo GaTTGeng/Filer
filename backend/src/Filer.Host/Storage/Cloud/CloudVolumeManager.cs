@@ -24,6 +24,7 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
     private readonly StorageRegistry _registry;
     private readonly AppConfigStore _configStore;
     private readonly IWebLoginBroker _webLoginBroker;
+    private readonly CloudWebDavGatewayService? _gatewayService;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger<CloudVolumeManager> _logger;
     private readonly Func<HttpClient>? _httpClientFactory;
@@ -40,12 +41,14 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         IEnumerable<ICloudProviderFactory>? factories = null,
         Func<HttpClient>? httpClientFactory = null,
         IWebLoginBroker? webLoginBroker = null,
-        ILoggerFactory? loggerFactory = null)
+        ILoggerFactory? loggerFactory = null,
+        CloudWebDavGatewayService? gatewayService = null)
     {
         _registry = registry ?? throw new ArgumentNullException(nameof(registry));
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _httpClientFactory = httpClientFactory;
         _webLoginBroker = webLoginBroker ?? NoOpWebLoginBroker.Instance;
+        _gatewayService = gatewayService;
         _loggerFactory = loggerFactory ?? NullLoggerFactory.Instance;
         _logger = _loggerFactory.CreateLogger<CloudVolumeManager>();
 
@@ -53,6 +56,11 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         foreach (var factory in effectiveFactories)
         {
             RegisterFactory(factory);
+        }
+
+        if (_gatewayService is not null)
+        {
+            _gatewayService.StateChanged += OnGatewayStateChanged;
         }
     }
 
@@ -242,13 +250,35 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         }
 
         var rawConfig = request.Config ?? new CloudMountConfigDto { Provider = providerId };
+        var effectiveEndpoint = (rawConfig.Endpoint ?? string.Empty).Trim().TrimEnd('/');
+        var isBuiltInGatewayMount = string.Equals(
+            request.CredentialKey?.Trim(),
+            CloudWebDavGatewayService.ManagedCredentialKey,
+            StringComparison.Ordinal);
+
+        if (isBuiltInGatewayMount && _gatewayService is not null)
+        {
+            var gatewayStatus = _gatewayService.GetStatus();
+            if (!gatewayStatus.Running && gatewayStatus.Installed)
+            {
+                gatewayStatus = await _gatewayService.StartAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (gatewayStatus.Running)
+            {
+                effectiveEndpoint = string.IsNullOrWhiteSpace(effectiveEndpoint)
+                    ? gatewayStatus.Endpoint
+                    : _gatewayService.RewriteEndpointToActivePort(effectiveEndpoint);
+            }
+        }
+
         var normalizedRoot = string.IsNullOrWhiteSpace(rawConfig.BucketOrRoot)
             ? StoragePath.Root
             : StoragePath.Normalize(rawConfig.BucketOrRoot);
         var normalizedConfig = rawConfig with
         {
             Provider = providerId,
-            Endpoint = (rawConfig.Endpoint ?? string.Empty).Trim().TrimEnd('/'),
+            Endpoint = effectiveEndpoint,
             BucketOrRoot = normalizedRoot,
             SyncMode = string.IsNullOrWhiteSpace(rawConfig.SyncMode) ? "直连挂载" : rawConfig.SyncMode.Trim(),
         };
@@ -376,7 +406,8 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
                 var credKey = !string.IsNullOrWhiteSpace(removedProvider?.CredentialKey)
                     ? removedProvider!.CredentialKey
                     : saved?.CredentialKey;
-                if (!string.IsNullOrWhiteSpace(credKey))
+                if (!string.IsNullOrWhiteSpace(credKey) &&
+                    !string.Equals(credKey, CloudWebDavGatewayService.ManagedCredentialKey, StringComparison.Ordinal))
                 {
                     _configStore.DeleteCredential(credKey);
                 }
@@ -409,6 +440,26 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
 
         if (_providers.TryGetValue(validVolumeId, out var active))
         {
+            if (_gatewayService is not null &&
+                string.Equals(active.CredentialKey, CloudWebDavGatewayService.ManagedCredentialKey, StringComparison.Ordinal))
+            {
+                var gatewayStatus = _gatewayService.GetStatus();
+                if (!gatewayStatus.Running && gatewayStatus.Installed)
+                {
+                    gatewayStatus = await _gatewayService.StartAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                if (gatewayStatus.Running)
+                {
+                    var expectedEndpoint = _gatewayService.RewriteEndpointToActivePort(active.Config.Endpoint);
+                    if (!string.Equals(active.Config.Endpoint, expectedEndpoint, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return await RebindGatewayProviderAsync(active, expectedEndpoint, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                }
+            }
+
             return await active.RefreshQuotaAsync(cancellationToken).ConfigureAwait(false);
         }
 
@@ -431,6 +482,152 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
             CredentialKey = saved.CredentialKey,
             AutoMount = true,
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void OnGatewayStateChanged(object? sender, CloudGatewayStatusDto status)
+    {
+        if (_disposed || !status.Running || _gatewayService is null)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RebindActiveGatewayProvidersAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to rebind active managed cloud volumes after gateway restart.");
+            }
+        });
+    }
+
+    private async Task RebindActiveGatewayProvidersAsync(CancellationToken cancellationToken)
+    {
+        if (_disposed || _gatewayService is null)
+        {
+            return;
+        }
+
+        var managedProviders = _providers.Values
+            .Where(p => string.Equals(p.CredentialKey, CloudWebDavGatewayService.ManagedCredentialKey, StringComparison.Ordinal))
+            .ToArray();
+
+        foreach (var provider in managedProviders)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var expectedEndpoint = _gatewayService.RewriteEndpointToActivePort(provider.Config.Endpoint);
+            if (string.Equals(provider.Config.Endpoint, expectedEndpoint, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            try
+            {
+                await RebindGatewayProviderAsync(provider, expectedEndpoint, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Failed to rebind managed cloud volume {VolumeId} to new gateway endpoint {Endpoint}.",
+                    provider.VolumeId,
+                    expectedEndpoint);
+            }
+        }
+    }
+
+    private async Task<StorageVolumeDto> RebindGatewayProviderAsync(
+        ICloudStorageProvider existingProvider,
+        string newEndpoint,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+
+            if (!_providers.TryGetValue(existingProvider.VolumeId, out var current))
+            {
+                throw new StorageException(
+                    StorageErrorCode.VolumeNotFound,
+                    $"云盘存储卷 '{existingProvider.VolumeId}' 已卸载。",
+                    volumeId: existingProvider.VolumeId);
+            }
+
+            if (string.Equals(current.Config.Endpoint, newEndpoint, StringComparison.OrdinalIgnoreCase))
+            {
+                return await current.RefreshQuotaAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            var providerId = CloudProviderIds.Normalize(current.ProviderId);
+            if (!_factories.TryGetValue(providerId, out var factory))
+            {
+                throw new StorageException(
+                    StorageErrorCode.UnsupportedOperation,
+                    $"未找到云存储提供程序 '{providerId}'。");
+            }
+
+            var credentialPayload = ResolveCredentials(providerId, null, current.CredentialKey);
+            var updatedConfig = current.Config with { Endpoint = newEndpoint };
+            var mountContext = new CloudProviderMountContext
+            {
+                VolumeId = current.VolumeId,
+                DisplayName = current.DisplayName,
+                CredentialKey = current.CredentialKey,
+                Config = updatedConfig,
+                Credentials = credentialPayload,
+                PersistCredentialsAsync = !string.IsNullOrWhiteSpace(current.CredentialKey)
+                    ? updated =>
+                    {
+                        SaveEncryptedCredential(current.CredentialKey, updated, $"{current.DisplayName} ({providerId})");
+                        return Task.CompletedTask;
+                    }
+                    : null,
+                HttpClient = _httpClientFactory?.Invoke(),
+            };
+
+            var replacement = await factory.CreateAndVerifyAsync(mountContext, cancellationToken).ConfigureAwait(false);
+
+            current.ConnectionStateChanged -= OnProviderConnectionStateChanged;
+            replacement.ConnectionStateChanged += OnProviderConnectionStateChanged;
+            _registry.Register(replacement, replaceExisting: true);
+            _providers[current.VolumeId] = replacement;
+
+            var snapshot = replacement.ToVolumeDtoSnapshot();
+            if (snapshot.CloudConfig is not null)
+            {
+                var existingSaved = _configStore.GetSnapshot().SavedCloudMounts
+                    .FirstOrDefault(m => string.Equals(m.VolumeId, current.VolumeId, StringComparison.Ordinal));
+                _configStore.UpsertSavedCloudMount(new SavedCloudMountDto
+                {
+                    VolumeId = current.VolumeId,
+                    DisplayName = current.DisplayName,
+                    Config = snapshot.CloudConfig,
+                    AutoMount = existingSaved?.AutoMount ?? true,
+                    CredentialKey = string.IsNullOrWhiteSpace(current.CredentialKey) ? null : current.CredentialKey,
+                    LastMountedAtUtc = DateTimeOffset.UtcNow,
+                });
+            }
+
+            await current.DisposeAsync().ConfigureAwait(false);
+            _logger.LogInformation(
+                "Rebound managed cloud volume {VolumeId} to updated built-in gateway endpoint {Endpoint}.",
+                current.VolumeId,
+                newEndpoint);
+
+            return snapshot;
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     public async Task<StorageVolumeDto> RefreshQuotaAsync(
@@ -651,6 +848,10 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         }
 
         _disposed = true;
+        if (_gatewayService is not null)
+        {
+            _gatewayService.StateChanged -= OnGatewayStateChanged;
+        }
         foreach (var provider in _providers.Values)
         {
             provider.ConnectionStateChanged -= OnProviderConnectionStateChanged;
@@ -669,6 +870,10 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         }
 
         _disposed = true;
+        if (_gatewayService is not null)
+        {
+            _gatewayService.StateChanged -= OnGatewayStateChanged;
+        }
         foreach (var provider in _providers.Values)
         {
             provider.ConnectionStateChanged -= OnProviderConnectionStateChanged;

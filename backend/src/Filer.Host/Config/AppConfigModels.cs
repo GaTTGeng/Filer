@@ -133,6 +133,21 @@ public sealed record UpdatePreferencesPatchDto
     public bool? ClearSkippedVersion { get; init; }
 }
 
+public sealed record CloudGatewayPreferencesDto
+{
+    public bool AutoStart { get; init; } = true;
+    public int Port { get; init; } = 15244;
+    public string? CustomBinaryPath { get; init; }
+}
+
+public sealed record CloudGatewayPreferencesPatchDto
+{
+    public bool? AutoStart { get; init; }
+    public int? Port { get; init; }
+    public string? CustomBinaryPath { get; init; }
+    public bool? ClearCustomBinaryPath { get; init; }
+}
+
 /// <summary>
 /// Root JSON document persisted at %LOCALAPPDATA%\Filer\config.json.
 /// </summary>
@@ -141,6 +156,7 @@ public sealed record AppConfigDocument
     public int SchemaVersion { get; init; } = AppConfigSchema.CurrentVersion;
     public UiPreferencesDto Ui { get; init; } = new();
     public UpdatePreferencesDto Updates { get; init; } = new();
+    public CloudGatewayPreferencesDto CloudGateway { get; init; } = new();
     public IReadOnlyList<SavedNfsMountDto> SavedNfsMounts { get; init; } = Array.Empty<SavedNfsMountDto>();
     public IReadOnlyList<SavedCloudMountDto> SavedCloudMounts { get; init; } = Array.Empty<SavedCloudMountDto>();
     public IReadOnlyList<PersistedPathEntryDto> Favorites { get; init; } = Array.Empty<PersistedPathEntryDto>();
@@ -158,6 +174,7 @@ public sealed record AppConfigSnapshotDto
     public int SchemaVersion { get; init; } = AppConfigSchema.CurrentVersion;
     public UiPreferencesDto Ui { get; init; } = new();
     public UpdatePreferencesDto Updates { get; init; } = new();
+    public CloudGatewayPreferencesDto CloudGateway { get; init; } = new();
     public IReadOnlyList<SavedNfsMountDto> SavedNfsMounts { get; init; } = Array.Empty<SavedNfsMountDto>();
     public IReadOnlyList<SavedCloudMountDto> SavedCloudMounts { get; init; } = Array.Empty<SavedCloudMountDto>();
     public IReadOnlyList<PersistedPathEntryDto> Favorites { get; init; } = Array.Empty<PersistedPathEntryDto>();

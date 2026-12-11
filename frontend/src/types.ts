@@ -142,12 +142,63 @@ export interface WebDavPreset {
   defaultEndpoint: string;
   endpointPlaceholder?: string;
   requiresEndpointConfiguration?: boolean;
+  usesBuiltInGateway?: boolean;
   defaultRoot: string;
   defaultLoginUrl: string;
   supportsWebLogin: boolean;
   preferredAuthMode: string;
   captureCookieNames: string[];
   captureTokenKeys: string[];
+}
+
+export type CloudGatewayState =
+  | 'not_installed'
+  | 'installing'
+  | 'stopped'
+  | 'starting'
+  | 'running'
+  | 'stopping'
+  | 'error';
+
+export interface CloudGatewayStatus {
+  state: CloudGatewayState;
+  installed: boolean;
+  running: boolean;
+  engineName: string;
+  version?: string | null;
+  binaryPath?: string | null;
+  dataDirectory: string;
+  port: number;
+  endpoint: string;
+  webUiUrl: string;
+  managedCredentialKey: string;
+  autoStart: boolean;
+  processId?: number | null;
+  errorMessage?: string | null;
+  updatedAtUtc: string;
+}
+
+export interface CloudGatewayProgressEvent {
+  stage: 'checking' | 'downloading' | 'verifying' | 'extracting' | 'completed' | 'error' | string;
+  percent?: number | null;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  message: string;
+  updatedAtUtc: string;
+}
+
+export interface CloudGatewayOpenAdminResult {
+  opened: boolean;
+  url: string;
+  adminUsername?: string;
+  adminPassword?: string | null;
+  status: CloudGatewayStatus;
+}
+
+export interface CloudGatewayPreferences {
+  autoStart: boolean;
+  port: number;
+  customBinaryPath?: string | null;
 }
 
 export interface CloudPresetsResponse {

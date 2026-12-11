@@ -34,13 +34,32 @@ public sealed class NoOpWebLoginBroker : IWebLoginBroker
 
 /// <summary>
 /// Built-in cloud drive presets for WebDAV login and mounting.
-/// Presets without an official public WebDAV endpoint require the user to supply their own
-/// WebDAV service URL before launching login and mounting.
+/// Major Chinese/global cloud drives (Baidu Netdisk, AliyunDrive, OneDrive) and the unified
+/// aggregate entry are backed directly by Filer's built-in OpenList WebDAV gateway so users
+/// do not need to deploy or configure an external WebDAV bridge.
 /// </summary>
 public static class WebDavPresetCatalog
 {
     public static IReadOnlyList<WebDavPresetDto> All { get; } =
     [
+        new()
+        {
+            Id = "builtin-gateway",
+            Name = "内置云盘网关",
+            Badge = "内置服务",
+            Description = "内置 OpenList 网关，统一管理百度网盘、阿里云盘、OneDrive 等多个云盘",
+            DefaultDisplayName = "内置云盘",
+            DefaultEndpoint = string.Empty,
+            EndpointPlaceholder = "由内置 WebDAV 服务自动分配",
+            RequiresEndpointConfiguration = false,
+            UsesBuiltInGateway = true,
+            DefaultRoot = StoragePath.Root,
+            DefaultLoginUrl = string.Empty,
+            SupportsWebLogin = false,
+            PreferredAuthMode = "builtin_gateway",
+            CaptureCookieNames = [],
+            CaptureTokenKeys = [],
+        },
         new()
         {
             Id = "jianguoyun",
@@ -51,6 +70,7 @@ public static class WebDavPresetCatalog
             DefaultEndpoint = "https://dav.jianguoyun.com/dav",
             EndpointPlaceholder = "https://dav.jianguoyun.com/dav",
             RequiresEndpointConfiguration = false,
+            UsesBuiltInGateway = false,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = "https://www.jianguoyun.com/d/login",
             SupportsWebLogin = true,
@@ -62,16 +82,17 @@ public static class WebDavPresetCatalog
         {
             Id = "baidu",
             Name = "百度网盘",
-            Badge = "需配置服务地址",
-            Description = "填写已部署的 WebDAV 服务地址后，登录账号并连接",
+            Badge = "内置服务",
+            Description = "通过内置 WebDAV 网关连接百度网盘，无需外部部署",
             DefaultDisplayName = "百度网盘",
             DefaultEndpoint = string.Empty,
-            EndpointPlaceholder = "例如 https://dav.example.com/dav/baidu",
-            RequiresEndpointConfiguration = true,
+            EndpointPlaceholder = "由内置 WebDAV 服务自动分配",
+            RequiresEndpointConfiguration = false,
+            UsesBuiltInGateway = true,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = "https://pan.baidu.com/",
-            SupportsWebLogin = true,
-            PreferredAuthMode = "web_login",
+            SupportsWebLogin = false,
+            PreferredAuthMode = "builtin_gateway",
             CaptureCookieNames = ["BDUSS", "STOKEN", "PTOKEN", "token", "session"],
             CaptureTokenKeys = ["token", "access_token", "auth_token"],
         },
@@ -79,16 +100,17 @@ public static class WebDavPresetCatalog
         {
             Id = "aliyun",
             Name = "阿里云盘",
-            Badge = "需配置服务地址",
-            Description = "填写已部署的 WebDAV 服务地址后，登录账号并连接",
+            Badge = "内置服务",
+            Description = "通过内置 WebDAV 网关连接阿里云盘，无需外部部署",
             DefaultDisplayName = "阿里云盘",
             DefaultEndpoint = string.Empty,
-            EndpointPlaceholder = "例如 https://dav.example.com/dav/aliyun",
-            RequiresEndpointConfiguration = true,
+            EndpointPlaceholder = "由内置 WebDAV 服务自动分配",
+            RequiresEndpointConfiguration = false,
+            UsesBuiltInGateway = true,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = "https://www.alipan.com/sign/in",
-            SupportsWebLogin = true,
-            PreferredAuthMode = "web_login",
+            SupportsWebLogin = false,
+            PreferredAuthMode = "builtin_gateway",
             CaptureCookieNames = ["token", "session", "ctoken"],
             CaptureTokenKeys = ["token", "access_token", "refresh_token"],
         },
@@ -96,16 +118,17 @@ public static class WebDavPresetCatalog
         {
             Id = "onedrive",
             Name = "OneDrive",
-            Badge = "需配置服务地址",
-            Description = "填写已部署的 WebDAV 服务地址后，登录账号并连接",
+            Badge = "内置服务",
+            Description = "通过内置 WebDAV 网关连接 OneDrive，无需外部部署",
             DefaultDisplayName = "OneDrive",
             DefaultEndpoint = string.Empty,
-            EndpointPlaceholder = "例如 https://dav.example.com/dav/onedrive",
-            RequiresEndpointConfiguration = true,
+            EndpointPlaceholder = "由内置 WebDAV 服务自动分配",
+            RequiresEndpointConfiguration = false,
+            UsesBuiltInGateway = true,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = "https://onedrive.live.com/",
-            SupportsWebLogin = true,
-            PreferredAuthMode = "web_login",
+            SupportsWebLogin = false,
+            PreferredAuthMode = "builtin_gateway",
             CaptureCookieNames = ["FedAuth", "rtFa", "MSPAuth", "token"],
             CaptureTokenKeys = ["token", "access_token"],
         },
@@ -119,6 +142,7 @@ public static class WebDavPresetCatalog
             DefaultEndpoint = string.Empty,
             EndpointPlaceholder = "https://cloud.example.com/remote.php/dav/files/username",
             RequiresEndpointConfiguration = true,
+            UsesBuiltInGateway = false,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = string.Empty,
             SupportsWebLogin = true,
@@ -136,6 +160,7 @@ public static class WebDavPresetCatalog
             DefaultEndpoint = string.Empty,
             EndpointPlaceholder = "https://dav.example.com/dav",
             RequiresEndpointConfiguration = true,
+            UsesBuiltInGateway = false,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = string.Empty,
             SupportsWebLogin = true,
