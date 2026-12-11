@@ -816,6 +816,68 @@ describe('App core state flows', () => {
     });
   });
 
+  it('supports Basic-auth username/password mounting for external WebDAV presets and clears credentials on preset switch', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Lab NFS')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '挂载云盘 / NFS' }));
+    await waitFor(() => {
+      expect(screen.getByText('连接云盘存储')).toBeTruthy();
+    });
+
+    // Switch to Jianguoyun, enter Basic-auth credentials, then switch to Nextcloud to ensure they are cleared
+    fireEvent.click(screen.getByRole('button', { name: /坚果云/ }));
+    expect(screen.queryByRole('button', { name: '高级设置' })).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('账号（可选）'), {
+      target: { value: 'stale@jianguoyun.com' },
+    });
+    fireEvent.change(screen.getByLabelText('密码 / 应用密码（可选）'), {
+      target: { value: 'stale-app-password' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Nextcloud/ }));
+    expect((screen.getByLabelText('账号（可选）') as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText('密码 / 应用密码（可选）') as HTMLInputElement).value).toBe('');
+
+    // Enter Basic-auth endpoint and credentials for Nextcloud and mount directly without browser login
+    fireEvent.change(screen.getByLabelText('WebDAV 服务地址'), {
+      target: { value: 'https://dav.apache.example.com/files' },
+    });
+    fireEvent.change(screen.getByLabelText('账号（可选）'), {
+      target: { value: 'davuser' },
+    });
+    fireEvent.change(screen.getByLabelText('密码 / 应用密码（可选）'), {
+      target: { value: 'dav-basic-secret' },
+    });
+
+    const connectBtn = screen.getByRole('button', { name: /连接并挂载 Nextcloud/ });
+    fireEvent.click(connectBtn);
+
+    await waitFor(() => {
+      expect(filerApi.cloud.mount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          displayName: 'Nextcloud',
+          config: expect.objectContaining({
+            endpoint: 'https://dav.apache.example.com/files',
+            account: 'davuser',
+            syncMode: '直连挂载',
+            readOnly: false,
+            allowInsecureTls: false,
+          }),
+          credentials: {
+            username: 'davuser',
+            password: 'dav-basic-secret',
+          },
+        })
+      );
+    });
+    expect(filerApi.cloud.startWebLogin).not.toHaveBeenCalled();
+  });
+
   it('loads host-backed preview content in QuickLookModal for mounted cloud files', async () => {
     const cloudVolume: StorageVolume = {
       id: 'vol-cloud-webdav-preview',

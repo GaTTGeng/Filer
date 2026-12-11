@@ -168,6 +168,8 @@ export const MountModal: React.FC<MountModalProps> = ({
   const [presets, setPresets] = useState<WebDavPreset[]>(FALLBACK_PRESETS);
   const [selectedPresetId, setSelectedPresetId] = useState<string>('builtin-gateway');
   const [cloudEndpoint, setCloudEndpoint] = useState('');
+  const [cloudUsername, setCloudUsername] = useState('');
+  const [cloudPassword, setCloudPassword] = useState('');
 
   const [gatewayStatus, setGatewayStatus] = useState<CloudGatewayStatus | null>(null);
   const [gatewayProgress, setGatewayProgress] = useState<CloudGatewayProgressEvent | null>(null);
@@ -215,6 +217,8 @@ export const MountModal: React.FC<MountModalProps> = ({
   const applyPreset = (preset: WebDavPreset) => {
     setSelectedPresetId(preset.id);
     setCloudEndpoint(preset.defaultEndpoint);
+    setCloudUsername('');
+    setCloudPassword('');
     setCapturedCredentialKey(null);
     setCapturedAccountHint(null);
     setCloudStatusMessage(null);
@@ -230,6 +234,8 @@ export const MountModal: React.FC<MountModalProps> = ({
     setMountError(null);
     setCloudError(null);
     setCloudStatusMessage(null);
+    setCloudUsername('');
+    setCloudPassword('');
     setCapturedCredentialKey(null);
     setCapturedAccountHint(null);
     setGatewayProgress(null);
@@ -309,10 +315,28 @@ export const MountModal: React.FC<MountModalProps> = ({
     credentialKey?: string;
     accountHint?: string | null;
   }): CloudMountRequest => {
-    const endpoint =
-      override?.endpoint?.trim() || cloudEndpoint.trim() || selectedPreset.defaultEndpoint;
-    const credentialKey = override?.credentialKey ?? capturedCredentialKey ?? undefined;
-    const account = override?.accountHint?.trim() || capturedAccountHint?.trim() || '';
+    if (override) {
+      const endpoint =
+        override.endpoint?.trim() || cloudEndpoint.trim() || selectedPreset.defaultEndpoint;
+      return {
+        displayName: selectedPreset.defaultDisplayName,
+        config: {
+          provider: 'WebDAV',
+          endpoint,
+          bucketOrRoot: selectedPreset.defaultRoot || '/',
+          account: override.accountHint?.trim() || '',
+          syncMode: '直连挂载',
+          readOnly: false,
+          allowInsecureTls: false,
+        },
+        ...(override.credentialKey ? { credentialKey: override.credentialKey } : {}),
+        autoMount: true,
+      };
+    }
+
+    const endpoint = cloudEndpoint.trim() || selectedPreset.defaultEndpoint;
+    const trimmedUser = cloudUsername.trim();
+    const hasManualCreds = trimmedUser.length > 0 || cloudPassword.length > 0;
 
     return {
       displayName: selectedPreset.defaultDisplayName,
@@ -320,12 +344,21 @@ export const MountModal: React.FC<MountModalProps> = ({
         provider: 'WebDAV',
         endpoint,
         bucketOrRoot: selectedPreset.defaultRoot || '/',
-        account,
+        account: trimmedUser || capturedAccountHint?.trim() || '',
         syncMode: '直连挂载',
         readOnly: false,
         allowInsecureTls: false,
       },
-      ...(credentialKey ? { credentialKey } : {}),
+      ...(hasManualCreds
+        ? {
+            credentials: {
+              username: trimmedUser || undefined,
+              password: cloudPassword || undefined,
+            },
+          }
+        : capturedCredentialKey
+          ? { credentialKey: capturedCredentialKey }
+          : {}),
       autoMount: true,
     };
   };
@@ -451,6 +484,8 @@ export const MountModal: React.FC<MountModalProps> = ({
         return;
       }
 
+      setCloudUsername('');
+      setCloudPassword('');
       setCapturedCredentialKey(res.credentialKey);
       setCapturedAccountHint(res.accountHint ?? null);
       setCloudStatusMessage('登录成功');
@@ -480,7 +515,8 @@ export const MountModal: React.FC<MountModalProps> = ({
       return;
     }
 
-    if (!capturedCredentialKey && selectedPreset.supportsWebLogin) {
+    const hasManualCreds = cloudUsername.trim().length > 0 || cloudPassword.length > 0;
+    if (!hasManualCreds && !capturedCredentialKey && selectedPreset.supportsWebLogin) {
       await handleCloudWebLogin(true);
       return;
     }
@@ -845,9 +881,54 @@ export const MountModal: React.FC<MountModalProps> = ({
                       </div>
                     )}
 
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label
+                          htmlFor="cloud-basic-username"
+                          className="block text-[11.5px] font-medium text-neutral-600 dark:text-neutral-300 mb-1"
+                        >
+                          账号（可选）
+                        </label>
+                        <input
+                          id="cloud-basic-username"
+                          type="text"
+                          value={cloudUsername}
+                          onChange={(e) => {
+                            setCloudUsername(e.target.value);
+                            setCloudError(null);
+                          }}
+                          placeholder="留空则使用网页登录"
+                          className={inputClass}
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="cloud-basic-password"
+                          className="block text-[11.5px] font-medium text-neutral-600 dark:text-neutral-300 mb-1"
+                        >
+                          密码 / 应用密码（可选）
+                        </label>
+                        <input
+                          id="cloud-basic-password"
+                          type="password"
+                          value={cloudPassword}
+                          onChange={(e) => {
+                            setCloudPassword(e.target.value);
+                            setCloudError(null);
+                          }}
+                          placeholder="Basic 认证密码"
+                          className={inputClass}
+                        />
+                      </div>
+                    </div>
+
                     <button
                       type="button"
-                      onClick={() => void handleCloudWebLogin(true)}
+                      onClick={() =>
+                        void (cloudUsername.trim().length > 0 || cloudPassword.length > 0
+                          ? executeCloudMount()
+                          : handleCloudWebLogin(true))
+                      }
                       disabled={isBusy || needsEndpointInput}
                       className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-[8px] text-[13px] font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
@@ -861,9 +942,11 @@ export const MountModal: React.FC<MountModalProps> = ({
                           ? `正在登录 ${selectedPreset.name}...`
                           : mounting
                             ? `正在连接 ${selectedPreset.name}...`
-                            : capturedCredentialKey
-                              ? `重新登录 ${selectedPreset.name}`
-                              : `登录并连接 ${selectedPreset.name}`}
+                            : cloudUsername.trim().length > 0 || cloudPassword.length > 0
+                              ? `连接并挂载 ${selectedPreset.name}`
+                              : capturedCredentialKey
+                                ? `重新登录 ${selectedPreset.name}`
+                                : `登录并连接 ${selectedPreset.name}`}
                       </span>
                     </button>
                   </>
@@ -1133,7 +1216,9 @@ export const MountModal: React.FC<MountModalProps> = ({
                         ? gatewayStatus?.running
                           ? '连接并挂载'
                           : '启动并连接'
-                        : capturedCredentialKey
+                        : capturedCredentialKey ||
+                            cloudUsername.trim().length > 0 ||
+                            cloudPassword.length > 0
                           ? '连接并挂载'
                           : '登录并连接'
                 : mounting
