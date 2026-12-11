@@ -67,6 +67,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall; Check: ShouldLaunchAfterSilentUpdate
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\dist"
@@ -75,6 +76,24 @@ Type: filesandordirs; Name: "{app}\dist"
 const
   WebView2ClientGuid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WebView2DownloadUrl = 'https://developer.microsoft.com/microsoft-edge/webview2/';
+
+function ShouldLaunchAfterSilentUpdate(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if not WizardSilent then
+    Exit;
+
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/FILER_AUTOSTART') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
 
 function HasWebView2Key(RootKey: Integer; const SubKey: string): Boolean;
 var

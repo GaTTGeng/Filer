@@ -108,6 +108,21 @@ public sealed record CredentialSummaryDto
     public DateTimeOffset UpdatedAtUtc { get; init; }
 }
 
+public sealed record UpdatePreferencesDto
+{
+    public bool AutoCheckOnStartup { get; init; } = true;
+    public DateTimeOffset? LastCheckedAtUtc { get; init; }
+    public string? SkippedVersion { get; init; }
+}
+
+public sealed record UpdatePreferencesPatchDto
+{
+    public bool? AutoCheckOnStartup { get; init; }
+    public DateTimeOffset? LastCheckedAtUtc { get; init; }
+    public string? SkippedVersion { get; init; }
+    public bool? ClearSkippedVersion { get; init; }
+}
+
 /// <summary>
 /// Root JSON document persisted at %LOCALAPPDATA%\Filer\config.json.
 /// </summary>
@@ -115,6 +130,7 @@ public sealed record AppConfigDocument
 {
     public int SchemaVersion { get; init; } = AppConfigSchema.CurrentVersion;
     public UiPreferencesDto Ui { get; init; } = new();
+    public UpdatePreferencesDto Updates { get; init; } = new();
     public IReadOnlyList<SavedNfsMountDto> SavedNfsMounts { get; init; } = Array.Empty<SavedNfsMountDto>();
     public IReadOnlyList<PersistedPathEntryDto> Favorites { get; init; } = Array.Empty<PersistedPathEntryDto>();
     public IReadOnlyList<PersistedPathEntryDto> Recents { get; init; } = Array.Empty<PersistedPathEntryDto>();
@@ -130,6 +146,7 @@ public sealed record AppConfigSnapshotDto
 {
     public int SchemaVersion { get; init; } = AppConfigSchema.CurrentVersion;
     public UiPreferencesDto Ui { get; init; } = new();
+    public UpdatePreferencesDto Updates { get; init; } = new();
     public IReadOnlyList<SavedNfsMountDto> SavedNfsMounts { get; init; } = Array.Empty<SavedNfsMountDto>();
     public IReadOnlyList<PersistedPathEntryDto> Favorites { get; init; } = Array.Empty<PersistedPathEntryDto>();
     public IReadOnlyList<PersistedPathEntryDto> Recents { get; init; } = Array.Empty<PersistedPathEntryDto>();

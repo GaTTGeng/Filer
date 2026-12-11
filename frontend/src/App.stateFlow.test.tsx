@@ -20,6 +20,10 @@ const {
   defaultConfig,
   listDirectoryMock,
   createDirectoryMock,
+  updateCheckMock,
+  updateDownloadMock,
+  updateInstallMock,
+  updateUpdatesConfigMock,
 } = vi.hoisted(() => {
   const hoistedListeners = {
     volumesChanged: new Set<(evt: { volumeId: string; action: 'registered' | 'updated' | 'unregistered' }) => void>(),
@@ -27,6 +31,7 @@ const {
     transferUpdated: new Set<(task: TransferTask) => void>(),
     nfsStateChanged: new Set<(evt: NfsConnectionStateChangedEvent) => void>(),
     windowStateChanged: new Set<(state: unknown) => void>(),
+    updateProgress: new Set<(evt: unknown) => void>(),
   };
 
   const localVol: StorageVolume = {
@@ -150,6 +155,10 @@ const {
     defaultConfig: cfg,
     listDirectoryMock: vi.fn<(address: StorageAddress) => Promise<DirectoryListing>>(),
     createDirectoryMock: vi.fn(),
+    updateCheckMock: vi.fn(),
+    updateDownloadMock: vi.fn(),
+    updateInstallMock: vi.fn(),
+    updateUpdatesConfigMock: vi.fn(),
   };
 });
 
@@ -183,6 +192,10 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         onNfsConnectionStateChanged: (fn: (e: NfsConnectionStateChangedEvent) => void) => {
           listeners.nfsStateChanged.add(fn);
           return () => listeners.nfsStateChanged.delete(fn);
+        },
+        onUpdateProgress: (fn: (e: unknown) => void) => {
+          listeners.updateProgress.add(fn);
+          return () => listeners.updateProgress.delete(fn);
         },
       },
       windowControls: {
@@ -266,6 +279,7 @@ vi.mock('./services/filerApi', async (importOriginal) => {
       config: {
         get: vi.fn().mockResolvedValue(defaultConfig),
         updateUi: vi.fn().mockResolvedValue(defaultConfig.ui),
+        updateUpdates: (...args: unknown[]) => updateUpdatesConfigMock(...args),
         saveNfsMount: vi.fn().mockResolvedValue([]),
         removeNfsMount: vi.fn().mockResolvedValue({ removed: true, volumeId: 'vol-nfs-lab' }),
         setFavorites: vi.fn().mockResolvedValue([]),
@@ -276,6 +290,28 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         setCredential: vi.fn(),
         hasCredential: vi.fn().mockResolvedValue({ key: '', exists: false }),
         deleteCredential: vi.fn().mockResolvedValue({ key: '', deleted: false }),
+      },
+      updates: {
+        getStatus: vi.fn().mockResolvedValue({
+          currentVersion: '1.0.1',
+          installKind: 'installed',
+          installScope: 'user',
+          preferences: { autoCheckOnStartup: false },
+          lastCheck: null,
+          progress: {
+            version: '',
+            phase: 'idle',
+            bytesReceived: 0,
+            totalBytes: null,
+            percent: 0,
+            sha256Verified: false,
+          },
+        }),
+        check: (...args: unknown[]) => updateCheckMock(...args),
+        download: (...args: unknown[]) => updateDownloadMock(...args),
+        cancelDownload: vi.fn().mockResolvedValue({ cancelled: true }),
+        install: (...args: unknown[]) => updateInstallMock(...args),
+        openReleasePage: vi.fn().mockResolvedValue({ opened: true, url: 'https://github.com/GaTTGeng/Filer/releases' }),
       },
     },
   };
@@ -290,6 +326,20 @@ describe('App core state flows', () => {
     listeners.transferUpdated.clear();
     listeners.nfsStateChanged.clear();
     listeners.windowStateChanged.clear();
+    listeners.updateProgress.clear();
+
+    updateCheckMock.mockReset().mockResolvedValue({
+      currentVersion: '1.0.1',
+      installKind: 'installed',
+      installScope: 'user',
+      updateAvailable: false,
+      isSkipped: false,
+      checkedAtUtc: new Date().toISOString(),
+      release: null,
+    });
+    updateDownloadMock.mockReset();
+    updateInstallMock.mockReset();
+    updateUpdatesConfigMock.mockReset().mockResolvedValue({ autoCheckOnStartup: true });
 
     listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
       if (address.volumeId === 'vol-local-c' && address.path === '/Projects') {
@@ -632,5 +682,91 @@ describe('App core state flows', () => {
         value: originalWidth,
       });
     }
+  });
+
+  it('checks for updates from Settings, shows release notes, downloads with progress, and launches installer', async () => {
+    updateCheckMock.mockResolvedValue({
+      currentVersion: '1.0.1',
+      installKind: 'installed',
+      installScope: 'user',
+      updateAvailable: true,
+      isSkipped: false,
+      checkedAtUtc: '2026-12-10T10:00:00Z',
+      release: {
+        tagName: 'v1.1.0',
+        version: '1.1.0',
+        name: 'Filer v1.1.0',
+        releaseNotes: '## 更新内容\n- 新增内置自动更新能力',
+        htmlUrl: 'https://github.com/GaTTGeng/Filer/releases/tag/v1.1.0',
+        publishedAtUtc: '2026-12-10T09:00:00Z',
+        installerAsset: {
+          name: 'Filer-1.1.0-win-x64-setup.exe',
+          downloadUrl: 'https://example.invalid/setup.exe',
+          sizeBytes: 24 * 1024 * 1024,
+        },
+      },
+    });
+    updateDownloadMock.mockImplementation(async () => {
+      for (const listener of listeners.updateProgress) {
+        listener({
+          version: '1.1.0',
+          phase: 'ready',
+          bytesReceived: 24 * 1024 * 1024,
+          totalBytes: 24 * 1024 * 1024,
+          percent: 100,
+          downloadedFilePath: 'C:\\Users\\Demo\\AppData\\Local\\Filer\\updates\\Filer-1.1.0-win-x64-setup.exe',
+          sha256Verified: true,
+          message: '安装包已下载并通过 SHA256 校验，可立即安装。',
+        });
+      }
+      return {
+        version: '1.1.0',
+        filePath: 'C:\\Users\\Demo\\AppData\\Local\\Filer\\updates\\Filer-1.1.0-win-x64-setup.exe',
+        sizeBytes: 24 * 1024 * 1024,
+        sha256: 'abc123',
+        verified: true,
+      };
+    });
+    updateInstallMock.mockResolvedValue({
+      launched: true,
+      installerPath: 'C:\\Users\\Demo\\AppData\\Local\\Filer\\updates\\Filer-1.1.0-win-x64-setup.exe',
+      installScope: 'user',
+      message: '安装程序已启动，Filer 将自动重启完成更新。',
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // Open Settings popover and click "检查更新"
+    fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+    fireEvent.click(screen.getByText('检查更新'));
+
+    await waitFor(() => {
+      expect(screen.getByText('发现新版本 v1.1.0')).toBeTruthy();
+      expect(screen.getByText(/新增内置自动更新能力/)).toBeTruthy();
+    });
+
+    // Click "下载更新"
+    fireEvent.click(screen.getByRole('button', { name: '下载更新' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('SHA256 校验通过，已准备就绪')).toBeTruthy();
+      expect(screen.getByRole('button', { name: '立即安装并重启' })).toBeTruthy();
+    });
+
+    // Click "立即安装并重启"
+    fireEvent.click(screen.getByRole('button', { name: '立即安装并重启' }));
+    await waitFor(() => {
+      expect(updateInstallMock).toHaveBeenCalledWith('1.1.0');
+    });
+
+    // Click "跳过此版本" persists skippedVersion
+    fireEvent.click(screen.getByRole('button', { name: '跳过此版本' }));
+    await waitFor(() => {
+      expect(updateUpdatesConfigMock).toHaveBeenCalledWith({ skippedVersion: '1.1.0' });
+    });
   });
 });

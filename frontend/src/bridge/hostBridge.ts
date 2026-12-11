@@ -36,6 +36,12 @@ import {
   TransferTask,
   UiPreferences,
   UiPreferencesPatch,
+  UpdateCheckResult,
+  UpdateDownloadResult,
+  UpdateInstallResult,
+  UpdatePreferences,
+  UpdatePreferencesPatch,
+  UpdateStatusSnapshot,
   WindowBounds,
 } from '../types';
 
@@ -619,6 +625,8 @@ export class HostBridgeClient {
       this.call<AppConfigSnapshot>('config.get'),
     updateUi: (patch: UiPreferencesPatch): Promise<UiPreferences> =>
       this.call<UiPreferences>('config.updateUi', patch),
+    updateUpdates: (patch: UpdatePreferencesPatch): Promise<UpdatePreferences> =>
+      this.call<UpdatePreferences>('config.updateUpdates', patch),
     saveNfsMount: (mount: SavedNfsMount): Promise<SavedNfsMount[]> =>
       this.call<SavedNfsMount[]>('config.saveNfsMount', mount),
     removeNfsMount: (
@@ -651,6 +659,36 @@ export class HostBridgeClient {
       this.call<{ key: string; exists: boolean }>('config.hasCredential', { key }),
     deleteCredential: (key: string): Promise<{ key: string; deleted: boolean }> =>
       this.call<{ key: string; deleted: boolean }>('config.deleteCredential', { key }),
+  };
+
+  readonly updates = {
+    getStatus: (): Promise<UpdateStatusSnapshot> =>
+      this.call<UpdateStatusSnapshot>('app.getUpdateStatus'),
+    check: (options?: { includeSkipped?: boolean }): Promise<UpdateCheckResult> =>
+      this.call<UpdateCheckResult>(
+        'app.checkForUpdates',
+        options ?? {},
+        LONG_RUNNING_RPC_TIMEOUT_MS
+      ),
+    download: (version?: string): Promise<UpdateDownloadResult> =>
+      this.call<UpdateDownloadResult>(
+        'app.downloadUpdate',
+        version ? { version } : {},
+        10 * 60 * 1000
+      ),
+    cancelDownload: (): Promise<{ cancelled: boolean }> =>
+      this.call<{ cancelled: boolean }>('app.cancelUpdateDownload'),
+    install: (version?: string): Promise<UpdateInstallResult> =>
+      this.call<UpdateInstallResult>(
+        'app.installUpdate',
+        version ? { version } : {},
+        LONG_RUNNING_RPC_TIMEOUT_MS
+      ),
+    openReleasePage: (url?: string): Promise<{ opened: boolean; url: string }> =>
+      this.call<{ opened: boolean; url: string }>(
+        'app.openReleasePage',
+        url ? { url } : {}
+      ),
   };
 }
 
