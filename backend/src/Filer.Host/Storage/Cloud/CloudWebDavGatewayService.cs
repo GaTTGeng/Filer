@@ -398,14 +398,30 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
             StateChanged?.Invoke(this, runningStatus);
             return runningStatus;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
         {
+            await StopProcessInternalAsync().ConfigureAwait(false);
+            CloudGatewayStatusDto cancelledStatus;
+            lock (_stateGate)
+            {
+                RefreshInstalledStateUnsafe();
+                _errorMessage = null;
+                cancelledStatus = BuildStatusUnsafe();
+            }
+
+            StateChanged?.Invoke(this, cancelledStatus);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await StopProcessInternalAsync().ConfigureAwait(false);
             if (ex is not StorageException)
             {
                 SetStateAndNotify(CloudGatewayState.Error, ex.Message);
                 throw new StorageException(StorageErrorCode.IoError, $"启动内置 WebDAV 服务失败: {ex.Message}", innerException: ex);
             }
 
+            SetStateAndNotify(CloudGatewayState.Error, ex.Message);
             throw;
         }
         finally

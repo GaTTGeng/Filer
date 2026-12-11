@@ -377,6 +377,37 @@ public sealed class CloudWebDavGatewayTests : IDisposable
     }
 
     [Fact]
+    public async Task StartAsync_WhenCancelledDuringHealthCheck_KillsProcessAndRestoresStoppedState()
+    {
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        var bundledDir = Path.Combine(env.AppBaseDirectory, "gateway");
+        Directory.CreateDirectory(bundledDir);
+        await File.WriteAllTextAsync(Path.Combine(bundledDir, env.BinaryFileName), "bundled-openlist");
+
+        var configStore = AppConfigStore.CreateInMemory();
+        using var cts = new CancellationTokenSource();
+        var pingCalls = 0;
+        using var http = new HttpClient(new StubHttpHandler(_ =>
+        {
+            if (Interlocked.Increment(ref pingCalls) >= 1)
+            {
+                cts.Cancel();
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        }));
+
+        using var service = new CloudWebDavGatewayService(configStore, env, http);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.StartAsync(cts.Token));
+
+        Assert.NotNull(env.LastStartedProcess);
+        Assert.True(env.LastStartedProcess!.WasKilled);
+        var status = service.GetStatus();
+        Assert.False(status.Running);
+        Assert.Equal("stopped", status.State);
+    }
+
+    [Fact]
     public async Task BridgeDispatcher_GatewayRpcsAndSharedCredentialProtection_WorkEndToEnd()
     {
         var env = new FakeGatewayEnvironment(_tempRoot);
