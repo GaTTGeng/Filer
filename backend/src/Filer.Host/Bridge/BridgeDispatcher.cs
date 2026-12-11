@@ -25,6 +25,7 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly StorageRegistry _storageRegistry;
     private readonly LocalVolumeManager? _localVolumeManager;
     private readonly NfsVolumeManager _nfsVolumeManager;
+    private readonly CloudWebDavGatewayService _cloudGatewayService;
     private readonly CloudVolumeManager _cloudVolumeManager;
     private readonly ISystemFolderResolver? _systemFolderResolver;
     private readonly LocalDirectoryWatcherManager _directoryWatcherManager;
@@ -42,6 +43,7 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeSearches = new(StringComparer.Ordinal);
     private readonly bool _ownsDirectoryWatcherManager;
     private readonly bool _ownsNfsVolumeManager;
+    private readonly bool _ownsCloudGatewayService;
     private readonly bool _ownsCloudVolumeManager;
     private readonly bool _ownsTransferManager;
     private readonly bool _ownsUpdateService;
@@ -51,6 +53,7 @@ public sealed class BridgeDispatcher : IDisposable
 
     public StorageRegistry StorageRegistry => _storageRegistry;
     public NfsVolumeManager NfsVolumeManager => _nfsVolumeManager;
+    public CloudWebDavGatewayService CloudGatewayService => _cloudGatewayService;
     public CloudVolumeManager CloudVolumeManager => _cloudVolumeManager;
     public LocalDirectoryWatcherManager DirectoryWatcherManager => _directoryWatcherManager;
     public IStreamContentRegistry StreamRegistry => _streamRegistry;
@@ -73,7 +76,8 @@ public sealed class BridgeDispatcher : IDisposable
         FilerLogHost? logHost = null,
         AppUpdateService? updateService = null,
         CloudVolumeManager? cloudVolumeManager = null,
-        IWebLoginBroker? webLoginBroker = null)
+        IWebLoginBroker? webLoginBroker = null,
+        CloudWebDavGatewayService? cloudGatewayService = null)
     {
         _logHost = logHost ?? FilerLogHost.CreateNull();
         _logger = _logHost.CreateLogger<BridgeDispatcher>();
@@ -94,12 +98,17 @@ public sealed class BridgeDispatcher : IDisposable
         _ownsTransferManager = transferManager is null;
         _transferManager = transferManager ?? new TransferManager(_storageRegistry);
         _appConfigStore = appConfigStore ?? AppConfigStore.CreateInMemory();
+        _ownsCloudGatewayService = cloudGatewayService is null;
+        _cloudGatewayService = cloudGatewayService ?? new CloudWebDavGatewayService(
+            _appConfigStore,
+            logger: _logHost.CreateLogger<CloudWebDavGatewayService>());
         _ownsCloudVolumeManager = cloudVolumeManager is null;
         _cloudVolumeManager = cloudVolumeManager ?? new CloudVolumeManager(
             _storageRegistry,
             _appConfigStore,
             webLoginBroker: webLoginBroker,
-            loggerFactory: _logHost.LoggerFactory);
+            loggerFactory: _logHost.LoggerFactory,
+            gatewayService: _cloudGatewayService);
         _persistedPathResolver = new PersistedPathResolver(_storageRegistry);
         _ownsUpdateService = updateService is null;
         _updateService = updateService ?? new AppUpdateService(
@@ -109,6 +118,8 @@ public sealed class BridgeDispatcher : IDisposable
         _windowController.StateChanged += OnWindowStateChanged;
         _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
         _nfsVolumeManager.ConnectionStateChanged += OnNfsConnectionStateChanged;
+        _cloudGatewayService.StateChanged += OnCloudGatewayStateChanged;
+        _cloudGatewayService.ProgressChanged += OnCloudGatewayProgressChanged;
         _cloudVolumeManager.ConnectionStateChanged += OnCloudConnectionStateChanged;
         _directoryWatcherManager.DirectoryChanged += OnDirectoryChanged;
         _transferManager.TaskUpdated += OnTransferTaskUpdated;
@@ -714,6 +725,35 @@ public sealed class BridgeDispatcher : IDisposable
             return await _cloudVolumeManager.RefreshQuotaAsync(request.VolumeId, ct).ConfigureAwait(false);
         });
 
+        Register("cloud.gateway.status", (_, _) =>
+            Task.FromResult<object?>(_cloudGatewayService.GetStatus()));
+
+        Register("cloud.gateway.install", async (_, ct) =>
+            await _cloudGatewayService.InstallAsync(ct).ConfigureAwait(false));
+
+        Register("cloud.gateway.start", async (_, ct) =>
+            await _cloudGatewayService.StartAsync(ct).ConfigureAwait(false));
+
+        Register("cloud.gateway.stop", async (_, ct) =>
+            await _cloudGatewayService.StopAsync(ct).ConfigureAwait(false));
+
+        Register("cloud.gateway.ensureRunning", async (parameters, ct) =>
+        {
+            var request = DeserializeOptionalParams<CloudGatewayEnsureRequest>(parameters);
+            return await _cloudGatewayService
+                .EnsureRunningAsync(request?.AutoInstall ?? true, ct)
+                .ConfigureAwait(false);
+        });
+
+        Register("cloud.gateway.openAdmin", async (_, ct) =>
+            await _cloudGatewayService.OpenAdminUiAsync(ct).ConfigureAwait(false));
+
+        Register("cloud.gateway.updatePreferences", (parameters, _) =>
+        {
+            var patch = DeserializeRequiredParams<CloudGatewayPreferencesPatchDto>(parameters, "cloud.gateway.updatePreferences");
+            return Task.FromResult<object?>(_cloudGatewayService.UpdatePreferences(patch));
+        });
+
         Register("transfer.enqueue", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<TransferEnqueueRequest>(parameters, "transfer.enqueue");
@@ -868,7 +908,9 @@ public sealed class BridgeDispatcher : IDisposable
             var existing = _appConfigStore.GetSnapshot().SavedCloudMounts
                 .FirstOrDefault(m => string.Equals(m.VolumeId, request.VolumeId, StringComparison.Ordinal));
             var removed = _appConfigStore.RemoveSavedCloudMount(request.VolumeId);
-            if (removed && !string.IsNullOrWhiteSpace(existing?.CredentialKey))
+            if (removed &&
+                !string.IsNullOrWhiteSpace(existing?.CredentialKey) &&
+                !string.Equals(existing.CredentialKey, CloudWebDavGatewayService.ManagedCredentialKey, StringComparison.Ordinal))
             {
                 _appConfigStore.DeleteCredential(existing.CredentialKey);
             }
@@ -1107,6 +1149,16 @@ public sealed class BridgeDispatcher : IDisposable
         PublishEvent("cloud.connectionStateChanged", e);
     }
 
+    private void OnCloudGatewayStateChanged(object? sender, CloudGatewayStatusDto e)
+    {
+        PublishEvent("cloud.gateway.stateChanged", e);
+    }
+
+    private void OnCloudGatewayProgressChanged(object? sender, CloudGatewayProgressEventDto e)
+    {
+        PublishEvent("cloud.gateway.progress", e);
+    }
+
     private void OnDirectoryChanged(object? sender, DirectoryChangedEventDto e)
     {
         PublishEvent("storage.directoryChanged", e);
@@ -1149,6 +1201,8 @@ public sealed class BridgeDispatcher : IDisposable
         _windowController.StateChanged -= OnWindowStateChanged;
         _storageRegistry.VolumesChanged -= OnStorageVolumesChanged;
         _nfsVolumeManager.ConnectionStateChanged -= OnNfsConnectionStateChanged;
+        _cloudGatewayService.StateChanged -= OnCloudGatewayStateChanged;
+        _cloudGatewayService.ProgressChanged -= OnCloudGatewayProgressChanged;
         _cloudVolumeManager.ConnectionStateChanged -= OnCloudConnectionStateChanged;
         _directoryWatcherManager.DirectoryChanged -= OnDirectoryChanged;
         _transferManager.TaskUpdated -= OnTransferTaskUpdated;
@@ -1168,6 +1222,10 @@ public sealed class BridgeDispatcher : IDisposable
         if (_ownsCloudVolumeManager)
         {
             _cloudVolumeManager.Dispose();
+        }
+        if (_ownsCloudGatewayService)
+        {
+            _cloudGatewayService.Dispose();
         }
         if (_ownsNfsVolumeManager)
         {

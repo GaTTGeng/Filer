@@ -146,6 +146,15 @@ if (-not (Test-Path $publishedIndex)) {
     throw "Published frontend entry not found: $publishedIndex"
 }
 
+# Bundle built-in WebDAV gateway binary (OpenList) if staged in artifacts/gateway
+$stagedGatewayExe = Join-Path $ArtifactsRoot "gateway\openlist.exe"
+if (Test-Path $stagedGatewayExe) {
+    $publishedGatewayDir = Join-Path $PublishDir "gateway"
+    New-Item -ItemType Directory -Path $publishedGatewayDir -Force | Out-Null
+    Copy-Item -Path $stagedGatewayExe -Destination (Join-Path $publishedGatewayDir "openlist.exe") -Force
+    Write-Host "Bundled built-in WebDAV gateway binary: gateway\openlist.exe" -ForegroundColor Green
+}
+
 # Include LICENSE and README in distributed directory
 foreach ($docFile in @("LICENSE", "README.md", "README.zh-CN.md")) {
     $srcDoc = Join-Path $RepoRoot $docFile

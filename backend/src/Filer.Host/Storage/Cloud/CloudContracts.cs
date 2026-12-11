@@ -59,6 +59,7 @@ public sealed record WebDavPresetDto
     public bool RequiresEndpointConfiguration { get; init; }
     public string DefaultRoot { get; init; } = StoragePath.Root;
     public string DefaultLoginUrl { get; init; } = string.Empty;
+    public bool UsesBuiltInGateway { get; init; }
     public bool SupportsWebLogin { get; init; } = true;
     public string PreferredAuthMode { get; init; } = "web_login";
     public IReadOnlyList<string> CaptureCookieNames { get; init; } = Array.Empty<string>();

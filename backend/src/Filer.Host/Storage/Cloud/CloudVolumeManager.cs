@@ -24,6 +24,7 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
     private readonly StorageRegistry _registry;
     private readonly AppConfigStore _configStore;
     private readonly IWebLoginBroker _webLoginBroker;
+    private readonly CloudWebDavGatewayService? _gatewayService;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger<CloudVolumeManager> _logger;
     private readonly Func<HttpClient>? _httpClientFactory;
@@ -40,12 +41,14 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         IEnumerable<ICloudProviderFactory>? factories = null,
         Func<HttpClient>? httpClientFactory = null,
         IWebLoginBroker? webLoginBroker = null,
-        ILoggerFactory? loggerFactory = null)
+        ILoggerFactory? loggerFactory = null,
+        CloudWebDavGatewayService? gatewayService = null)
     {
         _registry = registry ?? throw new ArgumentNullException(nameof(registry));
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _httpClientFactory = httpClientFactory;
         _webLoginBroker = webLoginBroker ?? NoOpWebLoginBroker.Instance;
+        _gatewayService = gatewayService;
         _loggerFactory = loggerFactory ?? NullLoggerFactory.Instance;
         _logger = _loggerFactory.CreateLogger<CloudVolumeManager>();
 
@@ -242,13 +245,34 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         }
 
         var rawConfig = request.Config ?? new CloudMountConfigDto { Provider = providerId };
+        var effectiveEndpoint = (rawConfig.Endpoint ?? string.Empty).Trim().TrimEnd('/');
+        var isBuiltInGatewayMount =
+            string.Equals(request.CredentialKey?.Trim(), CloudWebDavGatewayService.ManagedCredentialKey, StringComparison.Ordinal) ||
+            (_gatewayService is not null && _gatewayService.IsGatewayEndpoint(effectiveEndpoint));
+
+        if (isBuiltInGatewayMount && _gatewayService is not null)
+        {
+            var gatewayStatus = _gatewayService.GetStatus();
+            if (!gatewayStatus.Running && gatewayStatus.Installed)
+            {
+                gatewayStatus = await _gatewayService.StartAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (gatewayStatus.Running)
+            {
+                effectiveEndpoint = string.IsNullOrWhiteSpace(effectiveEndpoint)
+                    ? gatewayStatus.Endpoint
+                    : _gatewayService.RewriteEndpointToActivePort(effectiveEndpoint);
+            }
+        }
+
         var normalizedRoot = string.IsNullOrWhiteSpace(rawConfig.BucketOrRoot)
             ? StoragePath.Root
             : StoragePath.Normalize(rawConfig.BucketOrRoot);
         var normalizedConfig = rawConfig with
         {
             Provider = providerId,
-            Endpoint = (rawConfig.Endpoint ?? string.Empty).Trim().TrimEnd('/'),
+            Endpoint = effectiveEndpoint,
             BucketOrRoot = normalizedRoot,
             SyncMode = string.IsNullOrWhiteSpace(rawConfig.SyncMode) ? "直连挂载" : rawConfig.SyncMode.Trim(),
         };
@@ -376,7 +400,8 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
                 var credKey = !string.IsNullOrWhiteSpace(removedProvider?.CredentialKey)
                     ? removedProvider!.CredentialKey
                     : saved?.CredentialKey;
-                if (!string.IsNullOrWhiteSpace(credKey))
+                if (!string.IsNullOrWhiteSpace(credKey) &&
+                    !string.Equals(credKey, CloudWebDavGatewayService.ManagedCredentialKey, StringComparison.Ordinal))
                 {
                     _configStore.DeleteCredential(credKey);
                 }

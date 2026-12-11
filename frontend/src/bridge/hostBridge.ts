@@ -1,6 +1,8 @@
 import {
   AppConfigSnapshot,
   ClientErrorReport,
+  CloudGatewayOpenAdminResult,
+  CloudGatewayStatus,
   CloudMountRequest,
   CloudPresetsResponse,
   CloudTestConnectionRequest,
@@ -619,6 +621,28 @@ export class HostBridgeClient {
       this.call<StorageVolume>('cloud.reconnect', { volumeId }, LONG_RUNNING_RPC_TIMEOUT_MS),
     refreshQuota: (volumeId: string): Promise<StorageVolume> =>
       this.call<StorageVolume>('cloud.refreshQuota', { volumeId }),
+    gateway: {
+      getStatus: (): Promise<CloudGatewayStatus> =>
+        this.call<CloudGatewayStatus>('cloud.gateway.status'),
+      install: (): Promise<CloudGatewayStatus> =>
+        this.call<CloudGatewayStatus>('cloud.gateway.install', undefined, 10 * 60 * 1000),
+      start: (): Promise<CloudGatewayStatus> =>
+        this.call<CloudGatewayStatus>('cloud.gateway.start', undefined, LONG_RUNNING_RPC_TIMEOUT_MS),
+      stop: (): Promise<CloudGatewayStatus> =>
+        this.call<CloudGatewayStatus>('cloud.gateway.stop', undefined, LONG_RUNNING_RPC_TIMEOUT_MS),
+      ensureRunning: (autoInstall: boolean = true): Promise<CloudGatewayStatus> =>
+        this.call<CloudGatewayStatus>(
+          'cloud.gateway.ensureRunning',
+          { autoInstall },
+          10 * 60 * 1000
+        ),
+      openAdmin: (): Promise<CloudGatewayOpenAdminResult> =>
+        this.call<CloudGatewayOpenAdminResult>(
+          'cloud.gateway.openAdmin',
+          undefined,
+          10 * 60 * 1000
+        ),
+    },
   };
 
   readonly diagnostics = {
