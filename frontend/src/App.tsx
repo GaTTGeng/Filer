@@ -3057,7 +3057,9 @@ export const App: React.FC = () => {
       try {
         const downloaded = await filerApi.updates.download(targetVersion);
         setUpdateCheckResult((prev) =>
-          prev ? { ...prev, downloadedFilePath: downloaded.filePath } : prev
+          prev && prev.release?.version === downloaded.version
+            ? { ...prev, downloadedFilePath: downloaded.filePath }
+            : prev
         );
       } catch (err: unknown) {
         if (!isAbortError(err)) {
