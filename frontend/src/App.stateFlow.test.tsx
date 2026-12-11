@@ -1261,6 +1261,18 @@ describe('App core state flows', () => {
     // 4. fresh.txt must remain and stale.txt must be rejected
     expect(screen.getByText('fresh.txt')).toBeTruthy();
     expect(screen.queryByText('stale.txt')).toBeNull();
+
+    // 5. Navigating back to parent must not show a stuck expansion spinner
+    const backBtn = Array.from(document.querySelectorAll('button')).find(
+      (btn) => btn.querySelector('.lucide-chevron-left') !== null
+    );
+    expect(backBtn).toBeTruthy();
+    fireEvent.click(backBtn!);
+    await waitFor(() => {
+      expect(screen.getByText('readme.md')).toBeTruthy();
+      expect(screen.getByText('fresh.txt')).toBeTruthy();
+    });
+    expect(screen.queryByText('正在加载子目录...')).toBeNull();
   });
 
   it('invalidates a pending expansion response when the folder is deleted before it resolves', async () => {

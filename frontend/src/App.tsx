@@ -234,7 +234,7 @@ export const App: React.FC = () => {
   const [expandedFolderErrors, setExpandedFolderErrors] = useState<
     Record<string, DirectoryErrorState>
   >({});
-  const expandingFolderKeysRef = useRef<Set<string>>(new Set());
+  const expandingFolderKeysRef = useRef<Map<string, number>>(new Map());
   const folderRequestGenerationRef = useRef<Map<string, number>>(new Map());
   const hasInitializedTabRef = useRef<boolean>(false);
 
@@ -1224,6 +1224,14 @@ export const App: React.FC = () => {
         const folderKey = getStorageAddressKey(currentTarget.address);
         const folderRequestGen = (folderRequestGenerationRef.current.get(folderKey) ?? 0) + 1;
         folderRequestGenerationRef.current.set(folderKey, folderRequestGen);
+        if (expandingFolderKeysRef.current.delete(folderKey)) {
+          setExpandedFolderLoading((prev) => {
+            if (!prev[folderKey]) return prev;
+            const next = { ...prev };
+            delete next[folderKey];
+            return next;
+          });
+        }
         const shouldShowLoading =
           currentTarget.forceLoading || !loadedFolderKeysRef.current.has(folderKey);
 
@@ -1299,9 +1307,9 @@ export const App: React.FC = () => {
         return;
       }
 
-      expandingFolderKeysRef.current.add(folderKey);
       const folderRequestGen = (folderRequestGenerationRef.current.get(folderKey) ?? 0) + 1;
       folderRequestGenerationRef.current.set(folderKey, folderRequestGen);
+      expandingFolderKeysRef.current.set(folderKey, folderRequestGen);
       setExpandedFolderLoading((prev) => ({ ...prev, [folderKey]: true }));
       setExpandedFolderErrors((prev) => {
         if (!prev[folderKey]) return prev;
@@ -1323,7 +1331,7 @@ export const App: React.FC = () => {
         const dirErr = extractDirectoryError(err, '无法读取子目录内容');
         setExpandedFolderErrors((prev) => ({ ...prev, [folderKey]: dirErr }));
       } finally {
-        if (folderRequestGenerationRef.current.get(folderKey) === folderRequestGen) {
+        if (expandingFolderKeysRef.current.get(folderKey) === folderRequestGen) {
           expandingFolderKeysRef.current.delete(folderKey);
           setExpandedFolderLoading((prev) => {
             if (!prev[folderKey]) return prev;
