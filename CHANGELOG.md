@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-11
+
+### Added
+
+- Added a built-in local loopback (`127.0.0.1`) OpenList WebDAV gateway service with bundled `gateway/openlist.exe` packaging in Windows releases, automatic SHA256-verified fallback download, DPAPI-encrypted admin credentials, automatic gateway startup and port rebinding for managed cloud mounts, and graceful process cleanup on exit (#72).
+
+### Changed
+
+- Connected the Built-in Cloud Gateway, Baidu Netdisk, Aliyun Drive, and OneDrive presets directly to the built-in WebDAV gateway with one-click start/connect and admin console access, and removed the Advanced Settings panel from the cloud mount modal in favor of optimal defaults (#72).
+
 ## [1.1.0] - 2026-12-11
 
 ### Added
@@ -69,7 +79,8 @@ First stable release of **Filer** — a macOS Finder-inspired unified file manag
 - Reorganized the repository into `frontend/` and `backend/` managed by `Filer.sln`, consuming `NfsSharp.Client` via NuGet instead of embedded source projects.
 - Converged v1.0 UI scope by hiding unimplemented Cloud / Object Storage mount tabs, Windows drive-letter placeholders, and in-memory-only cloud share toggles, and ensuring all keyboard shortcuts (`Enter`, `Space`, `F2`, `Del`, `Shift+Del`, `Ctrl+C/X/V/F/I/B/T`, `Esc`, `←/→`) and context menu actions map to real operations.
 
-[Unreleased]: https://github.com/GaTTGeng/Filer/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/GaTTGeng/Filer/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/GaTTGeng/Filer/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/GaTTGeng/Filer/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/GaTTGeng/Filer/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/GaTTGeng/Filer/compare/v1.0.0...v1.0.1
