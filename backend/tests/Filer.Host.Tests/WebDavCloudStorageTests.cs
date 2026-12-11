@@ -1222,6 +1222,65 @@ public sealed class WebDavCloudStorageTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task WebDavClient_CombinesMultiple2xxPropstats_AndUsesStableFallbackModifiedAt()
+    {
+        const string splitPropstatXml =
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/dav/folder-no-slash</D:href>
+                <D:propstat>
+                  <D:prop><D:displayname>folder-no-slash</D:displayname></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+                <D:propstat>
+                  <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+                <D:propstat>
+                  <D:prop><D:quota-available-bytes/></D:prop>
+                  <D:status>HTTP/1.1 404 Not Found</D:status>
+                </D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/dav/no-mtime.txt</D:href>
+                <D:propstat>
+                  <D:prop><D:resourcetype/></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+                <D:propstat>
+                  <D:prop>
+                    <D:getcontentlength>12</D:getcontentlength>
+                    <D:getetag>"v1-etag"</D:getetag>
+                  </D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+            </D:multistatus>
+            """;
+
+        Assert.True(WebDavClient.TryParseMultistatus(splitPropstatXml, "/dav", out var firstParse, out var firstFailures));
+        Assert.Empty(firstFailures);
+        Assert.Equal(2, firstParse.Count);
+
+        var folder = firstParse.Single(e => e.Name == "folder-no-slash");
+        Assert.True(folder.IsCollection);
+
+        var file1 = firstParse.Single(e => e.Name == "no-mtime.txt");
+        Assert.False(file1.IsCollection);
+        Assert.True(file1.HasKnownSize);
+        Assert.Equal(12, file1.SizeBytes);
+        Assert.Equal("v1-etag", file1.Etag);
+        Assert.Equal(DateTimeOffset.UnixEpoch, file1.ModifiedAt);
+
+        await Task.Delay(20);
+        Assert.True(WebDavClient.TryParseMultistatus(splitPropstatXml, "/dav", out var secondParse, out _));
+        var file2 = secondParse.Single(e => e.Name == "no-mtime.txt");
+        Assert.Equal(file1.ModifiedAt, file2.ModifiedAt);
+    }
+
     private sealed class NonSeekableReadStream : Stream
     {
         private readonly MemoryStream _inner;

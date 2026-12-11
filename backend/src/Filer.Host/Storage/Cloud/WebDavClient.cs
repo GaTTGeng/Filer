@@ -941,13 +941,13 @@ internal sealed class WebDavClient : IDisposable
                 }
             }
 
-            // Require a 2xx propstat block; do not fall back to failed propstats (e.g. 403 Forbidden).
-            // Optional properties that return 404 in a separate propstat are ignored as long as a 2xx propstat exists.
+            // Collect properties from ALL 2xx propstat blocks; do not fall back to failed propstats (e.g. 403 Forbidden).
+            // Optional properties that return 404 in a separate propstat are ignored as long as at least one 2xx propstat exists.
             var propstats = respEl.Elements()
                 .Where(e => e.Name.LocalName.Equals("propstat", StringComparison.OrdinalIgnoreCase))
                 .ToList();
 
-            XElement? okProp = null;
+            var okProps = new List<XElement>();
             HttpStatusCode? firstFailedCode = null;
             string? firstFailedStatusText = null;
             foreach (var ps in propstats)
@@ -960,10 +960,10 @@ internal sealed class WebDavClient : IDisposable
                 {
                     if ((int)psCode >= 200 && (int)psCode < 300)
                     {
-                        okProp = ps.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("prop", StringComparison.OrdinalIgnoreCase));
-                        if (okProp is not null)
+                        var propEl = ps.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("prop", StringComparison.OrdinalIgnoreCase));
+                        if (propEl is not null)
                         {
-                            break;
+                            okProps.Add(propEl);
                         }
                     }
                     else if (firstFailedCode is null)
@@ -979,7 +979,7 @@ internal sealed class WebDavClient : IDisposable
                 }
             }
 
-            if (okProp is null)
+            if (okProps.Count == 0)
             {
                 failures.Add(new WebDavFailedResource(
                     relativeRemotePath,
@@ -988,15 +988,27 @@ internal sealed class WebDavClient : IDisposable
                 continue;
             }
 
-            var resourceTypeEl = okProp?.Elements()
-                .FirstOrDefault(e => e.Name.LocalName.Equals("resourcetype", StringComparison.OrdinalIgnoreCase));
+            XElement? FindProp(string localName)
+            {
+                foreach (var propBlock in okProps)
+                {
+                    var match = propBlock.Elements()
+                        .FirstOrDefault(e => e.Name.LocalName.Equals(localName, StringComparison.OrdinalIgnoreCase));
+                    if (match is not null)
+                    {
+                        return match;
+                    }
+                }
+
+                return null;
+            }
+
+            var resourceTypeEl = FindProp("resourcetype");
             var isCollection = resourceTypeEl?.Elements()
                 .Any(e => e.Name.LocalName.Equals("collection", StringComparison.OrdinalIgnoreCase)) == true
                 || hrefRaw.EndsWith("/", StringComparison.Ordinal);
 
-            var displayName = okProp?.Elements()
-                .FirstOrDefault(e => e.Name.LocalName.Equals("displayname", StringComparison.OrdinalIgnoreCase))
-                ?.Value?.Trim();
+            var displayName = FindProp("displayname")?.Value?.Trim();
 
             var derivedName = StoragePath.IsRoot(relativeRemotePath)
                 ? "/"
@@ -1005,44 +1017,33 @@ internal sealed class WebDavClient : IDisposable
                 ? derivedName
                 : (!string.IsNullOrWhiteSpace(displayName) ? displayName : "/");
 
-            var sizeStr = okProp?.Elements()
-                .FirstOrDefault(e => e.Name.LocalName.Equals("getcontentlength", StringComparison.OrdinalIgnoreCase))
-                ?.Value?.Trim();
+            var sizeStr = FindProp("getcontentlength")?.Value?.Trim();
             long parsedSize = 0;
             var hasKnownSize = !isCollection &&
                 long.TryParse(sizeStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedSize) &&
                 parsedSize >= 0;
             var sizeBytes = hasKnownSize ? parsedSize : 0;
 
-            var modifiedStr = okProp?.Elements()
-                .FirstOrDefault(e => e.Name.LocalName.Equals("getlastmodified", StringComparison.OrdinalIgnoreCase))
-                ?.Value?.Trim();
-            var modifiedAt = TryParseDate(modifiedStr) ?? DateTimeOffset.UtcNow;
+            var createdStr = FindProp("creationdate")?.Value?.Trim();
+            var parsedCreated = TryParseDate(createdStr);
 
-            var createdStr = okProp?.Elements()
-                .FirstOrDefault(e => e.Name.LocalName.Equals("creationdate", StringComparison.OrdinalIgnoreCase))
-                ?.Value?.Trim();
-            var createdAt = TryParseDate(createdStr) ?? modifiedAt;
+            var modifiedStr = FindProp("getlastmodified")?.Value?.Trim();
+            // Do not synthesize UtcNow when getlastmodified is omitted; use a stable fallback so
+            // unchanged files retain a consistent fingerprint across metadata queries.
+            var modifiedAt = TryParseDate(modifiedStr) ?? parsedCreated ?? DateTimeOffset.UnixEpoch;
+            var createdAt = parsedCreated ?? modifiedAt;
 
-            var rawEtag = okProp?.Elements()
-                .FirstOrDefault(e => e.Name.LocalName.Equals("getetag", StringComparison.OrdinalIgnoreCase))
-                ?.Value?.Trim();
+            var rawEtag = FindProp("getetag")?.Value?.Trim();
             var cleanedEtag = CleanEtag(rawEtag);
 
-            var contentType = okProp?.Elements()
-                .FirstOrDefault(e => e.Name.LocalName.Equals("getcontenttype", StringComparison.OrdinalIgnoreCase))
-                ?.Value?.Trim();
+            var contentType = FindProp("getcontenttype")?.Value?.Trim();
 
-            var quotaUsedStr = okProp?.Elements()
-                .FirstOrDefault(e => e.Name.LocalName.Equals("quota-used-bytes", StringComparison.OrdinalIgnoreCase))
-                ?.Value?.Trim();
+            var quotaUsedStr = FindProp("quota-used-bytes")?.Value?.Trim();
             long? quotaUsed = long.TryParse(quotaUsedStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var qu) && qu >= 0
                 ? qu
                 : null;
 
-            var quotaAvailStr = okProp?.Elements()
-                .FirstOrDefault(e => e.Name.LocalName.Equals("quota-available-bytes", StringComparison.OrdinalIgnoreCase))
-                ?.Value?.Trim();
+            var quotaAvailStr = FindProp("quota-available-bytes")?.Value?.Trim();
             long? quotaAvail = long.TryParse(quotaAvailStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var qa) && qa >= 0
                 ? qa
                 : null;

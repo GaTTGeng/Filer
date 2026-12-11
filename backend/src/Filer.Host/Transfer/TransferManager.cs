@@ -500,7 +500,8 @@ public sealed class TransferManager : IDisposable
                         preCopyNode.SizeBytes,
                         preCopyNode.ModifiedAt,
                         preCopyNode.ChangedAt,
-                        preCopyNode.Inode);
+                        preCopyNode.Inode,
+                        preCopyNode.Etag);
                 }
 
                 var allowOverwriteOnCommit = effectiveChildConflict == ConflictResolution.Overwrite;
@@ -629,7 +630,8 @@ public sealed class TransferManager : IDisposable
             current.SizeBytes != expected.SizeBytes ||
             current.ModifiedAt != expected.ModifiedAt ||
             (expected.ChangedAt.HasValue && current.ChangedAt != expected.ChangedAt) ||
-            (expected.Inode.HasValue && current.Inode != expected.Inode))
+            (expected.Inode.HasValue && current.Inode != expected.Inode) ||
+            (!string.IsNullOrEmpty(expected.Etag) && !string.Equals(current.Etag, expected.Etag, StringComparison.Ordinal)))
         {
             return false;
         }
@@ -1563,7 +1565,8 @@ public sealed class TransferManager : IDisposable
         long SizeBytes,
         DateTimeOffset ModifiedAt,
         DateTimeOffset? ChangedAt,
-        ulong? Inode);
+        ulong? Inode,
+        string? Etag = null);
     private sealed record TransferPlan(
         IReadOnlyList<PlannedDirectory> Directories,
         IReadOnlyList<PlannedFile> Files,
