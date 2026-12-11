@@ -610,7 +610,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                     <span>
                       {volume.category === 'nfs' && volume.nfsConfig
                         ? `${volume.nfsConfig.host}:${volume.nfsConfig.exportPath}`
-                        : volume.category === 'cloud' && volume.cloudConfig
+                        : volume.category === 'cloud' && volume.cloudConfig && volume.fileSystem !== '云盘'
                           ? volume.cloudConfig.provider
                           : volume.fileSystem}
                     </span>

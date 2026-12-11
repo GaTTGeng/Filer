@@ -152,7 +152,9 @@ public sealed class WebView2WebLoginBroker : IWebLoginBroker
 
             _statusText = new TextBlock
             {
-                Text = "请在下方页面中完成登录，登录成功后将自动连接云盘…",
+                Text = request.OAuthCallback is not null
+                    ? "请在下方登录。若需手机验证，验证后请等待页面自动跳转并挂载云盘。"
+                    : "请在下方页面中完成登录，登录成功后将自动连接云盘…",
                 VerticalAlignment = VerticalAlignment.Center,
                 FontSize = 12.5,
                 Foreground = new SolidColorBrush(Color.FromRgb(0x4B, 0x55, 0x63)),
