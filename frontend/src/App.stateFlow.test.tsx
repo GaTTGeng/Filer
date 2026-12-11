@@ -1173,4 +1173,93 @@ describe('App core state flows', () => {
     });
     expect(screen.queryByText('访问被拒绝：无权限读取该目录')).toBeNull();
   });
+
+  it('ignores a slow superseded expansion response after navigating into the same folder', async () => {
+    let resolveSlowExpand!: (listing: DirectoryListing) => void;
+    const slowExpandPromise = new Promise<DirectoryListing>((resolve) => {
+      resolveSlowExpand = resolve;
+    });
+
+    const staleFile: FileNode = {
+      id: 'vol-local-c:/Projects/stale.txt',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/stale.txt',
+      parentPath: '/Projects',
+      name: 'stale.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 64,
+      modifiedAt: '2026-12-01T10:00:00Z',
+      createdAt: '2026-12-01T10:00:00Z',
+    };
+
+    const freshFile: FileNode = {
+      id: 'vol-local-c:/Projects/fresh.txt',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/fresh.txt',
+      parentPath: '/Projects',
+      name: 'fresh.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 128,
+      modifiedAt: '2026-12-04T10:00:00Z',
+      createdAt: '2026-12-04T10:00:00Z',
+    };
+
+    let projectsCallCount = 0;
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.path === '/Projects') {
+        projectsCallCount += 1;
+        if (projectsCallCount === 1) {
+          return slowExpandPromise;
+        }
+        return {
+          address,
+          entries: [freshFile],
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // 1. Trigger slow expand request (#1) on Projects
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+    await waitFor(() => {
+      expect(projectsCallCount).toBe(1);
+    });
+
+    // 2. Before #1 finishes, double-click Projects to navigate into it (#2 resolves immediately with fresh.txt)
+    fireEvent.doubleClick(screen.getByText('Projects'));
+    await waitFor(() => {
+      expect(screen.getByText('fresh.txt')).toBeTruthy();
+    });
+
+    // 3. Now the stale expand response (#1) resolves with stale.txt
+    await act(async () => {
+      resolveSlowExpand({
+        address: { volumeId: 'vol-local-c', path: '/Projects' },
+        entries: [staleFile],
+        listedAtUtc: new Date().toISOString(),
+      });
+      await Promise.resolve();
+    });
+
+    // 4. fresh.txt must remain and stale.txt must be rejected
+    expect(screen.getByText('fresh.txt')).toBeTruthy();
+    expect(screen.queryByText('stale.txt')).toBeNull();
+  });
 });

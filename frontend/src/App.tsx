@@ -235,6 +235,7 @@ export const App: React.FC = () => {
     Record<string, DirectoryErrorState>
   >({});
   const expandingFolderKeysRef = useRef<Set<string>>(new Set());
+  const folderRequestGenerationRef = useRef<Map<string, number>>(new Map());
   const hasInitializedTabRef = useRef<boolean>(false);
 
   const [configHydrated, setConfigHydrated] = useState<boolean>(false);
@@ -1201,6 +1202,8 @@ export const App: React.FC = () => {
 
       while (true) {
         const folderKey = getStorageAddressKey(currentTarget.address);
+        const folderRequestGen = (folderRequestGenerationRef.current.get(folderKey) ?? 0) + 1;
+        folderRequestGenerationRef.current.set(folderKey, folderRequestGen);
         const shouldShowLoading =
           currentTarget.forceLoading || !loadedFolderKeysRef.current.has(folderKey);
 
@@ -1217,18 +1220,22 @@ export const App: React.FC = () => {
             return;
           }
 
-          mergeDirectoryListing(currentTarget.address, listing.entries);
-          setDirectoryError(null);
+          if (folderRequestGenerationRef.current.get(folderKey) === folderRequestGen) {
+            mergeDirectoryListing(currentTarget.address, listing.entries);
+            setDirectoryError(null);
+          }
           setDirectoryLoading(false);
         } catch (err: unknown) {
           if (navGenerationRef.current !== generation) {
             return;
           }
           setDirectoryLoading(false);
-          const dirErr = extractDirectoryError(err, '无法读取目录内容');
-          if (!currentTarget.silentError) {
-            setDirectoryError(dirErr);
-            showToast(dirErr.message);
+          if (folderRequestGenerationRef.current.get(folderKey) === folderRequestGen) {
+            const dirErr = extractDirectoryError(err, '无法读取目录内容');
+            if (!currentTarget.silentError) {
+              setDirectoryError(dirErr);
+              showToast(dirErr.message);
+            }
           }
         }
 
@@ -1273,6 +1280,8 @@ export const App: React.FC = () => {
       }
 
       expandingFolderKeysRef.current.add(folderKey);
+      const folderRequestGen = (folderRequestGenerationRef.current.get(folderKey) ?? 0) + 1;
+      folderRequestGenerationRef.current.set(folderKey, folderRequestGen);
       setExpandedFolderLoading((prev) => ({ ...prev, [folderKey]: true }));
       setExpandedFolderErrors((prev) => {
         if (!prev[folderKey]) return prev;
@@ -1283,8 +1292,14 @@ export const App: React.FC = () => {
 
       try {
         const listing = await filerApi.storage.listDirectory(address);
+        if (folderRequestGenerationRef.current.get(folderKey) !== folderRequestGen) {
+          return;
+        }
         mergeDirectoryListing(address, listing.entries);
       } catch (err: unknown) {
+        if (folderRequestGenerationRef.current.get(folderKey) !== folderRequestGen) {
+          return;
+        }
         const dirErr = extractDirectoryError(err, '无法读取子目录内容');
         setExpandedFolderErrors((prev) => ({ ...prev, [folderKey]: dirErr }));
       } finally {
@@ -1526,10 +1541,12 @@ export const App: React.FC = () => {
     for (const ancestorAddr of ancestors) {
       const key = getStorageAddressKey(ancestorAddr, preserveBackslashes);
       if (loadedFolderKeysRef.current.has(key)) continue;
+      const folderRequestGen = (folderRequestGenerationRef.current.get(key) ?? 0) + 1;
+      folderRequestGenerationRef.current.set(key, folderRequestGen);
       void filerApi.storage
         .listDirectory(ancestorAddr)
         .then((listing) => {
-          if (!cancelled) {
+          if (!cancelled && folderRequestGenerationRef.current.get(key) === folderRequestGen) {
             mergeDirectoryListing(ancestorAddr, listing.entries);
           }
         })
