@@ -1393,4 +1393,168 @@ describe('App core state flows', () => {
     expect(screen.queryByText('deleted-child.txt')).toBeNull();
     expect(projectsCalls).toBe(2);
   });
+
+  it('invalidates expansion cache on rename so a new folder at the original path fetches fresh contents', async () => {
+    const nfsProjects: FileNode = {
+      id: 'vol-nfs-lab:/Projects',
+      volumeId: 'vol-nfs-lab',
+      parentId: 'vol-nfs-lab:/',
+      path: '/Projects',
+      parentPath: '/',
+      name: 'Projects',
+      kind: 'folder',
+      kindLabel: '文件夹',
+      sizeBytes: 0,
+      modifiedAt: '2026-12-01T10:00:00Z',
+      createdAt: '2026-12-01T10:00:00Z',
+    };
+
+    const nfsOldChild: FileNode = {
+      id: 'vol-nfs-lab:/Projects/old.txt',
+      volumeId: 'vol-nfs-lab',
+      parentId: 'vol-nfs-lab:/Projects',
+      path: '/Projects/old.txt',
+      parentPath: '/Projects',
+      name: 'old.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 100,
+      modifiedAt: '2026-12-01T10:00:00Z',
+      createdAt: '2026-12-01T10:00:00Z',
+    };
+
+    const nfsNewChild: FileNode = {
+      id: 'vol-nfs-lab:/Projects/new.txt',
+      volumeId: 'vol-nfs-lab',
+      parentId: 'vol-nfs-lab:/Projects',
+      path: '/Projects/new.txt',
+      parentPath: '/Projects',
+      name: 'new.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 200,
+      modifiedAt: '2026-12-06T10:00:00Z',
+      createdAt: '2026-12-06T10:00:00Z',
+    };
+
+    let renamed = false;
+    let recreated = false;
+    let nfsProjectsCalls = 0;
+
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.volumeId === 'vol-nfs-lab' && address.path === '/') {
+        const entries: FileNode[] = [];
+        if (renamed) {
+          entries.push({
+            ...nfsProjects,
+            id: 'vol-nfs-lab:/Projects-Old',
+            path: '/Projects-Old',
+            name: 'Projects-Old',
+          });
+        }
+        if (!renamed || recreated) {
+          entries.push(nfsProjects);
+        }
+        return { address, entries, listedAtUtc: new Date().toISOString() };
+      }
+      if (address.volumeId === 'vol-nfs-lab' && address.path === '/Projects') {
+        nfsProjectsCalls += 1;
+        return {
+          address,
+          entries: recreated ? [nfsNewChild] : [nfsOldChild],
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    const { filerApi } = await import('./services/filerApi');
+    vi.mocked(filerApi.storage.move).mockImplementation(async () => {
+      renamed = true;
+      return {
+        ...nfsProjects,
+        id: 'vol-nfs-lab:/Projects-Old',
+        path: '/Projects-Old',
+        name: 'Projects-Old',
+      };
+    });
+    createDirectoryMock.mockImplementation(async () => {
+      recreated = true;
+      return nfsProjects;
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Lab NFS')).toBeTruthy();
+    });
+
+    // Switch to NFS volume and expand /Projects
+    fireEvent.click(screen.getByText('Lab NFS'));
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+    await waitFor(() => {
+      expect(screen.getByText('old.txt')).toBeTruthy();
+    });
+    expect(nfsProjectsCalls).toBe(1);
+
+    // Rename Projects -> Projects-Old
+    fireEvent.contextMenu(screen.getByText('Projects'));
+    await waitFor(() => {
+      expect(screen.getByText('重命名')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByText('重命名'));
+
+    const renameInput = await waitFor(() => {
+      const input = document.querySelector('input[type="text"]') as HTMLInputElement | null;
+      expect(input).toBeTruthy();
+      return input!;
+    });
+    fireEvent.change(renameInput, { target: { value: 'Projects-Old' } });
+    fireEvent.keyDown(renameInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects-Old')).toBeTruthy();
+    });
+
+    // Create a new folder at /Projects (mocked via createDirectory) and expand it
+    const newFolderBtn = Array.from(document.querySelectorAll('button')).find(
+      (btn) => btn.querySelector('.lucide-folder-plus') !== null
+    );
+    expect(newFolderBtn).toBeTruthy();
+    fireEvent.click(newFolderBtn!);
+
+    // Cancel inline rename on newly created folder so its row renders normally
+    const createdRenameInput = await waitFor(() => {
+      const input = document.querySelector('input[type="text"]') as HTMLInputElement | null;
+      expect(input).toBeTruthy();
+      return input!;
+    });
+    fireEvent.keyDown(createdRenameInput, { key: 'Escape' });
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // Collapse if still expanded from prior node id, then expand to trigger fresh listDirectory
+    const toggleBtn = screen.getByRole('button', { name: /^(收起|展开) Projects$/ });
+    if (toggleBtn.getAttribute('aria-expanded') === 'true') {
+      fireEvent.click(toggleBtn);
+    }
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('new.txt')).toBeTruthy();
+    });
+    expect(nfsProjectsCalls).toBe(2);
+  });
 });

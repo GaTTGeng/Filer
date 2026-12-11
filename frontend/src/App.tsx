@@ -2050,6 +2050,92 @@ export const App: React.FC = () => {
       setFiles(reconcileList);
       setSearchResults(reconcileList);
       setRecentNodes(reconcileList);
+
+      // Reconcile cached loaded folder keys and invalidate pending expansion requests for moved/overwritten subtrees.
+      const removedLoadedKeys: string[] = [];
+      const addedLoadedKeys: string[] = [];
+      for (const cachedKey of Array.from(loadedFolderKeysRef.current)) {
+        const parsed = parseStorageNodeId(cachedKey);
+        if (!parsed) continue;
+        if (isAddressWithinSubtree(parsed, oldAddress, oldIsNfs)) {
+          loadedFolderKeysRef.current.delete(cachedKey);
+          removedLoadedKeys.push(cachedKey);
+          const rewritten = rewriteAddressPrefix(
+            parsed,
+            oldAddress,
+            newAddress,
+            oldIsNfs,
+            newIsNfs
+          );
+          const rewrittenKey = toStorageNodeId(rewritten, newIsNfs);
+          loadedFolderKeysRef.current.add(rewrittenKey);
+          addedLoadedKeys.push(rewrittenKey);
+        } else if (isAddressWithinSubtree(parsed, newAddress, newIsNfs)) {
+          loadedFolderKeysRef.current.delete(cachedKey);
+          removedLoadedKeys.push(cachedKey);
+        }
+      }
+      if (removedLoadedKeys.length > 0 || addedLoadedKeys.length > 0) {
+        setLoadedFolderKeys((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const key of removedLoadedKeys) {
+            if (key in next) {
+              delete next[key];
+              changed = true;
+            }
+          }
+          for (const key of addedLoadedKeys) {
+            if (!next[key]) {
+              next[key] = true;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+
+      const invalidatedMovedKeys: string[] = [];
+      for (const pendingKey of Array.from(folderRequestGenerationRef.current.keys())) {
+        const parsed = parseStorageNodeId(pendingKey);
+        if (
+          parsed &&
+          (isAddressWithinSubtree(parsed, oldAddress, oldIsNfs) ||
+            isAddressWithinSubtree(parsed, newAddress, newIsNfs))
+        ) {
+          folderRequestGenerationRef.current.set(
+            pendingKey,
+            (folderRequestGenerationRef.current.get(pendingKey) ?? 0) + 1
+          );
+          expandingFolderKeysRef.current.delete(pendingKey);
+          invalidatedMovedKeys.push(pendingKey);
+        }
+      }
+      if (invalidatedMovedKeys.length > 0) {
+        setExpandedFolderLoading((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const key of invalidatedMovedKeys) {
+            if (key in next) {
+              delete next[key];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        setExpandedFolderErrors((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const key of invalidatedMovedKeys) {
+            if (key in next) {
+              delete next[key];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+
       setStarredNodes((prev) => {
         if (prev.size === 0) return prev;
         let changed = false;
