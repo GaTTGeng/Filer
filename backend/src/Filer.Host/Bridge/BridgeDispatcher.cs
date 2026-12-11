@@ -9,6 +9,7 @@ using Filer.Host.Storage;
 using Filer.Host.Storage.Local;
 using Filer.Host.Storage.Nfs;
 using Filer.Host.Transfer;
+using Filer.Host.Updates;
 using Microsoft.Extensions.Logging;
 using NfsSharp.Client;
 
@@ -32,6 +33,7 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly TransferManager _transferManager;
     private readonly AppConfigStore _appConfigStore;
     private readonly PersistedPathResolver _persistedPathResolver;
+    private readonly AppUpdateService _updateService;
     private readonly FilerLogHost _logHost;
     private readonly ILogger<BridgeDispatcher> _logger;
     private readonly ILogger _clientErrorLogger;
@@ -39,6 +41,7 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly bool _ownsDirectoryWatcherManager;
     private readonly bool _ownsNfsVolumeManager;
     private readonly bool _ownsTransferManager;
+    private readonly bool _ownsUpdateService;
     private bool _disposed;
 
     public event Action<string>? EventPublished;
@@ -49,6 +52,7 @@ public sealed class BridgeDispatcher : IDisposable
     public IStreamContentRegistry StreamRegistry => _streamRegistry;
     public TransferManager TransferManager => _transferManager;
     public AppConfigStore AppConfigStore => _appConfigStore;
+    public AppUpdateService UpdateService => _updateService;
     public FilerLogHost LogHost => _logHost;
 
     public BridgeDispatcher(
@@ -62,7 +66,8 @@ public sealed class BridgeDispatcher : IDisposable
         NfsVolumeManager? nfsVolumeManager = null,
         TransferManager? transferManager = null,
         AppConfigStore? appConfigStore = null,
-        FilerLogHost? logHost = null)
+        FilerLogHost? logHost = null,
+        AppUpdateService? updateService = null)
     {
         _logHost = logHost ?? FilerLogHost.CreateNull();
         _logger = _logHost.CreateLogger<BridgeDispatcher>();
@@ -84,11 +89,17 @@ public sealed class BridgeDispatcher : IDisposable
         _transferManager = transferManager ?? new TransferManager(_storageRegistry);
         _appConfigStore = appConfigStore ?? AppConfigStore.CreateInMemory();
         _persistedPathResolver = new PersistedPathResolver(_storageRegistry);
+        _ownsUpdateService = updateService is null;
+        _updateService = updateService ?? new AppUpdateService(
+            _appConfigStore,
+            new DefaultUpdateEnvironment(_windowController),
+            logger: _logHost.CreateLogger<AppUpdateService>());
         _windowController.StateChanged += OnWindowStateChanged;
         _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
         _nfsVolumeManager.ConnectionStateChanged += OnNfsConnectionStateChanged;
         _directoryWatcherManager.DirectoryChanged += OnDirectoryChanged;
         _transferManager.TaskUpdated += OnTransferTaskUpdated;
+        _updateService.ProgressChanged += OnUpdateProgressChanged;
 
         RegisterBuiltInHandlers();
     }
@@ -249,6 +260,7 @@ public sealed class BridgeDispatcher : IDisposable
                     "storage.search",
                     "app.config",
                     "app.credentials.dpapi",
+                    "app.updater",
                     "diagnostics.logging",
                 ]);
 
@@ -295,6 +307,7 @@ public sealed class BridgeDispatcher : IDisposable
         RegisterStorageHandlers();
         RegisterConfigHandlers();
         RegisterDiagnosticsHandlers();
+        RegisterUpdateHandlers();
     }
 
     private void RegisterStorageHandlers()
@@ -746,6 +759,12 @@ public sealed class BridgeDispatcher : IDisposable
             return Task.FromResult<object?>(_appConfigStore.UpdateUiPreferences(patch));
         });
 
+        Register("config.updateUpdates", (parameters, _) =>
+        {
+            var patch = DeserializeRequiredParams<UpdatePreferencesPatchDto>(parameters, "config.updateUpdates");
+            return Task.FromResult<object?>(_appConfigStore.UpdateUpdatePreferences(patch));
+        });
+
         Register("config.saveNfsMount", (parameters, _) =>
         {
             var mount = DeserializeRequiredParams<SavedNfsMountDto>(parameters, "config.saveNfsMount");
@@ -869,6 +888,56 @@ public sealed class BridgeDispatcher : IDisposable
         });
     }
 
+    private void RegisterUpdateHandlers()
+    {
+        Register("app.getUpdateStatus", (_, _) =>
+            Task.FromResult<object?>(_updateService.GetStatus()));
+
+        Register("app.checkForUpdates", async (parameters, ct) =>
+        {
+            var request = DeserializeOptionalParams<CheckForUpdatesParams>(parameters);
+            return await _updateService
+                .CheckForUpdatesAsync(includeSkipped: request?.IncludeSkipped ?? false, ct)
+                .ConfigureAwait(false);
+        });
+
+        Register("app.downloadUpdate", async (parameters, ct) =>
+        {
+            var request = DeserializeOptionalParams<UpdateVersionParams>(parameters);
+            try
+            {
+                return await _updateService.DownloadUpdateAsync(request?.Version, ct).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new BridgeException(RpcErrorCodes.InternalError, ex.Message);
+            }
+        });
+
+        Register("app.cancelUpdateDownload", (_, _) =>
+            Task.FromResult<object?>(new { cancelled = _updateService.CancelDownload() }));
+
+        Register("app.installUpdate", async (parameters, ct) =>
+        {
+            var request = DeserializeOptionalParams<UpdateVersionParams>(parameters);
+            try
+            {
+                return await _updateService.InstallUpdateAsync(request?.Version, ct).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new BridgeException(RpcErrorCodes.InternalError, ex.Message);
+            }
+        });
+
+        Register("app.openReleasePage", (parameters, _) =>
+        {
+            var request = DeserializeOptionalParams<OpenReleasePageParams>(parameters);
+            var openedUrl = _updateService.OpenReleasePage(request?.Url);
+            return Task.FromResult<object?>(new { opened = true, url = openedUrl });
+        });
+    }
+
     private StorageAddress CreateAddressForVolume(string volumeId, string? path)
     {
         var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
@@ -952,6 +1021,11 @@ public sealed class BridgeDispatcher : IDisposable
         PublishEvent("transfer.updated", e);
     }
 
+    private void OnUpdateProgressChanged(object? sender, UpdateDownloadProgressEvent e)
+    {
+        PublishEvent("app.updateProgress", e);
+    }
+
     private static string SerializeResponse(RpcResponse response) =>
         JsonSerializer.Serialize(response, BridgeJsonOptions.Default);
 
@@ -981,6 +1055,11 @@ public sealed class BridgeDispatcher : IDisposable
         _nfsVolumeManager.ConnectionStateChanged -= OnNfsConnectionStateChanged;
         _directoryWatcherManager.DirectoryChanged -= OnDirectoryChanged;
         _transferManager.TaskUpdated -= OnTransferTaskUpdated;
+        _updateService.ProgressChanged -= OnUpdateProgressChanged;
+        if (_ownsUpdateService)
+        {
+            _updateService.Dispose();
+        }
         if (_ownsTransferManager)
         {
             _transferManager.Dispose();
@@ -1015,4 +1094,7 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record PersistedEntriesParams(IReadOnlyList<PersistedPathEntryDto>? Entries);
     private sealed record SetCredentialParams(string? Key, string? Secret, string? Label);
     private sealed record CredentialKeyParams(string? Key);
+    private sealed record CheckForUpdatesParams(bool? IncludeSkipped);
+    private sealed record UpdateVersionParams(string? Version);
+    private sealed record OpenReleasePageParams(string? Url);
 }

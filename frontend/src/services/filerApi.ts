@@ -47,6 +47,13 @@ import {
   TransferTask,
   UiPreferences,
   UiPreferencesPatch,
+  UpdateCheckResult,
+  UpdateDownloadProgressEvent,
+  UpdateDownloadResult,
+  UpdateInstallResult,
+  UpdatePreferences,
+  UpdatePreferencesPatch,
+  UpdateStatusSnapshot,
   WindowBounds,
 } from '../types';
 import {
@@ -1041,6 +1048,12 @@ export class FilerApiService {
         handler
       );
     },
+    onUpdateProgress: (
+      handler: (evt: UpdateDownloadProgressEvent) => void
+    ): (() => void) => {
+      if (this.isDemoMode) return () => {};
+      return hostBridge.onEvent<UpdateDownloadProgressEvent>('app.updateProgress', handler);
+    },
   };
 
   readonly windowControls = {
@@ -1534,6 +1547,24 @@ export class FilerApiService {
       }
       return hostBridge.appConfig.updateUi(patch);
     },
+    updateUpdates: async (patch: UpdatePreferencesPatch): Promise<UpdatePreferences> => {
+      if (this.isDemoMode) {
+        const current = this.getDemoConfig();
+        const prev = current.updates ?? { autoCheckOnStartup: true };
+        const nextUpdates: UpdatePreferences = {
+          autoCheckOnStartup: patch.autoCheckOnStartup ?? prev.autoCheckOnStartup,
+          lastCheckedAtUtc: patch.lastCheckedAtUtc ?? prev.lastCheckedAtUtc,
+          skippedVersion: patch.clearSkippedVersion
+            ? null
+            : patch.skippedVersion !== undefined
+              ? patch.skippedVersion
+              : prev.skippedVersion,
+        };
+        this.saveDemoConfig({ ...current, updates: nextUpdates });
+        return nextUpdates;
+      }
+      return hostBridge.appConfig.updateUpdates(patch);
+    },
     saveNfsMount: async (mount: SavedNfsMount): Promise<SavedNfsMount[]> => {
       if (this.isDemoMode) {
         const current = this.getDemoConfig();
@@ -1630,6 +1661,69 @@ export class FilerApiService {
     deleteCredential: async (key: string): Promise<{ key: string; deleted: boolean }> => {
       if (this.isDemoMode) return { key, deleted: false };
       return hostBridge.appConfig.deleteCredential(key);
+    },
+  };
+
+  readonly updates = {
+    getStatus: async (): Promise<UpdateStatusSnapshot> => {
+      if (this.isDemoMode) {
+        const cfg = this.getDemoConfig();
+        return {
+          currentVersion: '1.0.1',
+          installKind: 'portable',
+          installScope: 'portable',
+          preferences: cfg.updates ?? { autoCheckOnStartup: true },
+          lastCheck: null,
+          progress: {
+            version: '',
+            phase: 'idle',
+            bytesReceived: 0,
+            totalBytes: null,
+            percent: 0,
+            sha256Verified: false,
+          },
+        };
+      }
+      return hostBridge.updates.getStatus();
+    },
+    check: async (options?: { includeSkipped?: boolean }): Promise<UpdateCheckResult> => {
+      if (this.isDemoMode) {
+        return {
+          currentVersion: '1.0.1',
+          installKind: 'portable',
+          installScope: 'portable',
+          updateAvailable: false,
+          isSkipped: false,
+          checkedAtUtc: new Date().toISOString(),
+          release: null,
+          error: '演示模式下不支持检查在线更新。',
+        };
+      }
+      return hostBridge.updates.check(options);
+    },
+    download: async (version?: string): Promise<UpdateDownloadResult> => {
+      if (this.isDemoMode) {
+        throw new Error('演示模式下不支持下载更新。');
+      }
+      return hostBridge.updates.download(version);
+    },
+    cancelDownload: async (): Promise<{ cancelled: boolean }> => {
+      if (this.isDemoMode) return { cancelled: false };
+      return hostBridge.updates.cancelDownload();
+    },
+    install: async (version?: string): Promise<UpdateInstallResult> => {
+      if (this.isDemoMode) {
+        throw new Error('演示模式下不支持安装更新。');
+      }
+      return hostBridge.updates.install(version);
+    },
+    openReleasePage: async (url?: string): Promise<{ opened: boolean; url: string }> => {
+      const target = url || 'https://github.com/GaTTGeng/Filer/releases';
+      if (this.isDemoMode) {
+        window.open(target, '_blank', 'noopener,noreferrer');
+        return { opened: true, url: target };
+      }
+      return hostBridge.updates.openReleasePage(url);
     },
   };
 }

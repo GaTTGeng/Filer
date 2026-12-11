@@ -20,6 +20,8 @@ import {
   StorageVolume,
   SystemFolder,
   TransferTask,
+  UpdateCheckResult,
+  UpdateDownloadProgressEvent,
   ViewMode,
   VolumeConnectionState,
 } from './types';
@@ -34,6 +36,7 @@ import { TransferPopover } from './components/TransferPopover';
 import { PathStatusBar } from './components/PathStatusBar';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ConflictDialog } from './components/ConflictDialog';
+import { UpdateModal } from './components/UpdateModal';
 import {
   BridgeRpcError,
   DirectoryChangedEvent,
@@ -274,6 +277,14 @@ export const App: React.FC = () => {
   const [darkMode, setDarkMode] = useState(false);
   const [restoreTabsOnStartup, setRestoreTabsOnStartup] = useState(true);
   const [rememberWindowBounds, setRememberWindowBounds] = useState(true);
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
+  const [appVersion, setAppVersion] = useState('1.0.1');
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingForUpdates, setCheckingForUpdates] = useState(false);
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgressEvent | null>(null);
+  const [updateActionError, setUpdateActionError] = useState<string | null>(null);
+  const hasRunStartupUpdateCheckRef = useRef(false);
   const [isMaximized, setIsMaximized] = useState(!isDesktopHost);
 
   useEffect(() => {
@@ -489,6 +500,9 @@ export const App: React.FC = () => {
           setInspectorOpen(ui.inspectorOpen);
           setRestoreTabsOnStartup(ui.restoreTabsOnStartup);
           setRememberWindowBounds(ui.rememberWindowBounds);
+          if (loadedConfig.updates) {
+            setAutoCheckUpdates(loadedConfig.updates.autoCheckOnStartup);
+          }
 
           persistedFavoritesRef.current = loadedConfig.favorites ?? [];
           persistedRecentsRef.current = loadedConfig.recents ?? [];
@@ -2933,6 +2947,192 @@ export const App: React.FC = () => {
     })();
   }, [showToast]);
 
+  // Subscribe to update progress events and fetch initial updater status.
+  useEffect(() => {
+    const unsubscribe = filerApi.events.onUpdateProgress((evt) => {
+      setUpdateProgress(evt);
+      if (evt.phase === 'error') {
+        if (evt.message) {
+          setUpdateActionError(evt.message);
+        }
+        if (!evt.downloadedFilePath) {
+          setUpdateCheckResult((prev) =>
+            prev && (!evt.version || prev.release?.version === evt.version)
+              ? { ...prev, downloadedFilePath: null }
+              : prev
+          );
+        }
+      } else if (evt.phase === 'cancelled') {
+        setUpdateCheckResult((prev) =>
+          prev && (!evt.version || prev.release?.version === evt.version)
+            ? { ...prev, downloadedFilePath: null }
+            : prev
+        );
+      } else if (evt.phase === 'ready' || evt.phase === 'downloading') {
+        setUpdateActionError(null);
+      }
+    });
+
+    if (!isDemoMode) {
+      void filerApi.updates
+        .getStatus()
+        .then((status) => {
+          if (status.currentVersion) {
+            setAppVersion(status.currentVersion);
+          }
+          if (status.lastCheck) {
+            setUpdateCheckResult(status.lastCheck);
+          }
+          if (status.progress && status.progress.phase !== 'idle') {
+            setUpdateProgress(status.progress);
+          }
+        })
+        .catch(() => {
+          // Silently ignore if host does not support updater yet.
+        });
+    }
+
+    return unsubscribe;
+  }, [isDemoMode]);
+
+  // Silent startup update check (gracefully degrades when offline or skipped).
+  useEffect(() => {
+    if (!configHydrated || isDemoMode || !autoCheckUpdates || hasRunStartupUpdateCheckRef.current) {
+      return;
+    }
+    hasRunStartupUpdateCheckRef.current = true;
+
+    const timer = window.setTimeout(() => {
+      void filerApi.updates
+        .check({ includeSkipped: false })
+        .then((result) => {
+          if (result.currentVersion) {
+            setAppVersion(result.currentVersion);
+          }
+          if (!result.error) {
+            setUpdateCheckResult(result);
+          }
+        })
+        .catch(() => {
+          // Silent degradation when offline or GitHub API unreachable.
+        });
+    }, 1500);
+
+    return () => window.clearTimeout(timer);
+  }, [configHydrated, isDemoMode, autoCheckUpdates]);
+
+  const handleToggleAutoCheckUpdates = useCallback(() => {
+    setAutoCheckUpdates((prev) => {
+      const next = !prev;
+      void filerApi.config.updateUpdates({ autoCheckOnStartup: next }).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const handleCheckForUpdates = useCallback(() => {
+    setUpdateModalOpen(true);
+    setUpdateActionError(null);
+    setCheckingForUpdates(true);
+
+    void (async () => {
+      try {
+        const result = await filerApi.updates.check({ includeSkipped: true });
+        if (result.currentVersion) {
+          setAppVersion(result.currentVersion);
+        }
+        setUpdateCheckResult(result);
+        setUpdateProgress((prev) => {
+          if (!prev || !result.release?.version) return prev;
+          if (
+            prev.version &&
+            prev.version !== result.release.version &&
+            prev.phase !== 'downloading' &&
+            prev.phase !== 'verifying' &&
+            prev.phase !== 'installing'
+          ) {
+            return null;
+          }
+          return prev;
+        });
+      } catch (err: unknown) {
+        setUpdateActionError(
+          err instanceof Error ? err.message : '检查更新失败，请检查网络连接后重试。'
+        );
+      } finally {
+        setCheckingForUpdates(false);
+      }
+    })();
+  }, []);
+
+  const handleDownloadUpdate = useCallback(() => {
+    const targetVersion = updateCheckResult?.release?.version;
+    setUpdateActionError(null);
+
+    void (async () => {
+      try {
+        const downloaded = await filerApi.updates.download(targetVersion);
+        setUpdateCheckResult((prev) =>
+          prev && prev.release?.version === downloaded.version
+            ? { ...prev, downloadedFilePath: downloaded.filePath }
+            : prev
+        );
+      } catch (err: unknown) {
+        if (!isAbortError(err)) {
+          setUpdateActionError(
+            err instanceof Error ? err.message : '下载或校验更新安装包失败。'
+          );
+        }
+      }
+    })();
+  }, [updateCheckResult]);
+
+  const handleCancelUpdateDownload = useCallback(() => {
+    void filerApi.updates.cancelDownload().catch(() => {});
+  }, []);
+
+  const handleInstallUpdate = useCallback(() => {
+    const targetVersion = updateCheckResult?.release?.version;
+    setUpdateActionError(null);
+
+    void (async () => {
+      try {
+        const res = await filerApi.updates.install(targetVersion);
+        showToast(res.message || '安装程序已启动，Filer 将自动重启完成更新。');
+      } catch (err: unknown) {
+        setUpdateActionError(
+          err instanceof Error ? err.message : '启动安装程序失败。'
+        );
+      }
+    })();
+  }, [updateCheckResult, showToast]);
+
+  const handleSkipUpdateVersion = useCallback(
+    (version: string) => {
+      void filerApi.config
+        .updateUpdates({ skippedVersion: version })
+        .then(() => {
+          setUpdateCheckResult((prev) =>
+            prev ? { ...prev, updateAvailable: false, isSkipped: true } : prev
+          );
+          setUpdateModalOpen(false);
+          showToast(`已跳过版本 v${version}`);
+        })
+        .catch(() => {
+          showToast('保存跳过版本设置失败');
+        });
+    },
+    [showToast]
+  );
+
+  const handleOpenReleasePage = useCallback(
+    (url?: string) => {
+      void filerApi.updates.openReleasePage(url).catch((err: unknown) => {
+        showToast(err instanceof Error ? err.message : '打开 GitHub Release 页面失败');
+      });
+    },
+    [showToast]
+  );
+
   const handleRemoveSavedVolume = useCallback(
     (volumeId: string) => {
       void (async () => {
@@ -3257,6 +3457,14 @@ export const App: React.FC = () => {
             darkMode={darkMode}
             restoreTabsOnStartup={restoreTabsOnStartup}
             rememberWindowBounds={rememberWindowBounds}
+            autoCheckUpdates={autoCheckUpdates}
+            appVersion={appVersion}
+            checkingForUpdates={checkingForUpdates}
+            updateAvailableVersion={
+              updateCheckResult?.updateAvailable && !updateCheckResult.isSkipped
+                ? (updateCheckResult.release?.version ?? null)
+                : null
+            }
             logDirectoryPath={logDirectoryPath}
             isDesktopHost={isDesktopHost}
             isDemoMode={isDemoMode}
@@ -3293,6 +3501,8 @@ export const App: React.FC = () => {
             onToggleDarkMode={() => setDarkMode((d) => !d)}
             onToggleRestoreTabs={() => setRestoreTabsOnStartup((v) => !v)}
             onToggleRememberWindowBounds={() => setRememberWindowBounds((v) => !v)}
+            onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
+            onCheckForUpdates={handleCheckForUpdates}
             onOpenLogDirectory={handleOpenLogDirectory}
             onMinimizeWindow={handleMinimizeWindow}
             onToggleMaximize={handleToggleMaximize}
@@ -3541,6 +3751,22 @@ export const App: React.FC = () => {
         onClearCompleted={handleClearCompletedTransfers}
         onCancelTask={handleCancelTransfer}
         onRetryTask={handleRetryTransfer}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        checking={checkingForUpdates}
+        currentVersion={appVersion}
+        checkResult={updateCheckResult}
+        progress={updateProgress}
+        actionError={updateActionError}
+        onClose={() => setUpdateModalOpen(false)}
+        onCheckAgain={handleCheckForUpdates}
+        onDownload={handleDownloadUpdate}
+        onCancelDownload={handleCancelUpdateDownload}
+        onInstall={handleInstallUpdate}
+        onOpenReleasePage={handleOpenReleasePage}
+        onSkipVersion={handleSkipUpdateVersion}
       />
 
       {/* Subtle Floating Action Toast */}

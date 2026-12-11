@@ -122,6 +122,30 @@ public sealed class AppConfigStore
         return updated;
     }
 
+    public UpdatePreferencesDto UpdateUpdatePreferences(UpdatePreferencesPatchDto patch)
+    {
+        ArgumentNullException.ThrowIfNull(patch);
+
+        return MutateAndSave(doc =>
+        {
+            var current = doc.Updates ?? new UpdatePreferencesDto();
+            var skippedVersion = patch.ClearSkippedVersion == true
+                ? null
+                : patch.SkippedVersion is not null
+                    ? (string.IsNullOrWhiteSpace(patch.SkippedVersion) ? null : patch.SkippedVersion.Trim())
+                    : current.SkippedVersion;
+
+            var merged = SanitizeUpdatePreferences(new UpdatePreferencesDto
+            {
+                AutoCheckOnStartup = patch.AutoCheckOnStartup ?? current.AutoCheckOnStartup,
+                LastCheckedAtUtc = patch.LastCheckedAtUtc ?? current.LastCheckedAtUtc,
+                SkippedVersion = skippedVersion,
+            });
+
+            return (doc with { Updates = merged }, true, merged);
+        });
+    }
+
     public IReadOnlyList<SavedNfsMountDto> UpsertSavedNfsMount(SavedNfsMountDto mount)
     {
         ArgumentNullException.ThrowIfNull(mount);
@@ -572,6 +596,7 @@ public sealed class AppConfigStore
         {
             SchemaVersion = doc.SchemaVersion,
             Ui = doc.Ui,
+            Updates = doc.Updates ?? new UpdatePreferencesDto(),
             SavedNfsMounts = doc.SavedNfsMounts,
             Favorites = doc.Favorites,
             Recents = doc.Recents,
@@ -614,12 +639,36 @@ public sealed class AppConfigStore
         {
             SchemaVersion = AppConfigSchema.CurrentVersion,
             Ui = SanitizeUiPreferences(doc.Ui),
+            Updates = SanitizeUpdatePreferences(doc.Updates),
             SavedNfsMounts = savedMounts,
             Favorites = SanitizePathEntries(doc.Favorites ?? Array.Empty<PersistedPathEntryDto>(), AppConfigSchema.MaxFavoritesCount),
             Recents = SanitizePathEntries(doc.Recents ?? Array.Empty<PersistedPathEntryDto>(), AppConfigSchema.MaxRecentsCount),
             Session = SanitizeSession(doc.Session),
             WindowBounds = SanitizeWindowBounds(doc.WindowBounds),
             Credentials = credentials,
+        };
+    }
+
+    private static UpdatePreferencesDto SanitizeUpdatePreferences(UpdatePreferencesDto? updates)
+    {
+        if (updates is null)
+        {
+            return new UpdatePreferencesDto();
+        }
+
+        var skipped = string.IsNullOrWhiteSpace(updates.SkippedVersion)
+            ? null
+            : updates.SkippedVersion.Trim();
+        if (skipped is not null && skipped.Length > 64)
+        {
+            skipped = skipped[..64];
+        }
+
+        return new UpdatePreferencesDto
+        {
+            AutoCheckOnStartup = updates.AutoCheckOnStartup,
+            LastCheckedAtUtc = updates.LastCheckedAtUtc,
+            SkippedVersion = skipped,
         };
     }
 

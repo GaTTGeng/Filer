@@ -481,9 +481,100 @@ export interface CredentialSummary {
   updatedAtUtc: string;
 }
 
+export interface UpdatePreferences {
+  autoCheckOnStartup: boolean;
+  lastCheckedAtUtc?: string | null;
+  skippedVersion?: string | null;
+}
+
+export interface UpdatePreferencesPatch {
+  autoCheckOnStartup?: boolean;
+  lastCheckedAtUtc?: string | null;
+  skippedVersion?: string | null;
+  clearSkippedVersion?: boolean;
+}
+
+export type UpdateInstallKind = 'installed' | 'portable';
+export type UpdateInstallScope = 'user' | 'machine' | 'portable';
+export type UpdateProgressPhase =
+  | 'idle'
+  | 'downloading'
+  | 'verifying'
+  | 'ready'
+  | 'installing'
+  | 'cancelled'
+  | 'error';
+
+export interface UpdateAssetInfo {
+  name: string;
+  downloadUrl: string;
+  sizeBytes: number;
+  sha256?: string | null;
+}
+
+export interface UpdateReleaseInfo {
+  tagName: string;
+  version: string;
+  name: string;
+  releaseNotes: string;
+  htmlUrl: string;
+  publishedAtUtc?: string | null;
+  installerAsset?: UpdateAssetInfo | null;
+  portableAsset?: UpdateAssetInfo | null;
+  checksumsAsset?: UpdateAssetInfo | null;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  installKind: UpdateInstallKind;
+  installScope: UpdateInstallScope;
+  updateAvailable: boolean;
+  isSkipped: boolean;
+  checkedAtUtc: string;
+  release?: UpdateReleaseInfo | null;
+  downloadedFilePath?: string | null;
+  error?: string | null;
+}
+
+export interface UpdateDownloadProgressEvent {
+  version: string;
+  phase: UpdateProgressPhase;
+  bytesReceived: number;
+  totalBytes?: number | null;
+  percent: number;
+  downloadedFilePath?: string | null;
+  sha256Verified: boolean;
+  message?: string | null;
+}
+
+export interface UpdateDownloadResult {
+  version: string;
+  filePath: string;
+  sizeBytes: number;
+  sha256: string;
+  verified: boolean;
+}
+
+export interface UpdateInstallResult {
+  launched: boolean;
+  installerPath: string;
+  installScope: UpdateInstallScope;
+  message?: string | null;
+}
+
+export interface UpdateStatusSnapshot {
+  currentVersion: string;
+  installKind: UpdateInstallKind;
+  installScope: UpdateInstallScope;
+  preferences: UpdatePreferences;
+  lastCheck?: UpdateCheckResult | null;
+  progress: UpdateDownloadProgressEvent;
+}
+
 export interface AppConfigSnapshot {
   schemaVersion: number;
   ui: UiPreferences;
+  updates?: UpdatePreferences;
   savedNfsMounts: SavedNfsMount[];
   favorites: PersistedPathEntry[];
   recents: PersistedPathEntry[];

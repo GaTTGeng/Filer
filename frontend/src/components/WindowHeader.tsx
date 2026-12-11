@@ -31,6 +31,7 @@ import {
   Trash2,
   Loader2,
   FolderOpen,
+  Sparkles,
 } from 'lucide-react';
 import {
   BreadcrumbItem,
@@ -64,6 +65,10 @@ interface WindowHeaderProps {
   darkMode: boolean;
   restoreTabsOnStartup?: boolean;
   rememberWindowBounds?: boolean;
+  autoCheckUpdates?: boolean;
+  appVersion?: string;
+  checkingForUpdates?: boolean;
+  updateAvailableVersion?: string | null;
   logDirectoryPath?: string;
   isDesktopHost: boolean;
   isDemoMode?: boolean;
@@ -91,6 +96,8 @@ interface WindowHeaderProps {
   onToggleDarkMode: () => void;
   onToggleRestoreTabs?: () => void;
   onToggleRememberWindowBounds?: () => void;
+  onToggleAutoCheckUpdates?: () => void;
+  onCheckForUpdates?: () => void;
   onOpenLogDirectory?: () => void;
   onMinimizeWindow: () => void;
   onToggleMaximize: () => void;
@@ -121,6 +128,10 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   darkMode,
   restoreTabsOnStartup = true,
   rememberWindowBounds = true,
+  autoCheckUpdates = true,
+  appVersion,
+  checkingForUpdates = false,
+  updateAvailableVersion = null,
   logDirectoryPath,
   isDesktopHost,
   isDemoMode = false,
@@ -148,6 +159,8 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   onToggleDarkMode,
   onToggleRestoreTabs,
   onToggleRememberWindowBounds,
+  onToggleAutoCheckUpdates,
+  onCheckForUpdates,
   onOpenLogDirectory,
   onMinimizeWindow,
   onToggleMaximize,
@@ -795,23 +808,41 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
           </Tooltip>
 
           {/* Preferences & Diagnostics Popover */}
-          {(onToggleRestoreTabs || onToggleRememberWindowBounds || onOpenLogDirectory) && (
+          {(onToggleRestoreTabs ||
+            onToggleRememberWindowBounds ||
+            onToggleAutoCheckUpdates ||
+            onCheckForUpdates ||
+            onOpenLogDirectory) && (
             <div className="relative" ref={settingsRef}>
-              <Tooltip label="偏好设置与诊断" disabled={settingsMenuOpen}>
+              <Tooltip
+                label={
+                  updateAvailableVersion
+                    ? `偏好设置与更新（有新版本 v${updateAvailableVersion}）`
+                    : '偏好设置与诊断'
+                }
+                disabled={settingsMenuOpen}
+              >
                 <button
                   type="button"
+                  aria-label="偏好设置与诊断"
                   onClick={() => {
                     setViewMenuOpen(false);
                     setSortMenuOpen(false);
                     setSettingsMenuOpen((o) => !o);
                   }}
-                  className={`p-1.5 rounded-[7px] transition-colors cursor-pointer ${
+                  className={`relative p-1.5 rounded-[7px] transition-colors cursor-pointer ${
                     settingsMenuOpen
                       ? 'bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]'
                       : 'text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
                   }`}
                 >
                   <Settings className="w-4 h-4" />
+                  {updateAvailableVersion && (
+                    <span
+                      aria-label={`有新版本 v${updateAvailableVersion}`}
+                      className="absolute top-1 right-1 w-2 h-2 rounded-full bg-[#007AFF] ring-2 ring-white dark:ring-[#1E2024]"
+                    />
+                  )}
                 </button>
               </Tooltip>
 
@@ -855,6 +886,65 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                         <span className="w-3 h-3 rounded-full bg-white shadow-xs" />
                       </span>
                     </button>
+                  )}
+                  {(onToggleAutoCheckUpdates || onCheckForUpdates) && (
+                    <>
+                      <div className="my-1.5 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
+                      <div className="px-2 py-1 text-[11px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400 flex items-center justify-between">
+                        <span>应用更新</span>
+                        {appVersion && (
+                          <span className="font-mono font-normal text-[10.5px]">
+                            v{appVersion}
+                          </span>
+                        )}
+                      </div>
+                      {onToggleAutoCheckUpdates && (
+                        <button
+                          type="button"
+                          onClick={onToggleAutoCheckUpdates}
+                          className="w-full px-2 py-2 rounded-[6px] text-left text-[12.5px] flex items-center justify-between gap-2 text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.05] dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
+                        >
+                          <span>启动时自动检查更新</span>
+                          <span
+                            className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center ${
+                              autoCheckUpdates
+                                ? 'bg-[#007AFF] justify-end'
+                                : 'bg-neutral-300 dark:bg-neutral-600 justify-start'
+                            }`}
+                          >
+                            <span className="w-3 h-3 rounded-full bg-white shadow-xs" />
+                          </span>
+                        </button>
+                      )}
+                      {onCheckForUpdates && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSettingsMenuOpen(false);
+                            onCheckForUpdates();
+                          }}
+                          className="w-full px-2 py-2 rounded-[6px] text-left text-[12.5px] flex items-center justify-between gap-2 text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.05] dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            {checkingForUpdates ? (
+                              <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-[#007AFF] dark:text-[#409CFF]" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF]" />
+                            )}
+                            <span className="truncate">
+                              {updateAvailableVersion
+                                ? `查看新版本 v${updateAvailableVersion}`
+                                : '检查更新'}
+                            </span>
+                          </span>
+                          {updateAvailableVersion && (
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#007AFF]/15 text-[#007AFF] dark:text-[#409CFF] shrink-0">
+                              NEW
+                            </span>
+                          )}
+                        </button>
+                      )}
+                    </>
                   )}
                   {onOpenLogDirectory && (
                     <>

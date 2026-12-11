@@ -67,14 +67,34 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall; Check: ShouldLaunchAfterSilentUpdate
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\dist"
+Type: files; Name: "{app}\install-scope.txt"
 
 [Code]
 const
   WebView2ClientGuid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WebView2DownloadUrl = 'https://developer.microsoft.com/microsoft-edge/webview2/';
+
+function ShouldLaunchAfterSilentUpdate(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if not WizardSilent then
+    Exit;
+
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/FILER_AUTOSTART') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
 
 function HasWebView2Key(RootKey: Integer; const SubKey: string): Boolean;
 var
@@ -94,15 +114,25 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ErrorCode: Integer;
+  ScopeValue: AnsiString;
 begin
-  if (CurStep = ssPostInstall) and (not WizardSilent) and (not IsWebView2RuntimeInstalled()) then
+  if CurStep = ssPostInstall then
   begin
-    if MsgBox(
-      'Filer requires Microsoft Edge WebView2 Runtime, which was not detected on this machine.' + #13#10 + #13#10 +
-      'Would you like to open the official Microsoft WebView2 Runtime download page now?',
-      mbConfirmation, MB_YESNO) = IDYES then
+    if IsAdminInstallMode then
+      ScopeValue := 'machine'
+    else
+      ScopeValue := 'user';
+    SaveStringToFile(ExpandConstant('{app}\install-scope.txt'), ScopeValue, False);
+
+    if (not WizardSilent) and (not IsWebView2RuntimeInstalled()) then
     begin
-      ShellExec('open', WebView2DownloadUrl, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+      if MsgBox(
+        'Filer requires Microsoft Edge WebView2 Runtime, which was not detected on this machine.' + #13#10 + #13#10 +
+        'Would you like to open the official Microsoft WebView2 Runtime download page now?',
+        mbConfirmation, MB_YESNO) = IDYES then
+      begin
+        ShellExec('open', WebView2DownloadUrl, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+      end;
     end;
   end;
 end;
