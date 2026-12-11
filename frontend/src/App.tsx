@@ -229,6 +229,12 @@ export const App: React.FC = () => {
   const [directoryLoading, setDirectoryLoading] = useState<boolean>(false);
   const [directoryError, setDirectoryError] = useState<DirectoryErrorState | null>(null);
   const loadedFolderKeysRef = useRef<Set<string>>(new Set());
+  const [loadedFolderKeys, setLoadedFolderKeys] = useState<Record<string, boolean>>({});
+  const [expandedFolderLoading, setExpandedFolderLoading] = useState<Record<string, boolean>>({});
+  const [expandedFolderErrors, setExpandedFolderErrors] = useState<
+    Record<string, DirectoryErrorState>
+  >({});
+  const expandingFolderKeysRef = useRef<Set<string>>(new Set());
   const hasInitializedTabRef = useRef<boolean>(false);
 
   const [configHydrated, setConfigHydrated] = useState<boolean>(false);
@@ -552,12 +558,42 @@ export const App: React.FC = () => {
         });
 
         // Drop cached nodes and selections belonging to volumes that are no longer registered.
+        const droppedKeys: string[] = [];
         for (const cachedKey of Array.from(loadedFolderKeysRef.current)) {
           const parsed = parseStorageNodeId(cachedKey);
           if (parsed && !activeIds.has(parsed.volumeId)) {
             loadedFolderKeysRef.current.delete(cachedKey);
+            droppedKeys.push(cachedKey);
           }
         }
+        if (droppedKeys.length > 0) {
+          setLoadedFolderKeys((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            for (const key of droppedKeys) {
+              if (key in next) {
+                delete next[key];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
+        setExpandedFolderErrors((prev) => {
+          const entries = Object.entries(prev);
+          if (entries.length === 0) return prev;
+          const next: Record<string, DirectoryErrorState> = {};
+          let changed = false;
+          for (const [key, err] of entries) {
+            const parsed = parseStorageNodeId(key);
+            if (parsed && !activeIds.has(parsed.volumeId)) {
+              changed = true;
+            } else {
+              next[key] = err;
+            }
+          }
+          return changed ? next : prev;
+        });
 
         setFiles((prev) => prev.filter((n) => activeIds.has(n.volumeId)));
         setSearchResults((prev) => {
@@ -976,6 +1012,13 @@ export const App: React.FC = () => {
       const nextEntryIds = new Set(entries.map((entry) => entry.id));
 
       loadedFolderKeysRef.current.add(folderKey);
+      setLoadedFolderKeys((prev) => (prev[folderKey] ? prev : { ...prev, [folderKey]: true }));
+      setExpandedFolderErrors((prev) => {
+        if (!prev[folderKey]) return prev;
+        const next = { ...prev };
+        delete next[folderKey];
+        return next;
+      });
 
       setFiles((prev) => {
         const previousById = new Map(prev.map((n) => [n.id, n]));
@@ -1059,11 +1102,26 @@ export const App: React.FC = () => {
       const isExternallyDeletedNode = (node: FileNode): boolean =>
         isExternallyDeletedAddress(getNodeAddress(node));
 
+      const evictedLoadedKeys: string[] = [];
       for (const cachedKey of Array.from(loadedFolderKeysRef.current)) {
         const parsed = parseStorageNodeId(cachedKey);
         if (parsed && isExternallyDeletedAddress(parsed)) {
           loadedFolderKeysRef.current.delete(cachedKey);
+          evictedLoadedKeys.push(cachedKey);
         }
+      }
+      if (evictedLoadedKeys.length > 0) {
+        setLoadedFolderKeys((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const key of evictedLoadedKeys) {
+            if (key in next) {
+              delete next[key];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
       }
 
       setStarredNodes((prev) => {
@@ -1191,6 +1249,55 @@ export const App: React.FC = () => {
       }
     },
     [mergeDirectoryListing, showToast]
+  );
+
+  const handleExpandFolder = useCallback(
+    async (address: StorageAddress, options?: { force?: boolean }) => {
+      if (isDemoMode) return;
+      const preserveBackslashes = isNfsVolume(address.volumeId);
+      const folderKey = getStorageAddressKey(address, preserveBackslashes);
+      const force = options?.force ?? false;
+
+      if (!force && loadedFolderKeysRef.current.has(folderKey)) {
+        setExpandedFolderErrors((prev) => {
+          if (!prev[folderKey]) return prev;
+          const next = { ...prev };
+          delete next[folderKey];
+          return next;
+        });
+        return;
+      }
+
+      if (expandingFolderKeysRef.current.has(folderKey)) {
+        return;
+      }
+
+      expandingFolderKeysRef.current.add(folderKey);
+      setExpandedFolderLoading((prev) => ({ ...prev, [folderKey]: true }));
+      setExpandedFolderErrors((prev) => {
+        if (!prev[folderKey]) return prev;
+        const next = { ...prev };
+        delete next[folderKey];
+        return next;
+      });
+
+      try {
+        const listing = await filerApi.storage.listDirectory(address);
+        mergeDirectoryListing(address, listing.entries);
+      } catch (err: unknown) {
+        const dirErr = extractDirectoryError(err, '无法读取子目录内容');
+        setExpandedFolderErrors((prev) => ({ ...prev, [folderKey]: dirErr }));
+      } finally {
+        expandingFolderKeysRef.current.delete(folderKey);
+        setExpandedFolderLoading((prev) => {
+          if (!prev[folderKey]) return prev;
+          const next = { ...prev };
+          delete next[folderKey];
+          return next;
+        });
+      }
+    },
+    [isDemoMode, isNfsVolume, mergeDirectoryListing]
   );
 
   // Subscribe to debounced FileSystemWatcher directory change events from host.
@@ -2398,11 +2505,26 @@ export const App: React.FC = () => {
         const isDeletedNode = (node: FileNode): boolean =>
           isDeletedAddress(getNodeAddress(node));
 
+        const deletedLoadedKeys: string[] = [];
         for (const cachedKey of Array.from(loadedFolderKeysRef.current)) {
           const parsed = parseStorageNodeId(cachedKey);
           if (parsed && isDeletedAddress(parsed)) {
             loadedFolderKeysRef.current.delete(cachedKey);
+            deletedLoadedKeys.push(cachedKey);
           }
+        }
+        if (deletedLoadedKeys.length > 0) {
+          setLoadedFolderKeys((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            for (const key of deletedLoadedKeys) {
+              if (key in next) {
+                delete next[key];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
         }
 
         setFiles((prev) => prev.filter((n) => !isDeletedNode(n)));
@@ -3557,6 +3679,11 @@ export const App: React.FC = () => {
               onSelect={handleSelectIds}
               onOpenNode={handleOpenNode}
               onNavigateFolder={(address) => navigateTo({ type: 'folder', address })}
+              isDemoMode={isDemoMode}
+              loadedFolderKeys={loadedFolderKeys}
+              expandedFolderLoading={expandedFolderLoading}
+              expandedFolderErrors={expandedFolderErrors}
+              onExpandFolder={handleExpandFolder}
               onSortChange={handleSortChange}
               onContextMenu={(e, nodeId) => {
                 e.preventDefault();

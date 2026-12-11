@@ -1025,4 +1025,152 @@ describe('App core state flows', () => {
     });
     expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
   });
+
+  it('lazily loads children on first list-view expand, supports nested & empty folders, and caches results', async () => {
+    let resolveProjects!: (listing: DirectoryListing) => void;
+    const projectsPromise = new Promise<DirectoryListing>((resolve) => {
+      resolveProjects = resolve;
+    });
+
+    const nestedEmptyFolder: FileNode = {
+      id: 'vol-local-c:/Projects/EmptySub',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/EmptySub',
+      parentPath: '/Projects',
+      name: 'EmptySub',
+      kind: 'folder',
+      kindLabel: '文件夹',
+      sizeBytes: 0,
+      modifiedAt: '2026-12-03T10:00:00Z',
+      createdAt: '2026-12-03T10:00:00Z',
+    };
+
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.path === '/Projects') {
+        return projectsPromise;
+      }
+      if (address.path === '/Projects/EmptySub') {
+        return {
+          address,
+          entries: [],
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // Clicking expand arrow triggers listDirectory('/Projects') and shows loading state
+    const expandProjectsBtn = screen.getByRole('button', { name: '展开 Projects' });
+    fireEvent.click(expandProjectsBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText('正在加载子目录...')).toBeTruthy();
+    });
+    expect(listDirectoryMock).toHaveBeenCalledWith({
+      volumeId: 'vol-local-c',
+      path: '/Projects',
+    });
+
+    // Resolve the listing with a file and a nested subfolder
+    await act(async () => {
+      resolveProjects({
+        address: { volumeId: 'vol-local-c', path: '/Projects' },
+        entries: [...projectsEntries, nestedEmptyFolder],
+        listedAtUtc: new Date().toISOString(),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('filer-spec.txt')).toBeTruthy();
+      expect(screen.getByText('EmptySub')).toBeTruthy();
+    });
+
+    // Collapse and re-expand Projects: should hit cache and not re-fetch
+    const callsBeforeToggle = listDirectoryMock.mock.calls.filter(
+      ([addr]) => addr.path === '/Projects'
+    ).length;
+    fireEvent.click(screen.getByRole('button', { name: '收起 Projects' }));
+    expect(screen.queryByText('filer-spec.txt')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+    await waitFor(() => {
+      expect(screen.getByText('filer-spec.txt')).toBeTruthy();
+    });
+    const callsAfterToggle = listDirectoryMock.mock.calls.filter(
+      ([addr]) => addr.path === '/Projects'
+    ).length;
+    expect(callsAfterToggle).toBe(callsBeforeToggle);
+
+    // Expanding nested empty folder triggers listDirectory and shows empty placeholder
+    fireEvent.click(screen.getByRole('button', { name: '展开 EmptySub' }));
+    await waitFor(() => {
+      expect(screen.getByText('空文件夹')).toBeTruthy();
+    });
+    expect(listDirectoryMock).toHaveBeenCalledWith({
+      volumeId: 'vol-local-c',
+      path: '/Projects/EmptySub',
+    });
+  });
+
+  it('shows inline error row with retry when expanding a protected folder in list view', async () => {
+    let attempts = 0;
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.path === '/Projects') {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new BridgeRpcError({
+            code: -32001,
+            message: '访问被拒绝：无权限读取该目录',
+            data: {
+              errorCode: 'PERMISSION_DENIED',
+              rpcCode: -32001,
+              message: '访问被拒绝：无权限读取该目录',
+              retryable: false,
+            },
+          });
+        }
+        return {
+          address,
+          entries: projectsEntries,
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('访问被拒绝：无权限读取该目录')).toBeTruthy();
+    });
+
+    // Clicking Retry re-fetches and renders children
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('filer-spec.txt')).toBeTruthy();
+    });
+    expect(screen.queryByText('访问被拒绝：无权限读取该目录')).toBeNull();
+  });
 });
