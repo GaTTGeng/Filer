@@ -301,19 +301,21 @@ public sealed class AppUpdateService : IDisposable
                             continue;
                         }
 
-                        lock (_stateGate)
-                        {
-                            if (_lastCheck is not null)
-                            {
-                                _lastCheck = _lastCheck with { Release = fallbackRelease };
-                                _lastCheckEndpointUrl = fallbackEndpointUrl;
-                            }
-                        }
-
                         try
                         {
-                            return await DownloadAndVerifyReleaseAsync(fallbackRelease, cacheDir, ct)
+                            var downloadResult = await DownloadAndVerifyReleaseAsync(fallbackRelease, cacheDir, ct)
                                 .ConfigureAwait(false);
+
+                            lock (_stateGate)
+                            {
+                                if (_lastCheck is not null && ReferenceEquals(_lastCheck.Release, release))
+                                {
+                                    _lastCheck = _lastCheck with { Release = fallbackRelease };
+                                    _lastCheckEndpointUrl = fallbackEndpointUrl;
+                                }
+                            }
+
+                            return downloadResult;
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested)
                         {

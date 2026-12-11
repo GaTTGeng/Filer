@@ -543,6 +543,123 @@ public sealed class AppUpdateServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task DownloadUpdate_FallbackDoesNotOverwriteConcurrentNewerCheckResult()
+    {
+        var store = AppConfigStore.CreateInMemory();
+        var env = new FakeUpdateEnvironment("1.0.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var v120Bytes = Encoding.UTF8.GetBytes("concurrent-v1.2.0-installer");
+        var v120Sha = Convert.ToHexString(SHA256.HashData(v120Bytes)).ToLowerInvariant();
+        var v120Sums = $"{v120Sha}  Filer-1.2.0-win-x64-setup.exe\n";
+
+        var v130Bytes = Encoding.UTF8.GetBytes("concurrent-v1.3.0-installer");
+        var v130Sha = Convert.ToHexString(SHA256.HashData(v130Bytes)).ToLowerInvariant();
+        var v130Sums = $"{v130Sha}  Filer-1.3.0-win-x64-setup.exe\n";
+
+        var primaryLatestTag = "v1.2.0";
+        var enteredFallbackProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowFallbackProbeToContinue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var httpClient = new HttpClient(new AsyncStubHttpMessageHandler(async (req, ct) =>
+        {
+            var url = req.RequestUri?.ToString() ?? string.Empty;
+
+            if (url.Equals("https://primary.mirror.test/filer/updates/releases/latest", StringComparison.OrdinalIgnoreCase))
+            {
+                var size = primaryLatestTag == "v1.3.0" ? v130Bytes.Length : v120Bytes.Length;
+                var sumsLen = primaryLatestTag == "v1.3.0" ? v130Sums.Length : v120Sums.Length;
+                var json = BuildReleaseJson(primaryLatestTag, "https://primary.mirror.test/filer/updates", size, sumsLen);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            // Primary v1.2.0 asset download fails, triggering fallback; primary v1.3.0 download succeeds
+            if (url.StartsWith("https://primary.mirror.test/filer/updates/releases/download/v1.2.0/", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            }
+
+            if (url.Equals("https://primary.mirror.test/filer/updates/releases/download/v1.3.0/SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(v130Sums, Encoding.UTF8, "text/plain"),
+                };
+            }
+
+            if (url.Equals("https://primary.mirror.test/filer/updates/releases/download/v1.3.0/Filer-1.3.0-win-x64-setup.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(v130Bytes),
+                };
+            }
+
+            // Pause fallback probe so a concurrent CheckForUpdatesAsync can publish v1.3.0 first
+            if (url.Equals("https://api.github.com/repos/GaTTGeng/Filer/releases/tags/v1.2.0", StringComparison.OrdinalIgnoreCase))
+            {
+                enteredFallbackProbe.TrySetResult();
+                await allowFallbackProbeToContinue.Task.WaitAsync(ct);
+
+                var json = BuildReleaseJson("v1.2.0", "https://github.com/GaTTGeng/Filer", v120Bytes.Length, v120Sums.Length);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (url.Equals("https://github.com/GaTTGeng/Filer/releases/download/v1.2.0/SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(v120Sums, Encoding.UTF8, "text/plain"),
+                };
+            }
+
+            if (url.Equals("https://github.com/GaTTGeng/Filer/releases/download/v1.2.0/Filer-1.2.0-win-x64-setup.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(v120Bytes),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var endpoints = new[]
+        {
+            "https://primary.mirror.test/filer/updates/releases/latest",
+            "https://api.github.com/repos/GaTTGeng/Filer/releases/latest",
+        };
+        using var service = new AppUpdateService(store, env, httpClient, latestReleaseUrls: endpoints);
+
+        // 1. Initial check discovers v1.2.0
+        var initialCheck = await service.CheckForUpdatesAsync();
+        Assert.Equal("1.2.0", initialCheck.Release?.Version);
+
+        // 2. Start v1.2.0 download (enters fallback) while a concurrent check discovers v1.3.0
+        var download120Task = service.DownloadUpdateAsync("1.2.0");
+        await enteredFallbackProbe.Task;
+
+        primaryLatestTag = "v1.3.0";
+        var newerCheck = await service.CheckForUpdatesAsync();
+        Assert.Equal("1.3.0", newerCheck.Release?.Version);
+
+        allowFallbackProbeToContinue.TrySetResult();
+        var downloaded120 = await download120Task;
+        Assert.True(downloaded120.Verified);
+        Assert.Equal("1.2.0", downloaded120.Version);
+
+        // 3. Cached LastCheck must preserve the newer v1.3.0 check result so downloading v1.3.0 succeeds
+        Assert.Equal("1.3.0", service.GetStatus().LastCheck?.Release?.Version);
+        var downloaded130 = await service.DownloadUpdateAsync("1.3.0");
+        Assert.True(downloaded130.Verified);
+        Assert.Equal("1.3.0", downloaded130.Version);
+    }
+
+    [Fact]
     public async Task DownloadUpdate_AbortsWithoutFallback_WhenPrimaryFailsSha256IntegrityCheck()
     {
         var store = AppConfigStore.CreateInMemory();
@@ -767,6 +884,16 @@ public sealed class AppUpdateServiceTests : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
             return Task.FromResult(responder(request));
+        }
+    }
+
+    private sealed class AsyncStubHttpMessageHandler(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return responder(request, cancellationToken);
         }
     }
 
