@@ -25,6 +25,7 @@ interface InspectorPanelProps {
   currentVolume?: StorageVolume;
   allVolumes: StorageVolume[];
   posixUpdating?: boolean;
+  overlay?: boolean;
   onClose: () => void;
   onToggleStar: (nodeId: string) => void;
   onUpdatePosixBit: (nodeId: string, bitMask: number) => void;
@@ -37,6 +38,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   currentVolume,
   allVolumes,
   posixUpdating = false,
+  overlay = false,
   onClose,
   onToggleStar,
   onUpdatePosixBit,
@@ -51,7 +53,24 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const totalSelectedBytes = selectedNodes.reduce((acc, n) => acc + n.sizeBytes, 0);
 
   return (
-    <aside className="w-[292px] shrink-0 h-full bg-[#FAFAFB] dark:bg-[#1A1B1F] border-l border-neutral-200/90 dark:border-white/[0.08] flex flex-col overflow-hidden select-none">
+    <>
+      {overlay && (
+        <div
+          data-testid="inspector-backdrop"
+          onClick={onClose}
+          className="absolute inset-0 z-20 bg-black/15 dark:bg-black/35 backdrop-blur-[1px]"
+          aria-hidden="true"
+        />
+      )}
+      <aside
+        data-testid="inspector-panel"
+        data-layout-mode={overlay ? 'overlay' : 'docked'}
+        className={`w-[292px] max-w-[calc(100%-16px)] shrink-0 h-full bg-[#FAFAFB] dark:bg-[#1A1B1F] border-l border-neutral-200/90 dark:border-white/[0.08] flex flex-col overflow-hidden select-none ${
+          overlay
+            ? 'absolute inset-y-0 right-0 z-30 shadow-[-12px_0_32px_rgba(0,0,0,0.14)] dark:shadow-[-12px_0_32px_rgba(0,0,0,0.45)]'
+            : ''
+        }`}
+      >
       {/* Header */}
       <div className="h-[42px] px-4 border-b border-neutral-200/80 dark:border-white/[0.07] flex items-center justify-between">
         <span className="text-[12.5px] font-semibold text-neutral-800 dark:text-neutral-100">
@@ -516,6 +535,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </div>
         )}
       </div>
-    </aside>
+      </aside>
+    </>
   );
 };

@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
+using Filer.Host.Host;
 
 namespace Filer.Desktop.Interop;
 
@@ -34,22 +36,23 @@ internal static class Win32WindowInterop
             }
 
             var source = HwndSource.FromHwnd(hwnd);
-            source?.AddHook(WindowProc);
+            source?.AddHook((IntPtr h, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
+                WindowProc(window, h, msg, wParam, lParam, ref handled));
         };
     }
 
-    private static IntPtr WindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    private static IntPtr WindowProc(Window window, IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (msg == WmGetMinMaxInfo)
         {
-            AdjustMinMaxInfo(hwnd, lParam);
+            AdjustMinMaxInfo(window, hwnd, lParam);
             handled = true;
         }
 
         return IntPtr.Zero;
     }
 
-    private static void AdjustMinMaxInfo(IntPtr hwnd, IntPtr lParam)
+    private static void AdjustMinMaxInfo(Window window, IntPtr hwnd, IntPtr lParam)
     {
         var mmi = Marshal.PtrToStructure<MinMaxInfo>(lParam);
         var monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
@@ -68,6 +71,15 @@ internal static class Win32WindowInterop
                 mmi.MaxSize.Y = Math.Abs(work.Bottom - work.Top);
             }
         }
+
+        var dpi = VisualTreeHelper.GetDpi(window);
+        var minTrack = DesktopWindowFramePolicy.ComputeMinTrackSizePixels(
+            window.MinWidth,
+            window.MinHeight,
+            dpi.DpiScaleX,
+            dpi.DpiScaleY);
+        mmi.MinTrackSize.X = Math.Max(mmi.MinTrackSize.X, minTrack.Width);
+        mmi.MinTrackSize.Y = Math.Max(mmi.MinTrackSize.Y, minTrack.Height);
 
         Marshal.StructureToPtr(mmi, lParam, fDeleteOld: true);
     }

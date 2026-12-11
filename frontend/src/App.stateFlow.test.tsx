@@ -583,4 +583,54 @@ describe('App core state flows', () => {
       expect(screen.getByText(/修改于/)).toBeTruthy();
     });
   });
+
+  it('switches InspectorPanel between overlay drawer (< 1080px) and docked mode (>= 1080px)', async () => {
+    const originalWidth = window.innerWidth;
+    try {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: 960,
+      });
+
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByText('readme.md')).toBeTruthy();
+      });
+
+      // Open inspector via Ctrl+I
+      fireEvent.keyDown(window, { key: 'i', ctrlKey: true });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('inspector-panel').getAttribute('data-layout-mode')).toBe(
+          'overlay'
+        );
+      });
+      expect(screen.getByTestId('inspector-backdrop')).toBeTruthy();
+
+      // Resize window wider to >= 1080px -> switches back to docked mode
+      act(() => {
+        Object.defineProperty(window, 'innerWidth', {
+          configurable: true,
+          writable: true,
+          value: 1280,
+        });
+        window.dispatchEvent(new Event('resize'));
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('inspector-panel').getAttribute('data-layout-mode')).toBe(
+          'docked'
+        );
+      });
+      expect(screen.queryByTestId('inspector-backdrop')).toBeNull();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: originalWidth,
+      });
+    }
+  });
 });

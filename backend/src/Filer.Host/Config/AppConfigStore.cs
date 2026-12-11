@@ -93,11 +93,13 @@ public sealed class AppConfigStore
         }
     }
 
+    public event EventHandler<UiPreferencesDto>? UiPreferencesUpdated;
+
     public UiPreferencesDto UpdateUiPreferences(UiPreferencesPatchDto patch)
     {
         ArgumentNullException.ThrowIfNull(patch);
 
-        return MutateAndSave(doc =>
+        var updated = MutateAndSave(doc =>
         {
             var current = doc.Ui;
             var merged = SanitizeUiPreferences(new UiPreferencesDto
@@ -115,6 +117,9 @@ public sealed class AppConfigStore
 
             return (doc with { Ui = merged }, true, merged);
         });
+
+        UiPreferencesUpdated?.Invoke(this, updated);
+        return updated;
     }
 
     public IReadOnlyList<SavedNfsMountDto> UpsertSavedNfsMount(SavedNfsMountDto mount)

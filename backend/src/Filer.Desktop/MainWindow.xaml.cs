@@ -85,11 +85,15 @@ public partial class MainWindow : Window
             logger: _logHost.CreateLogger<LoopbackBridgeServer>());
 
         _dispatcher.EventPublished += OnBridgeEventPublished;
+        _appConfigStore.UiPreferencesUpdated += OnUiPreferencesUpdated;
 
+        StateChanged += OnWindowStateChanged;
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoadedAsync;
         Closing += OnClosing;
         Closed += OnClosed;
+
+        UpdateWindowChromeFrame();
     }
 
     private void ApplyInitialConfig()
@@ -103,34 +107,62 @@ public partial class MainWindow : Window
                 snapshot.WarningMessage ?? "-");
         }
 
-        if (snapshot.Ui.DarkMode)
-        {
-            Background = new SolidColorBrush(Color.FromRgb(0x1E, 0x1E, 0x1E));
-        }
+        ApplyWindowThemeBrushes(snapshot.Ui.DarkMode);
 
         if (!snapshot.Ui.RememberWindowBounds || snapshot.WindowBounds is not { } bounds)
         {
             return;
         }
 
-        var virtualLeft = SystemParameters.VirtualScreenLeft;
-        var virtualTop = SystemParameters.VirtualScreenTop;
-        var virtualWidth = Math.Max(SystemParameters.VirtualScreenWidth, MinWidth);
-        var virtualHeight = Math.Max(SystemParameters.VirtualScreenHeight, MinHeight);
-
-        var width = Math.Clamp(bounds.Width, MinWidth, virtualWidth);
-        var height = Math.Clamp(bounds.Height, MinHeight, virtualHeight);
-        var maxLeft = virtualLeft + virtualWidth - Math.Min(width, 200);
-        var maxTop = virtualTop + virtualHeight - Math.Min(height, 120);
-        var left = Math.Clamp(bounds.Left, virtualLeft, Math.Max(virtualLeft, maxLeft));
-        var top = Math.Clamp(bounds.Top, virtualTop, Math.Max(virtualTop, maxTop));
+        var clamped = DesktopWindowFramePolicy.ClampRestoredBounds(
+            bounds,
+            SystemParameters.VirtualScreenLeft,
+            SystemParameters.VirtualScreenTop,
+            SystemParameters.VirtualScreenWidth,
+            SystemParameters.VirtualScreenHeight,
+            MinWidth,
+            MinHeight);
 
         WindowStartupLocation = WindowStartupLocation.Manual;
-        Left = left;
-        Top = top;
-        Width = width;
-        Height = height;
+        Left = clamped.Left;
+        Top = clamped.Top;
+        Width = clamped.Width;
+        Height = clamped.Height;
         _restoreMaximizedOnInit = bounds.IsMaximized;
+    }
+
+    private void ApplyWindowThemeBrushes(bool darkMode)
+    {
+        Background = darkMode
+            ? new SolidColorBrush(Color.FromRgb(0x14, 0x15, 0x17))
+            : new SolidColorBrush(Color.FromRgb(0xF8, 0xF9, 0xFA));
+
+        RootFrameBorder.BorderBrush = darkMode
+            ? new SolidColorBrush(Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF))
+            : new SolidColorBrush(Color.FromArgb(0x24, 0x00, 0x00, 0x00));
+    }
+
+    private void UpdateWindowChromeFrame()
+    {
+        var metrics = DesktopWindowFramePolicy.ResolveFrameMetrics(WindowState == WindowState.Maximized);
+        RootFrameBorder.BorderThickness = new Thickness(metrics.OuterBorderThickness);
+        RootFrameBorder.Padding = new Thickness(metrics.ContentPadding);
+        MainWindowChrome.ResizeBorderThickness = new Thickness(metrics.ResizeBorderThickness);
+    }
+
+    private void OnWindowStateChanged(object? sender, EventArgs e)
+    {
+        UpdateWindowChromeFrame();
+    }
+
+    private void OnUiPreferencesUpdated(object? sender, UiPreferencesDto preferences)
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+        {
+            return;
+        }
+
+        _ = Dispatcher.BeginInvoke(() => ApplyWindowThemeBrushes(preferences.DarkMode));
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -140,6 +172,8 @@ public partial class MainWindow : Window
             _restoreMaximizedOnInit = false;
             WindowState = WindowState.Maximized;
         }
+
+        UpdateWindowChromeFrame();
     }
 
     private void OnClosing(object? sender, CancelEventArgs e)
@@ -419,6 +453,8 @@ public partial class MainWindow : Window
     private void OnClosed(object? sender, EventArgs e)
     {
         _logger.LogInformation("MainWindow closed; disposing desktop host services.");
+        StateChanged -= OnWindowStateChanged;
+        _appConfigStore.UiPreferencesUpdated -= OnUiPreferencesUpdated;
         _dispatcher.EventPublished -= OnBridgeEventPublished;
         if (WebView.CoreWebView2 is not null)
         {
