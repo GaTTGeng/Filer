@@ -7,15 +7,24 @@ namespace Filer.Host.Storage.Local;
 /// </summary>
 public sealed class LocalStorageProvider : IStorageProvider
 {
+    public static readonly TimeSpan DefaultRefreshTimeout = TimeSpan.FromSeconds(2);
+    public static readonly TimeSpan DefaultSnapshotCacheTtl = TimeSpan.FromSeconds(2);
+
     private readonly object _snapshotLock = new();
     private readonly Func<LocalDriveSnapshot?>? _snapshotRefresher;
     private readonly ILocalShellFileOperations _shellOperations;
+    private readonly TimeSpan _refreshTimeout;
+    private readonly TimeSpan _snapshotCacheTtl;
     private LocalDriveSnapshot _snapshot;
+    private DateTimeOffset _lastRefreshedAtUtc;
+    private Task<LocalDriveSnapshot?>? _inFlightRefresh;
 
     public LocalStorageProvider(
         LocalDriveSnapshot snapshot,
         Func<LocalDriveSnapshot?>? snapshotRefresher = null,
-        ILocalShellFileOperations? shellOperations = null)
+        ILocalShellFileOperations? shellOperations = null,
+        TimeSpan? refreshTimeout = null,
+        TimeSpan? snapshotCacheTtl = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
 
@@ -24,8 +33,11 @@ public sealed class LocalStorageProvider : IStorageProvider
             : StoragePath.ValidateVolumeId(snapshot.VolumeId);
 
         _snapshot = snapshot with { VolumeId = volumeId };
+        _lastRefreshedAtUtc = DateTimeOffset.UtcNow;
         _snapshotRefresher = snapshotRefresher;
         _shellOperations = shellOperations ?? WindowsShellFileOperations.Instance;
+        _refreshTimeout = refreshTimeout is { } t && t > TimeSpan.Zero ? t : DefaultRefreshTimeout;
+        _snapshotCacheTtl = snapshotCacheTtl is { } ttl && ttl > TimeSpan.Zero ? ttl : TimeSpan.Zero;
         VolumeId = volumeId;
         RootNativePath = snapshot.RootNativePath;
     }
@@ -60,36 +72,65 @@ public sealed class LocalStorageProvider : IStorageProvider
         lock (_snapshotLock)
         {
             _snapshot = snapshot with { VolumeId = VolumeId };
+            _lastRefreshedAtUtc = DateTimeOffset.UtcNow;
         }
     }
 
-    public Task<StorageVolumeDto> GetVolumeInfoAsync(CancellationToken cancellationToken = default)
+    public async Task<StorageVolumeDto> GetVolumeInfoAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         if (_snapshotRefresher is null)
         {
-            return Task.FromResult(ToVolumeDto(CurrentSnapshot));
+            return ToVolumeDto(CurrentSnapshot);
         }
 
-        return Task.Run(() =>
+        Task<LocalDriveSnapshot?> refreshTask;
+        lock (_snapshotLock)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
+            if (_snapshotCacheTtl > TimeSpan.Zero &&
+                DateTimeOffset.UtcNow - _lastRefreshedAtUtc < _snapshotCacheTtl)
             {
-                var refreshed = _snapshotRefresher();
-                if (refreshed is not null)
-                {
-                    UpdateSnapshot(refreshed);
-                }
-            }
-            catch
-            {
-                // Keep last known snapshot if live refresh fails transiently.
+                return ToVolumeDto(_snapshot);
             }
 
-            return ToVolumeDto(CurrentSnapshot);
-        }, cancellationToken);
+            if (_inFlightRefresh is null || _inFlightRefresh.IsCompleted)
+            {
+                _inFlightRefresh = Task.Run(RefreshSnapshotCore);
+            }
+
+            refreshTask = _inFlightRefresh;
+        }
+
+        try
+        {
+            await refreshTask.WaitAsync(_refreshTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // Keep last known snapshot if live refresh stalls so volume listing never times out.
+        }
+
+        return ToVolumeDto(CurrentSnapshot);
+    }
+
+    private LocalDriveSnapshot? RefreshSnapshotCore()
+    {
+        try
+        {
+            var refreshed = _snapshotRefresher!();
+            if (refreshed is not null)
+            {
+                UpdateSnapshot(refreshed);
+            }
+
+            return refreshed;
+        }
+        catch
+        {
+            // Keep last known snapshot if live refresh fails transiently.
+            return null;
+        }
     }
 
     public Task<DirectoryListingDto> ListDirectoryAsync(

@@ -12,4 +12,8 @@
     <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Filer.Host.Tests" />
+  </ItemGroup>
+
 </Project>

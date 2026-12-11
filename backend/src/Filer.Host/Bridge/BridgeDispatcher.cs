@@ -154,6 +154,14 @@ public sealed class BridgeDispatcher : IDisposable
         try
         {
             var result = await handler(request.Params, cancellationToken).ConfigureAwait(false);
+            if (stopwatch.ElapsedMilliseconds >= 5_000)
+            {
+                _logger.LogWarning(
+                    "RPC method {Method} completed slowly in {ElapsedMs}ms.",
+                    request.Method,
+                    stopwatch.ElapsedMilliseconds);
+            }
+
             return RpcResponse.Ok(request.Id, result);
         }
         catch (BridgeException ex)
