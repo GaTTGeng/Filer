@@ -306,6 +306,16 @@ internal sealed class WebDavClient : IDisposable
                 retryable: false);
         }
 
+        if (IsJianguoyunEndpoint(_baseUri) && entries.Count >= JianguoyunSingleRequestEntryLimit)
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                $"坚果云 WebDAV 单次请求最多返回 {JianguoyunSingleRequestEntryLimit} 个条目，目录 '{normalizedDir}' 的列表可能已被截断；为避免文件遗漏，已中止列出，请拆分目录或使用坚果云客户端。",
+                _volumeId,
+                normalizedDir,
+                retryable: false);
+        }
+
         // Filter out the directory self entry so callers only receive direct children.
         var children = new List<WebDavResourceEntry>(Math.Max(0, entries.Count - 1));
         foreach (var entry in entries)
@@ -319,6 +329,15 @@ internal sealed class WebDavClient : IDisposable
         }
 
         return children;
+    }
+
+    internal const int JianguoyunSingleRequestEntryLimit = 750;
+
+    internal static bool IsJianguoyunEndpoint(Uri endpoint)
+    {
+        var host = endpoint.Host;
+        return host.Equals("dav.jianguoyun.com", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".jianguoyun.com", StringComparison.OrdinalIgnoreCase);
     }
 
     public async Task CreateDirectoryAsync(string remotePath, CancellationToken cancellationToken = default)

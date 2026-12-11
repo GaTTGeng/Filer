@@ -393,6 +393,7 @@ public sealed class WebDavStorageProvider
                         .ConfigureAwait(false);
                     break;
                 case ConflictResolution.Overwrite:
+                    ValidateOverwriteCompatibility(sourceEntry, existingDest, normalizedDest);
                     break;
             }
         }
@@ -452,6 +453,16 @@ public sealed class WebDavStorageProvider
                         .ConfigureAwait(false);
                     break;
                 case ConflictResolution.Overwrite:
+                    if (string.Equals(normalizedSource, normalizedDest, StringComparison.Ordinal))
+                    {
+                        throw new StorageException(
+                            StorageErrorCode.InvalidOperation,
+                            $"无法将 '{StoragePath.GetFileName(normalizedSource)}' 覆盖复制到自身。",
+                            VolumeId,
+                            normalizedDest);
+                    }
+
+                    ValidateOverwriteCompatibility(sourceEntry, existingDest, normalizedDest);
                     break;
             }
         }
@@ -465,6 +476,30 @@ public sealed class WebDavStorageProvider
             cancellationToken).ConfigureAwait(false);
 
         return await GetNodeAsync(effectiveDest, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void ValidateOverwriteCompatibility(
+        WebDavResourceEntry sourceEntry,
+        WebDavResourceEntry existingDest,
+        string normalizedDest)
+    {
+        if (!sourceEntry.IsCollection && existingDest.IsCollection)
+        {
+            throw new StorageException(
+                StorageErrorCode.IsADirectory,
+                $"无法用文件覆盖现有文件夹 '{StoragePath.GetFileName(normalizedDest)}'。",
+                VolumeId,
+                normalizedDest);
+        }
+
+        if (sourceEntry.IsCollection && !existingDest.IsCollection)
+        {
+            throw new StorageException(
+                StorageErrorCode.NotADirectory,
+                $"无法用文件夹覆盖现有文件 '{StoragePath.GetFileName(normalizedDest)}'。",
+                VolumeId,
+                normalizedDest);
+        }
     }
 
     public async Task DeleteAsync(

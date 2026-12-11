@@ -937,6 +937,119 @@ public sealed class WebDavCloudStorageTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task WebDavStorageProvider_MoveAndCopyOverwrite_RejectsFileDirectoryMismatch()
+    {
+        await using var server = new InMemoryWebDavMockServer();
+        server.SeedFile("/source.txt", Encoding.UTF8.GetBytes("hello"));
+        server.SeedDirectory("/target-dir");
+        server.SeedFile("/target-dir/important.txt", Encoding.UTF8.GetBytes("must-survive"));
+
+        var factory = new WebDavProviderFactory();
+        var provider = await factory.CreateAndVerifyAsync(new CloudProviderMountContext
+        {
+            VolumeId = "vol-cloud-mismatch",
+            DisplayName = "Mismatch Test",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = server.BaseUrl,
+                BucketOrRoot = "/",
+            },
+            Credentials = new CloudCredentialPayload(),
+        });
+
+        try
+        {
+            var moveFileOntoDir = await Assert.ThrowsAsync<StorageException>(() =>
+                provider.MoveAsync("/source.txt", "/target-dir", ConflictResolution.Overwrite));
+            Assert.Equal(StorageErrorCode.IsADirectory, moveFileOntoDir.ErrorCode);
+
+            var moveDirOntoFile = await Assert.ThrowsAsync<StorageException>(() =>
+                provider.MoveAsync("/target-dir", "/source.txt", ConflictResolution.Overwrite));
+            Assert.Equal(StorageErrorCode.NotADirectory, moveDirOntoFile.ErrorCode);
+
+            var copyFileOntoDir = await Assert.ThrowsAsync<StorageException>(() =>
+                provider.CopyAsync("/source.txt", "/target-dir", ConflictResolution.Overwrite));
+            Assert.Equal(StorageErrorCode.IsADirectory, copyFileOntoDir.ErrorCode);
+
+            var copyDirOntoFile = await Assert.ThrowsAsync<StorageException>(() =>
+                provider.CopyAsync("/target-dir", "/source.txt", ConflictResolution.Overwrite));
+            Assert.Equal(StorageErrorCode.NotADirectory, copyDirOntoFile.ErrorCode);
+
+            // Verify existing directory contents were NOT erased
+            var preserved = await provider.GetNodeAsync("/target-dir/important.txt");
+            Assert.Equal("important.txt", preserved.Name);
+        }
+        finally
+        {
+            if (provider is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task WebDavClient_JianguoyunTruncatedListing_ThrowsUnsupportedOperation()
+    {
+        var sb = new StringBuilder();
+        sb.Append("""<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">""");
+        sb.Append("""<D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>""");
+        for (var i = 0; i < 749; i++)
+        {
+            sb.Append($"""<D:response><D:href>/dav/file-{i}.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>1</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>""");
+        }
+        sb.Append("</D:multistatus>");
+        var xml = sb.ToString();
+
+        using var jianguoHttp = new HttpClient(new StaticXmlMessageHandler(xml));
+        using var jianguoClient = new WebDavClient(
+            "vol-jianguoyun",
+            new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = "https://dav.jianguoyun.com/dav",
+                BucketOrRoot = "/",
+            },
+            new CloudCredentialPayload(),
+            jianguoHttp);
+
+        var ex = await Assert.ThrowsAsync<StorageException>(() => jianguoClient.ListDirectoryAsync("/"));
+        Assert.Equal(StorageErrorCode.UnsupportedOperation, ex.ErrorCode);
+
+        using var genericHttp = new HttpClient(new StaticXmlMessageHandler(xml));
+        using var genericClient = new WebDavClient(
+            "vol-generic",
+            new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = "https://nas.example.com/dav",
+                BucketOrRoot = "/",
+            },
+            new CloudCredentialPayload(),
+            genericHttp);
+
+        var children = await genericClient.ListDirectoryAsync("/");
+        Assert.Equal(749, children.Count);
+    }
+
+    private sealed class StaticXmlMessageHandler : HttpMessageHandler
+    {
+        private readonly string _xml;
+
+        public StaticXmlMessageHandler(string xml) => _xml = xml;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var resp = new HttpResponseMessage((HttpStatusCode)207)
+            {
+                Content = new StringContent(_xml, Encoding.UTF8, "application/xml"),
+            };
+            return Task.FromResult(resp);
+        }
+    }
+
     private static int GetFreePort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
