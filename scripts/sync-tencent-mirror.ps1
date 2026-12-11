@@ -187,37 +187,66 @@ try {
         $tagUrl = "$trimmedBase/releases/tags/$NormalizedTag"
         Write-Host ">>> Verifying mirror HTTPS endpoint: $tagUrl" -ForegroundColor Cyan
 
-        $handler = [System.Net.Http.HttpClientHandler]::new()
-        if (-not [string]::IsNullOrWhiteSpace($PinnedSpkiSha256)) {
-            $expectedPin = $PinnedSpkiSha256.Trim().ToLowerInvariant()
-            $expectedHost = $MirrorHost
-            $handler.ServerCertificateCustomValidationCallback = {
-                param($req, $cert, $chain, $sslErrors)
-                if ($null -eq $cert) { return $false }
-                if ([string]::Equals($req.RequestUri.Host, $expectedHost, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $nonChainErrors = $sslErrors -band (-bnot [System.Net.Security.SslPolicyErrors]::RemoteCertificateChainErrors)
-                    if ($nonChainErrors -ne [System.Net.Security.SslPolicyErrors]::None) { return $false }
-                    $spkiBytes = $cert.PublicKey.ExportSubjectPublicKeyInfo()
-                    $actualPin = [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($spkiBytes)).ToLowerInvariant()
-                    return $actualPin -eq $expectedPin
+        if (-not ("FilerMirrorHttpsVerifier" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Net.Http;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+public static class FilerMirrorHttpsVerifier
+{
+    public static string GetString(string url, string pinnedHost, string pinnedSpkiSha256, int timeoutSeconds)
+    {
+        using var handler = new HttpClientHandler();
+        if (!string.IsNullOrWhiteSpace(pinnedSpkiSha256))
+        {
+            var expectedBytes = Convert.FromHexString(pinnedSpkiSha256.Trim());
+            handler.ServerCertificateCustomValidationCallback = (request, cert, _, sslErrors) =>
+            {
+                if (cert is null)
+                {
+                    return false;
                 }
-                return $sslErrors -eq [System.Net.Security.SslPolicyErrors]::None
-            }
+
+                if (string.Equals(request.RequestUri?.Host, pinnedHost, StringComparison.OrdinalIgnoreCase))
+                {
+                    if ((sslErrors & ~SslPolicyErrors.RemoteCertificateChainErrors) != SslPolicyErrors.None)
+                    {
+                        return false;
+                    }
+
+                    var nowUtc = DateTime.UtcNow;
+                    if (nowUtc < cert.NotBefore.ToUniversalTime() || nowUtc > cert.NotAfter.ToUniversalTime())
+                    {
+                        return false;
+                    }
+
+                    var actualBytes = SHA256.HashData(cert.PublicKey.ExportSubjectPublicKeyInfo());
+                    return CryptographicOperations.FixedTimeEquals(actualBytes, expectedBytes);
+                }
+
+                return sslErrors == SslPolicyErrors.None;
+            };
         }
 
-        $client = [System.Net.Http.HttpClient]::new($handler)
-        try {
-            $client.Timeout = [TimeSpan]::FromSeconds(15)
-            $jsonText = $client.GetStringAsync($tagUrl).GetAwaiter().GetResult()
-            $resp = $jsonText | ConvertFrom-Json
-            if ($resp.tag_name -ne $NormalizedTag) {
-                throw "Mirror verification mismatch: expected tag_name=$NormalizedTag, got $($resp.tag_name)"
-            }
-            Write-Host "=== Verified domestic HTTPS mirror for $NormalizedTag ($($resp.assets.Count) assets) ===" -ForegroundColor Green
-        } finally {
-            $client.Dispose()
-            $handler.Dispose()
+        using var client = new HttpClient(handler)
+        {
+            Timeout = TimeSpan.FromSeconds(timeoutSeconds),
+        };
+        return client.GetStringAsync(url).GetAwaiter().GetResult();
+    }
+}
+"@
         }
+
+        $jsonText = [FilerMirrorHttpsVerifier]::GetString($tagUrl, $MirrorHost, $PinnedSpkiSha256, 15)
+        $resp = $jsonText | ConvertFrom-Json
+        if ($resp.tag_name -ne $NormalizedTag) {
+            throw "Mirror verification mismatch: expected tag_name=$NormalizedTag, got $($resp.tag_name)"
+        }
+        Write-Host "=== Verified domestic HTTPS mirror for $NormalizedTag ($($resp.assets.Count) assets) ===" -ForegroundColor Green
     }
 } finally {
     if (Test-Path $TempRoot) {
