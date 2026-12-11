@@ -292,7 +292,7 @@ export const App: React.FC = () => {
   const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgressEvent | null>(null);
   const [updateActionError, setUpdateActionError] = useState<string | null>(null);
   const hasRunStartupUpdateCheckRef = useRef(false);
-  const [isMaximized, setIsMaximized] = useState(!isDesktopHost);
+  const [isMaximized, setIsMaximized] = useState(false);
 
   useEffect(() => {
     const handleResize = () => {
@@ -3750,21 +3750,26 @@ export const App: React.FC = () => {
     !locationInfo.volume?.nfsConfig?.readOnly;
 
   const useSimulatedBrowserFrame = !isDesktopHost && !isMaximized;
+  const useDesktopInnerFrame = isDesktopHost && !isMaximized;
 
   return (
     <div
       className={`h-screen w-screen overflow-hidden transition-colors duration-200 ${
         useSimulatedBrowserFrame
-          ? 'p-4 sm:p-6 bg-[#DCE3EC] dark:bg-[#0D0F13]'
-          : 'bg-white dark:bg-[#141517]'
+          ? 'p-3 sm:p-5 bg-[#DCE3EC] dark:bg-[#0D0F13]'
+          : useDesktopInnerFrame
+            ? 'bg-[#F8F9FA] dark:bg-[#141517]'
+            : 'bg-white dark:bg-[#141517]'
       }`}
     >
       {/* Main Desktop Application Window */}
       <div
         className={`w-full h-full flex overflow-hidden bg-white dark:bg-[#141517] text-neutral-900 dark:text-neutral-100 transition-all duration-200 ${
           useSimulatedBrowserFrame
-            ? 'rounded-[14px] shadow-[0_24px_70px_rgba(0,0,0,0.22)] ring-1 ring-black/12 dark:ring-white/12'
-            : ''
+            ? 'rounded-[14px] border border-black/[0.13] dark:border-white/[0.15] shadow-[0_22px_60px_-12px_rgba(15,23,42,0.26),0_4px_16px_-2px_rgba(15,23,42,0.10)] dark:shadow-[0_26px_70px_-12px_rgba(0,0,0,0.72),0_4px_18px_-2px_rgba(0,0,0,0.45)]'
+            : useDesktopInnerFrame
+              ? 'rounded-[6px] ring-1 ring-black/[0.06] dark:ring-white/[0.08]'
+              : ''
         }`}
       >
         {/* Left Frosted Finder Sidebar */}

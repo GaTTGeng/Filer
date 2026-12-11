@@ -37,6 +37,8 @@ public partial class MainWindow : Window
 
     private FrontendTarget? _frontendTarget;
     private bool _restoreMaximizedOnInit;
+    private bool _isDarkMode;
+    private bool _nativeBorderColorApplied;
 
     public MainWindow(string[]? launchArgs = null, FilerLogHost? logHost = null)
     {
@@ -133,13 +135,40 @@ public partial class MainWindow : Window
 
     private void ApplyWindowThemeBrushes(bool darkMode)
     {
+        _isDarkMode = darkMode;
         Background = darkMode
             ? new SolidColorBrush(Color.FromRgb(0x14, 0x15, 0x17))
             : new SolidColorBrush(Color.FromRgb(0xF8, 0xF9, 0xFA));
 
-        RootFrameBorder.BorderBrush = darkMode
-            ? new SolidColorBrush(Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF))
-            : new SolidColorBrush(Color.FromArgb(0x24, 0x00, 0x00, 0x00));
+        ApplyNativeFrameAppearance();
+        UpdateRootFrameBorderBrush();
+    }
+
+    private void ApplyNativeFrameAppearance()
+    {
+        var result = Win32WindowInterop.ApplyWindowFrameAppearance(
+            this,
+            _isDarkMode,
+            WindowState == WindowState.Maximized);
+        _nativeBorderColorApplied = result.NativeBorderColorApplied;
+    }
+
+    private void UpdateRootFrameBorderBrush()
+    {
+        if (_nativeBorderColorApplied)
+        {
+            // Windows 11 DWM renders the outer crisp 1px rounded border via DWMWA_BORDER_COLOR;
+            // keep a delicate inner hairline highlight here to avoid a heavy double stroke.
+            RootFrameBorder.BorderBrush = _isDarkMode
+                ? new SolidColorBrush(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF))
+                : new SolidColorBrush(Color.FromArgb(0x0C, 0x00, 0x00, 0x00));
+            return;
+        }
+
+        // Windows 10 fallback stroke (paired with DWM drop shadow from GlassFrameThickness=1).
+        RootFrameBorder.BorderBrush = _isDarkMode
+            ? new SolidColorBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF))
+            : new SolidColorBrush(Color.FromArgb(0x30, 0x00, 0x00, 0x00));
     }
 
     private void UpdateWindowChromeFrame()
@@ -147,7 +176,13 @@ public partial class MainWindow : Window
         var metrics = DesktopWindowFramePolicy.ResolveFrameMetrics(WindowState == WindowState.Maximized);
         RootFrameBorder.BorderThickness = new Thickness(metrics.OuterBorderThickness);
         RootFrameBorder.Padding = new Thickness(metrics.ContentPadding);
+        RootFrameBorder.CornerRadius = new CornerRadius(metrics.CornerRadius);
         MainWindowChrome.ResizeBorderThickness = new Thickness(metrics.ResizeBorderThickness);
+        MainWindowChrome.CornerRadius = new CornerRadius(metrics.CornerRadius);
+        MainWindowChrome.GlassFrameThickness = new Thickness(metrics.GlassFrameThickness);
+
+        ApplyNativeFrameAppearance();
+        UpdateRootFrameBorderBrush();
     }
 
     private void OnWindowStateChanged(object? sender, EventArgs e)

@@ -14,6 +14,8 @@ public sealed class DesktopWindowFramePolicyTests
         Assert.Equal(6, metrics.ResizeBorderThickness);
         Assert.Equal(1, metrics.OuterBorderThickness);
         Assert.Equal(4, metrics.ContentPadding);
+        Assert.Equal(8, metrics.CornerRadius);
+        Assert.Equal(1, metrics.GlassFrameThickness);
         Assert.InRange(metrics.TotalWebViewInset, 4, 6);
         Assert.True(
             metrics.TotalWebViewInset <= metrics.ResizeBorderThickness,
@@ -28,6 +30,8 @@ public sealed class DesktopWindowFramePolicyTests
         Assert.Equal(0, metrics.ResizeBorderThickness);
         Assert.Equal(0, metrics.OuterBorderThickness);
         Assert.Equal(0, metrics.ContentPadding);
+        Assert.Equal(0, metrics.CornerRadius);
+        Assert.Equal(0, metrics.GlassFrameThickness);
         Assert.Equal(0, metrics.TotalWebViewInset);
     }
 

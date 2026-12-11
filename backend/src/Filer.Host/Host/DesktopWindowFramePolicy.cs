@@ -28,10 +28,24 @@ public static class DesktopWindowFramePolicy
     /// </summary>
     public const double NormalContentPadding = 4;
 
+    /// <summary>
+    /// Outer window corner radius (in DIPs) when the window is in normal state,
+    /// matching Windows 11 native DWM rounded corners (DWMWCP_ROUND).
+    /// </summary>
+    public const double NormalCornerRadius = 8;
+
+    /// <summary>
+    /// Non-zero DWM glass frame thickness (in DIPs) in normal state so Windows renders
+    /// a native hardware-accelerated drop shadow around the borderless window.
+    /// </summary>
+    public const double NormalGlassFrameThickness = 1;
+
     public readonly record struct FrameMetrics(
         double ResizeBorderThickness,
         double OuterBorderThickness,
-        double ContentPadding)
+        double ContentPadding,
+        double CornerRadius = 0,
+        double GlassFrameThickness = 0)
     {
         public double TotalWebViewInset => OuterBorderThickness + ContentPadding;
     }
@@ -53,13 +67,17 @@ public static class DesktopWindowFramePolicy
             return new FrameMetrics(
                 ResizeBorderThickness: 0,
                 OuterBorderThickness: 0,
-                ContentPadding: 0);
+                ContentPadding: 0,
+                CornerRadius: 0,
+                GlassFrameThickness: 0);
         }
 
         return new FrameMetrics(
             ResizeBorderThickness: NormalResizeBorderThickness,
             OuterBorderThickness: NormalOuterBorderThickness,
-            ContentPadding: NormalContentPadding);
+            ContentPadding: NormalContentPadding,
+            CornerRadius: NormalCornerRadius,
+            GlassFrameThickness: NormalGlassFrameThickness);
     }
 
     public static MinTrackSizePixels ComputeMinTrackSizePixels(

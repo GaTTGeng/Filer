@@ -13,6 +13,60 @@ internal static class Win32WindowInterop
     private const int HtCaption = 0x0002;
     private const uint MonitorDefaultToNearest = 0x00000002;
 
+    private const int DwmwaUseImmersiveDarkMode = 20;
+    private const int DwmwaWindowCornerPreference = 33;
+    private const int DwmwaBorderColor = 34;
+
+    private const int DwmwcpDoNotRound = 1;
+    private const int DwmwcpRound = 2;
+    private const uint DwmwaColorNone = 0xFFFFFFFEu;
+
+    // COLORREF format: 0x00BBGGRR
+    private const uint LightModeBorderColorRef = 0x00D4CBC5u; // #C5CBD4
+    private const uint DarkModeBorderColorRef = 0x004D433Fu;  // #3F434D
+
+    public readonly record struct NativeFrameAppearanceResult(
+        bool NativeRoundedCornersApplied,
+        bool NativeBorderColorApplied);
+
+    public static NativeFrameAppearanceResult ApplyWindowFrameAppearance(
+        Window window,
+        bool darkMode,
+        bool isMaximized)
+    {
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero)
+        {
+            return new NativeFrameAppearanceResult(false, false);
+        }
+
+        try
+        {
+            var useDarkMode = darkMode ? 1 : 0;
+            _ = DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref useDarkMode, sizeof(int));
+
+            var cornerPreference = isMaximized ? DwmwcpDoNotRound : DwmwcpRound;
+            var cornersApplied =
+                DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref cornerPreference, sizeof(int)) == 0;
+
+            var borderColor = isMaximized
+                ? DwmwaColorNone
+                : (darkMode ? DarkModeBorderColorRef : LightModeBorderColorRef);
+            var borderApplied =
+                DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref borderColor, sizeof(uint)) == 0;
+
+            return new NativeFrameAppearanceResult(cornersApplied, borderApplied);
+        }
+        catch (DllNotFoundException)
+        {
+            return new NativeFrameAppearanceResult(false, false);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return new NativeFrameAppearanceResult(false, false);
+        }
+    }
+
     public static void BeginTitleBarDrag(Window window)
     {
         var hwnd = new WindowInteropHelper(window).Handle;
@@ -83,6 +137,12 @@ internal static class Win32WindowInterop
 
         Marshal.StructureToPtr(mmi, lParam, fDeleteOld: true);
     }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref uint pvAttribute, int cbAttribute);
 
     [DllImport("user32.dll")]
     private static extern bool ReleaseCapture();

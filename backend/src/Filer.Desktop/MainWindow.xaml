@@ -17,14 +17,15 @@
         <shell:WindowChrome x:Name="MainWindowChrome"
                             CaptionHeight="0"
                             ResizeBorderThickness="6"
-                            GlassFrameThickness="0"
-                            CornerRadius="0"
+                            GlassFrameThickness="1"
+                            CornerRadius="8"
                             UseAeroCaptionButtons="False" />
     </shell:WindowChrome.WindowChrome>
 
     <Border x:Name="RootFrameBorder"
             BorderThickness="1"
-            BorderBrush="#24000000"
+            BorderBrush="#30000000"
+            CornerRadius="8"
             Padding="4"
             Background="Transparent">
         <wv2:WebView2 x:Name="WebView"
