@@ -394,6 +394,13 @@ export const App: React.FC = () => {
     return volumeId.startsWith('vol-local-');
   }, []);
 
+  const isCloudVolume = useCallback((volumeId?: string | null): boolean => {
+    if (!volumeId) return false;
+    const vol = volumesRef.current.find((v) => v.id === volumeId);
+    if (vol) return vol.category === 'cloud';
+    return volumeId.startsWith('vol-cloud-');
+  }, []);
+
   const refreshRecycleBinInfo = useCallback(async () => {
     try {
       const info = await filerApi.storage.getRecycleBinInfo();
@@ -4108,6 +4115,7 @@ export const App: React.FC = () => {
         }
         isRealLocal={Boolean(quickLookNode && isLocalVolume(quickLookNode.volumeId))}
         isRealNfs={Boolean(quickLookNode && isNfsVolume(quickLookNode.volumeId))}
+        isRealCloud={Boolean(quickLookNode && isCloudVolume(quickLookNode.volumeId))}
         canPrev={quickLookIndex > 0}
         canNext={quickLookIndex !== -1 && quickLookIndex < displayedItems.length - 1}
         onClose={() => setQuickLookId(null)}

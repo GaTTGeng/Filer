@@ -799,6 +799,106 @@ describe('App core state flows', () => {
     expect(lastMountCall?.config.account).not.toBe('stale-user');
   });
 
+  it('loads host-backed preview content in QuickLookModal for mounted cloud files', async () => {
+    const cloudVolume: StorageVolume = {
+      id: 'vol-cloud-webdav-preview',
+      name: '坚果云',
+      subtitle: 'dav.jianguoyun.com',
+      category: 'cloud',
+      rootPath: '/',
+      rootFolderId: 'vol-cloud-webdav-preview:/',
+      mounted: true,
+      fileSystem: 'WebDAV',
+      totalBytes: 1024 * 1024,
+      usedBytes: 1024,
+      connectionState: 'connected',
+      cloudConfig: {
+        provider: 'WebDAV',
+        endpoint: 'https://dav.jianguoyun.com/dav',
+        bucketOrRoot: '/',
+        account: 'alice',
+        syncMode: '直连挂载',
+        readOnly: false,
+        allowInsecureTls: false,
+      },
+    };
+
+    const cloudFile: FileNode = {
+      id: 'vol-cloud-webdav-preview:/cloud-note.md',
+      parentId: 'vol-cloud-webdav-preview:/',
+      volumeId: 'vol-cloud-webdav-preview',
+      path: '/cloud-note.md',
+      name: 'cloud-note.md',
+      kind: 'document',
+      kindLabel: 'Markdown 文档',
+      sizeBytes: 24,
+      modifiedAt: '2026-12-10T00:00:00Z',
+      createdAt: '2026-12-10T00:00:00Z',
+      extension: 'md',
+      starred: false,
+      cloudStatus: '仅云端',
+    };
+
+    vi.mocked(filerApi.storage.listVolumes).mockResolvedValue([mockLocalVolume, mockNfsVolume, cloudVolume]);
+    listDirectoryMock.mockImplementation(async (address: StorageAddress): Promise<DirectoryListing> => {
+      if (address.volumeId === cloudVolume.id) {
+        return {
+          address,
+          entries: [cloudFile],
+          listedAtUtc: '2026-12-10T00:00:00Z',
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: '2026-12-10T00:00:00Z',
+      };
+    });
+    vi.mocked(filerApi.storage.getPreview).mockResolvedValue({
+      kind: 'text',
+      mimeType: 'text/markdown',
+      sizeBytes: 32,
+      textContent: 'Hello from WebDAV cloud preview!',
+      bytesRead: 32,
+      truncated: false,
+      encoding: 'UTF-8',
+    });
+
+    try {
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByText('坚果云')).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByText('坚果云'));
+      await waitFor(() => {
+        expect(screen.getByText('cloud-note.md')).toBeTruthy();
+      });
+
+      fireEvent.doubleClick(screen.getByText('cloud-note.md'));
+
+      await waitFor(() => {
+        expect(filerApi.storage.getPreview).toHaveBeenCalledWith({
+          volumeId: cloudVolume.id,
+          path: '/cloud-note.md',
+        });
+        expect(screen.getByText('Hello from WebDAV cloud preview!')).toBeTruthy();
+      });
+    } finally {
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValue([mockLocalVolume, mockNfsVolume]);
+      vi.mocked(filerApi.storage.getPreview).mockResolvedValue({
+        kind: 'text',
+        mimeType: 'text/markdown',
+        sizeBytes: 14,
+        textContent: '# Filer README',
+        bytesRead: 14,
+        truncated: false,
+        encoding: 'UTF-8',
+      });
+    }
+  });
+
   it('binds Enter key to open the selected folder and shows accurate delete action on NFS context menu', async () => {
     listDirectoryMock.mockImplementation(async (address: StorageAddress): Promise<DirectoryListing> => {
       if (address.volumeId === 'vol-nfs-lab') {

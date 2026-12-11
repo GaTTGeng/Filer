@@ -89,6 +89,7 @@ public sealed class WebView2WebLoginBroker : IWebLoginBroker
         private bool _probing;
         private bool _initialNavigationDone;
         private HashSet<string> _initialCookieSnapshot = new(StringComparer.OrdinalIgnoreCase);
+        private string? _initialTokenSnapshot;
 
         public WebLoginCaptureOutput Result { get; private set; } = new()
         {
@@ -216,6 +217,7 @@ public sealed class WebView2WebLoginBroker : IWebLoginBroker
 
                     if (!_initialNavigationDone)
                     {
+                        _initialTokenSnapshot = await TryExtractStorageTokenAsync(core);
                         _initialNavigationDone = true;
                         _pollTimer.Start();
                         return;
@@ -264,6 +266,9 @@ public sealed class WebView2WebLoginBroker : IWebLoginBroker
                 // Also inspect localStorage/sessionStorage for SPA tokens (e.g., AList/OpenList JWT).
                 var extractedToken = await TryExtractStorageTokenAsync(core);
 
+                var hasNewToken = !string.IsNullOrWhiteSpace(extractedToken) &&
+                    !string.Equals(extractedToken, _initialTokenSnapshot, StringComparison.Ordinal);
+
                 var hasNewTargetCookie = _targetCookieNames.Count > 0 && distinctCookies.Any(kv =>
                     _targetCookieNames.Contains(kv.Key) &&
                     !_initialCookieSnapshot.Contains($"{kv.Key}={kv.Value}"));
@@ -271,7 +276,7 @@ public sealed class WebView2WebLoginBroker : IWebLoginBroker
                 var hasAnyCapturedMaterial = !string.IsNullOrWhiteSpace(extractedToken) || distinctCookies.Count > 0;
                 var shouldComplete = manualTrigger
                     ? hasAnyCapturedMaterial
-                    : (!string.IsNullOrWhiteSpace(extractedToken) || hasNewTargetCookie);
+                    : (hasNewToken || hasNewTargetCookie);
 
                 if (!shouldComplete)
                 {
