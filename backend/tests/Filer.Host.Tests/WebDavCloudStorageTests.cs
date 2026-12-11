@@ -1119,6 +1119,126 @@ public sealed class WebDavCloudStorageTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task WebDavStorageProvider_MissingContentLength_ReadsPreviewAndStreamsFullUpload()
+    {
+        const string payload = "hello unknown length";
+        const string rootXml =
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/dav/</D:href>
+                <D:propstat>
+                  <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+            </D:multistatus>
+            """;
+        const string fileXmlWithoutLength =
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/dav/unknown.txt</D:href>
+                <D:propstat>
+                  <D:prop><D:resourcetype/></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+                <D:propstat>
+                  <D:prop><D:getcontentlength/></D:prop>
+                  <D:status>HTTP/1.1 404 Not Found</D:status>
+                </D:propstat>
+              </D:response>
+            </D:multistatus>
+            """;
+
+        string? uploadedBody = null;
+        long? uploadedContentLengthHeader = null;
+
+        using var http = new HttpClient(new DelegateHttpMessageHandler(req =>
+        {
+            if (req.Method == HttpMethod.Get)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "text/plain"),
+                };
+            }
+
+            if (req.Method == HttpMethod.Put)
+            {
+                uploadedContentLengthHeader = req.Content?.Headers.ContentLength;
+                uploadedBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return new HttpResponseMessage(HttpStatusCode.Created);
+            }
+
+            var isRoot = req.RequestUri!.AbsolutePath.TrimEnd('/') == "/dav";
+            return new HttpResponseMessage((HttpStatusCode)207)
+            {
+                Content = new StringContent(isRoot ? rootXml : fileXmlWithoutLength, Encoding.UTF8, "application/xml"),
+            };
+        }));
+
+        var factory = new WebDavProviderFactory();
+        var provider = Assert.IsType<WebDavStorageProvider>(await factory.CreateAndVerifyAsync(new CloudProviderMountContext
+        {
+            VolumeId = "vol-unknown-len",
+            DisplayName = "Unknown Length Test",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = "https://dav.example.com/dav",
+                BucketOrRoot = "/",
+            },
+            Credentials = new CloudCredentialPayload(),
+            HttpClient = http,
+        }));
+
+        try
+        {
+            // 1. Preview / bounded read must issue GET instead of treating missing getcontentlength as empty
+            var (buf, len, truncated) = await provider.ReadBoundedAsync("/unknown.txt", 1024);
+            Assert.False(truncated);
+            Assert.Equal(payload, Encoding.UTF8.GetString(buf, 0, len));
+
+            // 2. Non-seekable stream upload with ExpectedLength = 0 must NOT advertise Content-Length: 0
+            await using var nonSeekable = new NonSeekableReadStream(Encoding.UTF8.GetBytes(payload));
+            await provider.WriteFromStreamAsync(
+                "/dest.txt",
+                nonSeekable,
+                new WriteFileOptions { Overwrite = true, ExpectedLength = 0 });
+
+            Assert.Null(uploadedContentLengthHeader);
+            Assert.Equal(payload, uploadedBody);
+        }
+        finally
+        {
+            if (provider is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+        }
+    }
+
+    private sealed class NonSeekableReadStream : Stream
+    {
+        private readonly MemoryStream _inner;
+        public NonSeekableReadStream(byte[] bytes) => _inner = new MemoryStream(bytes);
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { if (disposing) _inner.Dispose(); base.Dispose(disposing); }
+    }
+
     private sealed class DelegateHttpMessageHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, HttpResponseMessage> _handler;

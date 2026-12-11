@@ -13,6 +13,7 @@ internal sealed record WebDavResourceEntry
     public string Name { get; init; } = string.Empty;
     public bool IsCollection { get; init; }
     public long SizeBytes { get; init; }
+    public bool HasKnownSize { get; init; }
     public DateTimeOffset ModifiedAt { get; init; } = DateTimeOffset.UtcNow;
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
     public string? Etag { get; init; }
@@ -409,13 +410,13 @@ internal sealed class WebDavClient : IDisposable
 
         var streamContent = new StreamContent(source, 64 * 1024);
         streamContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-        if (expectedLength.HasValue && expectedLength.Value >= 0)
-        {
-            streamContent.Headers.ContentLength = expectedLength.Value;
-        }
-        else if (source.CanSeek)
+        if (source.CanSeek)
         {
             streamContent.Headers.ContentLength = Math.Max(0, source.Length - source.Position);
+        }
+        else if (expectedLength.HasValue && expectedLength.Value > 0)
+        {
+            streamContent.Headers.ContentLength = expectedLength.Value;
         }
 
         request.Content = streamContent;
@@ -1007,7 +1008,11 @@ internal sealed class WebDavClient : IDisposable
             var sizeStr = okProp?.Elements()
                 .FirstOrDefault(e => e.Name.LocalName.Equals("getcontentlength", StringComparison.OrdinalIgnoreCase))
                 ?.Value?.Trim();
-            long.TryParse(sizeStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sizeBytes);
+            long parsedSize = 0;
+            var hasKnownSize = !isCollection &&
+                long.TryParse(sizeStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedSize) &&
+                parsedSize >= 0;
+            var sizeBytes = hasKnownSize ? parsedSize : 0;
 
             var modifiedStr = okProp?.Elements()
                 .FirstOrDefault(e => e.Name.LocalName.Equals("getlastmodified", StringComparison.OrdinalIgnoreCase))
@@ -1048,7 +1053,8 @@ internal sealed class WebDavClient : IDisposable
                 NormalizedRemotePath = relativeRemotePath,
                 Name = effectiveName,
                 IsCollection = isCollection,
-                SizeBytes = isCollection ? 0 : Math.Max(0, sizeBytes),
+                SizeBytes = sizeBytes,
+                HasKnownSize = hasKnownSize,
                 ModifiedAt = modifiedAt,
                 CreatedAt = createdAt,
                 Etag = cleanedEtag,

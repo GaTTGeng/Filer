@@ -581,7 +581,7 @@ public sealed class WebDavStorageProvider
                 normalizedVirtual);
         }
 
-        if (entry.SizeBytes == 0)
+        if (entry.HasKnownSize && entry.SizeBytes == 0)
         {
             return (Array.Empty<byte>(), 0, false);
         }
@@ -605,7 +605,7 @@ public sealed class WebDavStorageProvider
             totalRead += read;
         }
 
-        var truncated = totalRead > maxBytes || entry.SizeBytes > maxBytes;
+        var truncated = totalRead > maxBytes || (entry.HasKnownSize && entry.SizeBytes > maxBytes);
         var effectiveLength = Math.Min(totalRead, maxBytes);
         return (buffer, effectiveLength, truncated);
     }
