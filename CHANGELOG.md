@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-11
+
+### Fixed
+
+- Fixed `storage.listVolumes` 15-second timeout on systems with slow, sleeping, or disconnected network drives by bounding per-drive probing, preserving cached snapshots on timeout, and asynchronously registering late-completing slow drives (#43).
+
+### Changed
+
+- Removed UI copy and code preview snippets that exposed the underlying `NfsSharp` protocol library name in the desktop interface (#44).
+
 ## [1.0.0] - 2026-12-10
 
 First stable release of **Filer** — a macOS Finder-inspired unified file manager for Windows managing local drives and remote NFSv3 shares via [`NfsSharp.Client`](https://github.com/GaTTGeng/NfsSharp).
@@ -40,5 +50,6 @@ First stable release of **Filer** — a macOS Finder-inspired unified file manag
 - Reorganized the repository into `frontend/` and `backend/` managed by `Filer.sln`, consuming `NfsSharp.Client` via NuGet instead of embedded source projects.
 - Converged v1.0 UI scope by hiding unimplemented Cloud / Object Storage mount tabs, Windows drive-letter placeholders, and in-memory-only cloud share toggles, and ensuring all keyboard shortcuts (`Enter`, `Space`, `F2`, `Del`, `Shift+Del`, `Ctrl+C/X/V/F/I/B/T`, `Esc`, `←/→`) and context menu actions map to real operations.
 
-[Unreleased]: https://github.com/GaTTGeng/Filer/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/GaTTGeng/Filer/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/GaTTGeng/Filer/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/GaTTGeng/Filer/releases/tag/v1.0.0
