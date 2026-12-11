@@ -10,6 +10,7 @@ import type {
   TransferTask,
 } from './types';
 import { BridgeRpcError } from './bridge/hostBridge';
+import { filerApi } from './services/filerApi';
 
 const {
   listeners,
@@ -265,6 +266,101 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         reportClientError: vi.fn().mockResolvedValue({ logged: true }),
       },
       cloud: {
+        getPresets: vi.fn().mockResolvedValue({
+          webLoginSupported: true,
+          presets: [
+            {
+              id: 'jianguoyun',
+              name: '坚果云',
+              badge: '官方直连',
+              description: '登录坚果云账号后直接连接云盘',
+              defaultDisplayName: '坚果云',
+              defaultEndpoint: 'https://dav.jianguoyun.com/dav',
+              endpointPlaceholder: 'https://dav.jianguoyun.com/dav',
+              requiresEndpointConfiguration: false,
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://www.jianguoyun.com/d/login',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['session'],
+              captureTokenKeys: ['token'],
+            },
+            {
+              id: 'baidu',
+              name: '百度网盘',
+              badge: '需配置服务地址',
+              description: '填写已部署的 WebDAV 服务地址后，登录账号并连接',
+              defaultDisplayName: '百度网盘',
+              defaultEndpoint: '',
+              endpointPlaceholder: '例如 https://dav.example.com/dav/baidu',
+              requiresEndpointConfiguration: true,
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://pan.baidu.com/',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['BDUSS', 'STOKEN'],
+              captureTokenKeys: ['token', 'access_token'],
+            },
+            {
+              id: 'aliyun',
+              name: '阿里云盘',
+              badge: '需配置服务地址',
+              description: '填写已部署的 WebDAV 服务地址后，登录账号并连接',
+              defaultDisplayName: '阿里云盘',
+              defaultEndpoint: '',
+              endpointPlaceholder: '例如 https://dav.example.com/dav/aliyun',
+              requiresEndpointConfiguration: true,
+              defaultRoot: '/',
+              defaultLoginUrl: 'https://www.alipan.com/sign/in',
+              supportsWebLogin: true,
+              preferredAuthMode: 'web_login',
+              captureCookieNames: ['token', 'session'],
+              captureTokenKeys: ['token', 'access_token'],
+            },
+          ],
+        }),
+        startWebLogin: vi.fn().mockResolvedValue({
+          captured: true,
+          cancelled: false,
+          credentialKey: 'cloud:weblogin:mock-key',
+          accountHint: 'user@cloud',
+          hasBearerToken: true,
+          hasCookie: true,
+          cookieCount: 2,
+          message: '登录成功',
+        }),
+        testConnection: vi.fn().mockResolvedValue({
+          reachable: true,
+          provider: 'WebDAV',
+          endpoint: 'http://127.0.0.1:5244/dav/aliyun',
+          rootPath: '/',
+          totalBytes: 1024 * 1024 * 1024,
+          usedBytes: 1024 * 1024,
+          message: '连接测试通过',
+        }),
+        mount: vi.fn().mockResolvedValue({
+          id: 'vol-cloud-aliyun',
+          name: '阿里云盘',
+          subtitle: 'user@cloud',
+          category: 'cloud',
+          rootFolderId: 'vol-cloud-aliyun:/',
+          rootPath: '/',
+          mounted: true,
+          usedBytes: 1024 * 1024,
+          totalBytes: 1024 * 1024 * 1024,
+          fileSystem: 'WebDAV (RFC 4918)',
+          cloudConfig: {
+            provider: 'WebDAV',
+            endpoint: 'http://127.0.0.1:5244/dav/aliyun',
+            bucketOrRoot: '/',
+            account: 'user@cloud',
+            syncMode: '直连挂载',
+          },
+          connectionState: 'connected',
+        }),
+        unmount: vi.fn().mockResolvedValue({ unmounted: true, volumeId: 'vol-cloud-aliyun' }),
+        reconnect: vi.fn(),
+        refreshQuota: vi.fn(),
         mountDemo: vi.fn(),
         unmountDemo: vi.fn(),
       },
@@ -282,6 +378,8 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         updateUpdates: (...args: unknown[]) => updateUpdatesConfigMock(...args),
         saveNfsMount: vi.fn().mockResolvedValue([]),
         removeNfsMount: vi.fn().mockResolvedValue({ removed: true, volumeId: 'vol-nfs-lab' }),
+        saveCloudMount: vi.fn().mockResolvedValue([]),
+        removeCloudMount: vi.fn().mockResolvedValue({ removed: true, volumeId: 'vol-cloud-aliyun' }),
         setFavorites: vi.fn().mockResolvedValue([]),
         setRecents: vi.fn().mockResolvedValue([]),
         updateSession: vi.fn().mockResolvedValue(defaultConfig.session),
@@ -512,36 +610,340 @@ describe('App core state flows', () => {
     });
   });
 
-  it('hides unimplemented cloud storage and drive-letter placeholders in v1.0 UI', async () => {
+  it('supports cloud drive selection, one-click in-app web login, and NFS tab switching in MountModal', async () => {
     render(<App />);
 
     await waitFor(() => {
       expect(screen.getByText('Lab NFS')).toBeTruthy();
     });
 
-    // Cloud storage section is hidden when no cloud volumes exist
-    expect(screen.queryByText('云盘存储')).toBeNull();
+    // Cloud storage section is visible in sidebar
+    expect(screen.getByText('云盘存储')).toBeTruthy();
 
-    // Bottom sidebar mount button is scoped to NFS
-    const mountButton = screen.getByRole('button', { name: '挂载 NFS 共享盘' });
+    // Bottom sidebar mount button opens MountModal on Cloud tab
+    const mountButton = screen.getByRole('button', { name: '挂载云盘 / NFS' });
     fireEvent.click(mountButton);
 
+    await waitFor(() => {
+      expect(screen.getByText('连接云盘存储')).toBeTruthy();
+      expect(screen.getByRole('button', { name: /登录并连接 坚果云/ })).toBeTruthy();
+    });
+
+    // Switching to a bridge-backed cloud drive requires entering its WebDAV endpoint first
+    fireEvent.click(screen.getByRole('button', { name: /阿里云盘/ }));
+    const aliyunLoginBtn = await screen.findByRole('button', { name: /登录并连接 阿里云盘/ });
+    expect((aliyunLoginBtn as HTMLButtonElement).disabled).toBe(true);
+
+    const endpointInput = screen.getByLabelText('WebDAV 服务地址');
+    fireEvent.change(endpointInput, { target: { value: 'https://dav.example.com/dav/aliyun' } });
+    expect((aliyunLoginBtn as HTMLButtonElement).disabled).toBe(false);
+
+    // Clicking login starts in-app web login and automatically mounts the cloud drive
+    fireEvent.click(aliyunLoginBtn);
+
+    await waitFor(() => {
+      expect(filerApi.cloud.startWebLogin).toHaveBeenCalledWith(
+        expect.objectContaining({
+          presetId: 'aliyun',
+          loginUrl: 'https://www.alipan.com/sign/in',
+          targetEndpoint: 'https://dav.example.com/dav/aliyun',
+        })
+      );
+      expect(filerApi.cloud.mount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          displayName: '阿里云盘',
+          credentialKey: 'cloud:weblogin:mock-key',
+        })
+      );
+    });
+
+    // Modal closes after successful mount; reopen on NFS tab and verify legacy placeholders stay absent
+    await waitFor(() => {
+      expect(screen.queryByText('连接云盘存储')).toBeNull();
+    });
+    fireEvent.click(mountButton);
+    await waitFor(() => {
+      expect(screen.getByText('连接云盘存储')).toBeTruthy();
+    });
+    const nfsButtons = screen.getAllByRole('button', { name: 'NFS 共享盘' });
+    fireEvent.click(nfsButtons[nfsButtons.length - 1]);
     await waitFor(() => {
       expect(screen.getByText('挂载 NFS')).toBeTruthy();
     });
 
-    // Unimplemented cloud tab and drive-letter dropdown are absent in v1.0
-    expect(screen.queryByText('云盘 / 对象存储')).toBeNull();
     expect(screen.queryByText('映射盘符')).toBeNull();
     expect(screen.queryByText('W:\\ (规划中)')).toBeNull();
     expect(screen.queryByText('NfsSharp')).toBeNull();
-    expect(screen.queryByText(/查看对应 NfsSharp C# 调用代码/)).toBeNull();
 
     // Pressing Escape closes the modal
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
       expect(screen.queryByText('挂载 NFS')).toBeNull();
     });
+  });
+
+  it('allows anonymous WebDAV endpoints to mount directly after a successful anonymous connection test', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Lab NFS')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '挂载云盘 / NFS' }));
+    await waitFor(() => {
+      expect(screen.getByText('连接云盘存储')).toBeTruthy();
+    });
+
+    // Switch to a custom/bridge preset, enter public endpoint, expand Advanced Settings, and run connection test
+    fireEvent.click(screen.getByRole('button', { name: /阿里云盘/ }));
+    const endpointInput = screen.getByLabelText('WebDAV 服务地址');
+    fireEvent.change(endpointInput, { target: { value: 'https://public-dav.example.com/dav' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '高级设置' }));
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('连接测试通过')).toBeTruthy();
+      expect(screen.getByRole('button', { name: '连接并挂载' })).toBeTruthy();
+    });
+
+    // Submitting mounts directly without invoking browser login
+    fireEvent.click(screen.getByRole('button', { name: '连接并挂载' }));
+
+    await waitFor(() => {
+      expect(filerApi.cloud.mount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            endpoint: 'https://public-dav.example.com/dav',
+          }),
+        })
+      );
+    });
+    expect(filerApi.cloud.startWebLogin).not.toHaveBeenCalled();
+  });
+
+  it('clears manual credentials when switching cloud presets so secrets never cross services', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Lab NFS')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '挂载云盘 / NFS' }));
+    await waitFor(() => {
+      expect(screen.getByText('连接云盘存储')).toBeTruthy();
+    });
+
+    // Enter manual credentials for the default preset
+    fireEvent.click(screen.getByRole('button', { name: '高级设置' }));
+    const userInput = screen.getByPlaceholderText('留空则使用网页登录') as HTMLInputElement;
+    const passInput = screen.getByPlaceholderText('密码或应用密码') as HTMLInputElement;
+    fireEvent.change(userInput, { target: { value: 'alice@jianguoyun' } });
+    fireEvent.change(passInput, { target: { value: 'super-secret-pass' } });
+    expect(userInput.value).toBe('alice@jianguoyun');
+    expect(passInput.value).toBe('super-secret-pass');
+
+    // Switch to another preset and verify credentials were cleared and web login uses credentialKey
+    fireEvent.click(screen.getByRole('button', { name: /阿里云盘/ }));
+    fireEvent.change(screen.getByLabelText('WebDAV 服务地址'), {
+      target: { value: 'https://dav.example.com/dav/aliyun' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /登录并连接 阿里云盘/ }));
+
+    await waitFor(() => {
+      expect(filerApi.cloud.mount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          displayName: '阿里云盘',
+          credentialKey: 'cloud:weblogin:mock-key',
+        })
+      );
+    });
+    const lastMountCall = (filerApi.cloud.mount as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0];
+    expect(lastMountCall?.credentials).toBeUndefined();
+  });
+
+  it('uses captured browser-login credentials instead of pre-login manual credentials on immediate mount', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Lab NFS')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '挂载云盘 / NFS' }));
+    await waitFor(() => {
+      expect(screen.getByText('连接云盘存储')).toBeTruthy();
+    });
+
+    // Enter manual credentials AND toggle anonymous mode on the SAME preset before clicking web login
+    fireEvent.click(screen.getByRole('button', { name: '高级设置' }));
+    fireEvent.change(screen.getByPlaceholderText('留空则使用网页登录'), {
+      target: { value: 'stale-user' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('密码或应用密码'), {
+      target: { value: 'stale-pass' },
+    });
+    fireEvent.click(screen.getByLabelText('匿名连接（免登录）'));
+
+    // Click one-click browser login on the same preset
+    fireEvent.click(screen.getByRole('button', { name: /登录并连接 坚果云/ }));
+
+    await waitFor(() => {
+      expect(filerApi.cloud.mount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          credentialKey: 'cloud:weblogin:mock-key',
+        })
+      );
+    });
+    const lastMountCall = (filerApi.cloud.mount as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0];
+    expect(lastMountCall?.credentials).toBeUndefined();
+    expect(lastMountCall?.config.account).not.toBe('stale-user');
+  });
+
+  it('loads host-backed preview content in QuickLookModal for mounted cloud files', async () => {
+    const cloudVolume: StorageVolume = {
+      id: 'vol-cloud-webdav-preview',
+      name: '坚果云',
+      subtitle: 'dav.jianguoyun.com',
+      category: 'cloud',
+      rootPath: '/',
+      rootFolderId: 'vol-cloud-webdav-preview:/',
+      mounted: true,
+      fileSystem: 'WebDAV',
+      totalBytes: 1024 * 1024,
+      usedBytes: 1024,
+      connectionState: 'connected',
+      cloudConfig: {
+        provider: 'WebDAV',
+        endpoint: 'https://dav.jianguoyun.com/dav',
+        bucketOrRoot: '/',
+        account: 'alice',
+        syncMode: '直连挂载',
+        readOnly: false,
+        allowInsecureTls: false,
+      },
+    };
+
+    const cloudFile: FileNode = {
+      id: 'vol-cloud-webdav-preview:/cloud-note.md',
+      parentId: 'vol-cloud-webdav-preview:/',
+      volumeId: 'vol-cloud-webdav-preview',
+      path: '/cloud-note.md',
+      name: 'cloud-note.md',
+      kind: 'document',
+      kindLabel: 'Markdown 文档',
+      sizeBytes: 24,
+      modifiedAt: '2026-12-10T00:00:00Z',
+      createdAt: '2026-12-10T00:00:00Z',
+      extension: 'md',
+      starred: false,
+      cloudStatus: '仅云端',
+    };
+
+    vi.mocked(filerApi.storage.listVolumes).mockResolvedValue([mockLocalVolume, mockNfsVolume, cloudVolume]);
+    listDirectoryMock.mockImplementation(async (address: StorageAddress): Promise<DirectoryListing> => {
+      if (address.volumeId === cloudVolume.id) {
+        return {
+          address,
+          entries: [cloudFile],
+          listedAtUtc: '2026-12-10T00:00:00Z',
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: '2026-12-10T00:00:00Z',
+      };
+    });
+    vi.mocked(filerApi.storage.getPreview).mockResolvedValue({
+      kind: 'text',
+      mimeType: 'text/markdown',
+      sizeBytes: 32,
+      textContent: 'Hello from WebDAV cloud preview!',
+      bytesRead: 32,
+      truncated: false,
+      encoding: 'UTF-8',
+    });
+
+    try {
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByText('坚果云')).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByText('坚果云'));
+      await waitFor(() => {
+        expect(screen.getByText('cloud-note.md')).toBeTruthy();
+      });
+
+      fireEvent.doubleClick(screen.getByText('cloud-note.md'));
+
+      await waitFor(() => {
+        expect(filerApi.storage.getPreview).toHaveBeenCalledWith({
+          volumeId: cloudVolume.id,
+          path: '/cloud-note.md',
+        });
+        expect(screen.getByText('Hello from WebDAV cloud preview!')).toBeTruthy();
+      });
+    } finally {
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValue([mockLocalVolume, mockNfsVolume]);
+      vi.mocked(filerApi.storage.getPreview).mockResolvedValue({
+        kind: 'text',
+        mimeType: 'text/markdown',
+        sizeBytes: 14,
+        textContent: '# Filer README',
+        bytesRead: 14,
+        truncated: false,
+        encoding: 'UTF-8',
+      });
+    }
+  });
+
+  it('allows removing a disconnected saved cloud mount from the sidebar', async () => {
+    const savedCloudRecord = {
+      volumeId: 'vol-cloud-webdav-saved',
+      displayName: '已保存云盘',
+      config: {
+        provider: 'WebDAV',
+        endpoint: 'https://dav.jianguoyun.com/dav',
+        bucketOrRoot: '/',
+        account: 'alice',
+        syncMode: '直连挂载' as const,
+        readOnly: false,
+        allowInsecureTls: false,
+      },
+      autoMount: true,
+      credentialKey: 'cloud:weblogin:saved-key',
+      lastMountedAtUtc: '2026-12-10T00:00:00Z',
+    };
+
+    const origConfigGet = vi.mocked(filerApi.config.get).getMockImplementation();
+    const baseConfig = await filerApi.config.get();
+    vi.mocked(filerApi.config.get).mockResolvedValue({
+      ...baseConfig,
+      savedCloudMounts: [savedCloudRecord],
+    });
+
+    try {
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByText('已保存云盘 (未挂载)')).toBeTruthy();
+      });
+
+      const removeBtn = screen.getByRole('button', { name: '移除已保存的 已保存云盘 (未挂载)' });
+      fireEvent.click(removeBtn);
+
+      await waitFor(() => {
+        expect(filerApi.config.removeCloudMount).toHaveBeenCalledWith('vol-cloud-webdav-saved');
+      });
+    } finally {
+      if (origConfigGet) {
+        vi.mocked(filerApi.config.get).mockImplementation(origConfigGet);
+      } else {
+        vi.mocked(filerApi.config.get).mockResolvedValue(baseConfig);
+      }
+    }
   });
 
   it('binds Enter key to open the selected folder and shows accurate delete action on NFS context menu', async () => {

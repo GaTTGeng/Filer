@@ -22,6 +22,7 @@ interface QuickLookModalProps {
   volume?: StorageVolume;
   isRealLocal?: boolean;
   isRealNfs?: boolean;
+  isRealCloud?: boolean;
   canPrev: boolean;
   canNext: boolean;
   onClose: () => void;
@@ -36,6 +37,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   volume,
   isRealLocal = false,
   isRealNfs = false,
+  isRealCloud = false,
   canPrev,
   canNext,
   onClose,
@@ -51,7 +53,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [naturalDimensions, setNaturalDimensions] = useState<string | null>(null);
   const activeStreamIdRef = useRef<string | null>(null);
-  const isRealHostNode = isRealLocal || isRealNfs;
+  const isRealHostNode = isRealLocal || isRealNfs || isRealCloud;
 
   const releaseActiveStream = () => {
     const streamId = activeStreamIdRef.current;

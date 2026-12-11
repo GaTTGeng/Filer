@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react'
 import {
   BreadcrumbItem,
   ClipboardState,
+  CloudMountRequest,
   ConflictResolution,
   ContextMenuState,
   DirectoryErrorState,
@@ -11,6 +12,7 @@ import {
   PersistedPathEntry,
   PersistedTab,
   RecycleBinInfo,
+  SavedCloudMount,
   SavedNfsMount,
   SidebarSectionCollapsed,
   SortDirection,
@@ -207,6 +209,24 @@ function savedNfsToPlaceholderVolume(saved: SavedNfsMount): StorageVolume {
   };
 }
 
+function savedCloudToPlaceholderVolume(saved: SavedCloudMount): StorageVolume {
+  const cleanName = saved.displayName.replace(/\s*\(未挂载\)$/, '');
+  return {
+    id: saved.volumeId,
+    name: `${cleanName} (未挂载)`,
+    subtitle: saved.config.account || saved.config.endpoint,
+    category: 'cloud',
+    rootFolderId: toStorageNodeId({ volumeId: saved.volumeId, path: STORAGE_ROOT_PATH }, false),
+    rootPath: STORAGE_ROOT_PATH,
+    mounted: false,
+    readOnly: saved.config.readOnly,
+    usedBytes: 0,
+    totalBytes: 0,
+    fileSystem: 'WebDAV',
+    cloudConfig: saved.config,
+  };
+}
+
 export const App: React.FC = () => {
   const isDesktopHost = filerApi.isDesktopHost;
   const isDemoMode = filerApi.isDemoMode;
@@ -245,6 +265,7 @@ export const App: React.FC = () => {
   const favoritesRevisionRef = useRef<number>(0);
   const recentsRevisionRef = useRef<number>(0);
   const savedNfsMountsRef = useRef<SavedNfsMount[]>([]);
+  const savedCloudMountsRef = useRef<SavedCloudMount[]>([]);
   const pendingAutoMountIdsRef = useRef<Set<string>>(new Set());
   const reconnectingVolumeIdsRef = useRef<Set<string>>(new Set());
   const nfsConnectionStatesRef = useRef<Map<string, VolumeConnectionState>>(new Map());
@@ -309,6 +330,7 @@ export const App: React.FC = () => {
   const [quickLookId, setQuickLookId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [mountModalOpen, setMountModalOpen] = useState(false);
+  const [mountModalTab, setMountModalTab] = useState<'nfs' | 'cloud'>('cloud');
   const [transfers, setTransfers] = useState<TransferTask[]>([]);
   const [transferPopoverOpen, setTransferPopoverOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -370,6 +392,13 @@ export const App: React.FC = () => {
     const vol = volumesRef.current.find((v) => v.id === volumeId);
     if (vol) return vol.category === 'local';
     return volumeId.startsWith('vol-local-');
+  }, []);
+
+  const isCloudVolume = useCallback((volumeId?: string | null): boolean => {
+    if (!volumeId) return false;
+    const vol = volumesRef.current.find((v) => v.id === volumeId);
+    if (vol) return vol.category === 'cloud';
+    return volumeId.startsWith('vol-cloud-');
   }, []);
 
   const refreshRecycleBinInfo = useCallback(async () => {
@@ -514,6 +543,7 @@ export const App: React.FC = () => {
           persistedFavoritesRef.current = loadedConfig.favorites ?? [];
           persistedRecentsRef.current = loadedConfig.recents ?? [];
           savedNfsMountsRef.current = loadedConfig.savedNfsMounts ?? [];
+          savedCloudMountsRef.current = loadedConfig.savedCloudMounts ?? [];
 
           if (loadedConfig.recoveredFromCorruption && loadedConfig.warningMessage) {
             showToast(loadedConfig.warningMessage);
@@ -522,6 +552,7 @@ export const App: React.FC = () => {
 
         const activeIds = new Set(allVolumes.map((v) => v.id));
         const savedNfsList = savedNfsMountsRef.current;
+        const savedCloudList = savedCloudMountsRef.current;
 
         for (const vol of allVolumes) {
           if (vol.category === 'nfs' && !reconnectingVolumeIdsRef.current.has(vol.id)) {
@@ -538,7 +569,7 @@ export const App: React.FC = () => {
         }
 
         setVolumes((prev) => {
-          // Keep unmounted NFS placeholders (both from previous runtime state and persisted config)
+          // Keep unmounted NFS & Cloud placeholders (both from previous runtime state and persisted config)
           // so the user can one-click remount them.
           const placeholderById = new Map<string, StorageVolume>();
           for (const saved of savedNfsList) {
@@ -546,8 +577,17 @@ export const App: React.FC = () => {
               placeholderById.set(saved.volumeId, savedNfsToPlaceholderVolume(saved));
             }
           }
+          for (const saved of savedCloudList) {
+            if (!activeIds.has(saved.volumeId)) {
+              placeholderById.set(saved.volumeId, savedCloudToPlaceholderVolume(saved));
+            }
+          }
           for (const v of prev) {
-            if (v.category === 'nfs' && !activeIds.has(v.id) && !placeholderById.has(v.id)) {
+            if (
+              (v.category === 'nfs' || v.category === 'cloud') &&
+              !activeIds.has(v.id) &&
+              !placeholderById.has(v.id)
+            ) {
               placeholderById.set(v.id, {
                 ...v,
                 mounted: false,
@@ -673,9 +713,16 @@ export const App: React.FC = () => {
           isInitialLoad && !hasAutoMountedRef.current && savedNfsList.length > 0
             ? savedNfsList.filter((m) => m.autoMount && !activeIds.has(m.volumeId))
             : [];
+        const initialCloudAutoMountTargets =
+          isInitialLoad && !hasAutoMountedRef.current && savedCloudList.length > 0
+            ? savedCloudList.filter((m) => m.autoMount && !activeIds.has(m.volumeId))
+            : [];
 
-        if (initialAutoMountTargets.length > 0) {
+        if (initialAutoMountTargets.length > 0 || initialCloudAutoMountTargets.length > 0) {
           for (const saved of initialAutoMountTargets) {
+            pendingAutoMountIdsRef.current.add(saved.volumeId);
+          }
+          for (const saved of initialCloudAutoMountTargets) {
             pendingAutoMountIdsRef.current.add(saved.volumeId);
           }
           setAutoMountInProgress(true);
@@ -690,6 +737,7 @@ export const App: React.FC = () => {
             const knownVolumeIds = new Set([
               ...activeIds,
               ...savedNfsList.map((m) => m.volumeId),
+              ...savedCloudList.map((m) => m.volumeId),
             ]);
             const restoredTabs: FinderTab[] = savedTabs.map((savedTab, idx) => {
               let loc = fromPersistedTab(savedTab);
@@ -785,9 +833,13 @@ export const App: React.FC = () => {
         }
 
         // Auto-mount saved NFS shares in the background on initial startup without blocking UI.
-        if (isInitialLoad && !hasAutoMountedRef.current && savedNfsList.length > 0) {
+        if (
+          isInitialLoad &&
+          !hasAutoMountedRef.current &&
+          (savedNfsList.length > 0 || savedCloudList.length > 0)
+        ) {
           hasAutoMountedRef.current = true;
-          if (initialAutoMountTargets.length > 0) {
+          if (initialAutoMountTargets.length > 0 || initialCloudAutoMountTargets.length > 0) {
             void (async () => {
               let failedCount = 0;
               try {
@@ -798,6 +850,15 @@ export const App: React.FC = () => {
                       displayName: saved.displayName.replace(/\s*\(未挂载\)$/, ''),
                       config: saved.config,
                     });
+                  } catch {
+                    failedCount++;
+                  } finally {
+                    pendingAutoMountIdsRef.current.delete(saved.volumeId);
+                  }
+                }
+                for (const saved of initialCloudAutoMountTargets) {
+                  try {
+                    await filerApi.cloud.reconnect(saved.volumeId);
                   } catch {
                     failedCount++;
                   } finally {
@@ -3194,12 +3255,34 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (isDemoMode && target.category === 'cloud') {
-        filerApi.cloud.unmountDemo(volumeId);
-        void syncAllVolumes(false);
+      if (target.category === 'cloud') {
+        void (async () => {
+          try {
+            if (!target.mounted) {
+              const reconnected = await filerApi.cloud.reconnect(volumeId);
+              savedCloudMountsRef.current = savedCloudMountsRef.current.map((m) =>
+                m.volumeId === reconnected.id
+                  ? { ...m, autoMount: true, lastMountedAtUtc: new Date().toISOString() }
+                  : m
+              );
+              await syncAllVolumes(false);
+              navigateTo({ type: 'folder', address: getVolumeRootAddress(reconnected) });
+              showToast(`已重新连接「${reconnected.name}」`);
+            } else {
+              await filerApi.cloud.unmount(volumeId, false);
+              savedCloudMountsRef.current = savedCloudMountsRef.current.map((m) =>
+                m.volumeId === volumeId ? { ...m, autoMount: false } : m
+              );
+              await syncAllVolumes(false);
+              showToast(`已断开「${target.name}」`);
+            }
+          } catch (err: unknown) {
+            showToast(err instanceof Error ? err.message : '切换云盘连接状态失败');
+          }
+        })();
       }
     },
-    [volumes, isDemoMode, syncAllVolumes, navigateTo, showToast]
+    [volumes, syncAllVolumes, navigateTo, showToast]
   );
 
   const handleReconnectNfs = useCallback(
@@ -3492,8 +3575,19 @@ export const App: React.FC = () => {
 
   const handleRemoveSavedVolume = useCallback(
     (volumeId: string) => {
+      const target = volumesRef.current.find((v) => v.id === volumeId);
       void (async () => {
         try {
+          if (target?.category === 'cloud') {
+            await filerApi.config.removeCloudMount(volumeId);
+            savedCloudMountsRef.current = savedCloudMountsRef.current.filter(
+              (m) => m.volumeId !== volumeId
+            );
+            setVolumes((prev) => prev.filter((v) => v.id !== volumeId));
+            showToast('已移除保存的云盘记录');
+            return;
+          }
+
           await filerApi.config.removeNfsMount(volumeId);
           savedNfsMountsRef.current = savedNfsMountsRef.current.filter(
             (m) => m.volumeId !== volumeId
@@ -3535,6 +3629,31 @@ export const App: React.FC = () => {
       await syncAllVolumes(false);
       navigateTo({ type: 'folder', address: getVolumeRootAddress(mountedVol) });
       showToast(`已挂载 ${config.host}:${config.exportPath}`);
+    },
+    [isDemoMode, syncAllVolumes, navigateTo, showToast]
+  );
+
+  const handleMountNewCloud = useCallback(
+    async (request: CloudMountRequest) => {
+      const mountedVol = await filerApi.cloud.mount(request);
+      const savedRecord: SavedCloudMount = {
+        volumeId: mountedVol.id,
+        displayName: mountedVol.name,
+        config: mountedVol.cloudConfig ?? request.config,
+        autoMount: true,
+        credentialKey: request.credentialKey,
+        lastMountedAtUtc: new Date().toISOString(),
+      };
+      savedCloudMountsRef.current = [
+        ...savedCloudMountsRef.current.filter((m) => m.volumeId !== mountedVol.id),
+        savedRecord,
+      ];
+      if (isDemoMode) {
+        void filerApi.config.saveCloudMount(savedRecord).catch(() => {});
+      }
+      await syncAllVolumes(false);
+      navigateTo({ type: 'folder', address: getVolumeRootAddress(mountedVol) });
+      showToast(`已连接「${mountedVol.name}」`);
     },
     [isDemoMode, syncAllVolumes, navigateTo, showToast]
   );
@@ -3788,7 +3907,10 @@ export const App: React.FC = () => {
             onToggleMount={handleToggleMount}
             onReconnectVolume={handleReconnectNfs}
             onRemoveSavedVolume={handleRemoveSavedVolume}
-            onOpenMountModal={() => setMountModalOpen(true)}
+            onOpenMountModal={(defaultTab) => {
+              setMountModalTab(defaultTab);
+              setMountModalOpen(true);
+            }}
             onDropOnVolume={(targetVolId, draggedIds) => {
               const vol = volumes.find((v) => v.id === targetVolId);
               if (vol) performTransferToFolder(draggedIds, getVolumeRootAddress(vol), 'copy');
@@ -3998,6 +4120,7 @@ export const App: React.FC = () => {
         }
         isRealLocal={Boolean(quickLookNode && isLocalVolume(quickLookNode.volumeId))}
         isRealNfs={Boolean(quickLookNode && isNfsVolume(quickLookNode.volumeId))}
+        isRealCloud={Boolean(quickLookNode && isCloudVolume(quickLookNode.volumeId))}
         canPrev={quickLookIndex > 0}
         canNext={quickLookIndex !== -1 && quickLookIndex < displayedItems.length - 1}
         onClose={() => setQuickLookId(null)}
@@ -4023,8 +4146,10 @@ export const App: React.FC = () => {
 
       <MountModal
         open={mountModalOpen}
+        defaultTab={mountModalTab}
         onClose={() => setMountModalOpen(false)}
         onMountNfs={handleMountNewNfs}
+        onMountCloud={handleMountNewCloud}
       />
 
       <ContextMenu

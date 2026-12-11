@@ -500,7 +500,8 @@ public sealed class TransferManager : IDisposable
                         preCopyNode.SizeBytes,
                         preCopyNode.ModifiedAt,
                         preCopyNode.ChangedAt,
-                        preCopyNode.Inode);
+                        preCopyNode.Inode,
+                        preCopyNode.Etag);
                 }
 
                 var allowOverwriteOnCommit = effectiveChildConflict == ConflictResolution.Overwrite;
@@ -629,7 +630,8 @@ public sealed class TransferManager : IDisposable
             current.SizeBytes != expected.SizeBytes ||
             current.ModifiedAt != expected.ModifiedAt ||
             (expected.ChangedAt.HasValue && current.ChangedAt != expected.ChangedAt) ||
-            (expected.Inode.HasValue && current.Inode != expected.Inode))
+            (expected.Inode.HasValue && current.Inode != expected.Inode) ||
+            (!string.IsNullOrEmpty(expected.Etag) && !string.Equals(current.Etag, expected.Etag, StringComparison.Ordinal)))
         {
             return false;
         }
@@ -1411,6 +1413,20 @@ public sealed class TransferManager : IDisposable
                 "NFSv3 同卷元数据移动 (RENAME)",
             (StorageCategory.Nfs, StorageCategory.Nfs, _, _) =>
                 "NFSv3 ↔ NFSv3 流式桥接 (READ → WRITE + COMMIT)",
+            (StorageCategory.Local, StorageCategory.Cloud, _, _) =>
+                "Local → 云盘流式上传 (PUT)",
+            (StorageCategory.Cloud, StorageCategory.Local, _, _) =>
+                "云盘 → Local 流式下载 (GET)",
+            (StorageCategory.Cloud, StorageCategory.Cloud, true, TransferOperationKind.Move) =>
+                "云盘同卷快速移动 (MOVE)",
+            (StorageCategory.Cloud, StorageCategory.Cloud, true, TransferOperationKind.Copy) =>
+                "云盘同卷服务端复制 (COPY)",
+            (StorageCategory.Cloud, StorageCategory.Cloud, _, _) =>
+                "云盘 ↔ 云盘流式桥接传输",
+            (StorageCategory.Nfs, StorageCategory.Cloud, _, _) =>
+                "NFSv3 → 云盘流式上传",
+            (StorageCategory.Cloud, StorageCategory.Nfs, _, _) =>
+                "云盘 → NFSv3 流式写入",
             _ =>
                 $"{source.Category} → {dest.Category} 流式传输",
         };
@@ -1549,7 +1565,8 @@ public sealed class TransferManager : IDisposable
         long SizeBytes,
         DateTimeOffset ModifiedAt,
         DateTimeOffset? ChangedAt,
-        ulong? Inode);
+        ulong? Inode,
+        string? Etag = null);
     private sealed record TransferPlan(
         IReadOnlyList<PlannedDirectory> Directories,
         IReadOnlyList<PlannedFile> Files,

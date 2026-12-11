@@ -1,0 +1,681 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Filer.Host.Config;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace Filer.Host.Storage.Cloud;
+
+/// <summary>
+/// Manages WebDAV cloud drive mounts, curated cloud presets, in-app WebView2 login capture
+/// (automatically encrypting captured cookies/tokens via DPAPI in <see cref="AppConfigStore"/>),
+/// connection testing, mount/unmount/reconnect lifecycle, and quota refresh.
+/// </summary>
+public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
+{
+    private static readonly JsonSerializerOptions CredentialJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+    };
+
+    private readonly StorageRegistry _registry;
+    private readonly AppConfigStore _configStore;
+    private readonly IWebLoginBroker _webLoginBroker;
+    private readonly ILoggerFactory _loggerFactory;
+    private readonly ILogger<CloudVolumeManager> _logger;
+    private readonly Func<HttpClient>? _httpClientFactory;
+    private readonly Dictionary<string, ICloudProviderFactory> _factories = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ICloudStorageProvider> _providers = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private bool _disposed;
+
+    public event EventHandler<CloudConnectionStateChangedEventDto>? ConnectionStateChanged;
+
+    public CloudVolumeManager(
+        StorageRegistry registry,
+        AppConfigStore configStore,
+        IEnumerable<ICloudProviderFactory>? factories = null,
+        Func<HttpClient>? httpClientFactory = null,
+        IWebLoginBroker? webLoginBroker = null,
+        ILoggerFactory? loggerFactory = null)
+    {
+        _registry = registry ?? throw new ArgumentNullException(nameof(registry));
+        _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
+        _httpClientFactory = httpClientFactory;
+        _webLoginBroker = webLoginBroker ?? NoOpWebLoginBroker.Instance;
+        _loggerFactory = loggerFactory ?? NullLoggerFactory.Instance;
+        _logger = _loggerFactory.CreateLogger<CloudVolumeManager>();
+
+        var effectiveFactories = factories?.ToList() ?? [new WebDavProviderFactory(_loggerFactory)];
+        foreach (var factory in effectiveFactories)
+        {
+            RegisterFactory(factory);
+        }
+    }
+
+    public int ActiveCount => _providers.Count;
+    public bool IsWebLoginSupported => _webLoginBroker.IsSupported;
+
+    public void RegisterFactory(ICloudProviderFactory factory)
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        _factories[CloudProviderIds.Normalize(factory.ProviderId)] = factory;
+    }
+
+    public IReadOnlyList<CloudProviderDescriptorDto> GetSupportedProviders() =>
+        _factories.Values
+            .Select(f => f.Descriptor)
+            .OrderBy(p => p.Priority)
+            .ThenBy(p => p.Id, StringComparer.Ordinal)
+            .ToArray();
+
+    public IReadOnlyList<WebDavPresetDto> GetPresets() => WebDavPresetCatalog.All;
+
+    /// <summary>
+    /// Launches an in-app browser login window (WebView2 on desktop) for the selected WebDAV preset/URL,
+    /// automatically captures session cookies and/or JWT/Bearer tokens, encrypts them via DPAPI,
+    /// and returns a sanitized summary containing only the credential key (no plaintext secrets).
+    /// </summary>
+    public async Task<CloudWebLoginResult> StartWebLoginAsync(
+        CloudWebLoginRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(request);
+
+        var preset = WebDavPresetCatalog.FindById(request.PresetId);
+        var effectiveTargetEndpoint = !string.IsNullOrWhiteSpace(request.TargetEndpoint)
+            ? request.TargetEndpoint.Trim()
+            : preset?.DefaultEndpoint ?? string.Empty;
+
+        if (preset?.RequiresEndpointConfiguration == true && string.IsNullOrWhiteSpace(effectiveTargetEndpoint))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                $"连接「{preset.Name}」前请先填写有效的 WebDAV 服务地址。");
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveTargetEndpoint))
+        {
+            _ = WebDavClient.ValidateAndNormalizeEndpoint(effectiveTargetEndpoint);
+        }
+
+        var loginUrl = !string.IsNullOrWhiteSpace(request.LoginUrl)
+            ? request.LoginUrl.Trim()
+            : !string.IsNullOrWhiteSpace(preset?.DefaultLoginUrl)
+                ? preset!.DefaultLoginUrl
+                : DeriveLoginUrl(preset?.Id ?? request.PresetId, effectiveTargetEndpoint);
+
+        if (string.IsNullOrWhiteSpace(loginUrl) ||
+            !Uri.TryCreate(loginUrl, UriKind.Absolute, out var parsedLoginUri) ||
+            (parsedLoginUri.Scheme != Uri.UriSchemeHttp && parsedLoginUri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new StorageException(
+                StorageErrorCode.InvalidOperation,
+                "请提供有效的登录网页地址（以 http:// 或 https:// 开头）。");
+        }
+
+        var effectiveRequest = request with
+        {
+            LoginUrl = parsedLoginUri.AbsoluteUri,
+            Title = string.IsNullOrWhiteSpace(request.Title)
+                ? (preset is not null ? $"登录 {preset.Name}" : $"WebDAV 网页登录 - {parsedLoginUri.Host}")
+                : request.Title.Trim(),
+            CaptureCookieNames = request.CaptureCookieNames is { Count: > 0 }
+                ? request.CaptureCookieNames
+                : preset?.CaptureCookieNames ?? Array.Empty<string>(),
+            CaptureTokenKeys = request.CaptureTokenKeys is { Count: > 0 }
+                ? request.CaptureTokenKeys
+                : preset?.CaptureTokenKeys ?? ["token", "access_token", "auth_token", "jwt"],
+        };
+
+        var capture = await _webLoginBroker.CaptureAsync(effectiveRequest, cancellationToken).ConfigureAwait(false);
+        if (capture.Cancelled)
+        {
+            return new CloudWebLoginResult
+            {
+                Captured = false,
+                Cancelled = true,
+                Message = capture.Message ?? "已取消网页登录。",
+            };
+        }
+
+        var hasBearer = !string.IsNullOrWhiteSpace(capture.BearerToken);
+        var hasCookie = !string.IsNullOrWhiteSpace(capture.CookieHeader);
+        if (!hasBearer && !hasCookie)
+        {
+            return new CloudWebLoginResult
+            {
+                Captured = false,
+                Cancelled = false,
+                FinalUrl = capture.FinalUrl,
+                Message = capture.Message ?? "未检测到有效的登录 Cookie 或 Token，请确认已在网页中完成登录后重试。",
+            };
+        }
+
+        var credentialKey = string.IsNullOrWhiteSpace(request.CredentialKey)
+            ? $"cloud:weblogin:{Guid.NewGuid():N}"[..30]
+            : request.CredentialKey.Trim();
+
+        var payload = new CloudCredentialPayload
+        {
+            Provider = CloudProviderIds.WebDAV,
+            PresetId = preset?.Id ?? request.PresetId,
+            Username = string.IsNullOrWhiteSpace(capture.AccountHint) ? null : capture.AccountHint.Trim(),
+            BearerToken = hasBearer ? capture.BearerToken!.Trim() : null,
+            CookieHeader = hasCookie ? capture.CookieHeader!.Trim() : null,
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+        };
+
+        var label = !string.IsNullOrWhiteSpace(request.Label)
+            ? request.Label.Trim()
+            : $"{preset?.DefaultDisplayName ?? parsedLoginUri.Host} (网页登录凭据)";
+        SaveEncryptedCredential(credentialKey, payload, label);
+
+        var kindSummary = (hasBearer, hasCookie) switch
+        {
+            (true, true) => $"Token 与 {Math.Max(1, capture.CookieCount)} 项 Cookie",
+            (true, false) => "访问 Token",
+            (false, true) => $"{Math.Max(1, capture.CookieCount)} 项会话 Cookie",
+            _ => "凭据",
+        };
+
+        return new CloudWebLoginResult
+        {
+            Captured = true,
+            Cancelled = false,
+            CredentialKey = credentialKey,
+            AccountHint = capture.AccountHint,
+            HasBearerToken = hasBearer,
+            HasCookie = hasCookie,
+            CookieCount = capture.CookieCount,
+            FinalUrl = capture.FinalUrl,
+            Message = $"已自动捕获 {kindSummary} 并通过 DPAPI 加密保存，可直接点击挂载。",
+        };
+    }
+
+    public async Task<CloudTestConnectionResult> TestConnectionAsync(
+        CloudTestConnectionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(request);
+
+        var providerId = CloudProviderIds.Normalize(request.Config?.Provider);
+        if (!_factories.TryGetValue(providerId, out var factory))
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                $"暂不支持云存储协议「{CloudProviderIds.GetDisplayName(providerId)}」，当前使用标准 WebDAV 协议挂载。");
+        }
+
+        var credentials = ResolveCredentials(providerId, request.Credentials, request.CredentialKey);
+        var context = new CloudProviderMountContext
+        {
+            VolumeId = "cloud-test",
+            DisplayName = CloudProviderIds.GetDisplayName(providerId),
+            CredentialKey = request.CredentialKey ?? string.Empty,
+            Config = (request.Config ?? new CloudMountConfigDto()) with { Provider = providerId },
+            Credentials = credentials,
+            HttpClient = _httpClientFactory?.Invoke(),
+        };
+
+        return await factory.TestConnectionAsync(context, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<StorageVolumeDto> MountAsync(
+        CloudMountRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(request);
+
+        var providerId = CloudProviderIds.Normalize(request.Config?.Provider);
+        if (!_factories.TryGetValue(providerId, out var factory))
+        {
+            throw new StorageException(
+                StorageErrorCode.UnsupportedOperation,
+                $"暂不支持云存储协议「{CloudProviderIds.GetDisplayName(providerId)}」，当前使用标准 WebDAV 协议挂载。");
+        }
+
+        var rawConfig = request.Config ?? new CloudMountConfigDto { Provider = providerId };
+        var normalizedRoot = string.IsNullOrWhiteSpace(rawConfig.BucketOrRoot)
+            ? StoragePath.Root
+            : StoragePath.Normalize(rawConfig.BucketOrRoot);
+        var normalizedConfig = rawConfig with
+        {
+            Provider = providerId,
+            Endpoint = (rawConfig.Endpoint ?? string.Empty).Trim().TrimEnd('/'),
+            BucketOrRoot = normalizedRoot,
+            SyncMode = string.IsNullOrWhiteSpace(rawConfig.SyncMode) ? "直连挂载" : rawConfig.SyncMode.Trim(),
+        };
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+
+            var credentialPayload = ResolveCredentials(providerId, request.Credentials, request.CredentialKey);
+            var accountForId = !string.IsNullOrWhiteSpace(normalizedConfig.Account)
+                ? normalizedConfig.Account.Trim()
+                : credentialPayload.Username?.Trim() ?? string.Empty;
+            var configWithAccount = string.IsNullOrWhiteSpace(normalizedConfig.Account) && !string.IsNullOrWhiteSpace(accountForId)
+                ? normalizedConfig with { Account = accountForId }
+                : normalizedConfig;
+
+            var credentialDiscriminator = string.IsNullOrWhiteSpace(accountForId)
+                ? BuildCredentialDiscriminator(request.CredentialKey, credentialPayload)
+                : null;
+
+            var volumeId = string.IsNullOrWhiteSpace(request.VolumeId)
+                ? BuildDeterministicVolumeId(providerId, configWithAccount, credentialDiscriminator)
+                : StoragePath.ValidateVolumeId(request.VolumeId);
+
+            if (_providers.ContainsKey(volumeId) || _registry.TryGetProvider(volumeId, out _))
+            {
+                throw new StorageException(
+                    StorageErrorCode.VolumeAlreadyRegistered,
+                    $"云盘存储卷 '{volumeId}' 已挂载。",
+                    volumeId: volumeId);
+            }
+
+            var hasSecret = HasSensitiveMaterial(credentialPayload);
+            var credentialKey = string.IsNullOrWhiteSpace(request.CredentialKey)
+                ? (hasSecret ? $"cloud:{providerId.ToLowerInvariant()}:{volumeId}" : string.Empty)
+                : request.CredentialKey.Trim();
+
+            var displayName = string.IsNullOrWhiteSpace(request.DisplayName)
+                ? BuildDefaultDisplayName(providerId, configWithAccount)
+                : request.DisplayName.Trim();
+
+            var mountContext = new CloudProviderMountContext
+            {
+                VolumeId = volumeId,
+                DisplayName = displayName,
+                CredentialKey = credentialKey,
+                Config = configWithAccount,
+                Credentials = credentialPayload,
+                PersistCredentialsAsync = !string.IsNullOrWhiteSpace(credentialKey)
+                    ? updated =>
+                    {
+                        SaveEncryptedCredential(credentialKey, updated, $"{displayName} ({providerId})");
+                        return Task.CompletedTask;
+                    }
+                    : null,
+                HttpClient = _httpClientFactory?.Invoke(),
+            };
+
+            var provider = await factory.CreateAndVerifyAsync(mountContext, cancellationToken).ConfigureAwait(false);
+
+            if (hasSecret && !string.IsNullOrWhiteSpace(credentialKey))
+            {
+                SaveEncryptedCredential(credentialKey, credentialPayload, $"{displayName} ({providerId})");
+            }
+
+            provider.ConnectionStateChanged += OnProviderConnectionStateChanged;
+            _registry.Register(provider, replaceExisting: false);
+            _providers[volumeId] = provider;
+
+            var snapshot = provider.ToVolumeDtoSnapshot();
+            if (snapshot.CloudConfig is not null)
+            {
+                _configStore.UpsertSavedCloudMount(new SavedCloudMountDto
+                {
+                    VolumeId = volumeId,
+                    DisplayName = displayName,
+                    Config = snapshot.CloudConfig,
+                    AutoMount = request.AutoMount,
+                    CredentialKey = string.IsNullOrWhiteSpace(credentialKey) ? null : credentialKey,
+                    LastMountedAtUtc = DateTimeOffset.UtcNow,
+                });
+            }
+
+            _logger.LogInformation(
+                "Mounted cloud volume {VolumeId} ({Provider}, endpoint={Endpoint}, root={Root})",
+                volumeId,
+                providerId,
+                snapshot.CloudConfig?.Endpoint ?? "-",
+                normalizedRoot);
+
+            return snapshot;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> UnmountAsync(
+        string volumeId,
+        bool removeSaved = false,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ICloudStorageProvider? removedProvider = null;
+            if (_providers.TryRemove(validVolumeId, out var existing))
+            {
+                removedProvider = existing;
+                existing.ConnectionStateChanged -= OnProviderConnectionStateChanged;
+                _registry.Unregister(validVolumeId);
+            }
+
+            var saved = _configStore.GetSnapshot().SavedCloudMounts
+                .FirstOrDefault(m => string.Equals(m.VolumeId, validVolumeId, StringComparison.Ordinal));
+
+            if (removeSaved)
+            {
+                _configStore.RemoveSavedCloudMount(validVolumeId);
+                var credKey = !string.IsNullOrWhiteSpace(removedProvider?.CredentialKey)
+                    ? removedProvider!.CredentialKey
+                    : saved?.CredentialKey;
+                if (!string.IsNullOrWhiteSpace(credKey))
+                {
+                    _configStore.DeleteCredential(credKey);
+                }
+            }
+            else if (saved is not null)
+            {
+                _configStore.SetSavedCloudAutoMount(validVolumeId, autoMount: false);
+            }
+
+            if (removedProvider is not null)
+            {
+                await removedProvider.DisposeAsync().ConfigureAwait(false);
+                return true;
+            }
+
+            return false;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<StorageVolumeDto> ReconnectAsync(
+        string volumeId,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
+
+        if (_providers.TryGetValue(validVolumeId, out var active))
+        {
+            return await active.RefreshQuotaAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var saved = _configStore.GetSnapshot().SavedCloudMounts
+            .FirstOrDefault(m => string.Equals(m.VolumeId, validVolumeId, StringComparison.Ordinal));
+
+        if (saved is null)
+        {
+            throw new StorageException(
+                StorageErrorCode.VolumeNotFound,
+                $"未找到可重连的云盘存储卷 '{validVolumeId}'。",
+                volumeId: validVolumeId);
+        }
+
+        return await MountAsync(new CloudMountRequest
+        {
+            VolumeId = saved.VolumeId,
+            DisplayName = saved.DisplayName,
+            Config = saved.Config,
+            CredentialKey = saved.CredentialKey,
+            AutoMount = true,
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<StorageVolumeDto> RefreshQuotaAsync(
+        string volumeId,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
+        if (!_providers.TryGetValue(validVolumeId, out var provider))
+        {
+            throw new StorageException(
+                StorageErrorCode.VolumeNotFound,
+                $"云盘存储卷 '{validVolumeId}' 未挂载。",
+                volumeId: validVolumeId);
+        }
+
+        return await provider.RefreshQuotaAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<StorageVolumeDto>> AutoMountSavedAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        var savedMounts = _configStore.GetSnapshot().SavedCloudMounts
+            .Where(m => m.AutoMount)
+            .ToArray();
+
+        var mounted = new List<StorageVolumeDto>();
+        foreach (var saved in savedMounts)
+        {
+            if (_providers.ContainsKey(saved.VolumeId))
+            {
+                continue;
+            }
+
+            try
+            {
+                var vol = await MountAsync(new CloudMountRequest
+                {
+                    VolumeId = saved.VolumeId,
+                    DisplayName = saved.DisplayName,
+                    Config = saved.Config,
+                    CredentialKey = saved.CredentialKey,
+                    AutoMount = true,
+                }, cancellationToken).ConfigureAwait(false);
+                mounted.Add(vol);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Failed to auto-mount saved cloud volume {VolumeId} ({Provider}).",
+                    saved.VolumeId,
+                    saved.Config.Provider);
+            }
+        }
+
+        return mounted;
+    }
+
+    private CloudCredentialPayload ResolveCredentials(
+        string providerId,
+        CloudCredentialsInputDto? input,
+        string? existingCredentialKey)
+    {
+        if (input is not null && HasInputMaterial(input))
+        {
+            return new CloudCredentialPayload
+            {
+                Provider = providerId,
+                Username = string.IsNullOrWhiteSpace(input.Username) ? null : input.Username.Trim(),
+                Password = input.Password,
+                BearerToken = string.IsNullOrWhiteSpace(input.BearerToken) ? null : input.BearerToken.Trim(),
+                CookieHeader = string.IsNullOrWhiteSpace(input.CookieHeader) ? null : input.CookieHeader.Trim(),
+                UpdatedAtUtc = DateTimeOffset.UtcNow,
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(existingCredentialKey) &&
+            _configStore.TryGetCredential(existingCredentialKey, out var rawJson) &&
+            !string.IsNullOrWhiteSpace(rawJson))
+        {
+            try
+            {
+                var parsed = JsonSerializer.Deserialize<CloudCredentialPayload>(rawJson, CredentialJsonOptions);
+                if (parsed is not null)
+                {
+                    return parsed;
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        return new CloudCredentialPayload
+        {
+            Provider = providerId,
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+        };
+    }
+
+    private static bool HasInputMaterial(CloudCredentialsInputDto input) =>
+        !string.IsNullOrWhiteSpace(input.Username) ||
+        !string.IsNullOrEmpty(input.Password) ||
+        !string.IsNullOrWhiteSpace(input.BearerToken) ||
+        !string.IsNullOrWhiteSpace(input.CookieHeader);
+
+    private static bool HasSensitiveMaterial(CloudCredentialPayload payload) =>
+        !string.IsNullOrWhiteSpace(payload.Username) ||
+        !string.IsNullOrEmpty(payload.Password) ||
+        !string.IsNullOrWhiteSpace(payload.BearerToken) ||
+        !string.IsNullOrWhiteSpace(payload.CookieHeader);
+
+    private void SaveEncryptedCredential(string credentialKey, CloudCredentialPayload payload, string label)
+    {
+        var json = JsonSerializer.Serialize(payload, CredentialJsonOptions);
+        _configStore.SetCredential(credentialKey, json, label);
+    }
+
+    private static string BuildDefaultDisplayName(string providerId, CloudMountConfigDto config)
+    {
+        if (Uri.TryCreate(config.Endpoint, UriKind.Absolute, out var uri))
+        {
+            return $"{CloudProviderIds.GetDisplayName(providerId)} · {uri.Host}";
+        }
+
+        return CloudProviderIds.GetDisplayName(providerId);
+    }
+
+    internal static string DeriveLoginUrl(string? presetId, string targetEndpoint)
+    {
+        if (string.IsNullOrWhiteSpace(targetEndpoint) ||
+            !Uri.TryCreate(targetEndpoint.Trim(), UriKind.Absolute, out var uri))
+        {
+            return targetEndpoint;
+        }
+
+        if (string.Equals(presetId, "nextcloud", StringComparison.OrdinalIgnoreCase))
+        {
+            var path = uri.AbsolutePath;
+            var davIdx = path.IndexOf("/remote.php/", StringComparison.OrdinalIgnoreCase);
+            var basePrefix = davIdx >= 0 ? path[..davIdx] : string.Empty;
+            var builder = new UriBuilder(uri)
+            {
+                Path = $"{basePrefix.TrimEnd('/')}/login",
+                Query = string.Empty,
+                Fragment = string.Empty,
+            };
+            return builder.Uri.AbsoluteUri;
+        }
+
+        return uri.AbsoluteUri;
+    }
+
+    internal static string NormalizeEndpointForVolumeId(string endpoint)
+    {
+        var trimmed = (endpoint ?? string.Empty).Trim().TrimEnd('/');
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+            (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        {
+            var scheme = uri.Scheme.ToLowerInvariant();
+            var host = uri.Host.ToLowerInvariant();
+            var portPart = uri.IsDefaultPort ? string.Empty : $":{uri.Port}";
+            var path = Uri.UnescapeDataString(uri.AbsolutePath).TrimEnd('/');
+            return $"{scheme}://{host}{portPart}{path}";
+        }
+
+        return trimmed;
+    }
+
+    private static string? BuildCredentialDiscriminator(string? credentialKey, CloudCredentialPayload payload)
+    {
+        if (!string.IsNullOrWhiteSpace(credentialKey))
+        {
+            return $"credkey:{credentialKey.Trim()}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(payload.BearerToken) || !string.IsNullOrWhiteSpace(payload.CookieHeader))
+        {
+            var raw = $"{payload.BearerToken ?? string.Empty}|{payload.CookieHeader ?? string.Empty}";
+            var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw))).ToLowerInvariant();
+            return $"secret:{digest[..16]}";
+        }
+
+        return null;
+    }
+
+    private static string BuildDeterministicVolumeId(
+        string providerId,
+        CloudMountConfigDto config,
+        string? credentialDiscriminator = null)
+    {
+        var normalizedEndpoint = NormalizeEndpointForVolumeId(config.Endpoint);
+        var identity = !string.IsNullOrWhiteSpace(config.Account)
+            ? config.Account.Trim()
+            : (credentialDiscriminator ?? string.Empty);
+        var seed = $"{providerId}|{normalizedEndpoint}|{config.BucketOrRoot}|{identity}";
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed));
+        var shortHex = Convert.ToHexString(hash[..6]).ToLowerInvariant();
+        return $"vol-cloud-{providerId.ToLowerInvariant()}-{shortHex}";
+    }
+
+    private void OnProviderConnectionStateChanged(object? sender, CloudConnectionStateChangedEventDto e)
+    {
+        ConnectionStateChanged?.Invoke(this, e);
+    }
+
+    private void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        foreach (var provider in _providers.Values)
+        {
+            provider.ConnectionStateChanged -= OnProviderConnectionStateChanged;
+            provider.Dispose();
+        }
+
+        _providers.Clear();
+        _gate.Dispose();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        foreach (var provider in _providers.Values)
+        {
+            provider.ConnectionStateChanged -= OnProviderConnectionStateChanged;
+            await provider.DisposeAsync().ConfigureAwait(false);
+        }
+
+        _providers.Clear();
+        _gate.Dispose();
+    }
+}

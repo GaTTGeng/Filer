@@ -1,6 +1,12 @@
 import {
   AppConfigSnapshot,
   ClientErrorReport,
+  CloudMountRequest,
+  CloudPresetsResponse,
+  CloudTestConnectionRequest,
+  CloudTestConnectionResult,
+  CloudWebLoginRequest,
+  CloudWebLoginResult,
   ConflictResolution,
   CreateDirectoryOptions,
   CreateFileOptions,
@@ -23,6 +29,7 @@ import {
   PersistedPathEntry,
   RecycleBinInfo,
   ResolvePersistedPathsResult,
+  SavedCloudMount,
   SavedNfsMount,
   SessionState,
   StorageAddress,
@@ -586,6 +593,34 @@ export class HostBridgeClient {
       ),
   };
 
+  readonly cloud = {
+    getPresets: (): Promise<CloudPresetsResponse> =>
+      this.call<CloudPresetsResponse>('cloud.getPresets'),
+    startWebLogin: (request: CloudWebLoginRequest): Promise<CloudWebLoginResult> =>
+      this.call<CloudWebLoginResult>('cloud.webLogin.start', request, 5 * 60 * 1000),
+    testConnection: (request: CloudTestConnectionRequest): Promise<CloudTestConnectionResult> =>
+      this.call<CloudTestConnectionResult>(
+        'cloud.testConnection',
+        request,
+        LONG_RUNNING_RPC_TIMEOUT_MS
+      ),
+    mount: (request: CloudMountRequest): Promise<StorageVolume> =>
+      this.call<StorageVolume>('cloud.mount', request, LONG_RUNNING_RPC_TIMEOUT_MS),
+    unmount: (
+      volumeId: string,
+      removeSaved: boolean = false
+    ): Promise<{ unmounted: boolean; volumeId: string }> =>
+      this.call<{ unmounted: boolean; volumeId: string }>(
+        'cloud.unmount',
+        { volumeId, removeSaved },
+        LONG_RUNNING_RPC_TIMEOUT_MS
+      ),
+    reconnect: (volumeId: string): Promise<StorageVolume> =>
+      this.call<StorageVolume>('cloud.reconnect', { volumeId }, LONG_RUNNING_RPC_TIMEOUT_MS),
+    refreshQuota: (volumeId: string): Promise<StorageVolume> =>
+      this.call<StorageVolume>('cloud.refreshQuota', { volumeId }),
+  };
+
   readonly diagnostics = {
     getLogInfo: (): Promise<LogDiagnosticsInfo> =>
       this.call<LogDiagnosticsInfo>('diagnostics.getLogInfo'),
@@ -633,6 +668,14 @@ export class HostBridgeClient {
       volumeId: string
     ): Promise<{ removed: boolean; volumeId: string }> =>
       this.call<{ removed: boolean; volumeId: string }>('config.removeNfsMount', {
+        volumeId,
+      }),
+    saveCloudMount: (mount: SavedCloudMount): Promise<SavedCloudMount[]> =>
+      this.call<SavedCloudMount[]>('config.saveCloudMount', mount),
+    removeCloudMount: (
+      volumeId: string
+    ): Promise<{ removed: boolean; volumeId: string }> =>
+      this.call<{ removed: boolean; volumeId: string }>('config.removeCloudMount', {
         volumeId,
       }),
     setFavorites: (entries: PersistedPathEntry[]): Promise<PersistedPathEntry[]> =>

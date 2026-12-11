@@ -71,6 +71,7 @@ public partial class MainWindow : Window
         _systemFolderResolver = new SystemFolderResolver(_localVolumeManager);
 
         _streamRegistry = new StreamContentRegistry();
+        var webLoginBroker = new WebView2WebLoginBroker(this, _logHost.CreateLogger<WebView2WebLoginBroker>());
         _dispatcher = new BridgeDispatcher(
             _windowController,
             _storageRegistry,
@@ -79,7 +80,8 @@ public partial class MainWindow : Window
             streamRegistry: _streamRegistry,
             nfsVolumeManager: _nfsVolumeManager,
             appConfigStore: _appConfigStore,
-            logHost: _logHost);
+            logHost: _logHost,
+            webLoginBroker: webLoginBroker);
         _deviceChangeMonitor = new DeviceChangeMonitor(this, () => _localVolumeManager.ScheduleRefresh());
         _loopbackServer = new LoopbackBridgeServer(
             _dispatcher,

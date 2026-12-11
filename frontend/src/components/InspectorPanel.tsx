@@ -395,9 +395,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </dd>
                   </div>
                   <div className="flex justify-between gap-2">
-                    <dt className="text-neutral-500 dark:text-neutral-400">本地缓存</dt>
+                    <dt className="text-neutral-500 dark:text-neutral-400">同步状态</dt>
                     <dd className="text-neutral-800 dark:text-neutral-200">
-                      {singleNode.cloudStatus ?? '已同步'}
+                      {singleNode.cloudStatus ?? '仅云端'}
                     </dd>
                   </div>
                   {singleNode.etag && (
@@ -422,7 +422,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               总计大小：{formatBytes(totalSelectedBytes)}
             </p>
             <p className="text-[12px] text-neutral-400 dark:text-neutral-500 leading-relaxed">
-              可直接拖拽所选项目至左侧任意本地磁盘或 NFS 共享盘，执行跨协议流式复制。
+              可直接拖拽所选项目至左侧任意本地磁盘、云盘存储或 NFS 共享盘，执行跨协议流式复制。
             </p>
           </div>
         ) : currentVolume ? (

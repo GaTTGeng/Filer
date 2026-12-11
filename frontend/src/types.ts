@@ -124,11 +124,100 @@ export interface NfsResolvedSymlink {
 }
 
 export interface CloudMountConfig {
-  provider: 'OneDrive' | 'AliyunDrive' | 'S3' | 'WebDAV';
+  provider: 'WebDAV' | 'BaiduNetdisk' | 'OneDrive' | 'AliyunDrive' | 'S3' | string;
   endpoint: string;
   bucketOrRoot: string;
   account: string;
   syncMode: '按需同步' | '离线镜像' | '直连挂载';
+  readOnly?: boolean;
+  allowInsecureTls?: boolean;
+}
+
+export interface WebDavPreset {
+  id: string;
+  name: string;
+  badge: string;
+  description: string;
+  defaultDisplayName: string;
+  defaultEndpoint: string;
+  endpointPlaceholder?: string;
+  requiresEndpointConfiguration?: boolean;
+  defaultRoot: string;
+  defaultLoginUrl: string;
+  supportsWebLogin: boolean;
+  preferredAuthMode: string;
+  captureCookieNames: string[];
+  captureTokenKeys: string[];
+}
+
+export interface CloudPresetsResponse {
+  presets: WebDavPreset[];
+  webLoginSupported: boolean;
+}
+
+export interface CloudCredentialsInput {
+  username?: string;
+  password?: string;
+  bearerToken?: string;
+  cookieHeader?: string;
+}
+
+export interface CloudMountRequest {
+  volumeId?: string;
+  displayName?: string;
+  config: CloudMountConfig;
+  credentials?: CloudCredentialsInput;
+  credentialKey?: string;
+  autoMount?: boolean;
+}
+
+export interface CloudTestConnectionRequest {
+  config: CloudMountConfig;
+  credentials?: CloudCredentialsInput;
+  credentialKey?: string;
+}
+
+export interface CloudTestConnectionResult {
+  reachable: boolean;
+  provider: string;
+  endpoint: string;
+  rootPath: string;
+  serverBanner?: string;
+  totalBytes: number;
+  usedBytes: number;
+  message: string;
+}
+
+export interface CloudWebLoginRequest {
+  presetId?: string;
+  loginUrl: string;
+  targetEndpoint?: string;
+  title?: string;
+  captureCookieNames?: string[];
+  captureTokenKeys?: string[];
+  credentialKey?: string;
+  label?: string;
+}
+
+export interface CloudWebLoginResult {
+  captured: boolean;
+  cancelled: boolean;
+  credentialKey?: string;
+  accountHint?: string;
+  hasBearerToken: boolean;
+  hasCookie: boolean;
+  cookieCount: number;
+  finalUrl?: string;
+  message: string;
+}
+
+export interface SavedCloudMount {
+  volumeId: string;
+  displayName: string;
+  config: CloudMountConfig;
+  autoMount: boolean;
+  credentialKey?: string;
+  lastMountedAtUtc?: string;
 }
 
 export type LocalDriveType = 'fixed' | 'removable' | 'network';
@@ -576,6 +665,7 @@ export interface AppConfigSnapshot {
   ui: UiPreferences;
   updates?: UpdatePreferences;
   savedNfsMounts: SavedNfsMount[];
+  savedCloudMounts?: SavedCloudMount[];
   favorites: PersistedPathEntry[];
   recents: PersistedPathEntry[];
   session: SessionState;
