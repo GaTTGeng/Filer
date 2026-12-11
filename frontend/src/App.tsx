@@ -567,6 +567,7 @@ export const App: React.FC = () => {
             droppedKeys.push(cachedKey);
           }
         }
+        const droppedPendingKeys: string[] = [];
         for (const pendingKey of Array.from(folderRequestGenerationRef.current.keys())) {
           const parsed = parseStorageNodeId(pendingKey);
           if (parsed && !activeIds.has(parsed.volumeId)) {
@@ -575,7 +576,21 @@ export const App: React.FC = () => {
               (folderRequestGenerationRef.current.get(pendingKey) ?? 0) + 1
             );
             expandingFolderKeysRef.current.delete(pendingKey);
+            droppedPendingKeys.push(pendingKey);
           }
+        }
+        if (droppedPendingKeys.length > 0) {
+          setExpandedFolderLoading((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            for (const key of droppedPendingKeys) {
+              if (key in next) {
+                delete next[key];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
         }
         if (droppedKeys.length > 0) {
           setLoadedFolderKeys((prev) => {
@@ -1121,6 +1136,7 @@ export const App: React.FC = () => {
           evictedLoadedKeys.push(cachedKey);
         }
       }
+      const evictedPendingKeys: string[] = [];
       for (const pendingKey of Array.from(folderRequestGenerationRef.current.keys())) {
         const parsed = parseStorageNodeId(pendingKey);
         if (parsed && isExternallyDeletedAddress(parsed)) {
@@ -1129,7 +1145,32 @@ export const App: React.FC = () => {
             (folderRequestGenerationRef.current.get(pendingKey) ?? 0) + 1
           );
           expandingFolderKeysRef.current.delete(pendingKey);
+          evictedPendingKeys.push(pendingKey);
         }
+      }
+      if (evictedPendingKeys.length > 0) {
+        setExpandedFolderLoading((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const key of evictedPendingKeys) {
+            if (key in next) {
+              delete next[key];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        setExpandedFolderErrors((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const key of evictedPendingKeys) {
+            if (key in next) {
+              delete next[key];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
       }
       if (evictedLoadedKeys.length > 0) {
         setLoadedFolderKeys((prev) => {
