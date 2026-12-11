@@ -1034,6 +1034,101 @@ public sealed class WebDavCloudStorageTests : IDisposable
         Assert.Equal(749, children.Count);
     }
 
+    [Fact]
+    public async Task WebDavStorageProvider_StrictListingAndNonRecursiveDelete_PropagateFailedChildMetadata()
+    {
+        const string xmlWithFailedChild =
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/dav/dir/</D:href>
+                <D:propstat>
+                  <D:prop>
+                    <D:resourcetype><D:collection/></D:resourcetype>
+                  </D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+                <D:propstat>
+                  <D:prop>
+                    <D:quota-available-bytes/>
+                  </D:prop>
+                  <D:status>HTTP/1.1 404 Not Found</D:status>
+                </D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/dav/dir/secret.txt</D:href>
+                <D:status>HTTP/1.1 403 Forbidden</D:status>
+              </D:response>
+            </D:multistatus>
+            """;
+
+        var deleteCalled = false;
+        using var http = new HttpClient(new DelegateHttpMessageHandler(req =>
+        {
+            if (req.Method == HttpMethod.Delete)
+            {
+                deleteCalled = true;
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            return new HttpResponseMessage((HttpStatusCode)207)
+            {
+                Content = new StringContent(xmlWithFailedChild, Encoding.UTF8, "application/xml"),
+            };
+        }));
+
+        var factory = new WebDavProviderFactory();
+        var provider = await factory.CreateAndVerifyAsync(new CloudProviderMountContext
+        {
+            VolumeId = "vol-strict-propfind",
+            DisplayName = "Strict Propfind Test",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = "https://dav.example.com/dav",
+                BucketOrRoot = "/",
+            },
+            Credentials = new CloudCredentialPayload(),
+            HttpClient = http,
+        });
+
+        try
+        {
+            // Non-strict browsing tolerates failed child metadata
+            var lenient = await provider.ListDirectoryAsync("/dir", new ListDirectoryOptions { StrictAttributes = false });
+            Assert.Empty(lenient.Entries);
+
+            // Strict listing (used by TransferManager) must propagate the child failure
+            var strictEx = await Assert.ThrowsAsync<StorageException>(() =>
+                provider.ListDirectoryAsync("/dir", new ListDirectoryOptions { StrictAttributes = true }));
+            Assert.Equal(StorageErrorCode.PermissionDenied, strictEx.ErrorCode);
+
+            // Non-recursive delete must NOT treat the directory as empty and delete it
+            var delEx = await Assert.ThrowsAsync<StorageException>(() =>
+                provider.DeleteAsync("/dir", new DeleteOptions { Recursive = false }));
+            Assert.Equal(StorageErrorCode.PermissionDenied, delEx.ErrorCode);
+            Assert.False(deleteCalled);
+        }
+        finally
+        {
+            if (provider is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+        }
+    }
+
+    private sealed class DelegateHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _handler;
+
+        public DelegateHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) => _handler = handler;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(_handler(request));
+    }
+
     private sealed class StaticXmlMessageHandler : HttpMessageHandler
     {
         private readonly string _xml;

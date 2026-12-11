@@ -192,7 +192,10 @@ public sealed class WebDavStorageProvider
         var normalizedVirtual = StoragePath.Normalize(path);
         var remoteDir = ToRemotePath(normalizedVirtual);
 
-        var entries = await _client.ListDirectoryAsync(remoteDir, cancellationToken).ConfigureAwait(false);
+        var entries = await _client.ListDirectoryAsync(
+            remoteDir,
+            strict: options?.StrictAttributes == true,
+            cancellationToken).ConfigureAwait(false);
         SetConnectionState(VolumeConnectionState.Connected, null, null);
 
         var includeHidden = options?.IncludeHidden ?? true;
@@ -525,7 +528,7 @@ public sealed class WebDavStorageProvider
 
         if (entry.IsCollection && options?.Recursive != true)
         {
-            var children = await _client.ListDirectoryAsync(remotePath, cancellationToken)
+            var children = await _client.ListDirectoryAsync(remotePath, strict: true, cancellationToken)
                 .ConfigureAwait(false);
             if (children.Count > 0)
             {

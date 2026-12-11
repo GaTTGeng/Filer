@@ -269,8 +269,14 @@ internal sealed class WebDavClient : IDisposable
             ?? entries.FirstOrDefault();
     }
 
+    public Task<IReadOnlyList<WebDavResourceEntry>> ListDirectoryAsync(
+        string remoteDirPath,
+        CancellationToken cancellationToken = default) =>
+        ListDirectoryAsync(remoteDirPath, strict: false, cancellationToken);
+
     public async Task<IReadOnlyList<WebDavResourceEntry>> ListDirectoryAsync(
         string remoteDirPath,
+        bool strict,
         CancellationToken cancellationToken = default)
     {
         var normalizedDir = StoragePath.Normalize(remoteDirPath);
@@ -296,7 +302,7 @@ internal sealed class WebDavClient : IDisposable
         }
 
         var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries))
+        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries, out var failedResources))
         {
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
@@ -306,7 +312,16 @@ internal sealed class WebDavClient : IDisposable
                 retryable: false);
         }
 
-        if (IsJianguoyunEndpoint(_baseUri) && entries.Count >= JianguoyunSingleRequestEntryLimit)
+        if (strict && failedResources.Count > 0)
+        {
+            var firstFailure = failedResources[0];
+            throw MapHttpStatusToStorageException(
+                firstFailure.StatusCode,
+                $"无法完整读取 WebDAV 目录 '{normalizedDir}'：资源 '{firstFailure.NormalizedRemotePath}' 元数据读取失败（{firstFailure.RawStatus}）",
+                firstFailure.NormalizedRemotePath);
+        }
+
+        if (IsJianguoyunEndpoint(_baseUri) && (entries.Count + failedResources.Count) >= JianguoyunSingleRequestEntryLimit)
         {
             throw new StorageException(
                 StorageErrorCode.UnsupportedOperation,
@@ -841,12 +856,25 @@ internal sealed class WebDavClient : IDisposable
         return null;
     }
 
+    internal sealed record WebDavFailedResource(
+        string NormalizedRemotePath,
+        HttpStatusCode StatusCode,
+        string RawStatus);
+
     internal static bool TryParseMultistatus(
         string xmlContent,
         string basePathPrefix,
-        out IReadOnlyList<WebDavResourceEntry> entries)
+        out IReadOnlyList<WebDavResourceEntry> entries) =>
+        TryParseMultistatus(xmlContent, basePathPrefix, out entries, out _);
+
+    internal static bool TryParseMultistatus(
+        string xmlContent,
+        string basePathPrefix,
+        out IReadOnlyList<WebDavResourceEntry> entries,
+        out IReadOnlyList<WebDavFailedResource> failedResources)
     {
         entries = Array.Empty<WebDavResourceEntry>();
+        failedResources = Array.Empty<WebDavFailedResource>();
         if (string.IsNullOrWhiteSpace(xmlContent))
         {
             return false;
@@ -867,16 +895,18 @@ internal sealed class WebDavClient : IDisposable
             return false;
         }
 
-        entries = ParseMultistatusDocument(doc, basePathPrefix);
+        (entries, failedResources) = ParseMultistatusDocument(doc, basePathPrefix);
         return true;
     }
 
     internal static IReadOnlyList<WebDavResourceEntry> ParseMultistatus(string xmlContent, string basePathPrefix) =>
         TryParseMultistatus(xmlContent, basePathPrefix, out var entries) ? entries : Array.Empty<WebDavResourceEntry>();
 
-    private static IReadOnlyList<WebDavResourceEntry> ParseMultistatusDocument(XDocument doc, string basePathPrefix)
+    private static (IReadOnlyList<WebDavResourceEntry> Entries, IReadOnlyList<WebDavFailedResource> FailedResources)
+        ParseMultistatusDocument(XDocument doc, string basePathPrefix)
     {
         var results = new List<WebDavResourceEntry>();
+        var failures = new List<WebDavFailedResource>();
         var responseElements = doc.Descendants().Where(e => e.Name.LocalName.Equals("response", StringComparison.OrdinalIgnoreCase));
 
         foreach (var respEl in responseElements)
@@ -890,16 +920,24 @@ internal sealed class WebDavClient : IDisposable
                 continue;
             }
 
+            var hrefPath = ExtractDecodedPathFromHref(hrefRaw);
+            var relativeRemotePath = StripBasePrefix(hrefPath, basePathPrefix);
+
             // Honor resource-level <status> (e.g. HTTP/1.1 403 Forbidden or 404 Not Found).
             var resourceStatusText = respEl.Elements()
                 .FirstOrDefault(e => e.Name.LocalName.Equals("status", StringComparison.OrdinalIgnoreCase))
-                ?.Value;
-            if (!string.IsNullOrWhiteSpace(resourceStatusText) &&
-                (!TryParseHttpStatusCode(resourceStatusText, out var resourceStatusCode) ||
-                 (int)resourceStatusCode < 200 ||
-                 (int)resourceStatusCode >= 300))
+                ?.Value?.Trim();
+            if (!string.IsNullOrWhiteSpace(resourceStatusText))
             {
-                continue;
+                var parsed = TryParseHttpStatusCode(resourceStatusText, out var resourceStatusCode);
+                if (!parsed || (int)resourceStatusCode < 200 || (int)resourceStatusCode >= 300)
+                {
+                    failures.Add(new WebDavFailedResource(
+                        relativeRemotePath,
+                        parsed ? resourceStatusCode : HttpStatusCode.InternalServerError,
+                        resourceStatusText));
+                    continue;
+                }
             }
 
             // Require a 2xx propstat block; do not fall back to failed propstats (e.g. 403 Forbidden).
@@ -909,31 +947,45 @@ internal sealed class WebDavClient : IDisposable
                 .ToList();
 
             XElement? okProp = null;
+            HttpStatusCode? firstFailedCode = null;
+            string? firstFailedStatusText = null;
             foreach (var ps in propstats)
             {
                 var statusText = ps.Elements()
                     .FirstOrDefault(e => e.Name.LocalName.Equals("status", StringComparison.OrdinalIgnoreCase))
-                    ?.Value ?? string.Empty;
+                    ?.Value?.Trim() ?? string.Empty;
 
-                if (TryParseHttpStatusCode(statusText, out var psCode) &&
-                    (int)psCode >= 200 &&
-                    (int)psCode < 300)
+                if (TryParseHttpStatusCode(statusText, out var psCode))
                 {
-                    okProp = ps.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("prop", StringComparison.OrdinalIgnoreCase));
-                    if (okProp is not null)
+                    if ((int)psCode >= 200 && (int)psCode < 300)
                     {
-                        break;
+                        okProp = ps.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("prop", StringComparison.OrdinalIgnoreCase));
+                        if (okProp is not null)
+                        {
+                            break;
+                        }
                     }
+                    else if (firstFailedCode is null)
+                    {
+                        firstFailedCode = psCode;
+                        firstFailedStatusText = statusText;
+                    }
+                }
+                else if (firstFailedCode is null && !string.IsNullOrWhiteSpace(statusText))
+                {
+                    firstFailedCode = HttpStatusCode.InternalServerError;
+                    firstFailedStatusText = statusText;
                 }
             }
 
             if (okProp is null)
             {
+                failures.Add(new WebDavFailedResource(
+                    relativeRemotePath,
+                    firstFailedCode ?? HttpStatusCode.InternalServerError,
+                    firstFailedStatusText ?? "missing 2xx propstat"));
                 continue;
             }
-
-            var hrefPath = ExtractDecodedPathFromHref(hrefRaw);
-            var relativeRemotePath = StripBasePrefix(hrefPath, basePathPrefix);
 
             var resourceTypeEl = okProp?.Elements()
                 .FirstOrDefault(e => e.Name.LocalName.Equals("resourcetype", StringComparison.OrdinalIgnoreCase));
@@ -1006,7 +1058,7 @@ internal sealed class WebDavClient : IDisposable
             });
         }
 
-        return results;
+        return (results, failures);
     }
 
     private static string ExtractDecodedPathFromHref(string href)
