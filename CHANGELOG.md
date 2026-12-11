@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-11
+
+### Added
+
+- Added in-app OAuth sign-in and automatic mounting for Baidu Netdisk, Aliyun Drive, and OneDrive directly inside Filer, with automatic local service initialization, saved auto-reconnect, and automatic cleanup of local account records when removing a managed cloud drive (#74).
+
+### Changed
+
+- Simplified the cloud mount flow by hiding the standalone built-in gateway entry, manual service controls, admin password handoff, and underlying transport labels for managed cloud drives (#74).
+
 ## [1.1.1] - 2026-12-11
 
 ### Added
@@ -79,7 +89,8 @@ First stable release of **Filer** — a macOS Finder-inspired unified file manag
 - Reorganized the repository into `frontend/` and `backend/` managed by `Filer.sln`, consuming `NfsSharp.Client` via NuGet instead of embedded source projects.
 - Converged v1.0 UI scope by hiding unimplemented Cloud / Object Storage mount tabs, Windows drive-letter placeholders, and in-memory-only cloud share toggles, and ensuring all keyboard shortcuts (`Enter`, `Space`, `F2`, `Del`, `Shift+Del`, `Ctrl+C/X/V/F/I/B/T`, `Esc`, `←/→`) and context menu actions map to real operations.
 
-[Unreleased]: https://github.com/GaTTGeng/Filer/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/GaTTGeng/Filer/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/GaTTGeng/Filer/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/GaTTGeng/Filer/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/GaTTGeng/Filer/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/GaTTGeng/Filer/compare/v1.0.1...v1.0.2
