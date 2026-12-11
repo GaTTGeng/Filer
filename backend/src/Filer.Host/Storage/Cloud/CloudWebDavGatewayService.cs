@@ -519,7 +519,7 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
                 addition["order_by"] = "name";
                 addition["order_direction"] = "asc";
                 addition["upload_thread"] = "3";
-                addition["upload_timeout"] = "60";
+                addition["upload_timeout"] = 60;
                 addition["use_dynamic_upload_api"] = true;
                 break;
         }
