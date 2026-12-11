@@ -3484,7 +3484,7 @@ export const App: React.FC = () => {
   const handleOpenReleasePage = useCallback(
     (url?: string) => {
       void filerApi.updates.openReleasePage(url).catch((err: unknown) => {
-        showToast(err instanceof Error ? err.message : '打开 GitHub Release 页面失败');
+        showToast(err instanceof Error ? err.message : '打开 Release 页面失败');
       });
     },
     [showToast]

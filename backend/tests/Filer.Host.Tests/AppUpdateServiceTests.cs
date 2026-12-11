@@ -267,6 +267,222 @@ public sealed class AppUpdateServiceTests : IDisposable
         var validUrl = "https://github.com/GaTTGeng/Filer/releases/tag/v1.2.0";
         Assert.Equal(validUrl, service.OpenReleasePage(validUrl));
         Assert.Equal(validUrl, env.OpenedUrl);
+
+        // Valid Tencent Cloud domestic mirror release URL is also opened directly
+        var domesticUrl = "http://124.222.25.118:8081/filer/updates/releases/tag/v1.2.0";
+        Assert.Equal(domesticUrl, service.OpenReleasePage(domesticUrl));
+        Assert.Equal(domesticUrl, env.OpenedUrl);
+    }
+
+    [Fact]
+    public void DefaultLatestReleaseUrls_PrioritizesDomesticEndpointBeforeGitHub()
+    {
+        Assert.Equal(2, AppUpdateService.DefaultLatestReleaseUrls.Count);
+        Assert.Equal(AppUpdateService.DefaultDomesticLatestReleaseUrl, AppUpdateService.DefaultLatestReleaseUrls[0]);
+        Assert.Equal(AppUpdateService.DefaultGitHubLatestReleaseUrl, AppUpdateService.DefaultLatestReleaseUrls[1]);
+    }
+
+    [Fact]
+    public async Task CheckForUpdates_PrefersPrimaryEndpoint_AndFallsBackWhenPrimaryFails()
+    {
+        var store = AppConfigStore.CreateInMemory();
+        var env = new FakeUpdateEnvironment("1.0.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var installerBytes = Encoding.UTF8.GetBytes("multi-endpoint-installer-v1.2.0");
+        var sha256 = Convert.ToHexString(SHA256.HashData(installerBytes)).ToLowerInvariant();
+        var sumsContent = $"{sha256}  Filer-1.2.0-win-x64-setup.exe\n";
+
+        var primaryAvailable = true;
+        var requestedUrls = new List<string>();
+
+        using var httpClient = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            var url = req.RequestUri?.ToString() ?? string.Empty;
+            requestedUrls.Add(url);
+
+            if (url.StartsWith("http://primary.mirror.test/", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!primaryAvailable)
+                {
+                    throw new HttpRequestException("primary mirror unreachable");
+                }
+
+                var json = BuildReleaseJson("v1.2.0", "http://primary.mirror.test/filer/updates", installerBytes.Length, sumsContent.Length);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (url.StartsWith("https://api.github.com/", StringComparison.OrdinalIgnoreCase))
+            {
+                var json = BuildReleaseJson("v1.2.0", "https://github.com/GaTTGeng/Filer", installerBytes.Length, sumsContent.Length);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var endpoints = new[]
+        {
+            "http://primary.mirror.test/filer/updates/releases/latest",
+            "https://api.github.com/repos/GaTTGeng/Filer/releases/latest",
+        };
+        using var service = new AppUpdateService(store, env, httpClient, latestReleaseUrls: endpoints);
+
+        // 1. Primary healthy -> uses primary without contacting GitHub
+        var primaryCheck = await service.CheckForUpdatesAsync();
+        Assert.True(primaryCheck.UpdateAvailable);
+        Assert.Equal("1.2.0", primaryCheck.Release?.Version);
+        Assert.Single(requestedUrls);
+        Assert.StartsWith("http://primary.mirror.test/", primaryCheck.Release?.InstallerAsset?.DownloadUrl);
+
+        // 2. Primary unreachable -> automatically falls back to GitHub
+        requestedUrls.Clear();
+        primaryAvailable = false;
+        var fallbackCheck = await service.CheckForUpdatesAsync();
+        Assert.True(fallbackCheck.UpdateAvailable);
+        Assert.Null(fallbackCheck.Error);
+        Assert.Equal("1.2.0", fallbackCheck.Release?.Version);
+        Assert.Equal(2, requestedUrls.Count);
+        Assert.StartsWith("https://github.com/GaTTGeng/Filer/", fallbackCheck.Release?.InstallerAsset?.DownloadUrl);
+    }
+
+    [Fact]
+    public async Task DownloadUpdate_FallsBackToSecondaryEndpoint_WhenPrimaryAssetDownloadFails()
+    {
+        var store = AppConfigStore.CreateInMemory();
+        var env = new FakeUpdateEnvironment("1.0.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var installerBytes = Encoding.UTF8.GetBytes("fallback-download-binary-payload-v1.2.0");
+        var sha256 = Convert.ToHexString(SHA256.HashData(installerBytes)).ToLowerInvariant();
+        var sumsContent = $"{sha256}  Filer-1.2.0-win-x64-setup.exe\n";
+
+        using var httpClient = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            var url = req.RequestUri?.ToString() ?? string.Empty;
+
+            // Primary metadata check succeeds, but primary asset download returns 503
+            if (url.Equals("http://primary.mirror.test/filer/updates/releases/latest", StringComparison.OrdinalIgnoreCase))
+            {
+                var json = BuildReleaseJson("v1.2.0", "http://primary.mirror.test/filer/updates", installerBytes.Length, sumsContent.Length);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (url.StartsWith("http://primary.mirror.test/filer/updates/releases/download/", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            }
+
+            // Secondary metadata & asset downloads succeed
+            if (url.Equals("https://api.github.com/repos/GaTTGeng/Filer/releases/latest", StringComparison.OrdinalIgnoreCase))
+            {
+                var json = BuildReleaseJson("v1.2.0", "https://github.com/GaTTGeng/Filer", installerBytes.Length, sumsContent.Length);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (url.EndsWith("/SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(sumsContent, Encoding.UTF8, "text/plain"),
+                };
+            }
+
+            if (url.EndsWith("/Filer-1.2.0-win-x64-setup.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(installerBytes),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var endpoints = new[]
+        {
+            "http://primary.mirror.test/filer/updates/releases/latest",
+            "https://api.github.com/repos/GaTTGeng/Filer/releases/latest",
+        };
+        using var service = new AppUpdateService(store, env, httpClient, latestReleaseUrls: endpoints);
+
+        var check = await service.CheckForUpdatesAsync();
+        Assert.True(check.UpdateAvailable);
+
+        var downloaded = await service.DownloadUpdateAsync("1.2.0");
+        Assert.True(downloaded.Verified);
+        Assert.Equal(sha256, downloaded.Sha256);
+        Assert.True(File.Exists(downloaded.FilePath));
+        Assert.Equal(UpdateProgressPhases.Ready, service.GetStatus().Progress.Phase);
+    }
+
+    [Fact]
+    public async Task DownloadUpdate_AbortsWithoutFallback_WhenPrimaryFailsSha256IntegrityCheck()
+    {
+        var store = AppConfigStore.CreateInMemory();
+        var env = new FakeUpdateEnvironment("1.0.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var validBytes = Encoding.UTF8.GetBytes("authentic-installer-bytes");
+        var tamperedBytes = Encoding.UTF8.GetBytes("tampered-installer-bytes!");
+        var expectedSha256 = Convert.ToHexString(SHA256.HashData(validBytes)).ToLowerInvariant();
+        var sumsContent = $"{expectedSha256}  Filer-1.2.0-win-x64-setup.exe\n";
+        var secondaryCalled = false;
+
+        using var httpClient = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            var url = req.RequestUri?.ToString() ?? string.Empty;
+            if (url.StartsWith("https://api.github.com/", StringComparison.OrdinalIgnoreCase))
+            {
+                secondaryCalled = true;
+            }
+
+            if (url.Equals("http://primary.mirror.test/filer/updates/releases/latest", StringComparison.OrdinalIgnoreCase))
+            {
+                var json = BuildReleaseJson("v1.2.0", "http://primary.mirror.test/filer/updates", validBytes.Length, sumsContent.Length);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json"),
+                };
+            }
+
+            if (url.EndsWith("/SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(sumsContent, Encoding.UTF8, "text/plain"),
+                };
+            }
+
+            if (url.EndsWith("/Filer-1.2.0-win-x64-setup.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(tamperedBytes),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var endpoints = new[]
+        {
+            "http://primary.mirror.test/filer/updates/releases/latest",
+            "https://api.github.com/repos/GaTTGeng/Filer/releases/latest",
+        };
+        using var service = new AppUpdateService(store, env, httpClient, latestReleaseUrls: endpoints);
+
+        await service.CheckForUpdatesAsync();
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => service.DownloadUpdateAsync("1.2.0"));
+        Assert.Contains("SHA256", ex.Message);
+        Assert.False(secondaryCalled);
+        Assert.Empty(Directory.GetFiles(env.UpdatesCacheDirectory));
     }
 
     [Fact]
@@ -307,6 +523,50 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.Null(configResp.Error);
         Assert.False(store.GetSnapshot().Updates.AutoCheckOnStartup);
         Assert.Equal("1.3.0", store.GetSnapshot().Updates.SkippedVersion);
+    }
+
+    private static string BuildReleaseJson(
+        string tagName,
+        string baseUrl,
+        int installerSize,
+        int sumsSize)
+    {
+        var version = tagName.TrimStart('v', 'V');
+        var installerName = $"Filer-{version}-win-x64-setup.exe";
+        var portableName = $"Filer-{version}-win-x64-portable.zip";
+        var trimmedBase = baseUrl.TrimEnd('/');
+
+        return JsonSerializer.Serialize(new
+        {
+            tag_name = tagName,
+            name = $"Filer {tagName}",
+            body = $"## Release {tagName}",
+            html_url = $"{trimmedBase}/releases/tag/{tagName}",
+            draft = false,
+            prerelease = false,
+            published_at = DateTimeOffset.UtcNow,
+            assets = new object[]
+            {
+                new
+                {
+                    name = installerName,
+                    size = installerSize,
+                    browser_download_url = $"{trimmedBase}/releases/download/{tagName}/{installerName}",
+                },
+                new
+                {
+                    name = portableName,
+                    size = 1024,
+                    browser_download_url = $"{trimmedBase}/releases/download/{tagName}/{portableName}",
+                },
+                new
+                {
+                    name = "SHA256SUMS.txt",
+                    size = sumsSize,
+                    browser_download_url = $"{trimmedBase}/releases/download/{tagName}/SHA256SUMS.txt",
+                },
+            },
+        });
     }
 
     private static StubHttpMessageHandler CreateMockReleaseHandler(
