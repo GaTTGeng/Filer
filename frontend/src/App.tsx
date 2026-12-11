@@ -268,10 +268,22 @@ export const App: React.FC = () => {
     nfs: false,
   });
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [isCompactInspectorViewport, setIsCompactInspectorViewport] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth < 1080
+  );
   const [darkMode, setDarkMode] = useState(false);
   const [restoreTabsOnStartup, setRestoreTabsOnStartup] = useState(true);
   const [rememberWindowBounds, setRememberWindowBounds] = useState(true);
   const [isMaximized, setIsMaximized] = useState(!isDesktopHost);
+
+  useEffect(() => {
+    const handleResize = () => {
+      setIsCompactInspectorViewport(window.innerWidth < 1080);
+    };
+    handleResize();
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
 
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [draggingIds, setDraggingIds] = useState<string[]>([]);
@@ -3293,7 +3305,7 @@ export const App: React.FC = () => {
           />
 
           {/* Content Area + Optional Right Inspector */}
-          <div className="flex-1 min-h-0 flex overflow-hidden">
+          <div className="relative flex-1 min-h-0 flex overflow-hidden">
             <FileViews
               viewMode={viewMode}
               items={displayedItems}
@@ -3368,6 +3380,7 @@ export const App: React.FC = () => {
                 posixUpdating={Boolean(
                   selectedNodes.length === 1 && posixUpdatingNodeId === selectedNodes[0].id
                 )}
+                overlay={isCompactInspectorViewport}
                 onClose={() => setInspectorOpen(false)}
                 onToggleStar={handleToggleStar}
                 onUpdatePosixBit={handleUpdatePosixBit}

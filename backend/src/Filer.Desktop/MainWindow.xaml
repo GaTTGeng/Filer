@@ -14,15 +14,20 @@
         ResizeMode="CanResize"
         Background="#F8F9FA">
     <shell:WindowChrome.WindowChrome>
-        <shell:WindowChrome CaptionHeight="0"
+        <shell:WindowChrome x:Name="MainWindowChrome"
+                            CaptionHeight="0"
                             ResizeBorderThickness="6"
                             GlassFrameThickness="0"
                             CornerRadius="0"
                             UseAeroCaptionButtons="False" />
     </shell:WindowChrome.WindowChrome>
 
-    <Grid>
+    <Border x:Name="RootFrameBorder"
+            BorderThickness="1"
+            BorderBrush="#24000000"
+            Padding="4"
+            Background="Transparent">
         <wv2:WebView2 x:Name="WebView"
                       DefaultBackgroundColor="Transparent" />
-    </Grid>
+    </Border>
 </Window>

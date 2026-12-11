@@ -463,7 +463,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
               : '无法加载目录内容';
 
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517]">
+      <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517]">
         <div
           className={`w-14 h-14 rounded-2xl flex items-center justify-center mb-4 ${
             isPermission
@@ -561,7 +561,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   if (loading && items.length === 0) {
     if (isSearching) {
       return (
-        <div className="flex-1 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517]">
+        <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517]">
           <Loader2 className="w-7 h-7 text-[#007AFF] dark:text-[#409CFF] animate-spin mb-3" />
           <p className="text-[13.5px] font-medium text-neutral-800 dark:text-neutral-200">
             正在异步搜索「{searchQuery.trim()}」...
@@ -575,7 +575,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
     if (viewMode === 'icons') {
       return (
-        <div className="flex-1 p-5 bg-white dark:bg-[#141517] overflow-hidden select-none">
+        <div className="flex-1 min-w-0 p-5 bg-white dark:bg-[#141517] overflow-hidden select-none">
           <div className="grid grid-cols-[repeat(auto-fill,minmax(122px,1fr))] gap-x-3 gap-y-4">
             {Array.from({ length: 12 }).map((_, i) => (
               <div key={i} className="flex flex-col items-center gap-2 p-2.5">
@@ -589,7 +589,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
     }
 
     return (
-      <div className="flex-1 bg-white dark:bg-[#141517] overflow-hidden select-none">
+      <div className="flex-1 min-w-0 bg-white dark:bg-[#141517] overflow-hidden select-none">
         <div className="px-4 py-2.5 border-b border-neutral-200/80 dark:border-white/[0.07] flex items-center gap-2 text-[12px] text-neutral-400 dark:text-neutral-500">
           <Loader2 className="w-3.5 h-3.5 animate-spin text-[#007AFF] dark:text-[#409CFF]" />
           <span>正在加载目录内容...</span>
@@ -623,7 +623,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
         onDragOver={handleCanvasDragOver}
         onDragLeave={handleCanvasDragLeave}
         onDrop={handleCanvasDrop}
-        className={`flex-1 flex flex-col items-center justify-center p-10 text-center select-none transition-colors ${
+        className={`flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none transition-colors ${
           dragOverCanvas
             ? 'bg-[#007AFF]/[0.05] ring-2 ring-inset ring-[#007AFF]/50'
             : 'bg-white dark:bg-[#141517]'
@@ -862,7 +862,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
             }`}
           >
             {/* Name */}
-            <td className="pl-3 pr-3 py-1">
+            <td className="pl-3 pr-3 py-1 overflow-hidden">
               <div
                 className="flex items-center gap-2 min-w-0"
                 style={{ paddingLeft: `${depth * 18}px` }}
@@ -877,7 +877,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                         [node.id]: !prev[node.id],
                       }));
                     }}
-                    className={`w-4 h-4 flex items-center justify-center rounded cursor-pointer ${
+                    className={`w-4 h-4 shrink-0 flex items-center justify-center rounded cursor-pointer ${
                       selected
                         ? 'text-white/90 hover:bg-white/20'
                         : 'text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200'
@@ -898,7 +898,9 @@ export const FileViews: React.FC<FileViewsProps> = ({
                 {renamingId === node.id ? (
                   renderRenameInput(node)
                 ) : (
-                  <span className="truncate font-normal">{node.name}</span>
+                  <span className="truncate font-normal" title={node.name}>
+                    {node.name}
+                  </span>
                 )}
 
                 {node.kind === 'symlink' && node.symlinkTarget && (
@@ -915,7 +917,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
             {/* Modified */}
             <td
-              className={`px-3 py-1 whitespace-nowrap font-mono-tabular text-[12px] ${
+              className={`px-3 py-1 whitespace-nowrap truncate font-mono-tabular text-[12px] hidden @[500px]:table-cell ${
                 selected ? 'text-white/90' : 'text-neutral-500 dark:text-neutral-400'
               }`}
             >
@@ -924,7 +926,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
             {/* Size */}
             <td
-              className={`px-3 py-1 whitespace-nowrap text-right font-mono-tabular text-[12px] ${
+              className={`px-3 py-1 whitespace-nowrap truncate text-right font-mono-tabular text-[12px] ${
                 selected ? 'text-white/90' : 'text-neutral-500 dark:text-neutral-400'
               }`}
             >
@@ -933,7 +935,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
             {/* Kind */}
             <td
-              className={`px-3 py-1 whitespace-nowrap text-[12px] ${
+              className={`px-3 py-1 whitespace-nowrap truncate text-[12px] hidden @[640px]:table-cell ${
                 selected ? 'text-white/90' : 'text-neutral-500 dark:text-neutral-400'
               }`}
             >
@@ -942,7 +944,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
             {/* Storage / POSIX */}
             <td
-              className={`pl-3 pr-4 py-1 whitespace-nowrap text-[12px] font-mono-tabular hidden lg:table-cell ${
+              className={`pl-3 pr-4 py-1 whitespace-nowrap truncate text-[12px] font-mono-tabular hidden @[840px]:table-cell ${
                 selected ? 'text-white/90' : 'text-neutral-500 dark:text-neutral-400'
               }`}
             >
@@ -956,7 +958,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
     };
 
     return (
-      <div className="flex-1 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
         {TrashBanner}
         <div
           ref={marqueeContainerRef}
@@ -966,13 +968,13 @@ export const FileViews: React.FC<FileViewsProps> = ({
           onDragOver={handleCanvasDragOver}
           onDragLeave={handleCanvasDragLeave}
           onDrop={handleCanvasDrop}
-          className={`relative flex-1 overflow-auto pb-28 transition-colors ${
+          className={`@container relative flex-1 min-w-0 overflow-auto pb-28 transition-colors ${
             dragOverCanvas && !dragOverFolderId
               ? 'bg-[#007AFF]/[0.035] ring-2 ring-inset ring-[#007AFF]/45'
               : ''
           }`}
         >
-          <table className="w-full border-collapse text-left">
+          <table className="w-full min-w-[340px] table-fixed border-collapse text-left">
             <thead
               onClick={(e) => e.stopPropagation()}
               className="sticky top-0 z-10 bg-[#F8F9FA]/95 dark:bg-[#1B1C20]/95 backdrop-blur-md border-b border-neutral-200/90 dark:border-white/[0.08] text-[11.5px] font-medium text-neutral-500 dark:text-neutral-400 select-none"
@@ -991,7 +993,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                 </th>
                 <th
                   onClick={() => onSortChange('modifiedAt')}
-                  className={`px-3 py-2 font-medium w-[155px] cursor-pointer hover:text-neutral-900 dark:hover:text-white transition-colors ${
+                  className={`px-3 py-2 font-medium hidden @[500px]:table-cell w-[148px] cursor-pointer hover:text-neutral-900 dark:hover:text-white transition-colors ${
                     sortField === 'modifiedAt' ? 'text-neutral-900 dark:text-white' : ''
                   }`}
                 >
@@ -1002,7 +1004,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                 </th>
                 <th
                   onClick={() => onSortChange('size')}
-                  className={`px-3 py-2 font-medium text-right w-[100px] cursor-pointer hover:text-neutral-900 dark:hover:text-white transition-colors ${
+                  className={`px-3 py-2 font-medium text-right w-[92px] cursor-pointer hover:text-neutral-900 dark:hover:text-white transition-colors ${
                     sortField === 'size' ? 'text-neutral-900 dark:text-white' : ''
                   }`}
                 >
@@ -1013,7 +1015,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                 </th>
                 <th
                   onClick={() => onSortChange('kind')}
-                  className={`px-3 py-2 font-medium w-[135px] cursor-pointer hover:text-neutral-900 dark:hover:text-white transition-colors ${
+                  className={`px-3 py-2 font-medium hidden @[640px]:table-cell w-[124px] cursor-pointer hover:text-neutral-900 dark:hover:text-white transition-colors ${
                     sortField === 'kind' ? 'text-neutral-900 dark:text-white' : ''
                   }`}
                 >
@@ -1022,7 +1024,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                     <SortArrow field="kind" />
                   </span>
                 </th>
-                <th className="pl-3 pr-4 py-2 font-medium hidden lg:table-cell w-[210px]">
+                <th className="pl-3 pr-4 py-2 font-medium hidden @[840px]:table-cell w-[196px]">
                   存储 / 权限
                 </th>
               </tr>
@@ -1051,7 +1053,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   // ================= 2. ICON GRID VIEW =================
   if (viewMode === 'icons') {
     return (
-      <div className="flex-1 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
         {TrashBanner}
         <div
           ref={marqueeContainerRef}
@@ -1240,11 +1242,11 @@ export const FileViews: React.FC<FileViewsProps> = ({
         : undefined;
 
     return (
-      <div className="flex-1 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
         {TrashBanner}
         <div
           ref={columnsContainerRef}
-          className="flex-1 flex overflow-x-auto overflow-y-hidden divide-x divide-neutral-200/85 dark:divide-white/[0.08]"
+          className="flex-1 min-w-0 flex overflow-x-auto overflow-y-hidden divide-x divide-neutral-200/85 dark:divide-white/[0.08]"
           onContextMenu={(e) => onContextMenu(e, null)}
         >
           {columns.map((col, colIdx) => {
@@ -1460,13 +1462,13 @@ export const FileViews: React.FC<FileViewsProps> = ({
   const activeGalleryNode = items.find((i) => i.id === selectedIds[0]) ?? items[0];
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
+    <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
       {TrashBanner}
       <div
         onDragOver={handleCanvasDragOver}
         onDragLeave={handleCanvasDragLeave}
         onDrop={handleCanvasDrop}
-        className={`flex-1 min-h-0 flex flex-col items-center justify-center p-6 overflow-hidden transition-colors ${
+        className={`flex-1 min-w-0 min-h-0 flex flex-col items-center justify-center p-6 overflow-hidden transition-colors ${
           dragOverCanvas
             ? 'bg-[#007AFF]/[0.04] ring-2 ring-inset ring-[#007AFF]/45'
             : 'bg-[#F8F9FA] dark:bg-[#111214]'
@@ -1474,7 +1476,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
         onContextMenu={(e) => onContextMenu(e, activeGalleryNode?.id ?? null)}
       >
         {activeGalleryNode && (
-          <div className="w-full max-w-3xl h-full flex flex-col items-center justify-center">
+          <div className="w-full max-w-3xl h-full min-w-0 flex flex-col items-center justify-center">
             {activeGalleryNode.imageUrl ? (
               <div className="relative max-h-[68%] rounded-xl overflow-hidden shadow-md ring-1 ring-black/10 dark:ring-white/10 bg-neutral-200 dark:bg-neutral-900">
                 <img
@@ -1500,9 +1502,9 @@ export const FileViews: React.FC<FileViewsProps> = ({
               </div>
             )}
 
-            <div className="mt-4 flex flex-col items-center text-center">
-              <div className="flex items-center gap-2">
-                <h2 className="text-[15px] font-semibold text-neutral-900 dark:text-white">
+            <div className="mt-4 max-w-full flex flex-col items-center text-center">
+              <div className="flex items-center gap-2 max-w-full">
+                <h2 className="text-[15px] font-semibold text-neutral-900 dark:text-white break-all">
                   {activeGalleryNode.name}
                 </h2>
               </div>
