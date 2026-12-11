@@ -78,6 +78,35 @@ public sealed class AppUpdateServiceTests : IDisposable
     }
 
     [Fact]
+    public void DefaultUpdateEnvironment_DetectsScopeFromMetadataAndRegistryInCustomDirectory()
+    {
+        var customDir = Path.Combine(_tempDir, "custom-apps", "Filer");
+        Directory.CreateDirectory(customDir);
+        File.WriteAllText(Path.Combine(customDir, "unins000.exe"), "stub");
+
+        // 1. Metadata file (install-scope.txt) takes precedence for custom all-users directory
+        File.WriteAllText(Path.Combine(customDir, DefaultUpdateEnvironment.InstallScopeMetadataFileName), "machine");
+        var envFromMetadata = new DefaultUpdateEnvironment(
+            currentVersion: "1.0.1",
+            installDirectory: customDir,
+            updatesCacheDirectory: Path.Combine(_tempDir, "cache"));
+        var infoFromMetadata = envFromMetadata.DetectInstallation();
+        Assert.Equal(UpdateInstallKinds.Installed, infoFromMetadata.InstallKind);
+        Assert.Equal(UpdateInstallScopes.Machine, infoFromMetadata.InstallScope);
+
+        // 2. Without metadata file (e.g. v1.0.x install), falls back to registry scope resolver
+        File.Delete(Path.Combine(customDir, DefaultUpdateEnvironment.InstallScopeMetadataFileName));
+        var envFromRegistry = new DefaultUpdateEnvironment(
+            currentVersion: "1.0.1",
+            installDirectory: customDir,
+            updatesCacheDirectory: Path.Combine(_tempDir, "cache"),
+            registryScopeResolver: _ => UpdateInstallScopes.Machine);
+        var infoFromRegistry = envFromRegistry.DetectInstallation();
+        Assert.Equal(UpdateInstallKinds.Installed, infoFromRegistry.InstallKind);
+        Assert.Equal(UpdateInstallScopes.Machine, infoFromRegistry.InstallScope);
+    }
+
+    [Fact]
     public async Task CheckForUpdates_DetectsNewerVersionAndRespectsSkippedVersion()
     {
         var configPath = Path.Combine(_tempDir, "config.json");

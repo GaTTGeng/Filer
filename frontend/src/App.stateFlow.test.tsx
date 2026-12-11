@@ -769,4 +769,99 @@ describe('App core state flows', () => {
       expect(updateUpdatesConfigMock).toHaveBeenCalledWith({ skippedVersion: '1.1.0' });
     });
   });
+
+  it('shows Download button instead of Install when a newer release supersedes a previously downloaded version', async () => {
+    updateCheckMock
+      .mockResolvedValueOnce({
+        currentVersion: '1.0.1',
+        installKind: 'installed',
+        installScope: 'user',
+        updateAvailable: true,
+        isSkipped: false,
+        checkedAtUtc: '2026-12-10T10:00:00Z',
+        release: {
+          tagName: 'v1.1.0',
+          version: '1.1.0',
+          name: 'Filer v1.1.0',
+          releaseNotes: 'Release 1.1.0',
+          htmlUrl: 'https://github.com/GaTTGeng/Filer/releases/tag/v1.1.0',
+          installerAsset: {
+            name: 'Filer-1.1.0-win-x64-setup.exe',
+            downloadUrl: 'https://example.invalid/1.1.0.exe',
+            sizeBytes: 20 * 1024 * 1024,
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        currentVersion: '1.0.1',
+        installKind: 'installed',
+        installScope: 'user',
+        updateAvailable: true,
+        isSkipped: false,
+        checkedAtUtc: '2026-12-10T11:00:00Z',
+        release: {
+          tagName: 'v1.2.0',
+          version: '1.2.0',
+          name: 'Filer v1.2.0',
+          releaseNotes: 'Release 1.2.0',
+          htmlUrl: 'https://github.com/GaTTGeng/Filer/releases/tag/v1.2.0',
+          installerAsset: {
+            name: 'Filer-1.2.0-win-x64-setup.exe',
+            downloadUrl: 'https://example.invalid/1.2.0.exe',
+            sizeBytes: 22 * 1024 * 1024,
+          },
+        },
+      });
+
+    updateDownloadMock.mockImplementation(async () => {
+      for (const listener of listeners.updateProgress) {
+        listener({
+          version: '1.1.0',
+          phase: 'ready',
+          bytesReceived: 20 * 1024 * 1024,
+          totalBytes: 20 * 1024 * 1024,
+          percent: 100,
+          downloadedFilePath: 'C:\\updates\\Filer-1.1.0-win-x64-setup.exe',
+          sha256Verified: true,
+        });
+      }
+      return {
+        version: '1.1.0',
+        filePath: 'C:\\updates\\Filer-1.1.0-win-x64-setup.exe',
+        sizeBytes: 20 * 1024 * 1024,
+        sha256: 'abc',
+        verified: true,
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // Check and download v1.1.0, then postpone installation
+    fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+    fireEvent.click(screen.getByText('检查更新'));
+    await waitFor(() => {
+      expect(screen.getByText('发现新版本 v1.1.0')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '下载更新' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '立即安装并重启' })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '稍后提醒' }));
+
+    // Re-check later when v1.2.0 is published: must offer "下载更新", NOT "立即安装并重启"
+    fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+    fireEvent.click(screen.getByText('查看新版本 v1.1.0'));
+
+    await waitFor(() => {
+      expect(screen.getByText('发现新版本 v1.2.0')).toBeTruthy();
+    });
+    expect(screen.getByRole('button', { name: '下载更新' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
+  });
 });

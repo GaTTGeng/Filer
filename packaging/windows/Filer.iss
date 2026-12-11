@@ -71,6 +71,7 @@ Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall; Check: ShouldLaunc
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\dist"
+Type: files; Name: "{app}\install-scope.txt"
 
 [Code]
 const
@@ -113,15 +114,25 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ErrorCode: Integer;
+  ScopeValue: AnsiString;
 begin
-  if (CurStep = ssPostInstall) and (not WizardSilent) and (not IsWebView2RuntimeInstalled()) then
+  if CurStep = ssPostInstall then
   begin
-    if MsgBox(
-      'Filer requires Microsoft Edge WebView2 Runtime, which was not detected on this machine.' + #13#10 + #13#10 +
-      'Would you like to open the official Microsoft WebView2 Runtime download page now?',
-      mbConfirmation, MB_YESNO) = IDYES then
+    if IsAdminInstallMode then
+      ScopeValue := 'machine'
+    else
+      ScopeValue := 'user';
+    SaveStringToFile(ExpandConstant('{app}\install-scope.txt'), ScopeValue, False);
+
+    if (not WizardSilent) and (not IsWebView2RuntimeInstalled()) then
     begin
-      ShellExec('open', WebView2DownloadUrl, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+      if MsgBox(
+        'Filer requires Microsoft Edge WebView2 Runtime, which was not detected on this machine.' + #13#10 + #13#10 +
+        'Would you like to open the official Microsoft WebView2 Runtime download page now?',
+        mbConfirmation, MB_YESNO) = IDYES then
+      begin
+        ShellExec('open', WebView2DownloadUrl, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+      end;
     end;
   end;
 end;

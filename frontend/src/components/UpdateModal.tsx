@@ -62,14 +62,17 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const installKind = checkResult?.installKind ?? 'portable';
   const installScope = checkResult?.installScope ?? 'portable';
   const isInstalled = installKind === 'installed';
-  const phase = progress?.phase ?? 'idle';
+  const activeProgress =
+    release && progress?.version && progress.version === release.version ? progress : null;
+  const phase = activeProgress?.phase ?? 'idle';
   const isDownloading = phase === 'downloading' || phase === 'verifying';
   const isInstalling = phase === 'installing';
   const isReadyToInstall =
     hasUpdate &&
     isInstalled &&
     (phase === 'ready' || Boolean(checkResult?.downloadedFilePath));
-  const errorText = actionError || checkResult?.error || (phase === 'error' ? progress?.message : null);
+  const errorText =
+    actionError || checkResult?.error || (phase === 'error' ? activeProgress?.message : null);
 
   const installBadgeLabel = isInstalled
     ? installScope === 'machine'
@@ -198,14 +201,14 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       ) : (
                         <>
                           <Loader2 className="w-3.5 h-3.5 animate-spin text-[#007AFF]" />
-                          <span>{progress?.message || '正在处理更新...'}</span>
+                          <span>{activeProgress?.message || '正在处理更新...'}</span>
                         </>
                       )}
                     </span>
                     <span className="font-mono tabular-nums text-neutral-500 dark:text-neutral-400">
-                      {progress?.totalBytes
-                        ? `${formatBytes(progress.bytesReceived)} / ${formatBytes(progress.totalBytes)} (${Math.round(progress.percent)}%)`
-                        : `${Math.round(progress?.percent ?? (isReadyToInstall ? 100 : 0))}%`}
+                      {activeProgress?.totalBytes
+                        ? `${formatBytes(activeProgress.bytesReceived)} / ${formatBytes(activeProgress.totalBytes)} (${Math.round(activeProgress.percent)}%)`
+                        : `${Math.round(activeProgress?.percent ?? (isReadyToInstall ? 100 : 0))}%`}
                     </span>
                   </div>
                   <div className="h-1.5 w-full rounded-full bg-neutral-200 dark:bg-white/[0.1] overflow-hidden">
@@ -214,7 +217,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                         isReadyToInstall ? 'bg-emerald-500' : 'bg-[#007AFF]'
                       }`}
                       style={{
-                        width: `${Math.min(100, Math.max(0, isReadyToInstall ? 100 : (progress?.percent ?? 0)))}%`,
+                        width: `${Math.min(100, Math.max(0, isReadyToInstall ? 100 : (activeProgress?.percent ?? 0)))}%`,
                       }}
                     />
                   </div>

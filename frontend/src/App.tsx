@@ -3026,6 +3026,19 @@ export const App: React.FC = () => {
           setAppVersion(result.currentVersion);
         }
         setUpdateCheckResult(result);
+        setUpdateProgress((prev) => {
+          if (!prev || !result.release?.version) return prev;
+          if (
+            prev.version &&
+            prev.version !== result.release.version &&
+            prev.phase !== 'downloading' &&
+            prev.phase !== 'verifying' &&
+            prev.phase !== 'installing'
+          ) {
+            return null;
+          }
+          return prev;
+        });
       } catch (err: unknown) {
         setUpdateActionError(
           err instanceof Error ? err.message : '检查更新失败，请检查网络连接后重试。'
