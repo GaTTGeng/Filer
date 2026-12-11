@@ -1435,6 +1435,59 @@ public sealed class WebDavCloudStorageTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task WebDavClient_RejectsLiteralBackslashResourceNames_InsteadOfAliasing()
+    {
+        const string xmlWithBackslash =
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/dav/</D:href>
+                <D:propstat>
+                  <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/dav/a%5Cb.txt</D:href>
+                <D:propstat>
+                  <D:prop><D:resourcetype/><D:getcontentlength>5</D:getcontentlength></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/dav/normal.txt</D:href>
+                <D:propstat>
+                  <D:prop><D:resourcetype/><D:getcontentlength>4</D:getcontentlength></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+            </D:multistatus>
+            """;
+
+        using var http = new HttpClient(new StaticXmlMessageHandler(xmlWithBackslash));
+        using var client = new WebDavClient(
+            "vol-backslash",
+            new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = "https://dav.example.com/dav",
+                BucketOrRoot = "/",
+            },
+            new CloudCredentialPayload(),
+            http);
+
+        // Non-strict listing must NOT alias a\b.txt to /b.txt
+        var lenient = await client.ListDirectoryAsync("/", strict: false);
+        var onlyChild = Assert.Single(lenient);
+        Assert.Equal("normal.txt", onlyChild.Name);
+
+        // Strict listing must explicitly reject the unrepresentable resource name with InvalidPath
+        var strictEx = await Assert.ThrowsAsync<StorageException>(() => client.ListDirectoryAsync("/", strict: true));
+        Assert.Equal(StorageErrorCode.InvalidPath, strictEx.ErrorCode);
+    }
+
     private sealed class NonSeekableReadStream : Stream
     {
         private readonly MemoryStream _inner;

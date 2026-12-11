@@ -316,6 +316,16 @@ internal sealed class WebDavClient : IDisposable
         if (strict && failedResources.Count > 0)
         {
             var firstFailure = failedResources[0];
+            if (firstFailure.ErrorCodeOverride.HasValue)
+            {
+                throw new StorageException(
+                    firstFailure.ErrorCodeOverride.Value,
+                    $"无法完整读取 WebDAV 目录 '{normalizedDir}'：资源 '{firstFailure.NormalizedRemotePath}' 包含不受支持的路径字符（{firstFailure.RawStatus}）。",
+                    _volumeId,
+                    firstFailure.NormalizedRemotePath,
+                    retryable: false);
+            }
+
             throw MapHttpStatusToStorageException(
                 firstFailure.StatusCode,
                 $"无法完整读取 WebDAV 目录 '{normalizedDir}'：资源 '{firstFailure.NormalizedRemotePath}' 元数据读取失败（{firstFailure.RawStatus}）",
@@ -877,7 +887,8 @@ internal sealed class WebDavClient : IDisposable
     internal sealed record WebDavFailedResource(
         string NormalizedRemotePath,
         HttpStatusCode StatusCode,
-        string RawStatus);
+        string RawStatus,
+        StorageErrorCode? ErrorCodeOverride = null);
 
     internal static bool TryParseMultistatus(
         string xmlContent,
@@ -939,6 +950,18 @@ internal sealed class WebDavClient : IDisposable
             }
 
             var hrefPath = ExtractDecodedPathFromHref(hrefRaw);
+            // Reject resource names containing literal backslashes rather than letting StoragePath.Normalize
+            // convert '\\' into '/' and silently alias the entry onto a different path.
+            if (hrefPath.Contains('\\'))
+            {
+                failures.Add(new WebDavFailedResource(
+                    hrefPath,
+                    HttpStatusCode.BadRequest,
+                    "literal backslash '\\' is not supported in cloud path names",
+                    StorageErrorCode.InvalidPath));
+                continue;
+            }
+
             var relativeRemotePath = StripBasePrefix(hrefPath, basePathPrefix);
 
             // Honor resource-level <status> (e.g. HTTP/1.1 403 Forbidden or 404 Not Found).
