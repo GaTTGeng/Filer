@@ -1503,27 +1503,52 @@ export const App: React.FC = () => {
           }
 
           const activeTarget = activeFolderRef.current;
-          if (activeTarget) {
-            const touchedFolderKeys = new Set<string>();
-            if (task.source) {
-              const srcIsNfs = isNfsVolume(task.source.volumeId);
-              const srcParent =
-                getParentStoragePath(task.source.path, srcIsNfs) ?? STORAGE_ROOT_PATH;
-              touchedFolderKeys.add(
-                toStorageNodeId({ volumeId: task.source.volumeId, path: srcParent }, srcIsNfs)
+          const touchedFolders = new Map<string, StorageAddress>();
+          if (task.source) {
+            const srcIsNfs = isNfsVolume(task.source.volumeId);
+            const srcParent =
+              getParentStoragePath(task.source.path, srcIsNfs) ?? STORAGE_ROOT_PATH;
+            const srcAddr: StorageAddress = { volumeId: task.source.volumeId, path: srcParent };
+            touchedFolders.set(toStorageNodeId(srcAddr, srcIsNfs), srcAddr);
+          }
+          if (task.target) {
+            const dstIsNfs = isNfsVolume(task.target.volumeId);
+            const dstParent =
+              getParentStoragePath(task.target.path, dstIsNfs) ?? STORAGE_ROOT_PATH;
+            const dstAddr: StorageAddress = { volumeId: task.target.volumeId, path: dstParent };
+            touchedFolders.set(toStorageNodeId(dstAddr, dstIsNfs), dstAddr);
+          }
+
+          if (activeTarget && touchedFolders.has(activeTarget.folderKey)) {
+            void refreshDirectory(activeTarget.address, { silentError: true });
+          }
+
+          const invalidatedKeys: string[] = [];
+          for (const [folderKey, folderAddr] of touchedFolders.entries()) {
+            if (activeTarget && folderKey === activeTarget.folderKey) continue;
+            const wasLoaded = loadedFolderKeysRef.current.delete(folderKey);
+            const wasExpanding = expandingFolderKeysRef.current.delete(folderKey);
+            if (wasLoaded || wasExpanding) {
+              invalidatedKeys.push(folderKey);
+              folderRequestGenerationRef.current.set(
+                folderKey,
+                (folderRequestGenerationRef.current.get(folderKey) ?? 0) + 1
               );
+              void handleExpandFolder(folderAddr, { force: true });
             }
-            if (task.target) {
-              const dstIsNfs = isNfsVolume(task.target.volumeId);
-              const dstParent =
-                getParentStoragePath(task.target.path, dstIsNfs) ?? STORAGE_ROOT_PATH;
-              touchedFolderKeys.add(
-                toStorageNodeId({ volumeId: task.target.volumeId, path: dstParent }, dstIsNfs)
-              );
-            }
-            if (touchedFolderKeys.has(activeTarget.folderKey)) {
-              void refreshDirectory(activeTarget.address, { silentError: true });
-            }
+          }
+          if (invalidatedKeys.length > 0) {
+            setLoadedFolderKeys((prev) => {
+              const next = { ...prev };
+              let changed = false;
+              for (const key of invalidatedKeys) {
+                if (key in next) {
+                  delete next[key];
+                  changed = true;
+                }
+              }
+              return changed ? next : prev;
+            });
           }
         })();
       } else if (prevStatus !== 'failed' && task.status === 'failed' && task.error?.message) {
@@ -1535,7 +1560,7 @@ export const App: React.FC = () => {
       cancelled = true;
       unsubscribe();
     };
-  }, [isNfsVolume, refreshDirectory, showToast, upsertTransferTask]);
+  }, [handleExpandFolder, isNfsVolume, refreshDirectory, showToast, upsertTransferTask]);
 
   const activeFolderVolumeMounted = useMemo(() => {
     if (activeTab.location.type !== 'folder') return false;

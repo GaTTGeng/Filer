@@ -1557,4 +1557,76 @@ describe('App core state flows', () => {
     });
     expect(nfsProjectsCalls).toBe(2);
   });
+
+  it('refreshes an expanded destination folder after a transfer completes into it', async () => {
+    const droppedFile: FileNode = {
+      id: 'vol-local-c:/Projects/dropped.txt',
+      volumeId: 'vol-local-c',
+      parentId: 'vol-local-c:/Projects',
+      path: '/Projects/dropped.txt',
+      parentPath: '/Projects',
+      name: 'dropped.txt',
+      kind: 'document',
+      kindLabel: '文本文档',
+      extension: 'txt',
+      sizeBytes: 42,
+      modifiedAt: '2026-12-07T10:00:00Z',
+      createdAt: '2026-12-07T10:00:00Z',
+    };
+
+    let transferred = false;
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => {
+      if (address.path === '/Projects') {
+        return {
+          address,
+          entries: transferred ? [droppedFile] : [],
+          listedAtUtc: new Date().toISOString(),
+        };
+      }
+      return {
+        address,
+        entries: rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      };
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Projects')).toBeTruthy();
+    });
+
+    // 1. Expand initially empty Projects folder
+    fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+    await waitFor(() => {
+      expect(screen.getByText('空文件夹')).toBeTruthy();
+    });
+
+    // 2. Simulate completed copy transfer into /Projects/dropped.txt
+    transferred = true;
+    await act(async () => {
+      for (const listener of listeners.transferUpdated) {
+        listener({
+          id: 'tx-1',
+          operation: 'copy',
+          title: 'dropped.txt',
+          sourceLabel: 'readme.md',
+          targetLabel: 'Projects',
+          source: { volumeId: 'vol-local-c', path: '/readme.md' },
+          target: { volumeId: 'vol-local-c', path: '/Projects/dropped.txt' },
+          transferredBytes: 42,
+          totalBytes: 42,
+          speedLabel: '1 KB/s',
+          protocolHint: '本地磁盘',
+          status: 'completed',
+        });
+      }
+    });
+
+    // 3. Expanded Projects folder must refresh and display dropped.txt instead of staying "空文件夹"
+    await waitFor(() => {
+      expect(screen.getByText('dropped.txt')).toBeTruthy();
+    });
+    expect(screen.queryByText('空文件夹')).toBeNull();
+  });
 });
