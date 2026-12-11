@@ -479,6 +479,168 @@ public sealed class WebDavCloudStorageTests : IDisposable
         Assert.Equal(StorageErrorCode.InvalidOperation, ex.ErrorCode);
     }
 
+    [Fact]
+    public async Task WebDavClient_MoveCopyDelete_PropagatesPerResource207Failures()
+    {
+        var port = GetFreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/dav/");
+        listener.Start();
+
+        var serveTask = Task.Run(async () =>
+        {
+            while (true)
+            {
+                HttpListenerContext ctx;
+                try
+                {
+                    ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    break;
+                }
+
+                var method = ctx.Request.HttpMethod.ToUpperInvariant();
+                if (method is "MOVE" or "COPY" or "DELETE")
+                {
+                    const string xml =
+                        """
+                        <?xml version="1.0" encoding="utf-8"?>
+                        <D:multistatus xmlns:D="DAV:">
+                          <D:response>
+                            <D:href>/dav/dir/locked.txt</D:href>
+                            <D:status>HTTP/1.1 423 Locked</D:status>
+                          </D:response>
+                        </D:multistatus>
+                        """;
+                    var bytes = Encoding.UTF8.GetBytes(xml);
+                    ctx.Response.StatusCode = 207;
+                    ctx.Response.ContentType = "application/xml; charset=utf-8";
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
+                    ctx.Response.Close();
+                }
+                else
+                {
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.Close();
+                }
+            }
+        });
+
+        try
+        {
+            using var client = new WebDavClient(
+                "vol-cloud-207",
+                new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = $"http://127.0.0.1:{port}/dav",
+                    BucketOrRoot = "/",
+                },
+                new CloudCredentialPayload());
+
+            var moveEx = await Assert.ThrowsAsync<StorageException>(() =>
+                client.MoveAsync("/dir", "/dir-moved", overwrite: true, isDirectory: true));
+            Assert.Equal(StorageErrorCode.PermissionDenied, moveEx.ErrorCode);
+            Assert.Contains("locked.txt", moveEx.Message);
+
+            var copyEx = await Assert.ThrowsAsync<StorageException>(() =>
+                client.CopyAsync("/dir", "/dir-copied", overwrite: true, isDirectory: true));
+            Assert.Equal(StorageErrorCode.PermissionDenied, copyEx.ErrorCode);
+
+            var deleteEx = await Assert.ThrowsAsync<StorageException>(() =>
+                client.DeleteAsync("/dir", isDirectory: true));
+            Assert.Equal(StorageErrorCode.PermissionDenied, deleteEx.ErrorCode);
+        }
+        finally
+        {
+            listener.Stop();
+            await serveTask;
+        }
+    }
+
+    [Fact]
+    public async Task WebDavClient_EscapedBasePathPrefix_DoesNotExposeSelfAsChild()
+    {
+        var port = GetFreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/dav/My Files/");
+        listener.Start();
+
+        var serveTask = Task.Run(async () =>
+        {
+            while (true)
+            {
+                HttpListenerContext ctx;
+                try
+                {
+                    ctx = await listener.GetContextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    break;
+                }
+
+                const string xml =
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:">
+                      <D:response>
+                        <D:href>/dav/My%20Files/</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:resourcetype><D:collection/></D:resourcetype>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                      <D:response>
+                        <D:href>/dav/My%20Files/hello.txt</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:resourcetype/>
+                            <D:getcontentlength>5</D:getcontentlength>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """;
+                var bytes = Encoding.UTF8.GetBytes(xml);
+                ctx.Response.StatusCode = 207;
+                ctx.Response.ContentType = "application/xml; charset=utf-8";
+                ctx.Response.ContentLength64 = bytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
+                ctx.Response.Close();
+            }
+        });
+
+        try
+        {
+            using var client = new WebDavClient(
+                "vol-cloud-escaped",
+                new CloudMountConfigDto
+                {
+                    Provider = CloudProviderIds.WebDAV,
+                    Endpoint = $"http://127.0.0.1:{port}/dav/My%20Files/",
+                    BucketOrRoot = "/",
+                },
+                new CloudCredentialPayload());
+
+            var children = await client.ListDirectoryAsync("/");
+            var child = Assert.Single(children);
+            Assert.Equal("hello.txt", child.Name);
+            Assert.Equal("/hello.txt", child.NormalizedRemotePath);
+        }
+        finally
+        {
+            listener.Stop();
+            await serveTask;
+        }
+    }
+
     private static int GetFreePort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

@@ -150,6 +150,8 @@ export const MountModal: React.FC<MountModalProps> = ({
   const [cloudPassword, setCloudPassword] = useState('');
   const [cloudReadOnly, setCloudReadOnly] = useState(false);
   const [cloudAllowInsecureTls, setCloudAllowInsecureTls] = useState(false);
+  const [cloudAnonymous, setCloudAnonymous] = useState(false);
+  const [anonymousVerified, setAnonymousVerified] = useState(false);
   const [showAdvancedCloud, setShowAdvancedCloud] = useState(false);
 
   const [webLoggingIn, setWebLoggingIn] = useState(false);
@@ -193,6 +195,8 @@ export const MountModal: React.FC<MountModalProps> = ({
     setCloudRoot(preset.defaultRoot || '/');
     setCapturedCredentialKey(null);
     setCapturedAccountHint(null);
+    setCloudAnonymous(false);
+    setAnonymousVerified(false);
     setCloudStatusMessage(null);
     setCloudError(null);
     setCloudTestNotice(null);
@@ -262,14 +266,14 @@ export const MountModal: React.FC<MountModalProps> = ({
         readOnly: cloudReadOnly,
         allowInsecureTls: cloudAllowInsecureTls,
       },
-      ...(hasManualCreds
+      ...(!cloudAnonymous && hasManualCreds
         ? {
             credentials: {
               username: trimmedUser || undefined,
               password: cloudPassword || undefined,
             },
           }
-        : activeCredKey
+        : !cloudAnonymous && activeCredKey
           ? { credentialKey: activeCredKey }
           : {}),
       autoMount: true,
@@ -349,8 +353,13 @@ export const MountModal: React.FC<MountModalProps> = ({
         credentials: req.credentials,
         credentialKey: req.credentialKey,
       });
+      const hasManualCreds = cloudUsername.trim().length > 0 || cloudPassword.length > 0;
+      if (!hasManualCreds && !capturedCredentialKey) {
+        setAnonymousVerified(true);
+      }
       setCloudTestNotice(res.message || '连接测试成功');
     } catch (err: unknown) {
+      setAnonymousVerified(false);
       const message = err instanceof Error ? err.message : '连接测试失败';
       setCloudError(message);
     } finally {
@@ -363,7 +372,10 @@ export const MountModal: React.FC<MountModalProps> = ({
     if (mounting || webLoggingIn) return;
 
     const hasManualCreds = cloudUsername.trim().length > 0 || cloudPassword.length > 0;
-    if (!capturedCredentialKey && !hasManualCreds && selectedPreset.supportsWebLogin) {
+    const canMountWithoutWebLogin =
+      Boolean(capturedCredentialKey) || hasManualCreds || cloudAnonymous || anonymousVerified;
+
+    if (!canMountWithoutWebLogin && selectedPreset.supportsWebLogin) {
       await handleCloudWebLogin(true);
       return;
     }
@@ -443,7 +455,11 @@ export const MountModal: React.FC<MountModalProps> = ({
     'w-full px-3 py-1.5 text-[13px] rounded-[7px] bg-white dark:bg-[#141518] text-neutral-900 dark:text-neutral-100 border border-neutral-200 dark:border-white/[0.12] focus:border-[#007AFF] focus:outline-none transition-colors';
 
   const hasCloudCredentialsReady =
-    Boolean(capturedCredentialKey) || cloudUsername.trim().length > 0 || cloudPassword.length > 0;
+    Boolean(capturedCredentialKey) ||
+    cloudUsername.trim().length > 0 ||
+    cloudPassword.length > 0 ||
+    cloudAnonymous ||
+    anonymousVerified;
 
   return (
     <div
@@ -578,6 +594,7 @@ export const MountModal: React.FC<MountModalProps> = ({
                       value={cloudEndpoint}
                       onChange={(e) => {
                         setCloudEndpoint(e.target.value);
+                        setAnonymousVerified(false);
                         setCloudError(null);
                       }}
                       placeholder={selectedPreset.endpointPlaceholder || 'https://dav.example.com/dav'}
@@ -757,6 +774,15 @@ export const MountModal: React.FC<MountModalProps> = ({
                         </select>
                       </div>
                       <div className="flex flex-col gap-1.5 text-[12px] text-neutral-700 dark:text-neutral-300 pb-0.5">
+                        <label className="inline-flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={cloudAnonymous}
+                            onChange={(e) => setCloudAnonymous(e.target.checked)}
+                            className="accent-[#007AFF] rounded"
+                          />
+                          <span>匿名连接（免登录）</span>
+                        </label>
                         <label className="inline-flex items-center gap-2 cursor-pointer">
                           <input
                             type="checkbox"

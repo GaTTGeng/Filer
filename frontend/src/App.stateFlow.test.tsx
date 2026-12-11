@@ -682,6 +682,46 @@ describe('App core state flows', () => {
     });
   });
 
+  it('allows anonymous WebDAV endpoints to mount directly after a successful anonymous connection test', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Lab NFS')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '挂载云盘 / NFS' }));
+    await waitFor(() => {
+      expect(screen.getByText('连接云盘存储')).toBeTruthy();
+    });
+
+    // Switch to a custom/bridge preset, enter public endpoint, expand Advanced Settings, and run connection test
+    fireEvent.click(screen.getByRole('button', { name: /阿里云盘/ }));
+    const endpointInput = screen.getByLabelText('WebDAV 服务地址');
+    fireEvent.change(endpointInput, { target: { value: 'https://public-dav.example.com/dav' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '高级设置' }));
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('连接测试通过')).toBeTruthy();
+      expect(screen.getByRole('button', { name: '连接并挂载' })).toBeTruthy();
+    });
+
+    // Submitting mounts directly without invoking browser login
+    fireEvent.click(screen.getByRole('button', { name: '连接并挂载' }));
+
+    await waitFor(() => {
+      expect(filerApi.cloud.mount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            endpoint: 'https://public-dav.example.com/dav',
+          }),
+        })
+      );
+    });
+    expect(filerApi.cloud.startWebLogin).not.toHaveBeenCalled();
+  });
+
   it('binds Enter key to open the selected folder and shows accurate delete action on NFS context menu', async () => {
     listDirectoryMock.mockImplementation(async (address: StorageAddress): Promise<DirectoryListing> => {
       if (address.volumeId === 'vol-nfs-lab') {

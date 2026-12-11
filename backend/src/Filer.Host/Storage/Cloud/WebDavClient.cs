@@ -76,7 +76,7 @@ internal sealed class WebDavClient : IDisposable
 
         _volumeId = volumeId;
         _baseUri = ValidateAndNormalizeEndpoint(config.Endpoint, volumeId);
-        _basePathPrefix = NormalizeUriPath(_baseUri.AbsolutePath);
+        _basePathPrefix = NormalizeUriPath(Uri.UnescapeDataString(_baseUri.AbsolutePath));
         _authHeader = BuildAuthHeader(credentials);
         _cookieHeader = string.IsNullOrWhiteSpace(credentials.CookieHeader)
             ? null
@@ -498,21 +498,12 @@ internal sealed class WebDavClient : IDisposable
             normSource,
             cancellationToken).ConfigureAwait(false);
 
-        if (response.IsSuccessStatusCode)
-        {
-            return;
-        }
-
-        if (response.StatusCode == HttpStatusCode.PreconditionFailed)
-        {
-            throw new StorageException(
-                StorageErrorCode.AlreadyExists,
-                $"目标位置已存在同名项目 '{StoragePath.GetFileName(normDest)}'。",
-                _volumeId,
-                normDest);
-        }
-
-        throw MapHttpStatusToStorageException(response.StatusCode, $"移动/重命名 WebDAV 项目失败", normSource);
+        await EnsureMutationSucceededAsync(
+            response,
+            operationLabel: "移动/重命名 WebDAV 项目",
+            contextPath: normSource,
+            conflictDestPath: normDest,
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task CopyAsync(
@@ -539,21 +530,12 @@ internal sealed class WebDavClient : IDisposable
             normSource,
             cancellationToken).ConfigureAwait(false);
 
-        if (response.IsSuccessStatusCode)
-        {
-            return;
-        }
-
-        if (response.StatusCode == HttpStatusCode.PreconditionFailed)
-        {
-            throw new StorageException(
-                StorageErrorCode.AlreadyExists,
-                $"目标位置已存在同名项目 '{StoragePath.GetFileName(normDest)}'。",
-                _volumeId,
-                normDest);
-        }
-
-        throw MapHttpStatusToStorageException(response.StatusCode, $"复制 WebDAV 项目失败", normSource);
+        await EnsureMutationSucceededAsync(
+            response,
+            operationLabel: "复制 WebDAV 项目",
+            contextPath: normSource,
+            conflictDestPath: normDest,
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task DeleteAsync(
@@ -568,12 +550,118 @@ internal sealed class WebDavClient : IDisposable
             normalized,
             cancellationToken).ConfigureAwait(false);
 
-        if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NoContent)
+        await EnsureMutationSucceededAsync(
+            response,
+            operationLabel: $"删除 WebDAV 项目 '{normalized}'",
+            contextPath: normalized,
+            conflictDestPath: null,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task EnsureMutationSucceededAsync(
+        HttpResponseMessage response,
+        string operationLabel,
+        string contextPath,
+        string? conflictDestPath,
+        CancellationToken cancellationToken)
+    {
+        if (response.StatusCode == HttpStatusCode.MultiStatus)
+        {
+            var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            ThrowIfMultistatusHasFailures(xml, operationLabel, contextPath);
+            return;
+        }
+
+        if (response.IsSuccessStatusCode)
         {
             return;
         }
 
-        throw MapHttpStatusToStorageException(response.StatusCode, $"删除 WebDAV 项目 '{normalized}' 失败", normalized);
+        if (response.StatusCode == HttpStatusCode.PreconditionFailed && conflictDestPath is not null)
+        {
+            throw new StorageException(
+                StorageErrorCode.AlreadyExists,
+                $"目标位置已存在同名项目 '{StoragePath.GetFileName(conflictDestPath)}'。",
+                _volumeId,
+                conflictDestPath);
+        }
+
+        throw MapHttpStatusToStorageException(response.StatusCode, $"{operationLabel}失败", contextPath);
+    }
+
+    private void ThrowIfMultistatusHasFailures(string xmlContent, string operationLabel, string contextPath)
+    {
+        if (string.IsNullOrWhiteSpace(xmlContent))
+        {
+            return;
+        }
+
+        XDocument doc;
+        try
+        {
+            doc = XDocument.Parse(xmlContent);
+        }
+        catch (Exception ex)
+        {
+            throw new StorageException(
+                StorageErrorCode.IoError,
+                $"{operationLabel}返回了无法解析的 HTTP 207 Multi-Status 响应。",
+                _volumeId,
+                contextPath,
+                innerException: ex);
+        }
+
+        var responseElements = doc.Descendants()
+            .Where(e => e.Name.LocalName.Equals("response", StringComparison.OrdinalIgnoreCase));
+
+        foreach (var respEl in responseElements)
+        {
+            var hrefRaw = respEl.Elements()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("href", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+            var failedPath = string.IsNullOrWhiteSpace(hrefRaw)
+                ? contextPath
+                : StripBasePrefix(ExtractDecodedPathFromHref(hrefRaw), _basePathPrefix);
+
+            var statusElements = respEl.Elements()
+                .Where(e => e.Name.LocalName.Equals("status", StringComparison.OrdinalIgnoreCase))
+                .Concat(
+                    respEl.Elements()
+                        .Where(e => e.Name.LocalName.Equals("propstat", StringComparison.OrdinalIgnoreCase))
+                        .SelectMany(ps => ps.Elements()
+                            .Where(e => e.Name.LocalName.Equals("status", StringComparison.OrdinalIgnoreCase))));
+
+            foreach (var statusEl in statusElements)
+            {
+                if (TryParseHttpStatusCode(statusEl.Value, out var statusCode) &&
+                    ((int)statusCode < 200 || (int)statusCode >= 300))
+                {
+                    throw MapHttpStatusToStorageException(
+                        statusCode,
+                        $"{operationLabel}部分失败（资源 '{failedPath}'）",
+                        failedPath);
+                }
+            }
+        }
+    }
+
+    private static bool TryParseHttpStatusCode(string? statusLine, out HttpStatusCode statusCode)
+    {
+        statusCode = default;
+        if (string.IsNullOrWhiteSpace(statusLine))
+        {
+            return false;
+        }
+
+        // Standard RFC 4918 status line format: "HTTP/1.1 423 Locked"
+        var parts = statusLine.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 2 && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var code))
+        {
+            statusCode = (HttpStatusCode)code;
+            return true;
+        }
+
+        return false;
     }
 
     internal Uri BuildResourceUri(string normalizedRemotePath, bool isDirectoryHint)
