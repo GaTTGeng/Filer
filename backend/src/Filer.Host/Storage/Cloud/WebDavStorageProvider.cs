@@ -550,7 +550,32 @@ public sealed class WebDavStorageProvider
     {
         ThrowIfDisposed();
         var normalizedVirtual = StoragePath.Normalize(path);
-        return await _client.OpenGetStreamAsync(ToRemotePath(normalizedVirtual), null, null, cancellationToken)
+        var remotePath = ToRemotePath(normalizedVirtual);
+        var entry = await _client.TryGetEntryAsync(remotePath, cancellationToken).ConfigureAwait(false);
+        if (entry is null)
+        {
+            throw new StorageException(
+                StorageErrorCode.PathNotFound,
+                $"WebDAV 中找不到路径 '{normalizedVirtual}'。",
+                VolumeId,
+                normalizedVirtual);
+        }
+
+        if (entry.IsCollection)
+        {
+            throw new StorageException(
+                StorageErrorCode.IsADirectory,
+                $"路径 '{normalizedVirtual}' 是目录，无法作为文件读取。",
+                VolumeId,
+                normalizedVirtual);
+        }
+
+        if (entry.HasKnownSize)
+        {
+            return new WebDavRangeReadStream(_client, remotePath, entry.SizeBytes);
+        }
+
+        return await _client.OpenGetStreamAsync(remotePath, null, null, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -1052,5 +1077,162 @@ public sealed class WebDavProviderFactory : ICloudProviderFactory
             Account = account,
             SyncMode = syncMode,
         };
+    }
+}
+
+/// <summary>
+/// Seekable read-only stream backed by lazy WebDAV HTTP GET / Range requests so media previews
+/// (video/audio scrubbing via LoopbackBridgeServer) can seek without downloading the entire file.
+/// </summary>
+internal sealed class WebDavRangeReadStream : Stream
+{
+    private readonly WebDavClient _client;
+    private readonly string _remotePath;
+    private readonly long _length;
+
+    private Stream? _activeStream;
+    private long _position;
+    private long _streamPosition;
+    private bool _disposed;
+
+    public WebDavRangeReadStream(WebDavClient client, string remotePath, long length)
+    {
+        _client = client;
+        _remotePath = remotePath;
+        _length = Math.Max(0, length);
+    }
+
+    public override bool CanRead => !_disposed;
+    public override bool CanSeek => !_disposed;
+    public override bool CanWrite => false;
+
+    public override long Length
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _length;
+        }
+    }
+
+    public override long Position
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _position;
+        }
+        set
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (value < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), "Stream position cannot be negative.");
+            }
+
+            if (_position != value)
+            {
+                _position = value;
+                if (_activeStream is not null && _streamPosition != _position)
+                {
+                    _activeStream.Dispose();
+                    _activeStream = null;
+                }
+            }
+        }
+    }
+
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var target = origin switch
+        {
+            SeekOrigin.Begin => offset,
+            SeekOrigin.Current => _position + offset,
+            SeekOrigin.End => _length + offset,
+            _ => throw new ArgumentOutOfRangeException(nameof(origin)),
+        };
+
+        if (target < 0)
+        {
+            throw new IOException("Cannot seek before the beginning of the stream.");
+        }
+
+        Position = target;
+        return _position;
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) =>
+        ReadAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+
+    public override async ValueTask<int> ReadAsync(
+        Memory<byte> buffer,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (buffer.Length == 0 || _position >= _length)
+        {
+            return 0;
+        }
+
+        if (_activeStream is null || _streamPosition != _position)
+        {
+            if (_activeStream is not null)
+            {
+                await _activeStream.DisposeAsync().ConfigureAwait(false);
+                _activeStream = null;
+            }
+
+            _activeStream = await _client.OpenGetStreamAsync(
+                _remotePath,
+                rangeStart: _position > 0 ? _position : null,
+                rangeEnd: null,
+                cancellationToken).ConfigureAwait(false);
+            _streamPosition = _position;
+        }
+
+        var read = await _activeStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        _position += read;
+        _streamPosition += read;
+        return read;
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override void Flush() { }
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            if (disposing)
+            {
+                _activeStream?.Dispose();
+                _activeStream = null;
+            }
+        }
+
+        base.Dispose(disposing);
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            if (_activeStream is not null)
+            {
+                await _activeStream.DisposeAsync().ConfigureAwait(false);
+                _activeStream = null;
+            }
+        }
+
+        await base.DisposeAsync().ConfigureAwait(false);
     }
 }

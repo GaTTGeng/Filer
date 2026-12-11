@@ -364,10 +364,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </Tooltip>
               )}
 
-              {!vol.mounted && !isNfsReconnecting && isNfs && onRemoveSavedVolume && (
+              {!vol.mounted && !isNfsReconnecting && (isNfs || vol.category === 'cloud') && onRemoveSavedVolume && (
                 <Tooltip label="移除已保存的挂载记录" placement="right">
                   <button
                     type="button"
+                    aria-label={`移除已保存的 ${vol.name}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       onRemoveSavedVolume(vol.id);

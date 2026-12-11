@@ -899,6 +899,53 @@ describe('App core state flows', () => {
     }
   });
 
+  it('allows removing a disconnected saved cloud mount from the sidebar', async () => {
+    const savedCloudRecord = {
+      volumeId: 'vol-cloud-webdav-saved',
+      displayName: '已保存云盘',
+      config: {
+        provider: 'WebDAV',
+        endpoint: 'https://dav.jianguoyun.com/dav',
+        bucketOrRoot: '/',
+        account: 'alice',
+        syncMode: '直连挂载' as const,
+        readOnly: false,
+        allowInsecureTls: false,
+      },
+      autoMount: true,
+      credentialKey: 'cloud:weblogin:saved-key',
+      lastMountedAtUtc: '2026-12-10T00:00:00Z',
+    };
+
+    const origConfigGet = vi.mocked(filerApi.config.get).getMockImplementation();
+    const baseConfig = await filerApi.config.get();
+    vi.mocked(filerApi.config.get).mockResolvedValue({
+      ...baseConfig,
+      savedCloudMounts: [savedCloudRecord],
+    });
+
+    try {
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByText('已保存云盘 (未挂载)')).toBeTruthy();
+      });
+
+      const removeBtn = screen.getByRole('button', { name: '移除已保存的 已保存云盘 (未挂载)' });
+      fireEvent.click(removeBtn);
+
+      await waitFor(() => {
+        expect(filerApi.config.removeCloudMount).toHaveBeenCalledWith('vol-cloud-webdav-saved');
+      });
+    } finally {
+      if (origConfigGet) {
+        vi.mocked(filerApi.config.get).mockImplementation(origConfigGet);
+      } else {
+        vi.mocked(filerApi.config.get).mockResolvedValue(baseConfig);
+      }
+    }
+  });
+
   it('binds Enter key to open the selected folder and shows accurate delete action on NFS context menu', async () => {
     listDirectoryMock.mockImplementation(async (address: StorageAddress): Promise<DirectoryListing> => {
       if (address.volumeId === 'vol-nfs-lab') {

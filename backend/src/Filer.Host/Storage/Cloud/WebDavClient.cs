@@ -518,6 +518,23 @@ internal sealed class WebDavClient : IDisposable
         }
 
         var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        if (rangeStart is > 0 && response.StatusCode == HttpStatusCode.OK)
+        {
+            var remainingToSkip = rangeStart.Value;
+            var discardBuffer = new byte[16 * 1024];
+            while (remainingToSkip > 0)
+            {
+                var toRead = (int)Math.Min(discardBuffer.Length, remainingToSkip);
+                var read = await contentStream.ReadAsync(discardBuffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                remainingToSkip -= read;
+            }
+        }
+
         return new HttpResponseOwnedStream(contentStream, response, request);
     }
 

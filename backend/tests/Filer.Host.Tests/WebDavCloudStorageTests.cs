@@ -1386,6 +1386,55 @@ public sealed class WebDavCloudStorageTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task WebDavStorageProvider_OpenReadAsync_ReturnsSeekableRangeStream()
+    {
+        await using var server = new InMemoryWebDavMockServer();
+        const string text = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        server.SeedFile("/media.mp4", Encoding.UTF8.GetBytes(text));
+
+        var factory = new WebDavProviderFactory();
+        var provider = await factory.CreateAndVerifyAsync(new CloudProviderMountContext
+        {
+            VolumeId = "vol-cloud-seek",
+            DisplayName = "Seekable Cloud",
+            Config = new CloudMountConfigDto
+            {
+                Provider = CloudProviderIds.WebDAV,
+                Endpoint = server.BaseUrl,
+                BucketOrRoot = "/",
+            },
+            Credentials = new CloudCredentialPayload(),
+        });
+
+        try
+        {
+            await using var stream = await provider.OpenReadAsync("/media.mp4");
+            Assert.True(stream.CanSeek);
+            Assert.Equal(text.Length, stream.Length);
+
+            stream.Seek(10, SeekOrigin.Begin);
+            var buf1 = new byte[6];
+            var n1 = await stream.ReadAsync(buf1);
+            Assert.Equal(6, n1);
+            Assert.Equal("ABCDEF", Encoding.UTF8.GetString(buf1));
+            Assert.True(server.SawRangeRequest);
+
+            stream.Seek(-4, SeekOrigin.End);
+            var buf2 = new byte[4];
+            var n2 = await stream.ReadAsync(buf2);
+            Assert.Equal(4, n2);
+            Assert.Equal("WXYZ", Encoding.UTF8.GetString(buf2));
+        }
+        finally
+        {
+            if (provider is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+        }
+    }
+
     private sealed class NonSeekableReadStream : Stream
     {
         private readonly MemoryStream _inner;
