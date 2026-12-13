@@ -30,6 +30,7 @@ import {
 import { Sidebar } from './components/Sidebar';
 import { WindowHeader } from './components/WindowHeader';
 import { FileViews } from './components/FileViews';
+import { compareFiles } from './utils/fileSort';
 import { InspectorPanel } from './components/InspectorPanel';
 import { QuickLookModal } from './components/QuickLookModal';
 import { MountModal } from './components/MountModal';
@@ -1395,7 +1396,6 @@ export const App: React.FC = () => {
 
   const handleExpandFolder = useCallback(
     async (address: StorageAddress, options?: { force?: boolean }) => {
-      if (isDemoMode) return;
       const preserveBackslashes = isNfsVolume(address.volumeId);
       const folderKey = getStorageAddressKey(address, preserveBackslashes);
       const force = options?.force ?? false;
@@ -1449,7 +1449,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [isDemoMode, isNfsVolume, mergeDirectoryListing]
+    [isNfsVolume, mergeDirectoryListing]
   );
 
   // Subscribe to debounced FileSystemWatcher directory change events from host.
@@ -1682,43 +1682,6 @@ export const App: React.FC = () => {
     refreshDirectory,
     refreshRecycleBinInfo,
   ]);
-
-  // Prefetch uncached ancestor directories when Miller Columns view is active.
-  useEffect(() => {
-    if (viewMode !== 'columns' || activeTab.location.type !== 'folder') return;
-
-    const addr = activeTab.location.address;
-    const preserveBackslashes = isNfsVolume(addr.volumeId);
-    const segments = getStoragePathSegments(addr.path, preserveBackslashes);
-    if (segments.length === 0) return;
-
-    const ancestors: StorageAddress[] = [{ volumeId: addr.volumeId, path: STORAGE_ROOT_PATH }];
-    let running = STORAGE_ROOT_PATH;
-    for (let i = 0; i < segments.length - 1; i++) {
-      running = running === STORAGE_ROOT_PATH ? `/${segments[i]}` : `${running}/${segments[i]}`;
-      ancestors.push({ volumeId: addr.volumeId, path: running });
-    }
-
-    let cancelled = false;
-    for (const ancestorAddr of ancestors) {
-      const key = getStorageAddressKey(ancestorAddr, preserveBackslashes);
-      if (loadedFolderKeysRef.current.has(key)) continue;
-      const folderRequestGen = (folderRequestGenerationRef.current.get(key) ?? 0) + 1;
-      folderRequestGenerationRef.current.set(key, folderRequestGen);
-      void filerApi.storage
-        .listDirectory(ancestorAddr)
-        .then((listing) => {
-          if (!cancelled && folderRequestGenerationRef.current.get(key) === folderRequestGen) {
-            mergeDirectoryListing(ancestorAddr, listing.entries);
-          }
-        })
-        .catch(() => {});
-    }
-
-    return () => {
-      cancelled = true;
-    };
-  }, [viewMode, activeTab.location, isNfsVolume, mergeDirectoryListing]);
 
   // Debounced async backend search with AbortController + server-side cancelSearch.
   useEffect(() => {
@@ -2000,28 +1963,8 @@ export const App: React.FC = () => {
       list = files.filter((f) => f.parentId === folderKey && !f.trashed);
     }
 
-    return list.filter(isVisibleNode).sort((a, b) => {
-      if (sortField !== 'modifiedAt' || loc.type !== 'recents') {
-        if (a.kind === 'folder' && b.kind !== 'folder') return -1;
-        if (a.kind !== 'folder' && b.kind === 'folder') return 1;
-      }
-      let cmp = 0;
-      if (sortField === 'name') {
-        cmp = a.name.localeCompare(b.name, 'zh-CN');
-      } else if (sortField === 'modifiedAt') {
-        const ta = Date.parse(a.modifiedAt);
-        const tb = Date.parse(b.modifiedAt);
-        cmp =
-          Number.isNaN(ta) || Number.isNaN(tb)
-            ? a.modifiedAt.localeCompare(b.modifiedAt)
-            : ta - tb;
-      } else if (sortField === 'size') {
-        cmp = a.sizeBytes - b.sizeBytes;
-      } else if (sortField === 'kind') {
-        cmp = a.kindLabel.localeCompare(b.kindLabel, 'zh-CN');
-      }
-      return sortDirection === 'asc' ? cmp : -cmp;
-    });
+    const foldersFirst = loc.type !== 'recents' || sortField !== 'modifiedAt';
+    return list.filter(isVisibleNode).sort(compareFiles(sortField, sortDirection, foldersFirst));
   }, [
     activeTab.location,
     isSearching,
@@ -2034,6 +1977,24 @@ export const App: React.FC = () => {
     sortField,
     sortDirection,
   ]);
+
+  // Only the active directory uses refreshDirectory. Adjacent columns share the
+  // lazy expansion cache, in-flight deduplication and per-folder request generations.
+  const showDirectoryColumns = viewMode === 'columns' && !isSearching && activeFolderVolumeMounted;
+  useEffect(() => {
+    if (!showDirectoryColumns) return;
+    for (const ancestor of locationInfo.breadcrumbs.slice(0, -1)) {
+      void handleExpandFolder(ancestor.address);
+    }
+  }, [showDirectoryColumns, locationInfo.breadcrumbs, handleExpandFolder]);
+
+  const selectedColumnFolder =
+    showDirectoryColumns && selectedIds.length === 1
+      ? displayedItems.find((node) => node.id === selectedIds[0] && node.kind === 'folder')
+      : undefined;
+  useEffect(() => {
+    if (selectedColumnFolder) void handleExpandFolder(getNodeAddress(selectedColumnFolder));
+  }, [selectedColumnFolder, handleExpandFolder]);
 
   const selectedNodes = useMemo(
     () =>

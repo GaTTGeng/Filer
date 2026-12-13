@@ -1701,6 +1701,143 @@ describe('App core state flows', () => {
     expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
   });
 
+  describe('Miller columns', () => {
+    beforeEach(() => {
+      if (!Element.prototype.scrollTo) {
+        Element.prototype.scrollTo = vi.fn();
+        return () => { Reflect.deleteProperty(Element.prototype, 'scrollTo'); };
+      }
+    });
+
+    function renderColumns(path = '/') {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+        ...defaultConfig,
+        ui: { ...defaultConfig.ui, viewMode: 'columns', sortField: 'size', sortDirection: 'desc' },
+        session: { ...defaultConfig.session, tabs: [{ type: 'folder', volumeId: mockLocalVolume.id, path }] },
+      });
+      render(<App />);
+    }
+
+    function listing(path: string, entries: FileNode[]): DirectoryListing {
+      return { address: { volumeId: mockLocalVolume.id, path }, entries, listedAtUtc: new Date().toISOString() };
+    }
+
+    it('keeps the parent visible, coalesces requests and caches late results by folder', async () => {
+      const empty = { ...rootEntries[0], id: 'vol-local-c:/Empty', path: '/Empty', name: 'Empty' };
+      let resolveProjects!: (listing: DirectoryListing) => void;
+      const pending = new Promise<DirectoryListing>((resolve) => { resolveProjects = resolve; });
+      listDirectoryMock.mockImplementation(async ({ path }) => {
+        if (path === '/Projects') return pending;
+        return listing(path, path === '/' ? [...rootEntries, empty] : []);
+      });
+      renderColumns();
+      fireEvent.click(await screen.findByText('Projects'));
+      expect(screen.getByText('正在加载子目录...')).toBeTruthy();
+      expect(screen.queryByText('空文件夹')).toBeNull();
+      fireEvent.click(screen.getByText('Projects'));
+      fireEvent.click(screen.getByText('Empty'));
+      await screen.findByText('空文件夹');
+      await act(async () => resolveProjects(listing('/Projects', projectsEntries)));
+      expect(screen.queryByText('filer-spec.txt')).toBeNull();
+      expect(screen.getByText('空文件夹')).toBeTruthy();
+      fireEvent.click(screen.getByText('Projects'));
+      expect(screen.getByText('filer-spec.txt')).toBeTruthy();
+      expect(listDirectoryMock.mock.calls.map(([a]) => a.path)).toEqual(['/', '/Projects', '/Empty']);
+    });
+
+    it('shows an inline permission error and retries only the failed column', async () => {
+      renderColumns();
+      const projects = await screen.findByText('Projects');
+      listDirectoryMock.mockRejectedValueOnce(new BridgeRpcError({
+        code: -32001,
+        message: '无权限读取 Projects',
+        data: { errorCode: 'PERMISSION_DENIED', rpcCode: -32001, message: '无权限读取 Projects' },
+      }));
+      fireEvent.click(projects);
+      await screen.findByText('无权限读取 Projects');
+      expect(screen.getByText('readme.md')).toBeTruthy();
+      expect(screen.queryByText('空文件夹')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '重试' }));
+      await screen.findByText('filer-spec.txt');
+      expect(screen.queryByText('无权限读取 Projects')).toBeNull();
+      expect(listDirectoryMock.mock.calls.map(([a]) => a.path)).toEqual(['/', '/Projects', '/Projects']);
+    });
+
+    it('does not let an old preview replace the active listing after Enter', async () => {
+      renderColumns();
+      const projects = await screen.findByText('Projects');
+      let finishPreview!: (value: DirectoryListing) => void;
+      listDirectoryMock.mockReturnValueOnce(new Promise((resolve) => { finishPreview = resolve; }));
+      fireEvent.click(projects);
+      expect(screen.getByText('正在加载子目录...')).toBeTruthy();
+      fireEvent.keyDown(window, { key: 'Enter' });
+      await screen.findByText('filer-spec.txt');
+      await act(async () => finishPreview(listing('/Projects', [])));
+      expect(screen.getByText('filer-spec.txt')).toBeTruthy();
+      expect(screen.queryByText('空文件夹')).toBeNull();
+    });
+
+    it('sorts restored ancestors, current items and selected children by size, folders first', async () => {
+      const makeNode = (parent: string, name: string, sizeBytes: number, folder = false): FileNode => {
+        const path = `${parent === '/' ? '' : parent}/${name}`;
+        return {
+          ...rootEntries[folder ? 0 : 1],
+          id: `vol-local-c:${path}`, name, path, parentPath: parent, parentId: `vol-local-c:${parent}`, sizeBytes,
+        };
+      };
+      listDirectoryMock.mockImplementation(async ({ path }) => {
+        if (path === '/Projects/Docs/Notes') return listing(path, []);
+        const folder = path === '/' ? 'Projects' : path === '/Projects' ? 'Docs' : 'Notes';
+        return listing(path, [makeNode(path, 'a', 4), makeNode(path, 'z', 42), makeNode(path, folder, 0, true)]);
+      });
+      renderColumns('/Projects');
+      fireEvent.click(await screen.findByText('Docs'));
+      await screen.findByText('Notes');
+      expect(Array.from(document.querySelectorAll('[data-file-id]'), (el) => el.textContent)).toEqual([
+        'Projects', 'z', 'a', 'Docs', 'z', 'a', 'Notes', 'z', 'a',
+      ]);
+      fireEvent.click(screen.getByText('Notes'));
+      await screen.findByText('空文件夹');
+      expect(document.querySelector('[data-file-id="vol-local-c:/Projects/Docs/Notes"]')).toBeTruthy();
+    });
+
+    it('renders the system recycle bin count and controls in an empty trash view', async () => {
+      renderColumns();
+      await screen.findByText('Projects');
+      vi.mocked(filerApi.storage.getRecycleBinInfo).mockResolvedValueOnce({
+        supported: true, itemCount: 3, totalBytes: 2048,
+      });
+      fireEvent.click(screen.getByText('废纸篓'));
+      await screen.findByText('Windows 系统回收站中有 3 个项目');
+      expect(screen.getByRole('button', { name: '清空系统回收站' })).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: '打开系统回收站' }));
+      expect(filerApi.storage.openRecycleBin).toHaveBeenCalledOnce();
+      fireEvent.click(screen.getByRole('button', { name: '刷新状态' }));
+      await screen.findByText('Windows 系统回收站是空的');
+      expect(screen.queryByText('清空系统回收站')).toBeNull();
+    });
+
+    it('shows the shared empty states for virtual locations, folders and search', async () => {
+      renderColumns();
+      await screen.findByText('Projects');
+      fireEvent.click(screen.getByText('最近使用'));
+      expect(screen.getByText('暂无最近使用记录')).toBeTruthy();
+      fireEvent.click(screen.getByText('星标收藏'));
+      expect(screen.getByText('暂无星标收藏项目')).toBeTruthy();
+      fireEvent.click(screen.getByText('Lab NFS'));
+      await screen.findByText('此文件夹为空');
+      expect(screen.getByRole('button', { name: '新建文件夹' })).toBeTruthy();
+      vi.mocked(filerApi.storage.search).mockResolvedValueOnce({
+        query: 'missing', entries: [], truncated: false, scannedDirectories: 1, durationMs: 1,
+      });
+      fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
+      fireEvent.change(screen.getByPlaceholderText(/异步搜索/), { target: { value: 'missing' } });
+      await screen.findByText('未找到与「missing」匹配的项目');
+      fireEvent.click(screen.getByRole('button', { name: '清除搜索条件' }));
+      expect(screen.getByText('此文件夹为空')).toBeTruthy();
+    });
+  });
+
   describe.each(['icons', 'list', 'columns', 'gallery'] as const)('inline rename in %s', (viewMode) => {
     beforeEach(async () => {
       // jsdom does not implement the column container's horizontal scrolling.
