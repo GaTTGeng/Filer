@@ -35,6 +35,26 @@ public sealed class AppConfigStoreTests : IDisposable
     }
 
     [Fact]
+    public void ShowJunctions_DefaultsToFalse_AndPersistsAcrossUpdatesAndRestarts()
+    {
+        Assert.False(new AppConfigStore(_configPath).GetSnapshot().Ui.ShowJunctions);
+
+        File.WriteAllText(_configPath, """{ "schemaVersion": 1, "ui": { "darkMode": true } }""");
+        var store = new AppConfigStore(_configPath);
+        Assert.True(store.GetSnapshot().Ui.DarkMode);
+        Assert.False(store.GetSnapshot().Ui.ShowJunctions);
+
+        store.UpdateUiPreferences(new UiPreferencesPatchDto { ShowJunctions = true });
+        var restarted = new AppConfigStore(_configPath);
+        Assert.True(restarted.GetSnapshot().Ui.ShowJunctions);
+        restarted.UpdateUiPreferences(new UiPreferencesPatchDto { DarkMode = false });
+        Assert.True(restarted.GetSnapshot().Ui.ShowJunctions);
+
+        restarted.UpdateUiPreferences(new UiPreferencesPatchDto { ShowJunctions = false });
+        Assert.False(new AppConfigStore(_configPath).GetSnapshot().Ui.ShowJunctions);
+    }
+
+    [Fact]
     public void UiPreferences_Session_WindowBounds_And_NfsMounts_PersistAcrossRestart()
     {
         var store1 = new AppConfigStore(_configPath);
@@ -260,12 +280,13 @@ public sealed class AppConfigStoreTests : IDisposable
 
         // Update UI via RPC
         var uiResponse = await dispatcher.DispatchJsonAsync(
-            """{"jsonrpc":"2.0","id":1,"method":"config.updateUi","params":{"darkMode":true,"viewMode":"gallery","restoreTabsOnStartup":false}}""");
+            """{"jsonrpc":"2.0","id":1,"method":"config.updateUi","params":{"darkMode":true,"viewMode":"gallery","showJunctions":true,"restoreTabsOnStartup":false}}""");
         using (var doc = JsonDocument.Parse(uiResponse))
         {
             var result = doc.RootElement.GetProperty("result");
             Assert.True(result.GetProperty("darkMode").GetBoolean());
             Assert.Equal("gallery", result.GetProperty("viewMode").GetString());
+            Assert.True(result.GetProperty("showJunctions").GetBoolean());
             Assert.False(result.GetProperty("restoreTabsOnStartup").GetBoolean());
         }
 

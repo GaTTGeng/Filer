@@ -1748,6 +1748,7 @@ export class FilerApiService {
         sidebarCollapsed: false,
         sidebarSections: { favorites: false, local: false, cloud: false, nfs: false },
         inspectorOpen: true,
+        showJunctions: false,
         restoreTabsOnStartup: true,
         rememberWindowBounds: true,
       },

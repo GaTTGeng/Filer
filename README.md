@@ -15,6 +15,7 @@ English | [简体中文](README.zh-CN.md)
 
 - **Windows Local Storage & Shell Integration**: Automatic discovery of fixed/removable/network drives with capacity stats, quick access to Desktop/Documents/Downloads, real-time `FileSystemWatcher` directory refresh, Windows Recycle Bin integration, "Open with default app", and "Reveal in File Explorer".
   Mapped drives show the Explorer label or share name and the UNC target when available. Deleting from a mapped drive requires confirmation and bypasses the local Recycle Bin.
+  Directory junctions are hidden by default. Turn on **显示目录联接（Junction）** in the toolbar settings to show them across all views and search results.
 - **Native NFSv3 (TCP) via NfsSharp**: Portmap (`rpcbind`) export discovery, `AUTH_SYS` UID/GID credentials, privileged/non-privileged source port toggle, symlink target resolution, interactive POSIX permission (`SETATTR`) matrix, and automatic disconnect detection with one-click reconnect.
 - **Unified Async Transfer Engine**: Streaming copy and move across `Local ↔ Local`, `Local ↔ NFS`, and `NFS ↔ NFS`, with conflict resolution prompts (Overwrite / Keep Both / Skip / Apply to All), live progress & speed telemetry, and task cancel/retry.
 - **QuickLook Preview (`Space`)**: Instant preview for text/code files (with safe truncation for large files), images, and audio/video via HTTP Range streaming.

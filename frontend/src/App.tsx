@@ -300,6 +300,7 @@ export const App: React.FC = () => {
     nfs: false,
   });
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [showJunctions, setShowJunctions] = useState(false);
   const [isCompactInspectorViewport, setIsCompactInspectorViewport] = useState(
     () => typeof window !== 'undefined' && window.innerWidth < 1080
   );
@@ -535,6 +536,7 @@ export const App: React.FC = () => {
           setSidebarCollapsed(ui.sidebarCollapsed);
           setSidebarSections(ui.sidebarSections);
           setInspectorOpen(ui.inspectorOpen);
+          setShowJunctions(ui.showJunctions ?? false);
           setRestoreTabsOnStartup(ui.restoreTabsOnStartup);
           setRememberWindowBounds(ui.rememberWindowBounds);
           if (loadedConfig.updates) {
@@ -904,6 +906,7 @@ export const App: React.FC = () => {
           sidebarCollapsed,
           sidebarSections,
           inspectorOpen,
+          showJunctions,
           restoreTabsOnStartup,
           rememberWindowBounds,
         })
@@ -919,6 +922,7 @@ export const App: React.FC = () => {
     sidebarCollapsed,
     sidebarSections,
     inspectorOpen,
+    showJunctions,
     restoreTabsOnStartup,
     rememberWindowBounds,
   ]);
@@ -1947,6 +1951,37 @@ export const App: React.FC = () => {
 
   const isSearching = searchQuery.trim().length > 0;
 
+  // Filter only the view, not the directory cache or the storage/transfer inputs.
+  const isVisibleNode = useCallback(
+    (node: FileNode) => showJunctions || !node.isJunction,
+    [showJunctions]
+  );
+  const visibleFiles = useMemo(
+    () => (showJunctions ? files : files.filter(isVisibleNode)),
+    [files, showJunctions, isVisibleNode]
+  );
+
+  const handleToggleShowJunctions = () => {
+    setShowJunctions(!showJunctions);
+    if (!showJunctions || !tabs.some((tab) => tab.selectedAddresses.length)) return;
+
+    // Don't leave hidden rows (including expanded children) targeted by keyboard actions.
+    const junctions = Array.from(allKnownNodesMap.values())
+      .filter((node) => node.isJunction)
+      .map(getNodeAddress);
+    if (!junctions.length) return;
+    setTabs((prev) =>
+      prev.map((tab) => {
+        const selectedAddresses = tab.selectedAddresses.filter(
+          (addr) => !junctions.some((root) => isAddressWithinSubtree(addr, root, false))
+        );
+        return selectedAddresses.length === tab.selectedAddresses.length
+          ? tab
+          : { ...tab, selectedAddresses };
+      })
+    );
+  };
+
   // Compute displayed items (real backend search results or active location items).
   const displayedItems = useMemo(() => {
     const loc = activeTab.location;
@@ -1965,7 +2000,7 @@ export const App: React.FC = () => {
       list = files.filter((f) => f.parentId === folderKey && !f.trashed);
     }
 
-    return [...list].sort((a, b) => {
+    return list.filter(isVisibleNode).sort((a, b) => {
       if (sortField !== 'modifiedAt' || loc.type !== 'recents') {
         if (a.kind === 'folder' && b.kind !== 'folder') return -1;
         if (a.kind !== 'folder' && b.kind === 'folder') return 1;
@@ -1990,6 +2025,7 @@ export const App: React.FC = () => {
   }, [
     activeTab.location,
     isSearching,
+    isVisibleNode,
     searchResults,
     recentNodes,
     starredNodes,
@@ -3955,6 +3991,7 @@ export const App: React.FC = () => {
             darkMode={darkMode}
             restoreTabsOnStartup={restoreTabsOnStartup}
             rememberWindowBounds={rememberWindowBounds}
+            showJunctions={showJunctions}
             autoCheckUpdates={autoCheckUpdates}
             appVersion={appVersion}
             checkingForUpdates={checkingForUpdates}
@@ -3999,6 +4036,7 @@ export const App: React.FC = () => {
             onToggleDarkMode={() => setDarkMode((d) => !d)}
             onToggleRestoreTabs={() => setRestoreTabsOnStartup((v) => !v)}
             onToggleRememberWindowBounds={() => setRememberWindowBounds((v) => !v)}
+            onToggleShowJunctions={handleToggleShowJunctions}
             onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
             onCheckForUpdates={handleCheckForUpdates}
             onOpenLogDirectory={handleOpenLogDirectory}
@@ -4017,7 +4055,7 @@ export const App: React.FC = () => {
             <FileViews
               viewMode={viewMode}
               items={displayedItems}
-              allFiles={files}
+              allFiles={visibleFiles}
               volumes={volumes}
               activeLocation={activeTab.location}
               selectedIds={selectedIds}

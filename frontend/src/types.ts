@@ -564,6 +564,7 @@ export interface UiPreferences {
   sidebarCollapsed: boolean;
   sidebarSections: SidebarSectionCollapsed;
   inspectorOpen: boolean;
+  showJunctions: boolean;
   restoreTabsOnStartup: boolean;
   rememberWindowBounds: boolean;
 }

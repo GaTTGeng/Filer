@@ -133,6 +133,7 @@ const {
       sidebarCollapsed: false,
       sidebarSections: { favorites: false, local: false, cloud: false, nfs: false },
       inspectorOpen: false,
+      showJunctions: false,
       restoreTabsOnStartup: true,
       rememberWindowBounds: true,
     },
@@ -508,6 +509,129 @@ describe('App core state flows', () => {
 
     await waitFor(() => {
       expect(screen.getByText('readme.md')).toBeTruthy();
+    });
+  });
+
+  describe('directory junction visibility', () => {
+    const junction: FileNode = {
+      ...rootEntries[0],
+      id: 'vol-local-c:/Documents and Settings',
+      path: '/Documents and Settings',
+      name: 'Documents and Settings',
+      kindLabel: '目录联接',
+      isJunction: true,
+    };
+    const childJunction: FileNode = {
+      ...junction,
+      id: 'vol-local-c:/Projects/My Music',
+      parentId: rootEntries[0].id,
+      parentPath: '/Projects',
+      path: '/Projects/My Music',
+      name: 'My Music',
+    };
+
+    beforeEach(() => {
+      listDirectoryMock.mockImplementation(async (address) => ({
+        address,
+        entries:
+          address.path === '/Projects'
+            ? [...projectsEntries, childJunction]
+            : [...rootEntries, junction],
+        listedAtUtc: new Date().toISOString(),
+      }));
+      // jsdom lacks the scrolling method used by the columns view.
+      if (!Element.prototype.scrollTo) {
+        Element.prototype.scrollTo = vi.fn();
+        return () => { Reflect.deleteProperty(Element.prototype, 'scrollTo'); };
+      }
+    });
+
+    function openJunctionSwitch() {
+      fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+      return screen.getByRole('switch', { name: '显示目录联接（Junction）' });
+    }
+
+    it('hides junctions by default, toggles cached rows and counts, and saves the preference', async () => {
+      render(<App />);
+      fireEvent.click(await screen.findByRole('button', { name: '展开 Projects' }));
+      await screen.findByText('filer-spec.txt');
+      expect(screen.queryByText(junction.name)).toBeNull();
+      expect(screen.queryByText(childJunction.name)).toBeNull();
+      expect(screen.getByText('2 项')).toBeTruthy();
+
+      const calls = listDirectoryMock.mock.calls.length;
+      const toggle = openJunctionSwitch();
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute('aria-checked')).toBe('true');
+      expect(screen.getByText(junction.name)).toBeTruthy();
+      expect(screen.getByText(childJunction.name)).toBeTruthy();
+      expect(screen.getByText('3 项')).toBeTruthy();
+      await waitFor(() => {
+        expect(filerApi.config.updateUi).toHaveBeenCalledWith(
+          expect.objectContaining({ showJunctions: true })
+        );
+      });
+
+      vi.mocked(filerApi.config.updateUi).mockClear();
+      fireEvent.click(screen.getByText(junction.name));
+      expect(screen.getByText('已选 1 / 共 3 项')).toBeTruthy();
+      fireEvent.click(toggle);
+      expect(screen.queryByText(junction.name)).toBeNull();
+      expect(screen.queryByText(childJunction.name)).toBeNull();
+      expect(screen.getByText('2 项')).toBeTruthy();
+      await waitFor(() => {
+        expect(filerApi.config.updateUi).toHaveBeenCalledWith(
+          expect.objectContaining({ showJunctions: false })
+        );
+      });
+      fireEvent.click(toggle);
+      expect(screen.getByText('3 项')).toBeTruthy();
+      expect(listDirectoryMock).toHaveBeenCalledTimes(calls);
+    });
+
+    it.each(['icons', 'columns', 'gallery'] as const)('honors saved visibility in %s', async (viewMode) => {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+        ...defaultConfig,
+        ui: { ...defaultConfig.ui, viewMode, showJunctions: true },
+      });
+      render(<App />);
+      await screen.findAllByText(junction.name);
+      const toggle = openJunctionSwitch();
+      expect(toggle.getAttribute('aria-checked')).toBe('true');
+      fireEvent.click(toggle);
+      expect(screen.queryAllByText(junction.name)).toHaveLength(0);
+      expect(screen.getByText('2 项')).toBeTruthy();
+    });
+
+    it('filters cached search matches without hiding symbolic links', async () => {
+      vi.mocked(filerApi.storage.search).mockResolvedValueOnce({
+        query: 'My',
+        entries: [
+          childJunction,
+          {
+            ...rootEntries[0],
+            id: 'vol-local-c:/My link',
+            path: '/My link',
+            name: 'My link',
+            isSymlink: true,
+          },
+        ],
+        truncated: false,
+        scannedDirectories: 2,
+        durationMs: 1,
+      });
+      render(<App />);
+      await screen.findByText('readme.md');
+      fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
+      fireEvent.change(screen.getByPlaceholderText(/异步搜索/), { target: { value: 'My' } });
+      await screen.findByText('My link');
+      expect(screen.queryByText(childJunction.name)).toBeNull();
+      expect(screen.getByText(/共 1 项匹配/)).toBeTruthy();
+      fireEvent.click(openJunctionSwitch());
+      expect(screen.getByText(childJunction.name)).toBeTruthy();
+      expect(screen.getByText(/共 2 项匹配/)).toBeTruthy();
+      expect(filerApi.storage.search).toHaveBeenCalledTimes(1);
     });
   });
 
