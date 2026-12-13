@@ -426,9 +426,12 @@ export const FileViews: React.FC<FileViewsProps> = ({
     <input
       ref={renameInputRef}
       type="text"
+      aria-label={`重命名 ${node.name}`}
       value={renameDraft}
       onChange={(e) => setRenameDraft(e.target.value)}
       onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         e.stopPropagation();
         if (e.key === 'Enter') {
@@ -447,7 +450,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
           onCancelRename();
         }
       }}
-      className="w-full max-w-[240px] px-1.5 py-0.5 text-[13px] rounded bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white border border-[#007AFF] outline-none shadow-xs"
+      className="w-full min-w-0 max-w-[240px] px-1.5 py-0.5 text-[13px] rounded bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white border border-[#007AFF] outline-none shadow-xs"
     />
   );
 
@@ -1405,7 +1408,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                         <div
                           key={entry.id}
                           data-file-id={entry.id}
-                          draggable={!isTrashView}
+                          draggable={!isTrashView && renamingId !== entry.id}
                           onDragStart={(e) => handleDragStart(e, entry)}
                           onDragEnd={handleDragEnd}
                           onDragOver={(e) => {
@@ -1459,7 +1462,11 @@ export const FileViews: React.FC<FileViewsProps> = ({
                           }`}
                         >
                           <FileIcon node={entry} size="sm" showThumbnail={false} />
-                          <span className="truncate flex-1">{entry.name}</span>
+                          {renamingId === entry.id ? (
+                            renderRenameInput(entry)
+                          ) : (
+                            <span className="truncate flex-1">{entry.name}</span>
+                          )}
                           {entry.kind === 'folder' && (
                             <ChevronRight
                               className={`w-3.5 h-3.5 shrink-0 ${
@@ -1614,9 +1621,13 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
             <div className="mt-4 max-w-full flex flex-col items-center text-center">
               <div className="flex items-center gap-2 max-w-full">
-                <h2 className="text-[15px] font-semibold text-neutral-900 dark:text-white break-all">
-                  {activeGalleryNode.name}
-                </h2>
+                {renamingId === activeGalleryNode.id ? (
+                  renderRenameInput(activeGalleryNode)
+                ) : (
+                  <h2 className="text-[15px] font-semibold text-neutral-900 dark:text-white break-all">
+                    {activeGalleryNode.name}
+                  </h2>
+                )}
               </div>
               <div className="mt-1 flex items-center gap-2 text-[12px] text-neutral-500 dark:text-neutral-400 tabular-nums">
                 <span>{activeGalleryNode.kindLabel}</span>
@@ -1660,11 +1671,16 @@ export const FileViews: React.FC<FileViewsProps> = ({
               key={node.id}
               type="button"
               data-file-item="true"
-              draggable={!isTrashView}
+              draggable={!isTrashView && renamingId !== node.id}
               onDragStart={(e) => handleDragStart(e, node)}
               onDragEnd={handleDragEnd}
               onClick={() => onSelect([node.id])}
               onDoubleClick={() => onOpenNode(node)}
+              onContextMenu={(e) => {
+                e.stopPropagation();
+                onSelect([node.id]);
+                onContextMenu(e, node.id);
+              }}
               className={`w-[96px] h-[88px] shrink-0 rounded-[9px] p-2 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer ${
                 isCurrent
                   ? 'bg-[#007AFF]/12 ring-2 ring-[#007AFF] dark:ring-[#0A84FF]'
