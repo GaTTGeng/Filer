@@ -1577,6 +1577,84 @@ describe('App core state flows', () => {
     expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
   });
 
+  describe.each(['icons', 'list', 'columns', 'gallery'] as const)('inline rename in %s', (viewMode) => {
+    beforeEach(async () => {
+      // jsdom does not implement the column container's horizontal scrolling.
+      const stubScroll = viewMode === 'columns' && !Element.prototype.scrollTo;
+      if (stubScroll) Element.prototype.scrollTo = vi.fn();
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+        ...defaultConfig,
+        ui: { ...defaultConfig.ui, viewMode },
+      });
+      render(<App />);
+      await screen.findByText('readme.md');
+      return () => {
+        if (stubScroll) Reflect.deleteProperty(Element.prototype, 'scrollTo');
+      };
+    });
+
+    it('focuses the F2 editor and commits the selected file with Enter', async () => {
+      vi.mocked(filerApi.storage.move).mockResolvedValueOnce({
+        ...rootEntries[1], id: 'vol-local-c:/notes.md', path: '/notes.md', name: 'notes.md',
+      });
+      fireEvent.click(screen.getByText('readme.md'));
+      fireEvent.keyDown(window, { key: 'F2' });
+      const editor = await screen.findByDisplayValue('readme.md');
+      await waitFor(() => expect(document.activeElement).toBe(editor));
+      expect(editor.closest('button')).toBeNull();
+      fireEvent.doubleClick(editor);
+      fireEvent.contextMenu(editor);
+      expect(screen.queryByText('重命名')).toBeNull();
+      fireEvent.change(editor, { target: { value: 'notes.md' } });
+      fireEvent.keyDown(editor, { key: 'Enter' });
+
+      await screen.findAllByText('notes.md');
+      expect(filerApi.storage.move).toHaveBeenCalledTimes(1);
+      expect(filerApi.storage.move).toHaveBeenCalledWith(
+        { volumeId: mockLocalVolume.id, path: '/readme.md' },
+        { volumeId: mockLocalVolume.id, path: '/notes.md' },
+        'fail'
+      );
+      expect(filerApi.storage.openWithDefaultApp).not.toHaveBeenCalled();
+    });
+
+    it('targets the right-clicked item and restores Enter to open after Escape', async () => {
+      fireEvent.contextMenu(screen.getByText('readme.md'));
+      fireEvent.click(screen.getByText('重命名'));
+      const editor = await screen.findByDisplayValue('readme.md');
+      fireEvent.change(editor, { target: { value: 'discard.md' } });
+      fireEvent.keyDown(editor, { key: 'Escape' });
+      expect(screen.queryByDisplayValue('discard.md')).toBeNull();
+      expect(filerApi.storage.move).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(window, { key: 'Enter' });
+      expect(filerApi.storage.openWithDefaultApp).toHaveBeenCalledWith({
+        volumeId: mockLocalVolume.id, path: '/readme.md',
+      });
+    });
+
+    it('starts editing a newly created folder and commits on blur', async () => {
+      createDirectoryMock.mockResolvedValueOnce({
+        ...rootEntries[0], id: 'vol-local-c:/新建文件夹', path: '/新建文件夹', name: '新建文件夹',
+      });
+      vi.mocked(filerApi.storage.move).mockResolvedValueOnce({
+        ...rootEntries[0], id: 'vol-local-c:/Photos', path: '/Photos', name: 'Photos',
+      });
+      fireEvent.click(document.querySelector('.lucide-folder-plus')!.closest('button')!);
+      const editor = await screen.findByDisplayValue('新建文件夹');
+      fireEvent.change(editor, { target: { value: 'Photos' } });
+      fireEvent.blur(editor);
+
+      await screen.findAllByText('Photos');
+      expect(filerApi.storage.move).toHaveBeenCalledTimes(1);
+      expect(filerApi.storage.move).toHaveBeenCalledWith(
+        { volumeId: mockLocalVolume.id, path: '/新建文件夹' },
+        { volumeId: mockLocalVolume.id, path: '/Photos' },
+        'fail'
+      );
+    });
+  });
+
   it('lazily loads children on first list-view expand, supports nested & empty folders, and caches results', async () => {
     let resolveProjects!: (listing: DirectoryListing) => void;
     const projectsPromise = new Promise<DirectoryListing>((resolve) => {
