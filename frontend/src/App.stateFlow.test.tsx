@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   AppConfigSnapshot,
@@ -1825,8 +1825,8 @@ describe('App core state flows', () => {
       fireEvent.click(screen.getByText('星标收藏'));
       expect(screen.getByText('暂无星标收藏项目')).toBeTruthy();
       fireEvent.click(screen.getByText('Lab NFS'));
-      await screen.findByText('此文件夹为空');
-      expect(screen.getByRole('button', { name: '新建文件夹' })).toBeTruthy();
+      const emptyState = (await screen.findByText('此文件夹为空')).parentElement!;
+      expect(within(emptyState).getByRole('button', { name: '新建文件夹' })).toBeTruthy();
       vi.mocked(filerApi.storage.search).mockResolvedValueOnce({
         query: 'missing', entries: [], truncated: false, scannedDirectories: 1, durationMs: 1,
       });
