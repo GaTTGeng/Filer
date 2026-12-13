@@ -255,6 +255,7 @@ vi.mock('./services/filerApi', async (importOriginal) => {
       nfs: {
         discoverExports: vi.fn().mockResolvedValue({ host: '10.0.0.8', protocol: 'NFSv3 (TCP)', exports: [] }),
         mount: vi.fn().mockResolvedValue(mockNfsVolume),
+        setDrive: vi.fn(),
         unmount: vi.fn().mockResolvedValue({ unmounted: true, volumeId: 'vol-nfs-lab' }),
         getVolumeStat: vi.fn(),
         setPosixMode: vi.fn(),
@@ -3559,6 +3560,54 @@ describe('App core state flows', () => {
       fireEvent.click(screen.getByRole('button', { name: '清空废纸篓' }));
       await screen.findByText('Windows 系统回收站是空的');
       expect(filerApi.storage.emptyRecycleBin).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe('read-only drive mapping', () => {
+    const readOnly = {
+      ...mockNfsVolume, readOnly: true,
+      nfsConfig: { ...mockNfsVolume.nfsConfig!, readOnly: true },
+    };
+    const mapped = { ...readOnly, driveLetter: 'W:' };
+
+    it('asks separately for a session drive and keeps the app mount on driver failure', async () => {
+      vi.mocked(filerApi.nfs.mount).mockResolvedValueOnce(readOnly);
+      vi.mocked(filerApi.nfs.setDrive).mockRejectedValueOnce(new Error('未安装 Dokany'));
+      render(<App />);
+      await screen.findByText('Lab NFS');
+      expect(screen.queryByLabelText('选择盘符：Lab NFS')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '挂载 NFS 导出' }));
+      expect(screen.queryByLabelText('Windows 盘符')).toBeNull();
+      fireEvent.change(screen.getByLabelText('NFS 服务端主机 / IP'), { target: { value: 'test.invalid' } });
+      fireEvent.change(screen.getByLabelText('导出路径 (Export Path)'), { target: { value: '/data' } });
+      fireEvent.click(screen.getByLabelText('只读挂载'));
+      const drive = screen.getByLabelText('Windows 盘符') as HTMLSelectElement;
+      expect(drive.value).toBe('');
+      fireEvent.change(drive, { target: { value: 'W:' } });
+      fireEvent.click(screen.getByText('挂载 NFS'));
+      await screen.findByText('映射失败，已保留应用内挂载：未安装 Dokany');
+      expect(vi.mocked(filerApi.nfs.mount).mock.calls[0][0].config.driveLetter).toBeUndefined();
+      expect(filerApi.nfs.setDrive).toHaveBeenCalledWith(readOnly.id, 'W:', true);
+      expect(filerApi.nfs.unmount).not.toHaveBeenCalled();
+    });
+
+    it('shows the live letter only after explicit confirmation and can unmap without ejecting', async () => {
+      vi.mocked(filerApi.storage.listVolumes)
+        .mockResolvedValueOnce([mockLocalVolume, readOnly])
+        .mockResolvedValueOnce([mockLocalVolume, mapped])
+        .mockResolvedValueOnce([mockLocalVolume, readOnly]);
+      vi.mocked(filerApi.nfs.setDrive).mockResolvedValueOnce(mapped).mockResolvedValueOnce(readOnly);
+      render(<App />);
+      const drive = await screen.findByLabelText('选择盘符：Lab NFS');
+      fireEvent.change(drive, { target: { value: 'W:' } });
+      expect(filerApi.nfs.setDrive).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: '映射盘符' }));
+      await screen.findByText('W: · 只读');
+      expect(filerApi.nfs.setDrive).toHaveBeenCalledWith(readOnly.id, 'W:', true);
+      fireEvent.click(screen.getByRole('button', { name: '取消映射' }));
+      await screen.findByLabelText('选择盘符：Lab NFS');
+      expect(filerApi.nfs.setDrive).toHaveBeenLastCalledWith(readOnly.id, 'W:', false);
+      expect(filerApi.nfs.unmount).not.toHaveBeenCalled();
     });
   });
 

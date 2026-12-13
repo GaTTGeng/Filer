@@ -821,7 +821,6 @@ class DemoBackendStore {
       usedBytes: 640 * GB,
       totalBytes: 12 * TB,
       fileSystem: request.config.protocol.startsWith('NFSv4') ? 'NFSv4.1' : 'NFSv3',
-      driveLetter: request.config.driveLetter,
       nfsConfig: request.config,
     };
 
@@ -1353,6 +1352,10 @@ export class FilerApiService {
     ): Promise<{ unmounted: boolean; volumeId: string }> => {
       if (this.isDemoMode) return this.demo.unmountVolume(volumeId);
       return hostBridge.nfs.unmount(volumeId);
+    },
+    setDrive: async (volumeId: string, driveLetter: string, map: boolean): Promise<StorageVolume> => {
+      if (!this.isDesktopHost || this.isDemoMode) throw new Error('仅 Windows 桌面端支持映射盘符');
+      return hostBridge.nfs.setDrive(volumeId, driveLetter, map);
     },
     getVolumeStat: async (volumeId: string): Promise<NfsVolumeStat> => {
       if (this.isDemoMode) {

@@ -18,6 +18,7 @@ import {
   SavedNfsMount,
   WebDavPreset,
 } from '../types';
+import { DriveLetterSelect } from './DriveControls';
 import { filerApi } from '../services/filerApi';
 
 const FALLBACK_PRESETS: WebDavPreset[] = [
@@ -131,7 +132,7 @@ interface MountModalProps {
   editingNfs?: SavedNfsMount;
   editingMounted?: boolean;
   onClose: () => void;
-  onMountNfs: (displayName: string, config: NfsMountConfig) => Promise<void> | void;
+  onMountNfs: (displayName: string, config: NfsMountConfig, driveLetter?: string) => Promise<void> | void;
   onMountCloud?: (request: CloudMountRequest) => Promise<void> | void;
   onSignInCloud?: (presetId: string) => Promise<boolean>;
 }
@@ -177,6 +178,9 @@ const MountForm: React.FC<MountModalProps> = ({
   const [privilegedSourcePort, setPrivilegedSourcePort] = useState(initial?.privilegedSourcePort ?? false);
   const [directoryCache, setDirectoryCache] = useState(initial?.directoryCache ?? true);
   const [readOnly, setReadOnly] = useState(initial?.readOnly ?? false);
+  const [driveLetter, setDriveLetter] = useState('');
+  const canMap = !editingNfs && filerApi.isDesktopHost && !filerApi.isDemoMode && readOnly && protocol === 'NFSv3 (TCP)';
+  useEffect(() => { if (!canMap) setDriveLetter(''); }, [canMap]);
 
   const discoveryId = useRef(0);
   const [discovering, setDiscovering] = useState(false);
@@ -483,7 +487,7 @@ const MountForm: React.FC<MountModalProps> = ({
         directoryCache,
         readOnly,
         authMode: initial?.authMode ?? 'AUTH_SYS',
-      });
+      }, canMap && driveLetter ? driveLetter : undefined);
       onClose();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : editingNfs ? '保存 NFS 配置失败' : '挂载 NFS 卷失败';
@@ -992,6 +996,12 @@ const MountForm: React.FC<MountModalProps> = ({
                   <span>只读挂载</span>
                 </label>
               </div>
+              {canMap && (
+                <div className="flex items-center gap-3 text-xs text-neutral-600 dark:text-neutral-300">
+                  <DriveLetterSelect label="Windows 盘符" value={driveLetter} onChange={setDriveLetter} disabled={mounting} />
+                  <span>可选：只读盘符需另装 Dokany 2.x。映射后当前会话中的其他应用可读取该卷，退出后不保留。</span>
+                </div>
+              )}
             </form>
           )}
         </div>

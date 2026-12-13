@@ -317,6 +317,60 @@ public sealed class NfsV3IntegrationTests : IDisposable
     }
 
     [NfsIntegrationFact]
+    public async Task ReadOnlyDrive_EnumeratesAndReadsDisposablePayload_OverNfsV3()
+    {
+        var registry = new StorageRegistry();
+        await using var writer = new NfsVolumeManager(registry);
+        var volume = await writer.MountAsync(new NfsMountRequest
+        {
+            DisplayName = "Drive fixture",
+            Config = CreateMountConfig(_primaryExport),
+        });
+        var fixture = $"/itest-drive-{Guid.NewGuid():N}";
+        await registry.CreateDirectoryAsync(StorageAddress.CreatePosix(volume.Id, fixture));
+        try
+        {
+            var bytes = CreateDeterministicBytes(96 * 1024);
+            using var payload = new MemoryStream(bytes);
+            await Assert.Single(writer.GetMountedProviders()).WriteFromStreamAsync(
+                $"{fixture}/Probe.bin", payload, new WriteFileOptions { ExpectedLength = bytes.Length });
+
+            // Different session with an enforced read-only provider. No Windows driver in CI.
+            await using var reader = new NfsVolumeManager(new StorageRegistry());
+            await reader.MountAsync(new NfsMountRequest
+            {
+                DisplayName = "Read-only drive",
+                Config = CreateMountConfig(_primaryExport, readOnly: true),
+            });
+            var drive = new ReadOnlyNfsDrive(Assert.Single(reader.GetMountedProviders()), CancellationToken.None, () => { });
+            var path = fixture.Replace('/', '\\');
+            var info = new NfsDriveTests.FileInfoStub();
+            Assert.Equal(DokanNet.DokanResult.Success, drive.FindFiles(path, out var entries, info));
+            Assert.Equal("Probe.bin", Assert.Single(entries).FileName);
+
+            path += @"\probe.bin";
+            Assert.Equal(DokanNet.DokanResult.Success, drive.CreateFile(
+                path, DokanNet.FileAccess.GenericRead, FileShare.Read, FileMode.Open, 0, 0, info));
+            try
+            {
+                var buffer = new byte[bytes.Length];
+                Assert.Equal(DokanNet.DokanResult.Success, drive.ReadFile(path, buffer, out var length, 0, info));
+                Assert.Equal(bytes.Length, length);
+                Assert.Equal(bytes, buffer);
+                Assert.Equal(DokanNet.DokanResult.AccessDenied, drive.DeleteFile(path, info));
+            }
+            finally
+            {
+                drive.CloseFile(path, info);
+            }
+        }
+        finally
+        {
+            await SafeDeleteRemoteDirAsync(registry, volume.Id, fixture);
+        }
+    }
+
+    [NfsIntegrationFact]
     public async Task TransferManager_LocalToNfs_And_NfsToLocal_CopyAndMove_EndToEnd()
     {
         var registry = new StorageRegistry();

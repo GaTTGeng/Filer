@@ -2,7 +2,9 @@ import type { StorageAddress, StorageVolume } from '../types';
 import { normalizeStoragePath } from './storagePath';
 
 function driveLetter(volume: StorageVolume) {
-  const letter = volume.driveLetter ?? volume.nfsConfig?.driveLetter ?? /^vol-local-([a-z])$/i.exec(volume.id)?.[1];
+  // A saved NFS preference is not proof of a live Windows mapping.
+  if (volume.category === 'nfs' && !volume.mounted) return undefined;
+  const letter = volume.driveLetter ?? (volume.category === 'local' ? /^vol-local-([a-z])$/i.exec(volume.id)?.[1] : undefined);
   return letter?.replace(/:$/, '').toUpperCase();
 }
 

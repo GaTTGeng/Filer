@@ -51,6 +51,12 @@ public sealed class StorageRegistry
         VolumesChanged?.Invoke(this, new StorageVolumesChangedEventArgs(volumeId, "registered"));
     }
 
+    internal void NotifyUpdated(IStorageProvider provider)
+    {
+        if (_providers.TryGetValue(provider.VolumeId, out var current) && ReferenceEquals(current, provider))
+            VolumesChanged?.Invoke(this, new StorageVolumesChangedEventArgs(provider.VolumeId, "updated"));
+    }
+
     public bool Unregister(string volumeId)
     {
         var validVolumeId = StoragePath.ValidateVolumeId(volumeId);

@@ -25,6 +25,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
     private string? _connectionError;
     private DateTimeOffset _lastCheckedAtUtc = DateTimeOffset.UtcNow;
     private int _unmounted;
+    internal volatile string? MappedDriveLetter;
 
     public event Action<NfsConnectionStateChangedEventDto>? ConnectionStateChanged;
 
@@ -874,6 +875,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             Uid = uid,
             Gid = gid,
             Inode = inode != 0 ? inode : null,
+            IsRegularDriveEntry = attr.Type is NfsType.Dir or NfsType.Reg,
         };
     }
 
@@ -1317,9 +1319,13 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
     }
 
-    public async Task<Stream> OpenReadAsync(
-        string path,
-        CancellationToken cancellationToken = default)
+    public Task<Stream> OpenReadAsync(string path, CancellationToken cancellationToken = default) =>
+        OpenReadCoreAsync(path, null, cancellationToken);
+
+    internal Task<Stream> OpenDriveReadAsync(FileNodeDto expected, CancellationToken cancellationToken) =>
+        OpenReadCoreAsync(expected.Path, expected, cancellationToken);
+
+    private async Task<Stream> OpenReadCoreAsync(string path, FileNodeDto? expected, CancellationToken cancellationToken)
     {
         var normalized = StoragePath.NormalizePosix(path, VolumeId);
         EnsureMounted(normalized);
@@ -1337,6 +1343,12 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         try
         {
             var lookup = await _session.OpenFileAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+            if (expected is not null &&
+                (expected.Inode is null || lookup?.Attr?.Type != NfsType.Reg || lookup.Attr.FileId != expected.Inode))
+            {
+                throw new StorageException(StorageErrorCode.PathNotFound, "NFS 文件已变化，请刷新后重试。", VolumeId, normalized);
+            }
+
             if (lookup?.Attr?.Type == NfsType.Dir)
             {
                 throw new StorageException(
@@ -1895,7 +1907,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             UsedBytes = stat?.UsedBytes ?? 0,
             TotalBytes = stat?.TotalBytes ?? 0,
             FileSystem = "NFSv3",
-            DriveLetter = Config.DriveLetter,
+            DriveLetter = MappedDriveLetter,
             NfsConfig = Config,
             Capabilities = Capabilities,
             ConnectionState = connectionState,

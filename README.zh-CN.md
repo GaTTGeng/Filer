@@ -38,7 +38,7 @@
 
 ### v1.0 之后的后续规划
 
-- 将 NFS 挂载映射为 Windows 系统盘符（如 `W:\`，追踪于 [#19](https://github.com/GaTTGeng/Filer/issues/19)）
+- Windows 盘符的完整读写支持（[#19](https://github.com/GaTTGeng/Filer/issues/19)）。[只读映射实验版](docs/nfs-drive.md)需另装 Dokany 2.x。在只读 NFSv3 挂载弹窗或侧边栏选择盘符，仅当前会话有效。
 - NFSv4.1 完整挂载与文件系统语义
 - 云盘与对象存储直连（OneDrive / S3 / WebDAV）
 

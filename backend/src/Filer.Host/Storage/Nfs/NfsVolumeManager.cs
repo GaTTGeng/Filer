@@ -11,7 +11,7 @@ namespace Filer.Host.Storage.Nfs;
 /// Portmap export discovery, mount/unmount lifecycle, one-click reconnect without losing config,
 /// connection health probing, and FSSTAT capacity queries.
 /// </summary>
-public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
+public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
 {
     private static readonly TimeSpan MountLifecycleTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan InitialStatTimeout = TimeSpan.FromSeconds(3);
@@ -33,8 +33,10 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
         StorageRegistry registry,
         INfsClientFactory? clientFactory = null,
         ILoggerFactory? loggerFactory = null,
-        TimeSpan? healthCheckInterval = null)
+        TimeSpan? healthCheckInterval = null,
+        INfsDriveHost? driveHost = null)
     {
+        _driveHost = driveHost;
         _registry = registry ?? throw new ArgumentNullException(nameof(registry));
         _loggerFactory = loggerFactory ?? NullLoggerFactory.Instance;
         _logger = _loggerFactory.CreateLogger<NfsVolumeManager>();
@@ -306,6 +308,7 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                     volumeId: validVolumeId);
             }
 
+            DetachDrive(existingProvider);
             existingProvider.SetConnectionState(
                 VolumeConnectionState.Reconnecting,
                 $"正在重新连接 {config.Host}:{config.ExportPath}...");
@@ -473,6 +476,7 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
                     volumeId: validVolumeId);
             }
 
+            DetachDrive(provider);
             provider.ConnectionStateChanged -= OnProviderConnectionStateChanged;
             _registry.Unregister(validVolumeId);
         }
@@ -620,6 +624,7 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
 
             foreach (var provider in providers)
             {
+                DetachDrive(provider);
                 provider.ConnectionStateChanged -= OnProviderConnectionStateChanged;
                 _registry.Unregister(provider.VolumeId);
             }
@@ -634,6 +639,7 @@ public sealed class NfsVolumeManager : IAsyncDisposable, IDisposable
             await provider.DisposeAsync().ConfigureAwait(false);
         }
 
+        _driveHost?.Dispose();
         _disposeCts.Dispose();
     }
 
