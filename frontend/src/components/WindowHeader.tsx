@@ -65,6 +65,7 @@ interface WindowHeaderProps {
   darkMode: boolean;
   restoreTabsOnStartup?: boolean;
   rememberWindowBounds?: boolean;
+  showJunctions?: boolean;
   autoCheckUpdates?: boolean;
   appVersion?: string;
   checkingForUpdates?: boolean;
@@ -96,6 +97,7 @@ interface WindowHeaderProps {
   onToggleDarkMode: () => void;
   onToggleRestoreTabs?: () => void;
   onToggleRememberWindowBounds?: () => void;
+  onToggleShowJunctions?: () => void;
   onToggleAutoCheckUpdates?: () => void;
   onCheckForUpdates?: () => void;
   onOpenLogDirectory?: () => void;
@@ -128,6 +130,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   darkMode,
   restoreTabsOnStartup = true,
   rememberWindowBounds = true,
+  showJunctions = false,
   autoCheckUpdates = true,
   appVersion,
   checkingForUpdates = false,
@@ -159,6 +162,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   onToggleDarkMode,
   onToggleRestoreTabs,
   onToggleRememberWindowBounds,
+  onToggleShowJunctions,
   onToggleAutoCheckUpdates,
   onCheckForUpdates,
   onOpenLogDirectory,
@@ -260,7 +264,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   };
 
   return (
-    <header className="relative z-30 shrink-0 bg-[#F8F9FA]/95 dark:bg-[#232428]/95 backdrop-blur-xl border-b border-neutral-200/90 dark:border-white/[0.08] select-none">
+    <header className="relative z-40 shrink-0 bg-[#F8F9FA]/95 dark:bg-[#232428]/95 backdrop-blur-xl border-b border-neutral-200/90 dark:border-white/[0.08] select-none">
       {/* Row 1 (Top): Multi-Tab Strip + Native Windows 11 Window Caption Controls */}
       <div
         onMouseDown={(e) => {
@@ -810,6 +814,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
           {/* Preferences & Diagnostics Popover */}
           {(onToggleRestoreTabs ||
             onToggleRememberWindowBounds ||
+            onToggleShowJunctions ||
             onToggleAutoCheckUpdates ||
             onCheckForUpdates ||
             onOpenLogDirectory) && (
@@ -849,7 +854,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               {settingsMenuOpen && (
                 <div className="absolute right-0 mt-1.5 w-68 p-2 rounded-[10px] bg-white/98 dark:bg-[#2A2C30]/98 backdrop-blur-xl border border-neutral-200/90 dark:border-white/[0.12] shadow-xl z-50">
                   <div className="px-2 py-1 text-[11px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400">
-                    启动与会话偏好
+                    浏览与会话偏好
                   </div>
                   {onToggleRestoreTabs && (
                     <button
@@ -879,6 +884,26 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                       <span
                         className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center ${
                           rememberWindowBounds
+                            ? 'bg-[#007AFF] justify-end'
+                            : 'bg-neutral-300 dark:bg-neutral-600 justify-start'
+                        }`}
+                      >
+                        <span className="w-3 h-3 rounded-full bg-white shadow-xs" />
+                      </span>
+                    </button>
+                  )}
+                  {onToggleShowJunctions && (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={showJunctions}
+                      onClick={onToggleShowJunctions}
+                      className="w-full px-2 py-2 rounded-[6px] text-left text-[12.5px] flex items-center justify-between gap-2 text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.05] dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
+                    >
+                      <span>显示目录联接（Junction）</span>
+                      <span
+                        className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center ${
+                          showJunctions
                             ? 'bg-[#007AFF] justify-end'
                             : 'bg-neutral-300 dark:bg-neutral-600 justify-start'
                         }`}
