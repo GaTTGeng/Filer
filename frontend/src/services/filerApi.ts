@@ -30,6 +30,7 @@ import {
   DirectoryWatchResult,
   FileNode,
   FilePreview,
+  FileThumbnail,
   InvalidPersistedPath,
   ListDirectoryOptions,
   LogDiagnosticsInfo,
@@ -1276,11 +1277,14 @@ export class FilerApiService {
     },
     getPreview: async (
       address: StorageAddress,
-      maxTextBytes?: number
+      maxTextBytes?: number,
+      signal?: AbortSignal
     ): Promise<FilePreview> => {
       if (this.isDemoMode) return this.demo.getPreview(address);
-      return hostBridge.storage.getPreview(address, maxTextBytes);
+      return hostBridge.storage.getPreview(address, maxTextBytes, signal);
     },
+    getThumbnail: async (address: StorageAddress, signal: AbortSignal): Promise<FileThumbnail | null> =>
+      this.isDemoMode ? null : hostBridge.storage.getThumbnail(address, signal),
     releasePreview: async (streamId: string): Promise<{ released: boolean }> => {
       if (this.isDemoMode) return { released: true };
       return hostBridge.storage.releasePreview(streamId);

@@ -46,6 +46,7 @@ import {
   isPosixVolume,
 } from '../utils/storagePath';
 import { FileIcon } from './FileIcon';
+import { InlinePreview } from './InlinePreview';
 import { compareFiles } from '../utils/fileSort';
 
 interface FileViewsProps {
@@ -1236,7 +1237,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                   }`}
                 >
                   <div className="h-[74px] flex items-center justify-center mb-2">
-                    <FileIcon node={node} size="lg" />
+                    <FileIcon node={node} size="lg" volume={volumes.find((v) => v.id === node.volumeId)} />
                   </div>
 
                   {renamingId === node.id ? (
@@ -1510,20 +1511,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
           {previewNode && (
             <div className="w-[310px] shrink-0 h-full overflow-y-auto p-5 bg-[#FAFAFB] dark:bg-[#18191D] flex flex-col">
               <div className="flex flex-col items-center text-center pb-4 border-b border-neutral-200/80 dark:border-white/[0.08]">
-                {previewNode.imageUrl ? (
-                  <div className="w-full aspect-16/10 rounded-lg overflow-hidden bg-neutral-200 dark:bg-neutral-800 ring-1 ring-black/10 dark:ring-white/10 mb-3">
-                    <img
-                      src={previewNode.imageUrl}
-                      alt={previewNode.name}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                ) : (
-                  <div className="my-4">
-                    <FileIcon node={previewNode} size="xl" showThumbnail={false} />
-                  </div>
-                )}
+                <InlinePreview node={previewNode} volume={volumes.find((v) => v.id === previewNode.volumeId)} />
 
                 <h3 className="text-[14px] font-semibold text-neutral-900 dark:text-white break-all">
                   {previewNode.name}
@@ -1555,14 +1543,6 @@ export const FileViews: React.FC<FileViewsProps> = ({
                     {formatDateTime(previewNode.createdAt)}
                   </dd>
                 </div>
-                {previewNode.imageDimensions && (
-                  <div className="flex justify-between gap-3">
-                    <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">分辨率</dt>
-                    <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
-                      {previewNode.imageDimensions}
-                    </dd>
-                  </div>
-                )}
                 {previewNode.posixMode !== undefined && (
                   <div className="flex justify-between gap-3">
                     <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">NFS 权限</dt>
@@ -1581,16 +1561,6 @@ export const FileViews: React.FC<FileViewsProps> = ({
                 )}
               </dl>
 
-              {previewNode.textContent && (
-                <div className="mt-4 pt-4 border-t border-neutral-200/80 dark:border-white/[0.08]">
-                  <div className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400 mb-1.5">
-                    内容摘要
-                  </div>
-                  <pre className="p-2.5 rounded-lg bg-white dark:bg-[#121316] border border-neutral-200/80 dark:border-white/[0.07] text-[11px] leading-relaxed font-mono text-neutral-700 dark:text-neutral-300 overflow-x-auto max-h-40 whitespace-pre-wrap">
-                    {previewNode.textContent.slice(0, 320)}
-                  </pre>
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -1617,30 +1587,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
       >
         {activeGalleryNode && (
           <div className="w-full max-w-3xl h-full min-w-0 flex flex-col items-center justify-center">
-            {activeGalleryNode.imageUrl ? (
-              <div className="relative max-h-[68%] rounded-xl overflow-hidden shadow-md ring-1 ring-black/10 dark:ring-white/10 bg-neutral-200 dark:bg-neutral-900">
-                <img
-                  src={activeGalleryNode.imageUrl}
-                  alt={activeGalleryNode.name}
-                  referrerPolicy="no-referrer"
-                  className="max-h-[46vh] w-auto object-contain"
-                />
-              </div>
-            ) : activeGalleryNode.textContent ? (
-              <div className="w-full max-w-2xl max-h-[44vh] rounded-xl bg-white dark:bg-[#1A1B1F] border border-neutral-200 dark:border-white/[0.09] shadow-sm overflow-hidden flex flex-col">
-                <div className="px-4 py-2 border-b border-neutral-200/80 dark:border-white/[0.07] flex items-center justify-between text-[12px] text-neutral-500 dark:text-neutral-400">
-                  <span className="font-mono truncate">{activeGalleryNode.name}</span>
-                  <span className="shrink-0">{activeGalleryNode.kindLabel}</span>
-                </div>
-                <pre className="p-4 text-[12px] leading-relaxed font-mono text-neutral-800 dark:text-neutral-200 overflow-auto whitespace-pre-wrap">
-                  {activeGalleryNode.textContent}
-                </pre>
-              </div>
-            ) : (
-              <div className="flex flex-col items-center">
-                <FileIcon node={activeGalleryNode} size="xl" showThumbnail={false} />
-              </div>
-            )}
+            <InlinePreview node={activeGalleryNode} volume={volumes.find((v) => v.id === activeGalleryNode.volumeId)} gallery />
 
             <div className="mt-4 max-w-full flex flex-col items-center text-center">
               <div className="flex items-center gap-2 max-w-full">
@@ -1711,7 +1658,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
               }`}
             >
               <div className="h-11 flex items-center justify-center">
-                <FileIcon node={node} size="md" />
+                <FileIcon node={node} size="md" volume={volumes.find((v) => v.id === node.volumeId)} />
               </div>
               <span className="w-full text-[11px] truncate text-center text-neutral-700 dark:text-neutral-300">
                 {node.name}

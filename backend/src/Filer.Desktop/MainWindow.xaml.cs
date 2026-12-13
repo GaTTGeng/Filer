@@ -81,7 +81,8 @@ public partial class MainWindow : Window
             nfsVolumeManager: _nfsVolumeManager,
             appConfigStore: _appConfigStore,
             logHost: _logHost,
-            webLoginBroker: webLoginBroker);
+            webLoginBroker: webLoginBroker,
+            thumbnailEncoder: new WpfThumbnailEncoder());
         _deviceChangeMonitor = new DeviceChangeMonitor(this, () => _localVolumeManager.ScheduleRefresh());
         _loopbackServer = new LoopbackBridgeServer(
             _dispatcher,
