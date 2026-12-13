@@ -31,6 +31,7 @@ import {
 } from '../types';
 import { formatCapacity } from '../utils/format';
 import { STORAGE_ROOT_PATH, storageAddressesEqual } from '../utils/storagePath';
+import { DriveControls } from './DriveControls';
 import { Tooltip } from './Tooltip';
 
 interface SidebarProps {
@@ -41,6 +42,7 @@ interface SidebarProps {
   checkingNfsId: string | null;
   onRefreshDisks: () => void;
   onCheckNfs: (volumeId: string) => void;
+  onNfsDrive?: (volume: StorageVolume, letter: string, map: boolean) => Promise<void>;
   activeLocation: SpecialLocation;
   trashCount: number;
   collapsedSections?: SidebarSectionCollapsed;
@@ -64,6 +66,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   checkingNfsId,
   onRefreshDisks,
   onCheckNfs,
+  onNfsDrive,
   activeLocation,
   trashCount,
   collapsedSections,
@@ -476,6 +479,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           )}
         </div>
+        {onNfsDrive && isNfsConnected && vol.readOnly && vol.nfsConfig?.protocol === 'NFSv3 (TCP)' && (
+          <DriveControls volume={vol} onChange={onNfsDrive} />
+        )}
       </div>
     );
   };

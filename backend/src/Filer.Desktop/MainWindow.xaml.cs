@@ -67,7 +67,8 @@ public partial class MainWindow : Window
             _storageRegistry,
             clientFactory: new NfsSharpClientFactory(loggerFactory: _logHost.LoggerFactory),
             loggerFactory: _logHost.LoggerFactory,
-            healthCheckInterval: NfsVolumeManager.DefaultHealthCheckInterval);
+            healthCheckInterval: NfsVolumeManager.DefaultHealthCheckInterval,
+            driveHost: new DokanDriveHost());
         _systemFolderResolver = new SystemFolderResolver(_localVolumeManager);
 
         _streamRegistry = new StreamContentRegistry();

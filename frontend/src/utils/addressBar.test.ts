@@ -16,6 +16,12 @@ const share: StorageVolume = {
 const volumes = [drive, share];
 
 describe('address bar', () => {
+  it('never routes a drive by a saved NFS preference or unmounted placeholder', () => {
+    const saved = { ...share, driveLetter: undefined, nfsConfig: { ...share.nfsConfig!, driveLetter: 'W:' } };
+    expect(() => parseAddress('W:/docs', [saved])).toThrow();
+    expect(() => parseAddress('X:/docs', [{ ...share, mounted: false }])).toThrow();
+  });
+
   it('round trips quoted local paths, NFS paths with literal backslashes, and roots', () => {
     expect(parseAddress('"d:\\A B\\..\\文稿"', volumes)).toEqual({ volumeId: drive.id, path: '/文稿' });
     for (const [volume, path] of [[drive, '/'], [share, '/'], [share, '/A B\\c']] as const) {

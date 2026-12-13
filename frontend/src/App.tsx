@@ -3950,8 +3950,22 @@ export const App: React.FC = () => {
     [showToast]
   );
 
+  const handleNfsDrive = useCallback(
+    async (volume: StorageVolume, letter: string, map: boolean) => {
+      try {
+        await filerApi.nfs.setDrive(volume.id, letter, map);
+        showToast(map ? `已只读映射到 ${letter}` : `已取消 ${letter} 映射，应用内仍可访问`);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : '请检查驱动和盘符';
+        showToast(`${map ? '映射失败，已保留应用内挂载' : '取消映射失败'}：${detail}`);
+      }
+      await syncAllVolumes(false);
+    },
+    [syncAllVolumes, showToast]
+  );
+
   const handleSubmitNfs = useCallback(
-    async (displayName: string, config: NfsMountConfig) => {
+    async (displayName: string, config: NfsMountConfig, driveLetter?: string) => {
       if (editingNfs) {
         const { volumeId } = editingNfs;
         const current = savedNfsMountsRef.current.find((m) => m.volumeId === volumeId);
@@ -3999,11 +4013,15 @@ export const App: React.FC = () => {
           })
           .catch(() => {});
       }
-      await syncAllVolumes(false);
+      if (driveLetter) {
+        await handleNfsDrive(mountedVol, driveLetter, true);
+      } else {
+        await syncAllVolumes(false);
+        showToast(`已挂载 ${config.host}:${config.exportPath}`);
+      }
       navigateTo({ type: 'folder', address: getVolumeRootAddress(mountedVol) });
-      showToast(`已挂载 ${config.host}:${config.exportPath}`);
     },
-    [editingNfs, isDemoMode, syncAllVolumes, navigateTo, showToast]
+    [editingNfs, isDemoMode, syncAllVolumes, navigateTo, showToast, handleNfsDrive]
   );
 
   const finishCloudMount = useCallback(
@@ -4373,6 +4391,7 @@ export const App: React.FC = () => {
             checkingNfsId={checkingNfsId}
             onRefreshDisks={handleRefreshDisks}
             onCheckNfs={handleCheckNfs}
+            onNfsDrive={isDesktopHost && !isDemoMode ? handleNfsDrive : undefined}
             activeLocation={activeTab.location}
             trashCount={trashCount}
             collapsedSections={sidebarSections}

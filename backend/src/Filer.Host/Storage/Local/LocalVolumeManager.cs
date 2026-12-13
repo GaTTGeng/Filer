@@ -54,7 +54,8 @@ public sealed class LocalVolumeManager : IDisposable
             var discoveredById = new Dictionary<string, LocalDriveSnapshot>(StringComparer.Ordinal);
             foreach (var drive in discovered)
             {
-                if (!drive.IsReady || string.IsNullOrWhiteSpace(drive.RootNativePath))
+                if (!drive.IsReady || string.IsNullOrWhiteSpace(drive.RootNativePath) ||
+                    string.Equals(drive.FileSystem, Nfs.ReadOnlyNfsDrive.FileSystemName, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -287,7 +288,8 @@ public sealed class LocalVolumeManager : IDisposable
 
     private void OnLateDriveProbeCompleted(LocalDriveSnapshot snapshot)
     {
-        if (snapshot is null || !snapshot.IsReady || string.IsNullOrWhiteSpace(snapshot.RootNativePath))
+        if (snapshot is null || !snapshot.IsReady || string.IsNullOrWhiteSpace(snapshot.RootNativePath) ||
+            string.Equals(snapshot.FileSystem, Nfs.ReadOnlyNfsDrive.FileSystemName, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }

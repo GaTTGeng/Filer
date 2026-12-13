@@ -38,7 +38,7 @@ English | [简体中文](README.zh-CN.md)
 
 ### Planned Beyond v1.0
 
-- Mapping NFS mounts to Windows drive letters (e.g. `W:\`, tracked in [#19](https://github.com/GaTTGeng/Filer/issues/19))
+- Full read/write support for NFS drive letters ([#19](https://github.com/GaTTGeng/Filer/issues/19)). The [experimental read-only adapter](docs/nfs-drive.md) requires a separate Dokany 2.x install and an explicit selection on a read-only NFSv3 mount. The drive is not restored on startup.
 - Full NFSv4.1 mounting semantics
 - Direct cloud & object storage providers (OneDrive / S3 / WebDAV)
 

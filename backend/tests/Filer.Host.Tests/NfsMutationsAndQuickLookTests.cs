@@ -493,7 +493,7 @@ public sealed class NfsMutationsAndQuickLookTests
         public INfsClientSession CreateSession(NfsMountConfigDto config) => session;
     }
 
-    private sealed class MutableInMemoryNfsSession : INfsClientSession
+    internal sealed class MutableInMemoryNfsSession : INfsClientSession
     {
         private sealed record NodeEntry(
             NfsType Type,

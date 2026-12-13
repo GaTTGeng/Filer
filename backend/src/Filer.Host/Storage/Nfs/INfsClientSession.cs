@@ -306,7 +306,7 @@ public static class NfsConfigValidator
             ExportPath = exportPath,
             Protocol = normalizedProtocol,
             AuthMode = normalizedAuthMode,
-            DriveLetter = string.IsNullOrWhiteSpace(config.DriveLetter) ? null : config.DriveLetter.Trim(),
+            DriveLetter = null, // Drive mappings are opt-in and never restored from saved mounts.
         };
     }
 
