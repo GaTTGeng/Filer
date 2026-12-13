@@ -48,6 +48,7 @@
 3. 等待 `.github/workflows/release.yml` 自动完成 `verify` → `build-windows` → `release-draft`。
 4. 在 GitHub Releases 中打开生成的 **Filer v1.0.0** Draft，将下方 Release Notes 模板与自动生成的 `SHA256SUMS.txt` 合并审校后点击 **Publish release**。
 5. 发布后 `.github/workflows/sync-mirror.yml` 会自动将正式版元数据、安装包与 `SHA256SUMS.txt` 同步至腾讯云国内更新端点（也可在本地执行 `pwsh -File scripts/sync-tencent-mirror.ps1 -Tag v1.0.0` 手动同步）。
+6. 从旧版本「偏好设置与诊断 → 检查更新」核对更新说明。浅色和深色下，标题与列表应分层显示，长链接应折行，SHA256 围栏代码块可独立横向滚动。仅 Filer 仓库、默认国内发布页和下方 WebView2 官方下载页的链接可通过桌面宿主打开；其他链接只显示文字。
 
 ---
 

@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using Filer.Host.Bridge;
 using Filer.Host.Config;
+using Filer.Host.Host;
 using Filer.Host.Updates;
 using Xunit;
 
@@ -278,6 +279,20 @@ public sealed class AppUpdateServiceTests : IDisposable
         // Cleartext HTTP domestic mirror URL is rejected and falls back to official HTTPS releases page
         var insecureDomesticUrl = "http://124.222.25.118:8081/filer/updates/releases/tag/v1.2.0";
         Assert.Equal(AppUpdateService.DefaultReleasesPageUrl, service.OpenReleasePage(insecureDomesticUrl));
+    }
+
+    [Fact]
+    public void OpenReleasePage_AllowsOnlyTheExactWebView2DownloadPageOnMicrosoft()
+    {
+        var env = new FakeUpdateEnvironment("1.0.1", _tempDir, UpdateInstallKinds.Portable, UpdateInstallScopes.Portable);
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env);
+        const string runtimePage = WebView2RuntimeProbe.OfficialDownloadPageUrl;
+
+        Assert.Equal(runtimePage, service.OpenReleasePage(runtimePage));
+        Assert.Equal(runtimePage, env.OpenedUrl);
+        Assert.Equal(AppUpdateService.DefaultReleasesPageUrl, service.OpenReleasePage(runtimePage + "other"));
+        Assert.Equal(AppUpdateService.DefaultReleasesPageUrl, service.OpenReleasePage(runtimePage + "?extra=1"));
+        Assert.Equal(AppUpdateService.DefaultReleasesPageUrl, env.OpenedUrl);
     }
 
     [Fact]
