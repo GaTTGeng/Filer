@@ -26,7 +26,7 @@ export function formatAddress(address: StorageAddress, volumes: StorageVolume[])
   return address.volumeId + ':' + address.path;
 }
 
-function resolveVolume(matches: StorageVolume[], path: string): StorageAddress {
+function resolveVolume(matches: StorageVolume[], path: string, quoted: boolean): StorageAddress {
   const mounted = matches.filter((vol) =>
     vol.mounted && vol.connectionState !== 'disconnected' && vol.connectionState !== 'reconnecting'
   );
@@ -36,8 +36,10 @@ function resolveVolume(matches: StorageVolume[], path: string): StorageAddress {
   if (volume.category === 'local' && /[<>:"|?*]/.test(path)) {
     throw new Error('本地路径含有无效字符。');
   }
+  const isNfs = volume.category === 'nfs';
+  const storagePath = isNfs || quoted ? path : path.trimEnd();
   try {
-    return { volumeId: volume.id, path: normalizeStoragePath(path, volume.category === 'nfs') };
+    return { volumeId: volume.id, path: normalizeStoragePath(storagePath, isNfs) };
   } catch {
     throw new Error('路径无效或超出了存储卷根目录。');
   }
@@ -49,20 +51,24 @@ export function parseAddress(
   volumes: StorageVolume[],
   currentVolume?: StorageVolume
 ): StorageAddress {
-  const value = input.trim().replace(/^"(.+)"$/, '$1');
+  // A trailing space may belong to an NFS export or filename. Defer trimming
+  // unquoted paths until we know which provider owns the address.
+  const text = input.trimStart();
+  const value = text.replace(/^"(.+)"\s*$/, '$1');
+  const quoted = value !== text;
   if (!value || /[\x00-\x1f]/.test(value) || value.startsWith('//')) {
     throw new Error('请输入有效的目录路径。');
   }
   const drive = /^([a-z]):([\\/].*)$/i.exec(value);
   if (drive) {
     const matches = volumes.filter((vol) => driveLetter(vol) === drive[1].toUpperCase());
-    return resolveVolume(matches, drive[2].replaceAll('\\', '/'));
+    return resolveVolume(matches, drive[2].replaceAll('\\', '/'), quoted);
   }
   if (value.startsWith('/') && currentVolume) {
-    return resolveVolume(volumes.filter((vol) => vol.id === currentVolume.id), value);
+    return resolveVolume(volumes.filter((vol) => vol.id === currentVolume.id), value, quoted);
   }
   const virtual = volumes.find((vol) => value.startsWith(vol.id + ':/'));
-  if (virtual) return resolveVolume([virtual], value.slice(virtual.id.length + 1));
+  if (virtual) return resolveVolume([virtual], value.slice(virtual.id.length + 1), quoted);
 
   const nfs = /^(?:nfs:\/\/([^/]+)|([^/\\]+):)(\/.*)$/i.exec(value);
   if (!nfs || nfs[3].startsWith('//')) {
@@ -81,5 +87,5 @@ export function parseAddress(
   if (!exports.length) throw new Error('未找到匹配的 NFS 共享，请检查主机和导出路径。');
   const longest = Math.max(...exports.map(({ root }) => root.length));
   const matches = exports.filter(({ root }) => root.length === longest).map(({ volume }) => volume);
-  return resolveVolume(matches, fullPath.slice(longest) || '/');
+  return resolveVolume(matches, fullPath.slice(longest) || '/', quoted);
 }

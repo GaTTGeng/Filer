@@ -27,6 +27,31 @@ describe('address bar', () => {
     }
   });
 
+  it('preserves trailing NFS whitespace before export matching and path normalization', () => {
+    const nested = {
+      ...share, id: 'nested', driveLetter: 'Y:', nfsConfig: { ...share.nfsConfig!, exportPath: '/export/docs' },
+    };
+    const mounts = [...volumes, nested];
+    const target = { volumeId: share.id, path: '/docs ' };
+    expect(formatAddress(target, mounts)).toBe('nas:/export/docs ');
+    for (const input of ['nas:/export/docs ', 'nfs://nas/export/docs ', 'remote:/docs ', 'X:\\docs ',
+      '/docs ', '  "nas:/export/docs "  ']) {
+      expect(parseAddress(input, mounts, share)).toEqual(target);
+    }
+    expect(parseAddress('nas:/export/docs', mounts)).toEqual({ volumeId: nested.id, path: '/' });
+    const shadowed = { ...target, path: '/docs/name  \u3000' };
+    const explicit = formatAddress(shadowed, mounts);
+    expect(explicit).toBe('remote:/docs/name  \u3000');
+    expect(parseAddress(explicit, mounts)).toEqual(shadowed);
+  });
+
+  it('still ignores padding outside local paths and keeps quoted content', () => {
+    for (const input of ['  D:\\docs  ', '  local:/docs  ', '  /docs  ', '  "D:\\docs"  ']) {
+      expect(parseAddress(input, volumes, drive)).toEqual({ volumeId: drive.id, path: '/docs' });
+    }
+    expect(parseAddress('  "D:\\docs "  ', volumes)).toEqual({ volumeId: drive.id, path: '/docs ' });
+  });
+
   it('formats only round-trippable NFS paths using the host name', () => {
     const nested = { ...share, id: 'nested', nfsConfig: { ...share.nfsConfig!, exportPath: '/export/private' } };
     const mounts = [...volumes, nested];

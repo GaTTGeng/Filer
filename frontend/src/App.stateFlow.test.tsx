@@ -1398,6 +1398,30 @@ describe('App core state flows', () => {
       expect(listDirectoryMock).not.toHaveBeenCalledWith(expect.objectContaining({ volumeId: nested.id }));
     });
 
+    it('keeps the exact NFS directory on unchanged Enter when a trimmed sibling exists', async () => {
+      const volumeId = mockNfsVolume.id;
+      const folders = ['docs', 'docs '].map((name) => ({
+        ...rootEntries[0], volumeId, name, path: '/' + name, id: volumeId + ':/' + name,
+        parentId: mockNfsVolume.rootFolderId,
+      }));
+      const lookup = async (address: StorageAddress) =>
+        folders.find((node) => node.volumeId === address.volumeId && node.path === address.path)!;
+      vi.mocked(filerApi.storage.getNode).mockImplementationOnce(lookup).mockImplementationOnce(lookup);
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+      enterPath('"vol-nfs-lab:/docs "');
+      const target = { volumeId, path: '/docs ' };
+      await waitFor(() => expect(listDirectoryMock).toHaveBeenCalledWith(target));
+
+      fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+      expect(addressInput().value.endsWith('/docs ')).toBe(true);
+      fireEvent.keyDown(addressInput(), { key: 'Enter' });
+      await waitFor(() => expect(screen.queryByLabelText('输入目录路径')).toBeNull());
+      expect(filerApi.storage.getNode).toHaveBeenLastCalledWith(target);
+      expect(listDirectoryMock).not.toHaveBeenCalledWith({ volumeId, path: '/docs' });
+    });
+
     it('ignores a late lookup after cancelling or editing the draft', async () => {
       render(<App />);
       await screen.findByText('Projects');
