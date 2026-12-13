@@ -302,7 +302,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <span>NFS 协议属性</span>
                     </h4>
                     <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
-                      {hasKnownPosixMode ? formatPosixOctal(singleNode.posixMode) : '----'}
+                      {formatPosixOctal(singleNode.posixMode)}
                     </span>
                   </div>
 
@@ -319,8 +319,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         {nodeVolume.nfsConfig?.protocol}
                       </dd>
                     </div>
+                    {nodeVolume.nfsConfig?.authMode === 'AUTH_SYS' && (
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-neutral-500 dark:text-neutral-400">AUTH_SYS UID:GID</dt>
+                        <dd className="font-mono-tabular text-neutral-800 dark:text-neutral-200">
+                          {nodeVolume.nfsConfig.uid}:{nodeVolume.nfsConfig.gid}
+                        </dd>
+                      </div>
+                    )}
                     <div className="flex justify-between gap-2">
-                      <dt className="text-neutral-500 dark:text-neutral-400">AUTH_SYS UID:GID</dt>
+                      <dt className="text-neutral-500 dark:text-neutral-400">属主 UID:GID</dt>
                       <dd className="font-mono-tabular text-neutral-800 dark:text-neutral-200">
                         {singleNode.uid ?? '--'}:{singleNode.gid ?? '--'}
                       </dd>
@@ -347,13 +355,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         POSIX 权限 (SETATTR)
                       </span>
                       <span className="font-mono text-neutral-800 dark:text-neutral-200">
-                        {hasKnownPosixMode
-                          ? formatPosixMode(
-                              singleNode.posixMode,
-                              singleNode.kind === 'folder',
-                              singleNode.kind === 'symlink'
-                            )
-                          : '----------'}
+                        {formatPosixMode(
+                          singleNode.posixMode,
+                          singleNode.kind === 'folder',
+                          singleNode.kind === 'symlink'
+                        )}
                       </span>
                     </div>
 
@@ -397,7 +403,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     )}
                     {!isNfsReadOnly && !hasKnownPosixMode && (
                       <p className="mt-2 pt-1.5 border-t border-neutral-200/70 dark:border-white/[0.06] text-[10.5px] text-neutral-500 dark:text-neutral-400">
-                        正在从 NFS 服务端加载真实 POSIX 权限，加载完成后可修改。
+                        尚未获取此项目的 POSIX 权限位，暂时无法修改。
                       </p>
                     )}
                     {!isNfsReadOnly && hasKnownPosixMode && posixUpdating && (

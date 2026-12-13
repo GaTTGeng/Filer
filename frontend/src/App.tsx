@@ -30,6 +30,7 @@ import {
 } from './types';
 import { isVolumeReadOnly, findReadOnlySource } from './utils/volumeAccess';
 import { formatAddress, parseAddress } from './utils/addressBar';
+import { formatPosixOctal } from './utils/format';
 import { Sidebar } from './components/Sidebar';
 import { WindowHeader } from './components/WindowHeader';
 import { FileViews } from './components/FileViews';
@@ -2202,25 +2203,29 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  // Hydrate authoritative server metadata when inspecting an NFS node missing posixMode.
+  // An NFSv4 server may omit MODE even from GETATTR. Updating ownership
+  // rebuilds the selected node; that alone must not issue another request.
+  const inspected = inspectorOpen && selectedNodes.length === 1 ? selectedNodes[0] : undefined;
+  const inspectedId = inspected?.id;
+  const inspectedVolume = inspected?.volumeId;
+  const inspectedPath = inspected?.path;
+  const inspectedMode = inspected?.posixMode;
   useEffect(() => {
-    if (!inspectorOpen || selectedNodes.length !== 1) return;
-    const node = selectedNodes[0];
-    if (node.posixMode !== undefined || !isNfsVolume(node.volumeId)) return;
+    if (!inspectedId || !inspectedVolume || inspectedMode !== undefined || !isNfsVolume(inspectedVolume)) return;
 
     let cancelled = false;
     void filerApi.storage
-      .getNode(getNodeAddress(node))
-      .then((authoritativeNode) => {
-        if (cancelled) return;
-        updateNodeAcrossStores(node.id, authoritativeNode);
+      .getNode({ volumeId: inspectedVolume, path: inspectedPath ?? STORAGE_ROOT_PATH })
+      .then((node) => {
+        if (cancelled || node.id !== inspectedId || node.volumeId !== inspectedVolume) return;
+        updateNodeAcrossStores(inspectedId, node);
       })
       .catch(() => {});
 
     return () => {
       cancelled = true;
     };
-  }, [inspectorOpen, selectedNodes, isNfsVolume, updateNodeAcrossStores]);
+  }, [inspectedId, inspectedVolume, inspectedPath, inspectedMode, isNfsVolume, updateNodeAcrossStores]);
 
   const trashCount = useMemo(
     () =>
@@ -3480,11 +3485,9 @@ export const App: React.FC = () => {
             posixMode: nextMode,
           });
           updateNodeAcrossStores(id, updatedNode);
-          const octalLabel =
-            nextMode > 0o777
-              ? nextMode.toString(8).padStart(4, '0')
-              : nextMode.toString(8).padStart(3, '0');
-          showToast(`已更新权限为 ${octalLabel}`);
+          showToast(updatedNode.posixMode === undefined
+            ? '已提交权限变更，服务端未返回权限位'
+            : `已更新权限为 ${formatPosixOctal(updatedNode.posixMode)}`);
         } catch (err: unknown) {
           showToast(err instanceof Error ? err.message : '修改 POSIX 权限失败');
         } finally {

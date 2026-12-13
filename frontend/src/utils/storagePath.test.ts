@@ -97,6 +97,20 @@ describe('storagePath utilities', () => {
 });
 
 describe('format utilities', () => {
+  it.each([
+    [0o4755, false, '-rwsr-xr-x', '4755'],
+    [0o4644, false, '-rwSr--r--', '4644'],
+    [0o2750, true, 'drwxr-s---', '2750'],
+    [0o2640, true, 'drw-r-S---', '2640'],
+    [0o1777, true, 'drwxrwxrwt', '1777'],
+    [0o1666, true, 'drw-rw-rwT', '1666'],
+    [0o7777, false, '-rwsrwsrwt', '7777'],
+    [0, false, '----------', '0000'],
+  ] as const)('formats all twelve POSIX bits of %i', (mode, folder, symbolic, octal) => {
+    expect(formatPosixMode(mode, folder)).toBe(symbolic);
+    expect(formatPosixOctal(mode)).toBe(octal);
+  });
+
   it('formats byte sizes, capacities, POSIX modes, and volume labels', () => {
     expect(formatBytes(0)).toBe('--');
     expect(formatBytes(512)).toBe('512 B');
@@ -106,12 +120,12 @@ describe('format utilities', () => {
     expect(formatCapacity(500 * 1024 ** 3)).toBe('500.0 GB');
     expect(formatCapacity(2 * 1024 ** 4)).toBe('2.00 TB');
 
-    expect(formatPosixMode(undefined)).toBe('----------');
+    expect(formatPosixMode(undefined)).toBe('权限未知');
     expect(formatPosixMode(0o755, true, false)).toBe('drwxr-xr-x');
     expect(formatPosixMode(0o640, false, false)).toBe('-rw-r-----');
     expect(formatPosixMode(0o777, false, true)).toBe('lrwxrwxrwx');
     expect(formatPosixOctal(0o644)).toBe('0644');
-    expect(formatPosixOctal(undefined)).toBe('0000');
+    expect(formatPosixOctal(undefined)).toBe('----');
 
     expect(getVolumeCategoryLabel(undefined)).toBe('本地磁盘');
     expect(

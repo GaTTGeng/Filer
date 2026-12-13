@@ -259,6 +259,7 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         unmount: vi.fn().mockResolvedValue({ unmounted: true, volumeId: 'vol-nfs-lab' }),
         getVolumeStat: vi.fn(),
         setPosixMode: vi.fn(),
+        getAcl: vi.fn(),
         resolveSymlink: vi.fn(),
         reconnect: vi.fn().mockResolvedValue({ ...mockNfsVolume, connectionState: 'connected' }),
         checkHealth: vi.fn().mockResolvedValue([mockNfsVolume]),
@@ -2102,6 +2103,76 @@ describe('App core state flows', () => {
       expect(inspector.textContent).toContain('NFSv3');
       expect(inspector.textContent).not.toMatch(/可用空间|已用|NaN/);
       expect(status.textContent).not.toContain('可用');
+    });
+
+    describe('NFSv4.1 permission details', () => {
+      const volume: StorageVolume = {
+        ...mockNfsVolume,
+        nfsConfig: { ...mockNfsVolume.nfsConfig!, protocol: 'NFSv4.1 (实验)' },
+      };
+      const entry: FileNode = {
+        ...rootEntries[0], id: 'vol-nfs-lab:/team', volumeId: volume.id,
+        parentId: volume.rootFolderId, path: '/team', name: 'team',
+      };
+
+      async function inspect(item: FileNode) {
+        vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([mockLocalVolume, volume]);
+        listDirectoryMock.mockImplementation(async (address) => ({
+          address, entries: address.volumeId === volume.id ? [item] : rootEntries,
+          listedAtUtc: new Date().toISOString(),
+        }));
+        render(<App />);
+        fireEvent.click(await screen.findByText('Lab NFS'));
+        fireEvent.click(await screen.findByText('team'));
+        fireEvent.keyDown(window, { key: 'i', ctrlKey: true });
+        return within(screen.getByTestId('inspector-panel'));
+      }
+
+      it('separates file ownership from mount identity and preserves special bits', async () => {
+        const panel = await inspect({ ...entry, posixMode: 0o3770, uid: 0, gid: 42 });
+        expect(screen.getAllByText(/drwxrws--T/).length).toBeGreaterThanOrEqual(2);
+        expect(panel.getByText('3770')).toBeTruthy();
+        expect(panel.getByText('属主 UID:GID').nextElementSibling?.textContent).toBe('0:42');
+        expect(panel.getByText('AUTH_SYS UID:GID').nextElementSibling?.textContent).toBe('1000:1000');
+        expect(filerApi.nfs.getAcl).not.toHaveBeenCalled();
+        vi.mocked(filerApi.nfs.getAcl).mockResolvedValueOnce({
+          owner: 'editor@example.org', group: 'team@example.org', entries: [],
+        });
+        fireEvent.click(panel.getByText('查看 NFSv4 ACL'));
+        expect(await panel.findByText(/editor@example.org/)).toBeTruthy();
+        expect(filerApi.nfs.getAcl).toHaveBeenCalledWith({ volumeId: volume.id, path: '/team' });
+        expect(filerApi.nfs.setPosixMode).not.toHaveBeenCalled();
+      });
+
+      it('does not poll when GETATTR returns ownership without a mode', async () => {
+        vi.mocked(filerApi.storage.getNode).mockResolvedValueOnce({ ...entry, uid: 0, gid: 42 });
+        const panel = await inspect(entry);
+        await panel.findByText('0:42');
+        expect(filerApi.storage.getNode).toHaveBeenCalledTimes(1);
+        expect(panel.getByText('----')).toBeTruthy();
+        expect(panel.getByText('权限未知')).toBeTruthy();
+        const boxes = panel.getAllByRole('checkbox') as HTMLInputElement[];
+        expect(boxes).toHaveLength(9);
+        expect(boxes.every((box) => box.disabled)).toBe(true);
+        expect(filerApi.nfs.setPosixMode).not.toHaveBeenCalled();
+
+        fireEvent.keyDown(window, { key: 'i', ctrlKey: true });
+        vi.mocked(filerApi.storage.getNode).mockResolvedValueOnce({ ...entry, posixMode: 0 });
+        fireEvent.keyDown(window, { key: 'i', ctrlKey: true });
+        expect(await screen.findByText('0000')).toBeTruthy();
+        expect(filerApi.storage.getNode).toHaveBeenCalledTimes(2);
+      });
+
+      it('retains special bits in a permission change and displays the returned mode', async () => {
+        vi.mocked(filerApi.nfs.setPosixMode).mockResolvedValueOnce({ ...entry, posixMode: 0o350 });
+        const panel = await inspect({ ...entry, posixMode: 0o2750 });
+        fireEvent.click(panel.getAllByRole('checkbox')[0]);
+        await waitFor(() => expect(filerApi.nfs.setPosixMode).toHaveBeenCalledWith({
+          volumeId: volume.id, path: '/team', posixMode: 0o2350,
+        }));
+        expect(await panel.findByText('0350')).toBeTruthy();
+        expect(await screen.findByText('已更新权限为 0350')).toBeTruthy();
+      });
     });
 
     it.each(['folder', 'document'] as const)('follows a resolved NFS %s link without inventing ownership', async (kind) => {
