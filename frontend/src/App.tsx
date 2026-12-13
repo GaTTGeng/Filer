@@ -28,6 +28,7 @@ import {
   VolumeConnectionState,
 } from './types';
 import { isVolumeReadOnly, findReadOnlySource } from './utils/volumeAccess';
+import { formatAddress, parseAddress } from './utils/addressBar';
 import { Sidebar } from './components/Sidebar';
 import { WindowHeader } from './components/WindowHeader';
 import { FileViews } from './components/FileViews';
@@ -90,6 +91,12 @@ function getNodeAddress(node: FileNode): StorageAddress {
     volumeId: node.volumeId,
     path: node.path ?? STORAGE_ROOT_PATH,
   };
+}
+
+function matchesDropAddress(id: string, address: StorageAddress): boolean {
+  const parsed = parseStorageNodeId(id);
+  return parsed?.volumeId === address.volumeId &&
+    parsed.path === address.path && id === `${address.volumeId}:${address.path}`;
 }
 
 function getVolumeRootAddress(vol: StorageVolume): StorageAddress {
@@ -287,6 +294,7 @@ export const App: React.FC = () => {
   // Async backend search state
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
+  const [addressEditing, setAddressEditing] = useState(false);
   const [searchScope, setSearchScope] = useState<'current' | 'all'>('current');
   const [searchResults, setSearchResults] = useState<FileNode[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
@@ -387,6 +395,32 @@ export const App: React.FC = () => {
     recentsRevisionRef.current += 1;
     void filerApi.config.setRecents(nextPersisted).catch(() => {});
   }, []);
+
+  const clearVirtualSelection = useCallback((type: 'favorites' | 'recents', id?: string) => {
+    setTabs((prev) => prev.map((tab) => {
+      if (tab.location.type !== type) return tab;
+      const selectedAddresses = id
+        ? tab.selectedAddresses.filter((addr) => getStorageAddressKey(addr) !== id)
+        : [];
+      return { ...tab, selectedAddresses };
+    }));
+  }, []);
+
+  const removeRecent = useCallback((node?: FileNode) => {
+    const previous = persistedRecentsRef.current;
+    const next = node ? previous.filter((entry) => getPersistedEntryKey(entry) !== node.id) : [];
+    const revision = ++recentsRevisionRef.current;
+    persistedRecentsRef.current = next;
+    setRecentNodes((prev) => node ? prev.filter((item) => item.id !== node.id) : []);
+    clearVirtualSelection('recents', node?.id);
+    void filerApi.config.setRecents(next).catch(() => {
+      if (recentsRevisionRef.current !== revision) return;
+      persistedRecentsRef.current = previous;
+      recentsRevisionRef.current++;
+      setRecentNodes(recentNodes);
+      showToast('未能保存最近使用记录，请重试。');
+    });
+  }, [clearVirtualSelection, recentNodes, showToast]);
 
   const isNfsVolume = useCallback((volumeId?: string | null): boolean => {
     if (!volumeId) return false;
@@ -2914,6 +2948,40 @@ export const App: React.FC = () => {
     [isNfsVolume, refreshRecycleBinInfo, refreshDirectory, showToast]
   );
 
+  const handleShortcutDrop = (target: SystemFolder | 'trash', mode: 'cut' | 'copy' = 'cut') => {
+    setDraggingIds([]);
+    const nodes: FileNode[] = [];
+    for (const id of draggingIds) {
+      const node = allKnownNodesMap.get(id);
+      const volume = volumes.find((item) => item.id === node?.volumeId);
+      if (
+        !volume?.mounted || !node?.path || node.trashed || node.path === STORAGE_ROOT_PATH ||
+        !matchesDropAddress(id, getNodeAddress(node))
+      ) {
+        showToast('拖动的项目已不可用，请重新选择。');
+        return;
+      }
+      if (target === 'trash' && (
+        volume.category !== 'local' || isVolumeReadOnly(volume) || !volumeSupportsRecycleBin(volume.id)
+      )) {
+        showToast('所选项目无法全部移到废纸篓，未删除任何项目。');
+        return;
+      }
+      nodes.push(node);
+    }
+    if (!nodes.length) return;
+    if (target !== 'trash') {
+      if (!target.exists || !matchesDropAddress(target.nodeId, target.address)) {
+        showToast('目标系统目录不可用。');
+        return;
+      }
+      performTransferToFolder(draggingIds, target.address, mode);
+    } else {
+      // Never turn a drop onto the Recycle Bin into a permanent delete.
+      void executeDeleteNodes(nodes, false);
+    }
+  };
+
   const handlePermanentDeleteSelected = useCallback(() => {
     if (selectedNodes.length === 0) return;
     if (selectedReadOnlyVolume) {
@@ -3126,10 +3194,7 @@ export const App: React.FC = () => {
         }
       } else {
         const vol = volumes.find((v) => v.id === targetAddress.volumeId);
-        if (vol?.category === 'nfs' && vol.nfsConfig) {
-          const suffix = targetAddress.path === STORAGE_ROOT_PATH ? '' : targetAddress.path;
-          pathToCopy = `${vol.nfsConfig.host}:${vol.nfsConfig.exportPath}${suffix}`;
-        }
+        pathToCopy = formatAddress(targetAddress, vol);
       }
 
       try {
@@ -3145,8 +3210,9 @@ export const App: React.FC = () => {
   const handleToggleStar = useCallback(
     (id: string) => {
       const target = allKnownNodesMap.get(id);
-      if (!target) return;
+      if (!target || target.trashed) return;
       const nextStarred = !starredNodesRef.current.has(id);
+      if (!nextStarred) clearVirtualSelection('favorites', id);
 
       setFiles((prev) =>
         prev.map((f) => (f.id === id ? { ...f, starred: nextStarred } : f))
@@ -3183,7 +3249,7 @@ export const App: React.FC = () => {
       favoritesRevisionRef.current += 1;
       void filerApi.config.setFavorites(nextPersisted).catch(() => {});
     },
-    [allKnownNodesMap]
+    [allKnownNodesMap, clearVirtualSelection]
   );
 
   const handleUpdatePosixBit = useCallback(
@@ -3776,7 +3842,19 @@ export const App: React.FC = () => {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
-      if (inInput || mountModalOpen || confirmDialog || conflictPrompt) return;
+      if (mountModalOpen || confirmDialog || conflictPrompt || updateModalOpen || e.isComposing) return;
+      if (
+        !renamingId && !e.shiftKey &&
+        ((e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'l') ||
+          (e.altKey && !e.ctrlKey && e.key.toLowerCase() === 'd'))
+      ) {
+        e.preventDefault();
+        setContextMenu(null);
+        if (addressEditing && target instanceof HTMLInputElement) target.select();
+        setAddressEditing(true);
+        return;
+      }
+      if (inInput || addressEditing) return;
 
       const onFileItem = Boolean(
         typeof target?.closest === 'function' && target.closest('[data-file-item="true"]')
@@ -3851,6 +3929,8 @@ export const App: React.FC = () => {
     selectedIds,
     allKnownNodesMap,
     quickLookNode,
+    addressEditing,
+    updateModalOpen,
     renamingId,
     mountModalOpen,
     confirmDialog,
@@ -3887,6 +3967,21 @@ export const App: React.FC = () => {
   const activeLoading =
     volumesLoading || (isSearching ? searchLoading : directoryLoading);
 
+  const resolveEnteredAddress = async (value: string): Promise<StorageAddress> => {
+    const generation = navGenerationRef.current;
+    const address = parseAddress(value, volumes, locationInfo.volume);
+    const node = await filerApi.storage.getNode(address);
+    const current = parseAddress(value, volumesRef.current, locationInfo.volume);
+    if (
+      generation !== navGenerationRef.current || !storageAddressesEqual(address, current) ||
+      node.volumeId !== address.volumeId || node.path !== address.path || node.trashed
+    ) {
+      throw new Error('目录不可用或挂载已变化，请重新输入路径。');
+    }
+    if (node.kind !== 'folder') throw new Error('该路径指向文件，请输入目录路径。');
+    return address;
+  };
+
   const handleRetryActiveView = useCallback(() => {
     if (bootstrapError) {
       void syncAllVolumes(true);
@@ -3901,8 +3996,15 @@ export const App: React.FC = () => {
         silentError: false,
         forceLoading: true,
       });
+    } else if (activeTab.location.type === 'trash') {
+      void refreshRecycleBinInfo();
+    } else {
+      void resolvePersistedIndexes(false);
     }
-  }, [bootstrapError, isSearching, activeTab.location, syncAllVolumes, refreshDirectory]);
+  }, [
+    bootstrapError, isSearching, activeTab.location, syncAllVolumes,
+    refreshDirectory, refreshRecycleBinInfo, resolvePersistedIndexes,
+  ]);
 
   const handleEnterDemoMode = useCallback(() => {
     const url = new URL(window.location.href);
@@ -3965,6 +4067,9 @@ export const App: React.FC = () => {
               setSidebarSections((prev) => ({ ...prev, [key]: !prev[key] }))
             }
             onNavigate={navigateTo}
+            draggingIds={draggingIds}
+            onDropOnSystemFolder={handleShortcutDrop}
+            onDropOnTrash={() => handleShortcutDrop('trash')}
             onToggleMount={handleToggleMount}
             onReconnectVolume={handleReconnectNfs}
             onRemoveSavedVolume={handleRemoveSavedVolume}
@@ -3993,6 +4098,11 @@ export const App: React.FC = () => {
           {/* Top Tab Strip + Breadcrumb Address Toolbar */}
           <WindowHeader
             title={locationInfo.title}
+            addressEditing={addressEditing}
+            onAddressEditingChange={setAddressEditing}
+            onResolveAddress={resolveEnteredAddress}
+            hasRecents={recentNodes.length > 0 || persistedRecentsRef.current.length > 0}
+            onClearRecents={() => removeRecent()}
             breadcrumbs={locationInfo.breadcrumbs}
             activeLocation={activeTab.location}
             volume={locationInfo.volume}
@@ -4238,6 +4348,9 @@ export const App: React.FC = () => {
 
       <ContextMenu
         menu={contextMenu}
+        onToggleStar={handleToggleStar}
+        onRemoveRecent={!isSearching && activeTab.location.type === 'recents' ? removeRecent : undefined}
+        onRefresh={handleRetryActiveView}
         targetNode={contextMenuTargetNode}
         canPaste={Boolean(clipboard) && canCreateFolderInActiveDir}
         canModifySelection={

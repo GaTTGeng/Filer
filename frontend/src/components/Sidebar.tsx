@@ -46,6 +46,9 @@ interface SidebarProps {
   onRemoveSavedVolume?: (volumeId: string) => void;
   onOpenMountModal: (defaultTab: 'nfs' | 'cloud', target?: StorageVolume) => void;
   onDropOnVolume: (targetVolumeId: string, draggedIds: string[]) => void;
+  draggingIds: string[];
+  onDropOnSystemFolder: (folder: SystemFolder, mode: 'cut' | 'copy') => void;
+  onDropOnTrash: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -62,6 +65,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onRemoveSavedVolume,
   onOpenMountModal,
   onDropOnVolume,
+  draggingIds,
+  onDropOnSystemFolder,
+  onDropOnTrash,
 }) => {
   const [localCollapsed, setLocalCollapsed] = useState<SidebarSectionCollapsed>({
     favorites: false,
@@ -71,6 +77,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
   });
   const collapsed = collapsedSections ?? localCollapsed;
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+
+  const shortcutDrop = (key: string, drop: (copy: boolean) => void) => ({
+    onDragOver: (event: React.DragEvent) => {
+      if (!draggingIds.length) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = key !== 'trash' && event.ctrlKey ? 'copy' : 'move';
+      setDragOverId(key);
+    },
+    onDragLeave: () => setDragOverId(null),
+    onDrop: (event: React.DragEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setDragOverId(null);
+      // FileViews writes this exact payload. External drags must never authorize deletion.
+      const data = event.dataTransfer.getData('application/x-findawin-ids');
+      if (draggingIds.length && data === JSON.stringify(draggingIds)) drop(event.ctrlKey);
+    },
+  });
 
   const toggleSection = (key: keyof SidebarSectionCollapsed) => {
     if (onToggleSection) {
@@ -449,7 +473,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   type="button"
                   title={folder.nativePath || folder.name}
                   onClick={() => onNavigate({ type: 'folder', address: folder.address })}
-                  className={getItemClass(isAddressActive(folder.address))}
+                  {...shortcutDrop(folder.key, (copy) => onDropOnSystemFolder(folder, copy ? 'copy' : 'cut'))}
+                  className={getItemClass(isAddressActive(folder.address), dragOverId === folder.key)}
                 >
                   <FolderIcon
                     className="w-4 h-4 shrink-0 text-[#007AFF] dark:text-[#409CFF]"
@@ -462,7 +487,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               onClick={() => onNavigate({ type: 'trash' })}
-              className={getItemClass(activeLocation.type === 'trash')}
+              {...shortcutDrop('trash', onDropOnTrash)}
+              className={getItemClass(activeLocation.type === 'trash', dragOverId === 'trash')}
             >
               <Trash2 className="w-4 h-4 shrink-0 text-neutral-500 dark:text-neutral-400" strokeWidth={1.85} />
               <span className="truncate flex-1">废纸篓</span>
