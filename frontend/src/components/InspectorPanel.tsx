@@ -17,6 +17,7 @@ import {
   formatPosixMode,
   formatPosixOctal,
 } from '../utils/format';
+import { isVolumeReadOnly } from '../utils/volumeAccess';
 import { FileIcon } from './FileIcon';
 import { Tooltip } from './Tooltip';
 
@@ -217,7 +218,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         {singleNode.symlinkTarget}
                       </span>
                       {onFollowSymlink &&
-                        singleNode.kind === 'symlink' &&
+                        (singleNode.kind === 'symlink' || singleNode.isSymlink) &&
                         nodeVolume?.category === 'nfs' && (
                         <button
                           type="button"
@@ -258,9 +259,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
             {/* Protocol-Specific Details: NFS */}
             {nodeVolume?.category === 'nfs' && (() => {
-              const isNfsReadOnly = Boolean(
-                nodeVolume.readOnly || nodeVolume.nfsConfig?.readOnly
-              );
+              const isNfsReadOnly = isVolumeReadOnly(nodeVolume);
               const hasKnownPosixMode = singleNode.posixMode !== undefined;
               return (
                 <div className="pt-4 border-t border-neutral-200/80 dark:border-white/[0.07]">
@@ -290,7 +289,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     <div className="flex justify-between gap-2">
                       <dt className="text-neutral-500 dark:text-neutral-400">AUTH_SYS UID:GID</dt>
                       <dd className="font-mono-tabular text-neutral-800 dark:text-neutral-200">
-                        {singleNode.uid ?? 1000}:{singleNode.gid ?? 1000}
+                        {singleNode.uid ?? '--'}:{singleNode.gid ?? '--'}
                       </dd>
                     </div>
                     {singleNode.inode !== undefined && (
@@ -453,30 +452,32 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {/* Capacity bar */}
-            <div>
-              <div className="flex justify-between text-[12px] mb-1.5 tabular-nums">
-                <span className="text-neutral-600 dark:text-neutral-300">
-                  已用 {formatCapacity(currentVolume.usedBytes)}
-                </span>
-                <span className="text-neutral-400 dark:text-neutral-500">
-                  共 {formatCapacity(currentVolume.totalBytes)}
-                </span>
+            {currentVolume.totalBytes > 0 && (
+              <div>
+                <div className="flex justify-between text-[12px] mb-1.5 tabular-nums">
+                  <span className="text-neutral-600 dark:text-neutral-300">
+                    已用 {formatCapacity(currentVolume.usedBytes)}
+                  </span>
+                  <span className="text-neutral-400 dark:text-neutral-500">
+                    共 {formatCapacity(currentVolume.totalBytes)}
+                  </span>
+                </div>
+                <div className="h-2 rounded-full bg-neutral-200 dark:bg-white/[0.08] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#007AFF] dark:bg-[#0A84FF]"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round((currentVolume.usedBytes / currentVolume.totalBytes) * 100)
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <div className="mt-1.5 text-[11.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+                  可用空间：{formatCapacity(currentVolume.totalBytes - currentVolume.usedBytes)}
+                </div>
               </div>
-              <div className="h-2 rounded-full bg-neutral-200 dark:bg-white/[0.08] overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-[#007AFF] dark:bg-[#0A84FF]"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      Math.round((currentVolume.usedBytes / currentVolume.totalBytes) * 100)
-                    )}%`,
-                  }}
-                />
-              </div>
-              <div className="mt-1.5 text-[11.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
-                可用空间：{formatCapacity(currentVolume.totalBytes - currentVolume.usedBytes)}
-              </div>
-            </div>
+            )}
 
             <dl className="pt-3 border-t border-neutral-200/80 dark:border-white/[0.07] space-y-2 text-[12px]">
               <div className="flex justify-between">

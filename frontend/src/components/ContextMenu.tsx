@@ -21,6 +21,7 @@ interface ContextMenuProps {
   menu: ContextMenuState | null;
   targetNode: FileNode | null;
   canPaste: boolean;
+  canModifySelection: boolean;
   isTrashView: boolean;
   canCreateFolder: boolean;
   canRevealInExplorer: boolean;
@@ -47,6 +48,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   menu,
   targetNode,
   canPaste,
+  canModifySelection,
   isTrashView,
   canCreateFolder,
   canRevealInExplorer,
@@ -94,6 +96,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const left = Math.min(menu.x, window.innerWidth - 236);
   const top = Math.max(8, Math.min(menu.y, window.innerHeight - 440));
 
+  const deleteItemCls =
+    'w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer disabled:opacity-35 disabled:pointer-events-none';
   const itemCls =
     'w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-neutral-800 dark:text-neutral-200 hover:bg-[#007AFF] hover:text-white transition-colors cursor-pointer disabled:opacity-35 disabled:pointer-events-none';
 
@@ -139,20 +143,22 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => {
-              onQuickLook(targetNode);
-              onClose();
-            }}
-            className={itemCls}
-          >
-            <span className="flex items-center gap-2">
-              <Eye className="w-3.5 h-3.5" />
-              <span>快速预览</span>
-            </span>
-            <span className="text-[11px] opacity-60">Space</span>
-          </button>
+          {targetNode.kind !== 'folder' && (
+            <button
+              type="button"
+              onClick={() => {
+                onQuickLook(targetNode);
+                onClose();
+              }}
+              className={itemCls}
+            >
+              <span className="flex items-center gap-2">
+                <Eye className="w-3.5 h-3.5" />
+                <span>快速预览</span>
+              </span>
+              <span className="text-[11px] opacity-60">Space</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -211,6 +217,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             <>
               <button
                 type="button"
+                disabled={!canModifySelection}
                 onClick={() => {
                   onStartRename(targetNode.id);
                   onClose();
@@ -241,6 +248,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
               <button
                 type="button"
+                disabled={!canModifySelection}
                 onClick={() => {
                   onCut();
                   onClose();
@@ -258,11 +266,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
               <button
                 type="button"
+                disabled={!canModifySelection}
                 onClick={() => {
                   onDelete();
                   onClose();
                 }}
-                className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer"
+                className={deleteItemCls}
               >
                 <span className="flex items-center gap-2">
                   <Trash2 className="w-3.5 h-3.5" />
@@ -274,11 +283,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               {canMoveToTrash && (
                 <button
                   type="button"
+                  disabled={!canModifySelection}
                   onClick={() => {
                     onPermanentDelete();
                     onClose();
                   }}
-                  className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer"
+                  className={deleteItemCls}
                 >
                   <span className="flex items-center gap-2">
                     <Trash2 className="w-3.5 h-3.5" />
@@ -292,6 +302,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             <>
               <button
                 type="button"
+                disabled={!canModifySelection}
                 onClick={() => {
                   onRestore();
                   onClose();
@@ -306,11 +317,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
               <button
                 type="button"
+                disabled={!canModifySelection}
                 onClick={() => {
                   onPermanentDelete();
                   onClose();
                 }}
-                className="w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer"
+                className={deleteItemCls}
               >
                 <span className="flex items-center gap-2">
                   <Trash2 className="w-3.5 h-3.5" />
