@@ -389,6 +389,101 @@ public sealed class DiagnosticsAndReconnectTests : IDisposable
     }
 
     [Fact]
+    public async Task SaveNfsMount_EditsOfflineByIdAndRejectsInvalidSettingsBeforeWriting()
+    {
+        var path = Path.Combine(_tempRoot, "settings.json");
+        var store = new AppConfigStore(path);
+        var saved = new SavedNfsMountDto
+        {
+            VolumeId = "vol-nfs-saved",
+            DisplayName = "Lab",
+            Config = new NfsMountConfigDto { Host = "old.test", ExportPath = "/lab" },
+            AutoMount = false,
+            CredentialKey = "saved-key",
+            LastMountedAtUtc = DateTimeOffset.UtcNow,
+        };
+        store.UpsertSavedNfsMount(saved);
+        using var dispatcher = new BridgeDispatcher(appConfigStore: store);
+        var edited = saved with
+        {
+            DisplayName = " Archive ",
+            Config = saved.Config with
+            {
+                Host = " archive.test ",
+                ExportPath = "/data/",
+                PortmapPort = 3111,
+                Uid = 0,
+                Gid = 42,
+                ReadOnly = true,
+                DirectoryCache = false,
+                PrivilegedSourcePort = true,
+            },
+        };
+
+        Assert.Null((await DispatchAsync(dispatcher, "config.saveNfsMount", edited)).Error);
+        var actual = Assert.Single(new AppConfigStore(path).GetSnapshot().SavedNfsMounts);
+        Assert.Equal(edited with
+        {
+            DisplayName = "Archive",
+            Config = edited.Config with { Host = "archive.test", ExportPath = "/data" },
+        }, actual);
+
+        foreach (var invalid in new[]
+        {
+            edited.Config with { PortmapPort = 65536 },
+            edited.Config with { Uid = -1 },
+            edited.Config with { ExportPath = "" },
+            edited.Config with { Port = 3050 },
+        })
+        {
+            var result = await DispatchAsync(dispatcher, "config.saveNfsMount", edited with { Config = invalid });
+            Assert.NotNull(result.Error);
+            Assert.Equal(actual, Assert.Single(new AppConfigStore(path).GetSnapshot().SavedNfsMounts));
+        }
+    }
+
+    [Fact]
+    public async Task SavedNfsEdit_SurvivesLiveReconnectAndAppliesOnRemount()
+    {
+        var sessions = new List<NfsMountConfigDto>();
+        var factory = new DelegateNfsClientFactory(config =>
+        {
+            sessions.Add(config);
+            return new ControllableNfsSession(sessions.Count, () => true);
+        });
+        var registry = new StorageRegistry();
+        await using var manager = new NfsVolumeManager(registry, factory);
+        var store = AppConfigStore.CreateInMemory();
+        using var dispatcher = new BridgeDispatcher(
+            storageRegistry: registry, nfsVolumeManager: manager, appConfigStore: store);
+        var live = new NfsMountRequest
+        {
+            VolumeId = "vol-nfs-edit",
+            DisplayName = "Original",
+            Config = new NfsMountConfigDto { Host = "source.test", ExportPath = "/original" },
+        };
+        Assert.Null((await DispatchAsync(dispatcher, "nfs.mount", live)).Error);
+        var edited = Assert.Single(store.GetSnapshot().SavedNfsMounts) with
+        {
+            DisplayName = "Edited",
+            Config = live.Config with { Host = "next.test", ReadOnly = true },
+        };
+        Assert.Null((await DispatchAsync(dispatcher, "config.saveNfsMount", edited)).Error);
+        Assert.Single(sessions);
+
+        var target = new { volumeId = live.VolumeId };
+        Assert.Null((await DispatchAsync(dispatcher, "nfs.reconnect", target)).Error);
+        Assert.Equal(live.Config, sessions[1]);
+        Assert.Equal(edited.Config, Assert.Single(store.GetSnapshot().SavedNfsMounts).Config);
+
+        Assert.Null((await DispatchAsync(dispatcher, "nfs.unmount", target)).Error);
+        var remounted = await DispatchAsync(dispatcher, "nfs.reconnect", target);
+        Assert.Null(remounted.Error);
+        Assert.Equal("Edited", ToJsonElement(remounted.Result).GetProperty("name").GetString());
+        Assert.Equal(edited.Config, sessions[2]);
+    }
+
+    [Fact]
     public async Task NfsReconnect_FallsBackToSavedNfsConfig_WhenVolumeWasNotCurrentlyMounted()
     {
         var factory = new DelegateNfsClientFactory(_ => new ControllableNfsSession(1, () => true));

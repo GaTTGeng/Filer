@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Server,
@@ -15,6 +15,7 @@ import {
   CloudMountRequest,
   NfsExportInfo,
   NfsMountConfig,
+  SavedNfsMount,
   WebDavPreset,
 } from '../types';
 import { filerApi } from '../services/filerApi';
@@ -127,21 +128,28 @@ const FALLBACK_PRESETS: WebDavPreset[] = [
 interface MountModalProps {
   open: boolean;
   defaultTab?: 'nfs' | 'cloud';
+  editingNfs?: SavedNfsMount;
+  editingMounted?: boolean;
   onClose: () => void;
   onMountNfs: (displayName: string, config: NfsMountConfig) => Promise<void> | void;
   onMountCloud?: (request: CloudMountRequest) => Promise<void> | void;
   onSignInCloud?: (presetId: string) => Promise<boolean>;
 }
 
-export const MountModal: React.FC<MountModalProps> = ({
-  open,
+// A fresh form per opening also isolates late discovery results from the next draft.
+export const MountModal: React.FC<MountModalProps> = (props) =>
+  props.open ? <MountForm key={props.editingNfs?.volumeId ?? props.defaultTab} {...props} /> : null;
+
+const MountForm: React.FC<MountModalProps> = ({
   defaultTab = 'cloud',
+  editingNfs,
+  editingMounted,
   onClose,
   onMountNfs,
   onMountCloud,
   onSignInCloud,
 }) => {
-  const [tab, setTab] = useState<'cloud' | 'nfs'>(defaultTab);
+  const [tab, setTab] = useState<'cloud' | 'nfs'>(editingNfs ? 'nfs' : defaultTab);
 
   // Cloud form state (all advanced parameters automatically use optimal defaults)
   const [presets, setPresets] = useState<WebDavPreset[]>(FALLBACK_PRESETS);
@@ -157,18 +165,20 @@ export const MountModal: React.FC<MountModalProps> = ({
   const [cloudStatusMessage, setCloudStatusMessage] = useState<string | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
 
-  // NFS form state
-  const [host, setHost] = useState('192.168.10.88');
-  const [port, setPort] = useState(2049);
-  const [exportPath, setExportPath] = useState('/srv/datasets');
-  const [displayName, setDisplayName] = useState('实验室共享盘');
-  const [protocol, setProtocol] = useState<'NFSv3 (TCP)' | 'NFSv4.1 (实验)'>('NFSv3 (TCP)');
-  const [uid, setUid] = useState(1000);
-  const [gid, setGid] = useState(1000);
-  const [privilegedSourcePort, setPrivilegedSourcePort] = useState(false);
-  const [directoryCache, setDirectoryCache] = useState(true);
-  const [readOnly, setReadOnly] = useState(false);
+  const initial = editingNfs?.config;
+  const [host, setHost] = useState(initial?.host ?? '');
+  const [port, setPort] = useState(String(initial?.port ?? 2049));
+  const [portmapPort, setPortmapPort] = useState(String(initial?.portmapPort ?? 111));
+  const [exportPath, setExportPath] = useState(initial?.exportPath ?? '');
+  const [displayName, setDisplayName] = useState(editingNfs?.displayName ?? '');
+  const [protocol, setProtocol] = useState<NfsMountConfig['protocol']>(initial?.protocol ?? 'NFSv3 (TCP)');
+  const [uid, setUid] = useState(String(initial?.uid ?? 1000));
+  const [gid, setGid] = useState(String(initial?.gid ?? 1000));
+  const [privilegedSourcePort, setPrivilegedSourcePort] = useState(initial?.privilegedSourcePort ?? false);
+  const [directoryCache, setDirectoryCache] = useState(initial?.directoryCache ?? true);
+  const [readOnly, setReadOnly] = useState(initial?.readOnly ?? false);
 
+  const discoveryId = useRef(0);
   const [discovering, setDiscovering] = useState(false);
   const [discoveredExports, setDiscoveredExports] = useState<NfsExportInfo[]>([]);
   const [discoverNotice, setDiscoverNotice] = useState<string | null>(null);
@@ -197,22 +207,7 @@ export const MountModal: React.FC<MountModalProps> = ({
   };
 
   useEffect(() => {
-    if (!open) return;
-    setTab(defaultTab);
-    setDiscoveredExports([]);
-    setDiscoverNotice(null);
-    setDiscoverError(null);
-    setMountError(null);
-    setCloudError(null);
-    setCloudStatusMessage(null);
-    setCloudUsername('');
-    setCloudPassword('');
-    setCapturedCredentialKey(null);
-    setCapturedAccountHint(null);
-    setGatewayProgress(null);
-    setMounting(false);
-    setWebLoggingIn(false);
-
+    if (editingNfs) return;
     let cancelled = false;
     void filerApi.cloud
       .getPresets()
@@ -242,10 +237,9 @@ export const MountModal: React.FC<MountModalProps> = ({
       cancelled = true;
       unsubProgress();
     };
-  }, [open, defaultTab]);
+  }, [editingNfs]);
 
   useEffect(() => {
-    if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !mounting && !webLoggingIn) {
         e.preventDefault();
@@ -254,12 +248,21 @@ export const MountModal: React.FC<MountModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, mounting, webLoggingIn, onClose]);
+  }, [mounting, webLoggingIn, onClose]);
 
-  if (!open) return null;
+  useEffect(() => {
+    discoveryId.current++;
+    setDiscovering(false);
+    setDiscoveredExports([]);
+    setDiscoverNotice(null);
+    setDiscoverError(null);
+  }, [host, port, portmapPort, protocol, uid, gid, privilegedSourcePort]);
 
-  const parseNonNegativeInt = (value: number, fallback: number) =>
-    Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : fallback;
+  const validNumber = (value: string, min: number, max: number) =>
+    value.trim() !== '' && Number.isInteger(Number(value)) && Number(value) >= min && Number(value) <= max;
+  const canDiscover = Boolean(host.trim()) && !isExperimentalV4 && Number(port) === 2049 &&
+    validNumber(portmapPort, 1, 65535) && validNumber(uid, 0, 2147483647) && validNumber(gid, 0, 2147483647);
+  const canSubmitNfs = canDiscover && Boolean(exportPath.trim());
 
   const buildCloudMountRequest = (override?: {
     credentialKey?: string;
@@ -418,7 +421,8 @@ export const MountModal: React.FC<MountModalProps> = ({
 
   const handleDiscoverExports = async () => {
     const trimmedHost = host.trim();
-    if (!trimmedHost || isExperimentalV4) return;
+    if (!canDiscover || discovering) return;
+    const requestId = ++discoveryId.current;
 
     setDiscovering(true);
     setDiscoverError(null);
@@ -434,50 +438,55 @@ export const MountModal: React.FC<MountModalProps> = ({
     try {
       const result = await filerApi.nfs.discoverExports({
         host: trimmedHost,
-        port: Number(port) || 2049,
+        port: Number(port),
+        portmapPort: Number(portmapPort),
         protocol,
-        uid: parseNonNegativeInt(uid, 0),
-        gid: parseNonNegativeInt(gid, 0),
+        uid: Number(uid),
+        gid: Number(gid),
         privilegedSourcePort,
       });
 
+      if (requestId !== discoveryId.current) return;
       setDiscoveredExports(result.exports);
       if (result.exports.length === 0) {
         setDiscoverNotice(`已连接到 ${result.host}，但服务端未返回任何可见的 NFS 导出目录。`);
-      } else if (!exportPath.trim()) {
-        setExportPath(result.exports[0].path);
+      } else {
+        setExportPath((prev) => prev.trim() ? prev : result.exports[0].path);
       }
     } catch (err: unknown) {
+      if (requestId !== discoveryId.current) return;
       setDiscoveredExports([]);
       const message = err instanceof Error ? err.message : 'Portmap 导出目录探测失败';
       setDiscoverError(message);
     } finally {
-      setDiscovering(false);
+      if (requestId === discoveryId.current) setDiscovering(false);
     }
   };
 
   const handleSubmitNfs = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!host.trim() || !exportPath.trim() || isExperimentalV4 || mounting) return;
+    if (!canSubmitNfs || mounting) return;
 
     setMounting(true);
     setMountError(null);
     try {
       await onMountNfs(displayName.trim() || `${host.trim()}:${exportPath.trim()}`, {
+        ...initial,
         host: host.trim(),
-        port: Number(port) || 2049,
+        port: Number(port),
+        portmapPort: Number(portmapPort),
         exportPath: exportPath.trim(),
         protocol,
-        uid: parseNonNegativeInt(uid, 0),
-        gid: parseNonNegativeInt(gid, 0),
+        uid: Number(uid),
+        gid: Number(gid),
         privilegedSourcePort,
         directoryCache,
         readOnly,
-        authMode: 'AUTH_SYS',
+        authMode: initial?.authMode ?? 'AUTH_SYS',
       });
       onClose();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : '挂载 NFS 卷失败';
+      const message = err instanceof Error ? err.message : editingNfs ? '保存 NFS 配置失败' : '挂载 NFS 卷失败';
       setMountError(message);
     } finally {
       setMounting(false);
@@ -509,7 +518,7 @@ export const MountModal: React.FC<MountModalProps> = ({
               <Server className="w-4 h-4 text-[#007AFF] dark:text-[#409CFF]" />
             )}
             <h2 className="text-[14.5px] font-semibold text-neutral-900 dark:text-white">
-              {tab === 'cloud' ? '连接云盘存储' : '挂载 NFS 共享盘'}
+              {editingNfs ? '编辑 NFS 配置' : tab === 'cloud' ? '连接云盘存储' : '挂载 NFS 共享盘'}
             </h2>
           </div>
           <button
@@ -524,7 +533,7 @@ export const MountModal: React.FC<MountModalProps> = ({
         </div>
 
         {/* Mode Switcher Tabs */}
-        <div className="px-5 pt-3.5 pb-1">
+        <div className="px-5 pt-3.5 pb-1" hidden={Boolean(editingNfs)}>
           <div className="grid grid-cols-2 p-1 rounded-[9px] bg-black/[0.05] dark:bg-white/[0.06]">
             <button
               type="button"
@@ -730,15 +739,21 @@ export const MountModal: React.FC<MountModalProps> = ({
               )}
             </form>
           ) : (
-            <form id="mount-nfs-form" onSubmit={handleSubmitNfs} className="space-y-3.5">
-              <div className="grid grid-cols-3 gap-3">
+            <form id="mount-nfs-form" onSubmit={handleSubmitNfs} className="space-y-3.5 pt-3">
+              {editingMounted && (
+                <p className="text-[12px] leading-relaxed text-amber-700 dark:text-amber-300">
+                  保存不会中断当前连接。请在传输完成后卸载并重新挂载，使新配置生效。
+                </p>
+              )}
+              <div className="grid grid-cols-4 gap-3">
                 <div className="col-span-2">
-                  <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
+                  <label htmlFor="nfs-host" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
                     NFS 服务端主机 / IP
                   </label>
                   <input
                     type="text"
                     required
+                    id="nfs-host"
                     value={host}
                     onChange={(e) => setHost(e.target.value)}
                     placeholder="例如 nas-prod.internal 或 192.168.10.24"
@@ -746,28 +761,52 @@ export const MountModal: React.FC<MountModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
+                  <label htmlFor="nfs-port" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
                     TCP 端口
                   </label>
                   <input
                     type="number"
+                    required
+                    min={1}
+                    max={65535}
+                    id="nfs-port"
                     value={port}
-                    onChange={(e) => setPort(Number(e.target.value))}
+                    onChange={(e) => setPort(e.target.value)}
                     className={`${inputClass} font-mono-tabular`}
                   />
                 </div>
+                <div>
+                  <label htmlFor="nfs-portmap" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
+                    Portmap 端口
+                  </label>
+                  <input
+                    id="nfs-portmap"
+                    type="number"
+                    required
+                    min={1}
+                    max={65535}
+                    value={portmapPort}
+                    onChange={(e) => setPortmapPort(e.target.value)}
+                    className={inputClass}
+                  />
+                </div>
               </div>
+              {Number(port) !== 2049 && (
+                <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">
+                  当前客户端通过 Portmap 发现服务，请将 TCP 端口保留为 2049。如需自定义端口，请修改 Portmap 端口。
+                </p>
+              )}
 
               {/* Export path + Discover button */}
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
+                  <label htmlFor="nfs-exportPath" className="text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
                     导出路径 (Export Path)
                   </label>
                   <button
                     type="button"
                     onClick={() => void handleDiscoverExports()}
-                    disabled={discovering || isExperimentalV4 || !host.trim()}
+                    disabled={discovering || !canDiscover || mounting}
                     className="flex items-center gap-1 text-[11.5px] font-medium text-[#007AFF] dark:text-[#409CFF] hover:underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {discovering ? (
@@ -781,6 +820,7 @@ export const MountModal: React.FC<MountModalProps> = ({
                 <input
                   type="text"
                   required
+                  id="nfs-exportPath"
                   value={exportPath}
                   onChange={(e) => setExportPath(e.target.value)}
                   placeholder="/srv/data"
@@ -831,12 +871,14 @@ export const MountModal: React.FC<MountModalProps> = ({
               </div>
 
               <div>
-                <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
+                <label htmlFor="nfs-displayName" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
                   显示名称
                 </label>
                 <input
                   type="text"
+                  id="nfs-displayName"
                   value={displayName}
+                  placeholder="可选，默认使用主机名和导出路径"
                   onChange={(e) => setDisplayName(e.target.value)}
                   className={inputClass}
                 />
@@ -845,10 +887,11 @@ export const MountModal: React.FC<MountModalProps> = ({
               {/* Protocol + AUTH_SYS */}
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
+                  <label htmlFor="nfs-protocol" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
                     协议版本
                   </label>
                   <select
+                    id="nfs-protocol"
                     value={protocol}
                     onChange={(e) => {
                       const next = e.target.value as 'NFSv3 (TCP)' | 'NFSv4.1 (实验)';
@@ -863,26 +906,32 @@ export const MountModal: React.FC<MountModalProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
+                  <label htmlFor="nfs-uid" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
                     AUTH_SYS UID
                   </label>
                   <input
                     type="number"
                     min={0}
+                    required
+                    max={2147483647}
+                    id="nfs-uid"
                     value={uid}
-                    onChange={(e) => setUid(Number(e.target.value))}
+                    onChange={(e) => setUid(e.target.value)}
                     className={`${inputClass} font-mono-tabular`}
                   />
                 </div>
                 <div>
-                  <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
+                  <label htmlFor="nfs-gid" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
                     AUTH_SYS GID
                   </label>
                   <input
                     type="number"
                     min={0}
+                    required
+                    max={2147483647}
+                    id="nfs-gid"
                     value={gid}
-                    onChange={(e) => setGid(Number(e.target.value))}
+                    onChange={(e) => setGid(e.target.value)}
                     className={`${inputClass} font-mono-tabular`}
                   />
                 </div>
@@ -963,7 +1012,7 @@ export const MountModal: React.FC<MountModalProps> = ({
               form={tab === 'cloud' ? 'mount-cloud-form' : 'mount-nfs-form'}
               disabled={
                 isBusy ||
-                (tab === 'nfs' && isExperimentalV4) ||
+                (tab === 'nfs' && !canSubmitNfs) ||
                 (tab === 'cloud' && (!onMountCloud || needsEndpointInput))
               }
               className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
@@ -978,9 +1027,9 @@ export const MountModal: React.FC<MountModalProps> = ({
                       : capturedCredentialKey || cloudUsername.trim().length > 0 || cloudPassword.length > 0
                         ? '连接并挂载'
                         : '登录并连接'
-                  : mounting
-                    ? '正在挂载 NFS...'
-                    : '挂载 NFS'}
+                  : editingNfs
+                    ? mounting ? '正在保存...' : '保存配置'
+                    : mounting ? '正在挂载 NFS...' : '挂载 NFS'}
               </span>
             </button>
           )}

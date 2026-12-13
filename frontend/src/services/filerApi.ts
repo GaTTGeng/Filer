@@ -788,7 +788,10 @@ class DemoBackendStore {
     const existing = this.volumes.find((v) => v.id === volId);
     if (existing) {
       existing.mounted = true;
-      existing.name = existing.name.replace(' (未挂载)', '');
+      existing.name = request.displayName?.trim() || `${request.config.host}:${request.config.exportPath}`;
+      existing.subtitle = `${request.config.host}:${request.config.exportPath}`;
+      existing.nfsConfig = request.config;
+      existing.readOnly = request.config.readOnly;
       this.emitVolumeChanged({ volumeId: volId, action: 'updated' });
       return { ...existing };
     }

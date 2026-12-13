@@ -59,8 +59,9 @@ Visit the [GitHub Releases](https://github.com/GaTTGeng/Filer/releases) page and
    /srv/datasets 192.168.10.0/24(rw,sync,no_subtree_check,insecure,all_squash,anonuid=1000,anongid=1000)
    ```
    Apply with `sudo exportfs -ra`.
-2. Open **Filer**, click **「挂载 NFS 共享盘」** at the bottom-left of the sidebar.
-3. Enter your server IP/hostname, click **「探测导出目录」** to discover exports via Portmap, choose an export path, set matching `AUTH_SYS UID/GID`, and click **「通过 NfsSharp 挂载」**.
+2. Open **Filer** and click **+** next to **「NFS 共享盘」** in the sidebar.
+3. Enter the server hostname or IP, click **「探测导出目录」**, choose the export, enter matching `AUTH_SYS UID/GID` values, and click **「挂载 NFS」**.
+4. To edit a saved share, hover over it and click the pencil **「编辑配置」**. Saving does not interrupt a live connection. Unmount and mount again to apply changes. For a custom `rpcbind` port, edit **「Portmap 端口」** and leave the TCP port at `2049`.
 
 > Encountering firewall, `insecure`, UID/GID, or `rpcbind` port issues? See the [NFSv3 Connection & Troubleshooting Guide](docs/nfs-troubleshooting.md).
 
