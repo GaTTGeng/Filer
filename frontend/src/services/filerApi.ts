@@ -379,7 +379,7 @@ class DemoBackendStore {
     return this.systemFolders.map((f) => ({ ...f, address: { ...f.address } }));
   }
 
-  listDirectory(address: StorageAddress): DirectoryListing {
+  listDirectory(address: StorageAddress, options?: ListDirectoryOptions): DirectoryListing {
     const vol = this.getVolume(address.volumeId);
     if (!vol.mounted) {
       throw new BridgeRpcError({
@@ -417,6 +417,7 @@ class DemoBackendStore {
 
     const entries = Array.from(this.nodes.values())
       .filter((n) => n.parentId === parentId && !n.trashed)
+      .filter((n) => options?.includeHidden !== false || !(n.isHidden || n.name.startsWith('.')))
       .map((n) => ({ ...n }));
 
     return {
@@ -446,7 +447,11 @@ class DemoBackendStore {
     return { ...node };
   }
 
-  createDirectory(address: StorageAddress, options?: CreateDirectoryOptions): FileNode {
+  createEntry(
+    address: StorageAddress,
+    folder: boolean,
+    options?: CreateDirectoryOptions | CreateFileOptions
+  ): FileNode {
     const vol = this.getVolume(address.volumeId);
     const isNfs = vol.category === 'nfs';
     const normalizedPath = normalizeStoragePath(address.path, isNfs);
@@ -455,11 +460,11 @@ class DemoBackendStore {
     if (this.nodes.has(id)) {
       throw new BridgeRpcError({
         code: -32007,
-        message: `目标文件夹「${getStorageFileName(normalizedPath, isNfs)}」已存在`,
+        message: `目标项目「${getStorageFileName(normalizedPath, isNfs)}」已存在`,
         data: {
           errorCode: 'ALREADY_EXISTS',
           rpcCode: -32007,
-          message: `目标文件夹已存在`,
+          message: `目标项目已存在`,
           volumeId: vol.id,
           path: normalizedPath,
           retryable: false,
@@ -478,12 +483,12 @@ class DemoBackendStore {
       path: normalizedPath,
       parentPath,
       name: getStorageFileName(normalizedPath, isNfs),
-      kind: 'folder',
-      kindLabel: isNfs ? 'NFS 目录' : '文件夹',
+      kind: folder ? 'folder' : 'document',
+      kindLabel: folder ? (isNfs ? 'NFS 目录' : '文件夹') : '文本文档',
       sizeBytes: 0,
       modifiedAt: now,
       createdAt: now,
-      posixMode: isNfs ? options?.posixMode ?? 0o755 : undefined,
+      posixMode: isNfs ? options?.posixMode ?? (folder ? 0o755 : 0o644) : undefined,
       uid: vol.nfsConfig?.uid,
       gid: vol.nfsConfig?.gid,
     };
@@ -714,6 +719,9 @@ class DemoBackendStore {
 
     for (const node of this.nodes.values()) {
       if (node.parentId === null || node.trashed || !mountedIds.has(node.volumeId)) {
+        continue;
+      }
+      if (!request.includeHidden && (node.isHidden || node.path?.split('/').some((part) => part.startsWith('.')))) {
         continue;
       }
       if (request.volumeId) {
@@ -1145,7 +1153,7 @@ export class FilerApiService {
       address: StorageAddress,
       options?: ListDirectoryOptions
     ): Promise<DirectoryListing> => {
-      if (this.isDemoMode) return this.demo.listDirectory(address);
+      if (this.isDemoMode) return this.demo.listDirectory(address, options);
       return hostBridge.storage.listDirectory(address, options);
     },
     getNode: async (address: StorageAddress): Promise<FileNode> => {
@@ -1156,16 +1164,14 @@ export class FilerApiService {
       address: StorageAddress,
       options?: CreateDirectoryOptions
     ): Promise<FileNode> => {
-      if (this.isDemoMode) return this.demo.createDirectory(address, options);
+      if (this.isDemoMode) return this.demo.createEntry(address, true, options);
       return hostBridge.storage.createDirectory(address, options);
     },
     createFile: async (
       address: StorageAddress,
       options?: CreateFileOptions
     ): Promise<FileNode> => {
-      if (this.isDemoMode) {
-        throw new Error('演示模式暂不支持新建空文件');
-      }
+      if (this.isDemoMode) return this.demo.createEntry(address, false, options);
       return hostBridge.storage.createFile(address, options);
     },
     move: async (
@@ -1760,6 +1766,7 @@ export class FilerApiService {
         sidebarSections: { favorites: false, local: false, cloud: false, nfs: false },
         inspectorOpen: true,
         showJunctions: false,
+        showHiddenFiles: false,
         restoreTabsOnStartup: true,
         rememberWindowBounds: true,
       },

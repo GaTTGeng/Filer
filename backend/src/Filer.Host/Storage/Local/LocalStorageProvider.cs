@@ -1871,8 +1871,8 @@ public sealed class LocalStorageProvider : IStorageProvider
     }
 
     private static bool IsHiddenEntry(string name, FileAttributes attrs) =>
-        (attrs & FileAttributes.Hidden) != 0 ||
-        (!OperatingSystem.IsWindows() && name.Length > 1 && name[0] == '.');
+        (attrs & (FileAttributes.Hidden | FileAttributes.System)) != 0 ||
+        (name.Length > 1 && name[0] == '.');
 
     private static string? SafeGetLinkTarget(FileSystemInfo info)
     {

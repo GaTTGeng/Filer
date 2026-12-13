@@ -213,6 +213,25 @@ describe('FilerApiService (demo mode)', () => {
     expect(restored.name).toBe('UnitTestRenamed');
   });
 
+  it('creates blank files without replacing duplicates and filters demo dotfiles consistently', async () => {
+    const api = new FilerApiService('demo');
+    const volumeId = (await api.storage.listVolumes('local'))[0].id;
+    const root = { volumeId, path: '/' };
+    const dest = { volumeId, path: '/.demo-file.txt' };
+    const file = await api.storage.createFile(dest, { overwrite: false });
+    expect(file.sizeBytes).toBe(0);
+    expect(file.kind).not.toBe('folder');
+    await expect(api.storage.createFile(dest)).rejects.toMatchObject({
+      storageError: { errorCode: 'ALREADY_EXISTS' },
+    });
+    for (const includeHidden of [false, true]) {
+      const listing = await api.storage.listDirectory(root, { includeHidden });
+      const search = await api.storage.search({ ...root, query: 'demo-file', includeHidden });
+      expect(listing.entries.some((node) => node.id === file.id)).toBe(includeHidden);
+      expect(search.entries.some((node) => node.id === file.id)).toBe(includeHidden);
+    }
+  });
+
   it('emits volume and transfer events and persists demo UI config', async () => {
     const api = new FilerApiService('demo');
     const volumeEvents: Array<{ volumeId: string; action: string }> = [];

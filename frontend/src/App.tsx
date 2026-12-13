@@ -94,6 +94,10 @@ function getNodeAddress(node: FileNode): StorageAddress {
   };
 }
 
+function isHiddenNode(node: FileNode): boolean {
+  return !node.trashed && Boolean(node.isHidden || node.isSystem || node.name.startsWith('.'));
+}
+
 function matchesDropAddress(id: string, address: StorageAddress): boolean {
   const parsed = parseStorageNodeId(id);
   return parsed?.volumeId === address.volumeId &&
@@ -265,6 +269,9 @@ export const App: React.FC = () => {
   const [volumes, setVolumes] = useState<StorageVolume[]>([]);
   const [systemFolders, setSystemFolders] = useState<SystemFolder[]>([]);
   const [volumesLoading, setVolumesLoading] = useState<boolean>(true);
+  const [refreshingDisks, setRefreshingDisks] = useState(false);
+  const [checkingNfsId, setCheckingNfsId] = useState<string | null>(null);
+  const checkingNfsRef = useRef<string | null>(null);
   const [bootstrapError, setBootstrapError] = useState<DirectoryErrorState | null>(null);
 
   const [files, setFiles] = useState<FileNode[]>([]);
@@ -336,6 +343,9 @@ export const App: React.FC = () => {
   });
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [showJunctions, setShowJunctions] = useState(false);
+  const [showHiddenFiles, setShowHiddenFiles] = useState(false);
+  const showHiddenRef = useRef(showHiddenFiles);
+  showHiddenRef.current = showHiddenFiles;
   const [isCompactInspectorViewport, setIsCompactInspectorViewport] = useState(
     () => typeof window !== 'undefined' && window.innerWidth < 1080
   );
@@ -603,17 +613,23 @@ export const App: React.FC = () => {
   );
 
   const syncAllVolumes = useCallback(
-    async (isInitialLoad: boolean) => {
+    async (isInitialLoad: boolean, { refreshLocal = false }: { refreshLocal?: boolean } = {}) => {
       if (isInitialLoad) {
         setVolumesLoading(true);
       }
 
       try {
-        const [allVolumes, folders, loadedConfig] = await Promise.all([
-          filerApi.storage.listVolumes(),
+        const [listed, folders, loadedConfig] = await Promise.all([
+          refreshLocal ? filerApi.storage.refreshLocalVolumes() : filerApi.storage.listVolumes(),
           filerApi.storage.listSystemFolders(),
           isInitialLoad ? filerApi.config.get().catch(() => null) : Promise.resolve(null),
         ]);
+
+        // Disk discovery returns only locals. Keep live remote mounts and saved
+        // placeholders, then use the normal tab, cache and selection reconciliation.
+        const allVolumes = refreshLocal
+          ? [...listed, ...volumesRef.current.filter((v) => v.category !== 'local')]
+          : listed;
 
         setBootstrapError(null);
         setSystemFolders(folders);
@@ -627,6 +643,7 @@ export const App: React.FC = () => {
           setSidebarSections(ui.sidebarSections);
           setInspectorOpen(ui.inspectorOpen);
           setShowJunctions(ui.showJunctions ?? false);
+          setShowHiddenFiles(ui.showHiddenFiles ?? false);
           setRestoreTabsOnStartup(ui.restoreTabsOnStartup);
           setRememberWindowBounds(ui.rememberWindowBounds);
           if (loadedConfig.updates) {
@@ -924,10 +941,10 @@ export const App: React.FC = () => {
           setConfigHydrated(true);
         }
 
-        if (
+        if (!refreshLocal && (
           persistedFavoritesRef.current.length > 0 ||
           persistedRecentsRef.current.length > 0
-        ) {
+        )) {
           void resolvePersistedIndexes(isInitialLoad);
         }
 
@@ -976,7 +993,9 @@ export const App: React.FC = () => {
             })();
           }
         }
+        return allVolumes;
       } catch (err: unknown) {
+        if (refreshLocal) showToast(extractDirectoryError(err, '刷新磁盘失败').message);
         if (isInitialLoad) {
           setBootstrapError(extractDirectoryError(err, '无法连接到后端存储服务'));
         }
@@ -1003,6 +1022,7 @@ export const App: React.FC = () => {
           sidebarSections,
           inspectorOpen,
           showJunctions,
+          showHiddenFiles,
           restoreTabsOnStartup,
           rememberWindowBounds,
         })
@@ -1019,6 +1039,7 @@ export const App: React.FC = () => {
     sidebarSections,
     inspectorOpen,
     showJunctions,
+    showHiddenFiles,
     restoreTabsOnStartup,
     rememberWindowBounds,
   ]);
@@ -1051,8 +1072,11 @@ export const App: React.FC = () => {
       }
     });
 
-    const unsubscribeVolumes = filerApi.events.onVolumesChanged((_evt: StorageVolumesChangedEvent) => {
+    const unsubscribeVolumes = filerApi.events.onVolumesChanged((evt: StorageVolumesChangedEvent) => {
       if (!active) return;
+      if (evt.action === 'unregistered' && checkingNfsRef.current === evt.volumeId) {
+        checkingNfsRef.current = null;
+      }
       void syncAllVolumes(false);
     });
 
@@ -1200,6 +1224,18 @@ export const App: React.FC = () => {
     (address: StorageAddress, entries: FileNode[]) => {
       const folderKey = getStorageAddressKey(address);
       const nextEntryIds = new Set(entries.map((entry) => entry.id));
+      // An ancestor column may omit the active path when the user is inside
+      // a hidden directory. Its absence is not evidence that it was deleted.
+      const active = activeFolderRef.current?.address;
+      if (!showHiddenRef.current && active?.volumeId === address.volumeId) {
+        const posix = isNfsVolume(address.volumeId);
+        const path = normalizeStoragePath(address.path, posix);
+        const prefix = path === '/' ? '/' : `${path}/`;
+        if (active.path.startsWith(prefix) && active.path !== path) {
+          const child = active.path.slice(prefix.length).split('/')[0];
+          nextEntryIds.add(getStorageAddressKey({ volumeId: address.volumeId, path: prefix + child }, posix));
+        }
+      }
 
       loadedFolderKeysRef.current.add(folderKey);
       setLoadedFolderKeys((prev) => (prev[folderKey] ? prev : { ...prev, [folderKey]: true }));
@@ -1290,7 +1326,7 @@ export const App: React.FC = () => {
       };
 
       const isExternallyDeletedNode = (node: FileNode): boolean =>
-        isExternallyDeletedAddress(getNodeAddress(node));
+        (showHiddenRef.current || !isHiddenNode(node)) && isExternallyDeletedAddress(getNodeAddress(node));
 
       const evictedLoadedKeys: string[] = [];
       for (const cachedKey of Array.from(loadedFolderKeysRef.current)) {
@@ -1448,7 +1484,9 @@ export const App: React.FC = () => {
         }
 
         try {
-          const listing = await filerApi.storage.listDirectory(currentTarget.address);
+          const listing = await filerApi.storage.listDirectory(currentTarget.address, {
+            includeHidden: showHiddenRef.current,
+          });
           if (navGenerationRef.current !== generation) {
             return;
           }
@@ -1523,7 +1561,9 @@ export const App: React.FC = () => {
       });
 
       try {
-        const listing = await filerApi.storage.listDirectory(address);
+        const listing = await filerApi.storage.listDirectory(address, {
+          includeHidden: showHiddenRef.current,
+        });
         if (folderRequestGenerationRef.current.get(folderKey) !== folderRequestGen) {
           return;
         }
@@ -1774,6 +1814,7 @@ export const App: React.FC = () => {
   }, [
     activeTab.location,
     activeFolderVolumeMounted,
+    showHiddenFiles,
     autoMountInProgress,
     isLocalVolume,
     refreshDirectory,
@@ -1805,6 +1846,7 @@ export const App: React.FC = () => {
         .search(
           {
             query: trimmed,
+            includeHidden: showHiddenFiles,
             ...(scopedAddress
               ? { volumeId: scopedAddress.volumeId, path: scopedAddress.path }
               : {}),
@@ -1837,7 +1879,7 @@ export const App: React.FC = () => {
       window.clearTimeout(debounceTimer);
       controller.abort();
     };
-  }, [searchQuery, searchScope, activeTab.location, searchRetryNonce]);
+  }, [searchQuery, searchScope, activeTab.location, searchRetryNonce, showHiddenFiles]);
 
   const updateActiveTab = useCallback(
     (updater: (tab: FinderTab) => FinderTab) => {
@@ -2011,15 +2053,42 @@ export const App: React.FC = () => {
 
   const isSearching = searchQuery.trim().length > 0;
 
-  // Filter only the view, not the directory cache or the storage/transfer inputs.
+  // Also filter cached rows and explicit indexes while live listings refresh.
   const isVisibleNode = useCallback(
-    (node: FileNode) => showJunctions || !node.isJunction,
-    [showJunctions]
+    (node: FileNode) => (showJunctions || !node.isJunction) &&
+      (showHiddenFiles || !isHiddenNode(node)),
+    [showJunctions, showHiddenFiles]
   );
   const visibleFiles = useMemo(
-    () => (showJunctions ? files : files.filter(isVisibleNode)),
-    [files, showJunctions, isVisibleNode]
+    () => files.filter(isVisibleNode),
+    [files, isVisibleNode]
   );
+
+  const handleToggleHidden = useCallback(() => {
+    // Old expanded requests must not repopulate a freshly filtered cache.
+    for (const [key, generation] of expandingFolderKeysRef.current) {
+      folderRequestGenerationRef.current.set(key, generation + 1);
+    }
+    expandingFolderKeysRef.current.clear();
+    loadedFolderKeysRef.current.clear();
+    setLoadedFolderKeys({});
+    setExpandedFolderLoading({});
+    setExpandedFolderErrors({});
+    setSearchResults([]);
+    setContextMenu(null);
+    if (showHiddenFiles) {
+      // Hidden descendants (including search matches) must not remain actionable.
+      const hidden = Array.from(allKnownNodesMap.values()).filter(isHiddenNode).map(getNodeAddress);
+      setTabs((prev) => prev.map((tab) => {
+        if (!tab.selectedAddresses.length || tab.location.type === 'trash') return tab;
+        const selectedAddresses = isSearching && tab.id === activeTab.id ? [] : tab.selectedAddresses.filter(
+          (addr) => !hidden.some((root) => isAddressWithinSubtree(addr, root, isNfsVolume(addr.volumeId)))
+        );
+        return selectedAddresses.length === tab.selectedAddresses.length ? tab : { ...tab, selectedAddresses };
+      }));
+    }
+    setShowHiddenFiles(!showHiddenFiles);
+  }, [showHiddenFiles, allKnownNodesMap, isSearching, activeTab.id, isNfsVolume]);
 
   const handleToggleShowJunctions = () => {
     setShowJunctions(!showJunctions);
@@ -2083,7 +2152,7 @@ export const App: React.FC = () => {
     for (const ancestor of locationInfo.breadcrumbs.slice(0, -1)) {
       void handleExpandFolder(ancestor.address);
     }
-  }, [showDirectoryColumns, locationInfo.breadcrumbs, handleExpandFolder]);
+  }, [showDirectoryColumns, locationInfo.breadcrumbs, handleExpandFolder, showHiddenFiles]);
 
   const selectedColumnFolder =
     showDirectoryColumns && selectedIds.length === 1
@@ -2091,7 +2160,7 @@ export const App: React.FC = () => {
       : undefined;
   useEffect(() => {
     if (selectedColumnFolder) void handleExpandFolder(getNodeAddress(selectedColumnFolder));
-  }, [selectedColumnFolder, handleExpandFolder]);
+  }, [selectedColumnFolder, handleExpandFolder, showHiddenFiles]);
 
   const selectedNodes = useMemo(
     () =>
@@ -2473,6 +2542,7 @@ export const App: React.FC = () => {
         };
       };
 
+      const hiddenAfterMove = !showHiddenRef.current && isHiddenNode(movedNode);
       setTabs((prev) =>
         prev.map((tab) => ({
           ...tab,
@@ -2480,12 +2550,11 @@ export const App: React.FC = () => {
           history: tab.history.map(rewriteLoc),
           selectedAddresses:
             selectInTabId && tab.id === selectInTabId
-              ? [newAddress]
-              : tab.selectedAddresses.map((sel) =>
-                  isAddressWithinSubtree(sel, oldAddress, oldIsNfs)
-                    ? rewriteAddressPrefix(sel, oldAddress, newAddress, oldIsNfs, newIsNfs)
-                    : sel
-                ),
+              ? (hiddenAfterMove ? [] : [newAddress])
+              : tab.selectedAddresses.flatMap((sel) => {
+                  if (!isAddressWithinSubtree(sel, oldAddress, oldIsNfs)) return [sel];
+                  return hiddenAfterMove ? [] : [rewriteAddressPrefix(sel, oldAddress, newAddress, oldIsNfs, newIsNfs)];
+                }),
         }))
       );
     },
@@ -2500,53 +2569,53 @@ export const App: React.FC = () => {
     [volumes, selectedNodes]
   );
 
-  const handleNewFolder = useCallback(() => {
-    if (activeTab.location.type !== 'folder') {
-      showToast('请先进入一个可写存储目录再新建文件夹');
-      return;
-    }
+  const writableFolder = activeTab.location.type === 'folder' && !isSearching &&
+    locationInfo.volume?.mounted && !isVolumeReadOnly(locationInfo.volume) &&
+    (!locationInfo.volume.connectionState || locationInfo.volume.connectionState === 'connected');
+  const [creatingEntry, setCreatingEntry] = useState(false);
+  const creationTabRef = useRef<string | null>(null);
+  creationTabRef.current = writableFolder ? activeTab.id : null;
 
+  const handleNewEntry = async (folder: boolean) => {
+    if (!writableFolder || creatingEntry || activeTab.location.type !== 'folder') return;
     const targetDir = activeTab.location.address;
-    const vol = volumes.find((v) => v.id === targetDir.volumeId);
-    if (!vol?.mounted) return;
-    if (isVolumeReadOnly(vol)) {
-      showToast(`存储卷「${vol.name}」为只读挂载，无法创建文件夹`);
-      return;
-    }
-
-    const isNfs = vol.category === 'nfs';
+    const isNfs = isNfsVolume(targetDir.volumeId);
     const folderKey = getStorageAddressKey(targetDir, isNfs);
     const existingNames = new Set(
       files.filter((f) => f.parentId === folderKey && !f.trashed).map((f) => f.name)
     );
-
-    const baseName = '新建文件夹';
-    let candidate = baseName;
+    const baseName = folder ? '新建文件夹' : '新建文件';
+    const extension = folder ? '' : '.txt';
+    let candidate = baseName + extension;
     let counter = 2;
     while (existingNames.has(candidate)) {
-      candidate = `${baseName} ${counter++}`;
+      candidate = `${baseName} ${counter++}${extension}`;
     }
 
-    const targetPath = combineForVolume(targetDir.path, candidate, isNfs);
+    const destination = {
+      volumeId: targetDir.volumeId,
+      path: combineForVolume(targetDir.path, candidate, isNfs),
+    };
+    const generation = navGenerationRef.current;
+    setCreatingEntry(true);
+    try {
+      const created = folder
+        ? await filerApi.storage.createDirectory(destination)
+        : await filerApi.storage.createFile(destination, { overwrite: false });
+      showToast(`已创建${folder ? '文件夹' : '文件'}「${created.name}」`);
+      if (generation !== navGenerationRef.current || creationTabRef.current !== activeTab.id) return;
+      setFiles((prev) => [...prev.filter((n) => n.id !== created.id), created]);
+      updateActiveTab((tab) => ({ ...tab, selectedAddresses: [getNodeAddress(created)] }));
+      setRenamingId(created.id);
+    } catch (err: unknown) {
+      showToast(extractDirectoryError(err, `${baseName}失败`).message);
+    } finally {
+      setCreatingEntry(false);
+    }
+  };
 
-    void (async () => {
-      try {
-        const created = await filerApi.storage.createDirectory({
-          volumeId: targetDir.volumeId,
-          path: targetPath,
-        });
-        setFiles((prev) => [...prev.filter((n) => n.id !== created.id), created]);
-        updateActiveTab((tab) => ({
-          ...tab,
-          selectedAddresses: [getNodeAddress(created)],
-        }));
-        setRenamingId(created.id);
-        showToast(`已创建文件夹「${created.name}」`);
-      } catch (err: unknown) {
-        showToast(err instanceof Error ? err.message : '新建文件夹失败');
-      }
-    })();
-  }, [activeTab.location, volumes, files, updateActiveTab, showToast]);
+  const handleNewFolder = () => void handleNewEntry(true);
+  const handleNewFile = () => void handleNewEntry(false);
 
   const handleStartRename = useCallback(
     (nodeId: string) => {
@@ -3401,12 +3470,73 @@ export const App: React.FC = () => {
     [allKnownNodesMap, isNfsVolume, volumes, updateNodeAcrossStores, showToast]
   );
 
+  const handleRefreshDisks = async () => {
+    if (refreshingDisks || volumesLoading || bootstrapError) return;
+    setRefreshingDisks(true);
+    try {
+      const updated = await syncAllVolumes(false, { refreshLocal: true });
+      if (!updated) return;
+      const active = activeFolderRef.current?.address;
+      if (active && updated.some((v) => v.id === active.volumeId && v.category === 'local' && v.mounted)) {
+        void refreshDirectory(active);
+      }
+      showToast('已刷新本地磁盘');
+    } finally {
+      setRefreshingDisks(false);
+    }
+  };
+
+  const handleCheckNfs = async (volumeId: string) => {
+    const isMounted = (v: StorageVolume) => v.id === volumeId && v.category === 'nfs' &&
+      v.mounted && v.connectionState !== 'reconnecting';
+    const target = volumesRef.current.find(isMounted);
+    if (!target || checkingNfsId || reconnectingVolumeIdsRef.current.has(volumeId)) return;
+    const stillMounted = () => checkingNfsRef.current === volumeId &&
+      !reconnectingVolumeIdsRef.current.has(volumeId) && volumesRef.current.some(isMounted);
+
+    checkingNfsRef.current = volumeId;
+    setCheckingNfsId(volumeId);
+    try {
+      const results = await filerApi.nfs.checkHealth(volumeId);
+      if (!stillMounted()) return;
+      const health = results.find((v) => v.id === volumeId && v.category === 'nfs');
+      if (!health) throw new Error('未找到此 NFS 挂载，请重新连接');
+      const state = health.mounted ? health.connectionState ?? 'connected' : 'disconnected';
+      nfsConnectionStatesRef.current.set(volumeId, state);
+      setVolumes((prev) => prev.map((v) => isMounted(v) ? {
+        ...v,
+        connectionState: state,
+        connectionError: health.connectionError,
+        lastCheckedAtUtc: health.lastCheckedAtUtc,
+      } : v));
+      if (state !== 'connected') {
+        showToast(health.connectionError || `NFS「${target.name}」未连接，无法刷新容量`);
+        return;
+      }
+
+      const stat = await filerApi.nfs.getVolumeStat(volumeId);
+      if (!stillMounted() || nfsConnectionStatesRef.current.get(volumeId) !== 'connected') return;
+      if (stat.volumeId !== volumeId) throw new Error('NFS 容量信息与当前挂载不匹配');
+      setVolumes((prev) => prev.map((v) => isMounted(v)
+        ? { ...v, totalBytes: stat.totalBytes, usedBytes: stat.usedBytes }
+        : v
+      ));
+      showToast(`NFS「${target.name}」连接正常，已刷新容量`);
+    } catch (err: unknown) {
+      if (stillMounted()) showToast(extractDirectoryError(err, '检查 NFS 连接或刷新容量失败').message);
+    } finally {
+      checkingNfsRef.current = null;
+      setCheckingNfsId(null);
+    }
+  };
+
   const handleToggleMount = useCallback(
     (volumeId: string) => {
       const target = volumes.find((v) => v.id === volumeId);
       if (!target || target.category === 'local') return;
 
       if (target.category === 'nfs') {
+        if (checkingNfsRef.current === volumeId) checkingNfsRef.current = null;
         void (async () => {
           try {
             if (!target.mounted && target.nfsConfig) {
@@ -3481,6 +3611,7 @@ export const App: React.FC = () => {
       if (reconnectingVolumeIdsRef.current.has(volumeId)) return;
 
       const startNavGeneration = navGenerationRef.current;
+      if (checkingNfsRef.current === volumeId) checkingNfsRef.current = null;
       reconnectingVolumeIdsRef.current.add(volumeId);
       nfsConnectionStatesRef.current.set(volumeId, 'reconnecting');
       setVolumes((prev) =>
@@ -4001,6 +4132,13 @@ export const App: React.FC = () => {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') {
         e.preventDefault();
         setInspectorOpen((v) => !v);
+      } else if (
+        e.ctrlKey && !e.altKey && !e.metaKey && !renamingId &&
+        ((!e.shiftKey && e.key.toLowerCase() === 'h') ||
+          (e.shiftKey && (e.code === 'Period' || e.key === '.' || e.key === '>')))
+      ) {
+        e.preventDefault();
+        if (!e.repeat) handleToggleHidden();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
@@ -4048,6 +4186,7 @@ export const App: React.FC = () => {
     handlePaste,
     handleStartRename,
     handleDeleteSelected,
+    handleToggleHidden,
     handlePermanentDeleteSelected,
     handleNewTab,
   ]);
@@ -4131,9 +4270,7 @@ export const App: React.FC = () => {
   );
   const reconnectingActiveNfs = activeNfsVolume?.connectionState === 'reconnecting';
 
-  const canCreateFolderInActiveDir =
-    activeTab.location.type === 'folder' &&
-    Boolean(locationInfo.volume?.mounted && !isVolumeReadOnly(locationInfo.volume));
+  const canCreateFolderInActiveDir = Boolean(writableFolder && !creatingEntry);
 
   const useSimulatedBrowserFrame = !isDesktopHost && !isMaximized;
   const useDesktopInnerFrame = isDesktopHost && !isMaximized;
@@ -4164,7 +4301,11 @@ export const App: React.FC = () => {
           <Sidebar
             volumes={volumes}
             systemFolders={systemFolders}
-            volumesLoading={volumesLoading}
+            volumesLoading={volumesLoading || Boolean(bootstrapError)}
+            refreshingDisks={refreshingDisks}
+            checkingNfsId={checkingNfsId}
+            onRefreshDisks={handleRefreshDisks}
+            onCheckNfs={handleCheckNfs}
             activeLocation={activeTab.location}
             trashCount={trashCount}
             collapsedSections={sidebarSections}
@@ -4231,6 +4372,7 @@ export const App: React.FC = () => {
             restoreTabsOnStartup={restoreTabsOnStartup}
             rememberWindowBounds={rememberWindowBounds}
             showJunctions={showJunctions}
+            showHiddenFiles={showHiddenFiles}
             autoCheckUpdates={autoCheckUpdates}
             appVersion={appVersion}
             checkingForUpdates={checkingForUpdates}
@@ -4264,6 +4406,7 @@ export const App: React.FC = () => {
             onSearchOpenChange={setSearchOpen}
             onSearchScopeChange={setSearchScope}
             onNewFolder={handleNewFolder}
+            onNewFile={handleNewFile}
             onQuickLook={() => {
               if (selectedIds[0]) {
                 const first = allKnownNodesMap.get(selectedIds[0]);
@@ -4278,6 +4421,7 @@ export const App: React.FC = () => {
             onToggleRestoreTabs={() => setRestoreTabsOnStartup((v) => !v)}
             onToggleRememberWindowBounds={() => setRememberWindowBounds((v) => !v)}
             onToggleShowJunctions={handleToggleShowJunctions}
+            onToggleShowHiddenFiles={handleToggleHidden}
             onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
             onCheckForUpdates={handleCheckForUpdates}
             onOpenLogDirectory={handleOpenLogDirectory}
@@ -4510,6 +4654,7 @@ export const App: React.FC = () => {
         onRestore={() => handleRestoreFromTrash(selectedIds)}
         onShowInfo={() => setInspectorOpen(true)}
         onNewFolder={handleNewFolder}
+        onNewFile={handleNewFile}
       />
 
       <ConfirmDialog

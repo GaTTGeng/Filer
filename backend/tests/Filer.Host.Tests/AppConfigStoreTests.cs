@@ -35,6 +35,23 @@ public sealed class AppConfigStoreTests : IDisposable
     }
 
     [Fact]
+    public void HiddenFiles_OptInSurvivesOtherPatchesAndRestart()
+    {
+        File.WriteAllText(_configPath, """{ "schemaVersion": 1, "ui": { "showJunctions": true } }""");
+        var store = new AppConfigStore(_configPath);
+        Assert.False(store.GetSnapshot().Ui.ShowHiddenFiles);
+
+        store.UpdateUiPreferences(new UiPreferencesPatchDto { ShowHiddenFiles = true });
+        store.UpdateUiPreferences(new UiPreferencesPatchDto { DarkMode = true });
+        var restarted = new AppConfigStore(_configPath);
+        Assert.True(restarted.GetSnapshot().Ui.ShowHiddenFiles);
+        Assert.True(restarted.GetSnapshot().Ui.ShowJunctions);
+
+        restarted.UpdateUiPreferences(new UiPreferencesPatchDto { ShowHiddenFiles = false });
+        Assert.False(new AppConfigStore(_configPath).GetSnapshot().Ui.ShowHiddenFiles);
+    }
+
+    [Fact]
     public void ShowJunctions_DefaultsToFalse_AndPersistsAcrossUpdatesAndRestarts()
     {
         Assert.False(new AppConfigStore(_configPath).GetSnapshot().Ui.ShowJunctions);
@@ -280,13 +297,14 @@ public sealed class AppConfigStoreTests : IDisposable
 
         // Update UI via RPC
         var uiResponse = await dispatcher.DispatchJsonAsync(
-            """{"jsonrpc":"2.0","id":1,"method":"config.updateUi","params":{"darkMode":true,"viewMode":"gallery","showJunctions":true,"restoreTabsOnStartup":false}}""");
+            """{"jsonrpc":"2.0","id":1,"method":"config.updateUi","params":{"darkMode":true,"viewMode":"gallery","showJunctions":true,"showHiddenFiles":true,"restoreTabsOnStartup":false}}""");
         using (var doc = JsonDocument.Parse(uiResponse))
         {
             var result = doc.RootElement.GetProperty("result");
             Assert.True(result.GetProperty("darkMode").GetBoolean());
             Assert.Equal("gallery", result.GetProperty("viewMode").GetString());
             Assert.True(result.GetProperty("showJunctions").GetBoolean());
+            Assert.True(result.GetProperty("showHiddenFiles").GetBoolean());
             Assert.False(result.GetProperty("restoreTabsOnStartup").GetBoolean());
         }
 
