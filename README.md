@@ -29,6 +29,9 @@ English | [简体中文](README.zh-CN.md)
 
 ### Navigation and sidebar shortcuts
 
+- Move with the arrow keys. Extend or shrink a range with `Shift` + arrows or `Shift` + click, including expanded list rows. Use `Ctrl` + click to toggle items, `Ctrl+A` for all direct entries, and `Esc` to clear the selection.
+- Use `Alt+Left/Right` for history, `Alt+Up` or `Backspace` for the parent folder, `F5` or `Ctrl+R` to refresh, and `Ctrl+Shift+N` to create a folder. Close a tab with `Ctrl+W` or a middle click. The last tab stays open.
+- Drag a selection rectangle within a column. In Gallery, drop selected items on a folder in the filmstrip to move them, or right-click the background for folder actions.
 - Click an empty part of the path bar or press `Ctrl+L` / `Alt+D`. Enter a folder path such as `C:\Users` or `nas:/export/docs` on a mounted volume. Press `Enter` to navigate or `Esc` to cancel.
 - Drag items to Desktop, Documents or Downloads to move them. Hold `Ctrl` to copy. The Trash shortcut accepts only local items that can be recycled; it never switches to permanent deletion.
 - Right-click an item to star or unstar it, or right-click empty space to refresh. In Recents, remove an individual entry via its menu or clear the history from the header. Neither action deletes files.

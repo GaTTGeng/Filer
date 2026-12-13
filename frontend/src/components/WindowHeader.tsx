@@ -248,6 +248,21 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
     }
   }, [searchOpen, addressEditing]);
 
+  useEffect(() => {
+    if (!viewMenuOpen && !sortMenuOpen && !settingsMenuOpen) return;
+    // Keep menu shortcuts and Escape from falling through to the file selection.
+    const handleMenuKey = (event: KeyboardEvent) => {
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        setViewMenuOpen(false);
+        setSortMenuOpen(false);
+        setSettingsMenuOpen(false);
+      }
+    };
+    document.addEventListener('keydown', handleMenuKey);
+    return () => document.removeEventListener('keydown', handleMenuKey);
+  }, [viewMenuOpen, sortMenuOpen, settingsMenuOpen]);
+
   const runningTransfers = transfers.filter((t) => t.status === 'running').length;
 
   const viewOptions: { mode: ViewMode; label: string; icon: React.ReactNode }[] = [
@@ -315,6 +330,12 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               <div
                 key={tab.id}
                 onClick={() => onSelectTab(tab.id)}
+                onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
+                onAuxClick={(e) => {
+                  if (e.button !== 1) return;
+                  e.preventDefault();
+                  onCloseTab(tab.id);
+                }}
                 role="tab"
                 aria-selected={isActive}
                 tabIndex={0}
@@ -332,7 +353,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               >
                 <span className="truncate flex-1">{tabTitle}</span>
                 {tabs.length > 1 && (
-                  <Tooltip label="关闭标签页">
+                  <Tooltip label="关闭标签页" shortcut="Ctrl+W">
                     <button
                       type="button"
                       onClick={(e) => {

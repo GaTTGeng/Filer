@@ -1633,6 +1633,222 @@ describe('App core state flows', () => {
     expect(screen.queryByText('移到废纸篓')).toBeNull();
   });
 
+  describe('keyboard navigation and multi-selection', () => {
+    const press = (key: string, modifiers: KeyboardEventInit = {}) => fireEvent.keyDown(window, { key, ...modifiers });
+    const selected = () => Array.from(
+      document.querySelectorAll<HTMLElement>('[data-file-id][aria-selected="true"], [data-file-id][aria-pressed="true"]'),
+      (el) => el.dataset.fileId
+    );
+    const file = (id: string) => document.querySelector<HTMLElement>('[data-file-id="' + id + '"]')!;
+    const folder = rootEntries[0].id;
+    const readme = rootEntries[1].id;
+    const extra = { ...rootEntries[1], name: 'zz.md', path: '/zz.md', id: 'vol-local-c:/zz.md' };
+
+    async function openView(viewMode: 'list' | 'icons' | 'columns' | 'gallery') {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({ ...defaultConfig, ui: { ...defaultConfig.ui, viewMode } });
+      listDirectoryMock.mockImplementation(async (address) => ({
+        address, entries: address.path === '/' ? [...rootEntries, extra] : projectsEntries,
+        listedAtUtc: new Date().toISOString(),
+      }));
+      render(<App />);
+      await screen.findByText('zz.md');
+    }
+
+    it.each(['list', 'icons', 'columns', 'gallery'] as const)('moves, extends, shrinks and toggles a range in %s', async (mode) => {
+      await openView(mode);
+      press('ArrowDown');
+      expect(selected()).toEqual([folder]);
+      press('ArrowRight', { shiftKey: true });
+      press('ArrowRight', { shiftKey: true });
+      expect(selected()).toEqual([folder, readme, extra.id]);
+      press('ArrowLeft', { shiftKey: true });
+      expect(selected()).toEqual([folder, readme]);
+      press('ArrowDown');
+      expect(selected()).toEqual([extra.id]);
+      expect(document.activeElement).toBe(file(extra.id));
+      fireEvent.click(file(folder), { shiftKey: true });
+      expect(selected()).toEqual([folder, readme, extra.id]);
+      fireEvent.click(file(readme), { ctrlKey: true });
+      expect(selected()).toEqual([folder, extra.id]);
+      fireEvent.contextMenu(file(extra.id));
+      expect(selected()).toEqual([folder, extra.id]);
+      press('Delete');
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+      expect(fireEvent.keyDown(document, { key: 'Escape' })).toBe(false);
+      expect(selected()).toEqual([folder, extra.id]);
+      press('a', { ctrlKey: true });
+      expect(selected()).toEqual([folder, readme, extra.id]);
+      press('Escape');
+      expect(selected()).toEqual([]);
+    });
+
+    it('steps by the rendered grid width and reaches the short final row', async () => {
+      await openView('icons');
+      file(folder).parentElement!.style.gridTemplateColumns = '100px 100px';
+      press('ArrowRight');
+      press('ArrowDown');
+      expect(selected()).toEqual([extra.id]);
+      press('ArrowUp', { shiftKey: true });
+      expect(selected()).toEqual([folder, readme, extra.id]);
+    });
+
+    it('uses visible nested list order, but select-all only targets direct entries', async () => {
+      await openView('list');
+      fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+      await screen.findByText('filer-spec.txt');
+      const child = projectsEntries[0].id;
+      fireEvent.click(file(folder));
+      fireEvent.click(file(readme), { shiftKey: true });
+      expect(selected()).toEqual([folder, child, readme]);
+      press('ArrowUp', { shiftKey: true });
+      expect(selected()).toEqual([folder, child]);
+      press('a', { ctrlKey: true });
+      expect(selected()).toEqual([folder, readme, extra.id]);
+      fireEvent.click(file(child));
+      fireEvent.click(screen.getByRole('button', { name: '收起 Projects' }));
+      press('Delete');
+      expect(selected()).toEqual([]);
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+    });
+
+    it('never repeats deletion or dispatches an extra delete for a selected descendant', async () => {
+      await openView('list');
+      fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+      const child = await screen.findByText('filer-spec.txt');
+      fireEvent.click(child);
+      fireEvent.click(file(folder), { shiftKey: true });
+      expect(selected()).toEqual([folder, projectsEntries[0].id]);
+      press('Delete', { repeat: true });
+      press('Delete', { ctrlKey: true });
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+      await act(async () => { press('Delete'); });
+      expect(filerApi.storage.delete).toHaveBeenCalledOnce();
+      expect(filerApi.storage.delete).toHaveBeenCalledWith(
+        { volumeId: mockLocalVolume.id, path: '/Projects' }, { recursive: true, useRecycleBin: true }
+      );
+    });
+
+    it('navigates folders and history, reloads the current view and never closes the last tab', async () => {
+      await openView('list');
+      press('ArrowDown');
+      press('Enter');
+      await screen.findByText('filer-spec.txt');
+      press('ArrowLeft', { altKey: true });
+      await screen.findByText('zz.md');
+      press('ArrowRight', { altKey: true });
+      await screen.findByText('filer-spec.txt');
+      press('ArrowUp', { altKey: true });
+      await screen.findByText('zz.md');
+      fireEvent.doubleClick(file(folder));
+      await screen.findByText('filer-spec.txt');
+      press('Backspace');
+      await screen.findByText('zz.md');
+      for (const [key, ctrlKey] of [['F5', false], ['r', true]] as const) {
+        const count = listDirectoryMock.mock.calls.length;
+        press(key, { ctrlKey });
+        await waitFor(() => expect(listDirectoryMock.mock.calls.length).toBeGreaterThan(count));
+        await screen.findByText('zz.md');
+      }
+      press('t', { ctrlKey: true });
+      expect(screen.getAllByRole('tab')).toHaveLength(2);
+      fireEvent(screen.getAllByRole('tab')[0], new MouseEvent('auxclick', { button: 1, bubbles: true }));
+      expect(screen.getAllByRole('tab')).toHaveLength(1);
+      press('t', { ctrlKey: true });
+      press('w', { ctrlKey: true });
+      expect(screen.getAllByRole('tab')).toHaveLength(1);
+      expect(press('w', { ctrlKey: true })).toBe(false);
+      expect(screen.getByRole('tab').getAttribute('aria-selected')).toBe('true');
+    });
+
+    it('creates one folder and preserves editor, preview and confirmation shortcuts', async () => {
+      await openView('list');
+      const newFolder = { ...rootEntries[0], name: '新建文件夹', path: '/新建文件夹', id: 'vol-local-c:/新建文件夹' };
+      createDirectoryMock.mockResolvedValueOnce(newFolder);
+      press('N', { ctrlKey: true, shiftKey: true });
+      const rename = await screen.findByDisplayValue(newFolder.name);
+      expect(createDirectoryMock).toHaveBeenCalledWith({ volumeId: mockLocalVolume.id, path: newFolder.path });
+      const tryKeys = (target: Element) => {
+        fireEvent.keyDown(target, { key: 'a', ctrlKey: true });
+        fireEvent.keyDown(target, { key: 'ArrowDown' });
+        fireEvent.keyDown(target, { key: 'Delete' });
+        fireEvent.keyDown(target, { key: 'N', ctrlKey: true, shiftKey: true });
+      };
+      tryKeys(rename);
+      fireEvent.keyDown(rename, { key: 'Escape' });
+      expect(selected()).toEqual([newFolder.id]);
+      fireEvent.click(file(readme));
+      press('l', { ctrlKey: true });
+      const address = screen.getByLabelText('输入目录路径');
+      tryKeys(address);
+      fireEvent.keyDown(address, { key: 'Escape' });
+      expect(selected()).toEqual([readme]);
+      press(' ');
+      const preview = await screen.findByRole('dialog');
+      tryKeys(preview);
+      fireEvent.keyDown(preview, { key: 'Escape' });
+      expect(selected()).toEqual([readme]);
+      press('Delete', { shiftKey: true });
+      const confirm = screen.getByRole('alertdialog');
+      tryKeys(confirm);
+      expect(selected()).toEqual([readme]);
+      expect(createDirectoryMock).toHaveBeenCalledOnce();
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+    });
+
+    it('keeps column range and marquee selection scoped to the promoted directory', async () => {
+      await openView('columns');
+      fireEvent.click(file(folder));
+      await screen.findByText('filer-spec.txt');
+      press('a', { ctrlKey: true });
+      expect(selected()).toEqual([folder, readme, extra.id]);
+      const column = file(folder).closest<HTMLElement>('[data-column-id]')!;
+      const rect = (top: number, height: number) => new DOMRect(0, top, 200, height);
+      column.getBoundingClientRect = () => rect(0, 300);
+      [folder, readme, extra.id].forEach((id, i) => { file(id).getBoundingClientRect = () => rect(i * 30, 28); });
+      fireEvent.mouseDown(column, { button: 0, clientX: 10, clientY: 110 });
+      fireEvent.mouseMove(window, { clientX: 180, clientY: 38 });
+      fireEvent.mouseUp(window);
+      expect(selected()).toEqual([readme, extra.id]);
+      fireEvent.click(file(folder));
+      fireEvent.click(await screen.findByText('filer-spec.txt'), { ctrlKey: true });
+      await waitFor(() => expect(selected()).toEqual([projectsEntries[0].id]));
+      press('ArrowLeft');
+      await waitFor(() => expect(selected()).toEqual([folder]));
+      press('ArrowRight');
+      await waitFor(() => expect(listDirectoryMock).toHaveBeenLastCalledWith({ volumeId: mockLocalVolume.id, path: '/Projects' }));
+    });
+
+    it('targets the gallery item or blank canvas and drops only the active drag onto a folder', async () => {
+      await openView('gallery');
+      const strip = file(folder).parentElement!;
+      fireEvent.contextMenu(file(readme));
+      expect(screen.getByText('快速预览')).toBeTruthy();
+      expect(selected()).toEqual([readme]);
+      fireEvent.keyDown(document, { key: 'Escape' });
+      for (const background of [strip, strip.previousElementSibling!]) {
+        fireEvent.contextMenu(background);
+        expect(screen.getByText('刷新')).toBeTruthy();
+        expect(screen.queryByText('快速预览')).toBeNull();
+        fireEvent.keyDown(document, { key: 'Escape' });
+      }
+      const dataTransfer = { setData: vi.fn(), getData: () => JSON.stringify([extra.id]) };
+      fireEvent.drop(file(folder), { dataTransfer });
+      expect(filerApi.transfer.enqueue).not.toHaveBeenCalled();
+      vi.mocked(filerApi.transfer.enqueue).mockResolvedValueOnce({
+        id: 'transfer', status: 'pending', title: 'readme.md', totalBytes: 1, transferredBytes: 0,
+        sourceLabel: 'source', targetLabel: 'target', speedLabel: '', protocolHint: 'local',
+      });
+      fireEvent.dragStart(file(readme), { dataTransfer });
+      fireEvent.dragOver(file(folder), { dataTransfer });
+      fireEvent.drop(file(folder), { dataTransfer });
+      await waitFor(() => expect(filerApi.transfer.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+        operation: 'move', source: { volumeId: mockLocalVolume.id, path: '/readme.md' },
+        destination: { volumeId: mockLocalVolume.id, path: '/Projects/readme.md' },
+      })));
+      expect(filerApi.transfer.enqueue).toHaveBeenCalledOnce();
+    });
+  });
+
   describe('address, sidebar and context actions', () => {
     const addressInput = () => screen.getByRole<HTMLInputElement>('textbox', { name: '输入目录路径' });
     const enterPath = (value: string) => {
