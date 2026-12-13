@@ -57,6 +57,25 @@ public sealed class Nfs41Tests
     }
 
     [Fact]
+    public void OverwriteGuardsTheFilehandle_AndDoesNotResetModeByDefault()
+    {
+        byte[] handle = [9, 7, 2, 0, 1];
+        var request = new XdrWriter();
+        Nfs41Attributes.WriteHandleGuard(request, handle);
+        Nfs41Attributes.WriteTruncate(request, null);
+        var reader = new XdrReader(request.ToArray());
+        Assert.True(Nfs41Attributes.Bitmap(reader).HasAttr(19)); // filehandle, not fileid
+        var guard = new XdrReader(reader.Opaque());
+        Assert.Equal(handle, guard.Opaque());
+        Assert.Equal(0, guard.Remaining);
+        var update = Nfs41Attributes.Bitmap(reader);
+        Assert.True(update.HasAttr(NfsV4Attr.Size));
+        Assert.False(update.HasAttr(NfsV4Attr.Mode));
+        Assert.Equal(new byte[8], reader.Opaque());
+        Assert.Equal(0, reader.Remaining);
+    }
+
+    [Fact]
     public void AclPreservesPrincipalNamesAndOrderedAllowDenyEntries()
     {
         var attrs = new XdrWriter();

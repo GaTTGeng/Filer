@@ -98,14 +98,15 @@ internal sealed partial class Nfs41Session
     // A distinct open owner per operation avoids sharing state across concurrent streams.
     private sealed record OpenFile(byte[] Handle, NfsV4StateId State);
 
-    private async Task<OpenFile> OpenAsync(byte[] handle, string? createName, CancellationToken ct)
+    private async Task<OpenFile> OpenAsync(byte[] handle, string? createName, CancellationToken ct, bool writeExisting = false)
     {
         var create = createName is not null;
+        var access = create || writeExisting ? NfsV4OpenShareAccess.Write : NfsV4OpenShareAccess.Read;
         NfsV4StateId? state = null;
         await _channel.CallAsync(ct, Put(handle), new Op(OpCode.Open, w =>
         {
             w.UInt(0);
-            w.UInt(0x0400u | (uint)(create ? NfsV4OpenShareAccess.Write : NfsV4OpenShareAccess.Read)); // WANT_NO_DELEG
+            w.UInt(0x0400u | (uint)access); // WANT_NO_DELEG
             w.UInt((uint)NfsV4OpenShareDeny.None);
             w.ULong(_channel.ClientId);
             w.Opaque(Guid.NewGuid().ToByteArray());
@@ -117,7 +118,7 @@ internal sealed partial class Nfs41Session
                 w.UInt((uint)NfsV4OpenClaimType.Null);
                 w.Str(createName!);
             }
-            else w.UInt(4); // CLAIM_FH: bind range reads to the looked-up file, not a reusable path
+            else w.UInt(4); // CLAIM_FH: bind reads and truncation to the looked-up file
         }, r =>
         {
             state = NfsV4StateId.Decode(r);
@@ -145,6 +146,57 @@ internal sealed partial class Nfs41Session
         var file = await OpenAsync(parent, name, ct).ConfigureAwait(false);
         await CloseAsync(file).ConfigureAwait(false);
         return new NfsLookup(file.Handle, null);
+    }
+
+    internal async Task<NfsFattr> CreateOrTruncateAsync(string path, int? mode, CancellationToken ct)
+    {
+        Writable();
+        var (parent, name) = await ParentAsync(path, ct).ConfigureAwait(false);
+        byte[]? handle;
+        try
+        {
+            handle = await LookupAsync(parent, name, ct).ConfigureAwait(false);
+        }
+        catch (NfsException ex) when (ex.Status == NfsV4Status.NoEnt)
+        {
+            // Keep GUARDED on a miss. Never turn a concurrent create into a truncation.
+            handle = null;
+        }
+
+        if (handle is not null)
+        {
+            var attr = await GetAttributesAsync(handle, ct).ConfigureAwait(false);
+            if (attr.Type != NfsType.Reg)
+                throw Failure(OpCode.Open, attr.Type == NfsType.Dir ? NfsV4Status.IsDir : NfsV4Status.BadType);
+        }
+        var file = handle is null
+            ? await OpenAsync(parent, name, ct).ConfigureAwait(false)
+            : await OpenAsync(handle, null, ct, writeExisting: true).ConfigureAwait(false);
+        try
+        {
+            if (handle is not null || mode.HasValue)
+            {
+                // Verify the name still denotes this open file. Never retry SETATTR by path.
+                await _channel.CallAsync(ct, Put(parent), new Op(OpCode.Lookup, w => w.Str(name)),
+                    new Op(OpCode.Verify, w => WriteHandleGuard(w, handle ?? file.Handle)),
+                    new Op(OpCode.SetAttr, w =>
+                    {
+                        file.State.Encode(w);
+                        if (handle is null) WriteMode(w, (uint)mode!.Value);
+                        else WriteTruncate(w, mode);
+                    }, r =>
+                    {
+                        var set = Bitmap(r);
+                        Require(handle is null || set.HasAttr(NfsV4Attr.Size));
+                        Require(!mode.HasValue || set.HasAttr(NfsV4Attr.Mode));
+                    })).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (IsConnected) await CloseAsync(file).ConfigureAwait(false);
+        }
+        return await GetAttributesAsync(file.Handle, ct).ConfigureAwait(false);
     }
 
     public async Task<NfsLookup> OpenFileAsync(string path, CancellationToken ct = default)

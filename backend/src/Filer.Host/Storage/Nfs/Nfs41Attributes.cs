@@ -111,6 +111,24 @@ internal static class Nfs41Attributes
         writer.Opaque(values.ToArray());
     }
 
+    internal static void WriteHandleGuard(XdrWriter writer, byte[] handle)
+    {
+        NfsV4Bitmap.Of(19).Encode(writer); // FATTR4_FILEHANDLE (RFC 8881 §18.31)
+        var values = new XdrWriter();
+        values.Opaque(handle);
+        writer.Opaque(values.ToArray());
+    }
+
+    internal static void WriteTruncate(XdrWriter writer, int? mode)
+    {
+        var attrs = mode.HasValue ? NfsV4Bitmap.Of(A.Size, A.Mode) : NfsV4Bitmap.Of(A.Size);
+        attrs.Encode(writer);
+        var values = new XdrWriter();
+        values.ULong(0);
+        if (mode.HasValue) values.UInt((uint)mode.Value);
+        writer.Opaque(values.ToArray());
+    }
+
     internal static void WriteGuard(XdrWriter writer, NfsTimestamp time)
     {
         NfsV4Bitmap.Of(TimeMetadata).Encode(writer);

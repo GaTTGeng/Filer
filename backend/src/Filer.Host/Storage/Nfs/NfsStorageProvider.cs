@@ -1102,6 +1102,12 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
 
         try
         {
+            if (overwrite && _session is Nfs41Session v41)
+            {
+                var attr = await v41.CreateOrTruncateAsync(nfsPath, options?.PosixMode, cancellationToken).ConfigureAwait(false);
+                return CreatedNode(attr);
+            }
+
             var existingAttr = await TryGetAttributesAsync(nfsPath, cancellationToken).ConfigureAwait(false);
             if (existingAttr is not null)
             {
@@ -1132,20 +1138,22 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                 return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
             }
 
-            if (lookup?.Attr is not null)
+            return lookup?.Attr is { } created
+                ? CreatedNode(created)
+                : await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
+
+            FileNodeDto CreatedNode(NfsFattr attr)
             {
                 MarkConnected();
                 return MapNfsFattrToFileNode(
                     name: StoragePath.GetFileNamePosix(normalized),
                     virtualPath: normalized,
                     parentPath: StoragePath.GetParentPathPosix(normalized),
-                    attr: lookup.Attr,
-                    fallbackFileId: lookup.Attr.FileId,
+                    attr: attr,
+                    fallbackFileId: attr.FileId,
                     symlinkTarget: null,
                     isRoot: false);
             }
-
-            return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not StorageException)
         {

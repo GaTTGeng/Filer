@@ -89,6 +89,59 @@ public sealed class Nfs41IntegrationTests : IDisposable
     }
 
     [Nfs41IntegrationFact]
+    public async Task CreateFile_OverwritesOnlyOnRequest_AndPreservesExistingIdentity()
+    {
+        var registry = new StorageRegistry();
+        await using var manager = new NfsVolumeManager(registry);
+        var volume = await manager.MountAsync(Mount(false));
+        Assert.True(manager.TryGetProvider(volume.Id, out var provider));
+        Assert.NotNull(provider);
+        var folder = $"/create-{Guid.NewGuid():N}";
+        await provider.CreateDirectoryAsync(folder);
+        try
+        {
+            var address = StorageAddress.CreatePosix(volume.Id, folder + "/file.txt");
+            byte[] original = [1, 2, 3, 4];
+            await provider.WriteFromStreamAsync(address.Path, new MemoryStream(original));
+            await provider.SetPosixModeAsync(address.Path, 0x1a4);
+            var before = await provider.Session.OpenFileAsync(address.Path);
+            var conflict = await Assert.ThrowsAsync<StorageException>(() => registry.CreateFileAsync(address));
+            Assert.Equal(StorageErrorCode.AlreadyExists, conflict.ErrorCode);
+            await using (var stream = await provider.OpenReadAsync(address.Path))
+            {
+                var bytes = new byte[original.Length];
+                await stream.ReadExactlyAsync(bytes);
+                Assert.Equal(original, bytes);
+            }
+
+            // A name appearing after a negative lookup must still fail at GUARDED OPEN.
+            var guarded = await Assert.ThrowsAsync<NfsException>(() => provider.Session.CreateFileAsync(address.Path));
+            Assert.Equal(NfsV4Status.Exist, guarded.Status);
+            var overwrite = new CreateFileOptions { Overwrite = true };
+            var truncated = await registry.CreateFileAsync(address, overwrite);
+            Assert.Equal(0, truncated.SizeBytes);
+            Assert.Equal(0x1a4, truncated.PosixMode);
+            var after = await provider.Session.OpenFileAsync(address.Path);
+            Assert.Equal(before.Handle, after.Handle);
+            Assert.Equal(0, after.Attr!.Size);
+            var mode = overwrite with { PosixMode = 0x1a0 };
+            Assert.Equal(0x1a0, (await registry.CreateFileAsync(address, mode)).PosixMode);
+            var missing = StorageAddress.CreatePosix(volume.Id, folder + "/new.txt");
+            var created = await registry.CreateFileAsync(missing, mode);
+            Assert.Equal(0, created.SizeBytes);
+            Assert.Equal(0x1a0, created.PosixMode);
+            var directory = await Assert.ThrowsAsync<StorageException>(() =>
+                registry.CreateFileAsync(StorageAddress.CreatePosix(volume.Id, folder), overwrite));
+            Assert.Equal(StorageErrorCode.IsADirectory, directory.ErrorCode);
+            Assert.Equal(2, (await provider.ListDirectoryAsync(folder)).Entries.Count);
+        }
+        finally
+        {
+            await provider.DeleteAsync(folder, new DeleteOptions { Recursive = true });
+        }
+    }
+
+    [Nfs41IntegrationFact]
     public async Task ShortUploadAndConflictingWrite_DoNotReplacePublishedFile()
     {
         var registry = new StorageRegistry();
