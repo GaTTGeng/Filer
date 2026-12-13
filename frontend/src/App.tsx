@@ -275,6 +275,8 @@ export const App: React.FC = () => {
   const [bootstrapError, setBootstrapError] = useState<DirectoryErrorState | null>(null);
 
   const [files, setFiles] = useState<FileNode[]>([]);
+  const filesRef = useRef(files);
+  filesRef.current = files;
   const [starredNodes, setStarredNodes] = useState<Map<string, FileNode>>(() => new Map());
   const starredNodesRef = useRef<Map<string, FileNode>>(starredNodes);
   starredNodesRef.current = starredNodes;
@@ -1221,13 +1223,13 @@ export const App: React.FC = () => {
   const activeFolderRef = useRef<{ folderKey: string; address: StorageAddress } | null>(null);
 
   const mergeDirectoryListing = useCallback(
-    (address: StorageAddress, entries: FileNode[]) => {
+    (address: StorageAddress, entries: FileNode[], includeHidden: boolean) => {
       const folderKey = getStorageAddressKey(address);
       const nextEntryIds = new Set(entries.map((entry) => entry.id));
       // An ancestor column may omit the active path when the user is inside
       // a hidden directory. Its absence is not evidence that it was deleted.
       const active = activeFolderRef.current?.address;
-      if (!showHiddenRef.current && active?.volumeId === address.volumeId) {
+      if (!includeHidden && active?.volumeId === address.volumeId) {
         const posix = isNfsVolume(address.volumeId);
         const path = normalizeStoragePath(address.path, posix);
         const prefix = path === '/' ? '/' : `${path}/`;
@@ -1236,6 +1238,21 @@ export const App: React.FC = () => {
           nextEntryIds.add(getStorageAddressKey({ volumeId: address.volumeId, path: prefix + child }, posix));
         }
       }
+
+      // A filtered listing can account only for previously visible children.
+      // A hidden or unknown child may own ordinary-named descendants in the
+      // clipboard, favorites and other indexes. Defer pruning that whole branch
+      // until a complete listing or an explicit deletion confirms its removal.
+      const missingVisible = new Set<string>();
+      if (!includeHidden) {
+        for (const node of filesRef.current) {
+          if (node.parentId === folderKey && !nextEntryIds.has(node.id) && !isHiddenNode(node)) {
+            missingVisible.add(node.id);
+          }
+        }
+      }
+      const isDeletedChild = (id: string) =>
+        includeHidden ? !nextEntryIds.has(id) : missingVisible.has(id);
 
       loadedFolderKeysRef.current.add(folderKey);
       setLoadedFolderKeys((prev) => (prev[folderKey] ? prev : { ...prev, [folderKey]: true }));
@@ -1261,7 +1278,7 @@ export const App: React.FC = () => {
         const evictedIds = new Set<string>();
         const queue: string[] = [];
         for (const node of prev) {
-          if (node.parentId === folderKey && !nextEntryIds.has(node.id)) {
+          if (node.parentId === folderKey && isDeletedChild(node.id)) {
             evictedIds.add(node.id);
             queue.push(node.id);
           }
@@ -1278,10 +1295,10 @@ export const App: React.FC = () => {
           }
         }
 
-        const withoutOldChildren = prev.filter(
-          (n) => n.parentId !== folderKey && !evictedIds.has(n.id)
+        const retained = prev.filter((node) => !evictedIds.has(node.id) &&
+          (node.parentId !== folderKey || (!includeHidden && isHiddenNode(node)))
         );
-        const byId = new Map(withoutOldChildren.map((n) => [n.id, n]));
+        const byId = new Map(retained.map((n) => [n.id, n]));
         for (const entry of entries) {
           const previousEntry = previousById.get(entry.id);
           byId.set(
@@ -1322,11 +1339,11 @@ export const App: React.FC = () => {
           { volumeId: address.volumeId, path: directChildPath },
           dirIsNfs
         );
-        return !nextEntryIds.has(directChildId);
+        return isDeletedChild(directChildId);
       };
 
       const isExternallyDeletedNode = (node: FileNode): boolean =>
-        (showHiddenRef.current || !isHiddenNode(node)) && isExternallyDeletedAddress(getNodeAddress(node));
+        isExternallyDeletedAddress(getNodeAddress(node));
 
       const evictedLoadedKeys: string[] = [];
       for (const cachedKey of Array.from(loadedFolderKeysRef.current)) {
@@ -1484,15 +1501,14 @@ export const App: React.FC = () => {
         }
 
         try {
-          const listing = await filerApi.storage.listDirectory(currentTarget.address, {
-            includeHidden: showHiddenRef.current,
-          });
+          const includeHidden = showHiddenRef.current;
+          const listing = await filerApi.storage.listDirectory(currentTarget.address, { includeHidden });
           if (navGenerationRef.current !== generation) {
             return;
           }
 
           if (folderRequestGenerationRef.current.get(folderKey) === folderRequestGen) {
-            mergeDirectoryListing(currentTarget.address, listing.entries);
+            mergeDirectoryListing(currentTarget.address, listing.entries, includeHidden);
             setDirectoryError(null);
           }
           setDirectoryLoading(false);
@@ -1561,13 +1577,12 @@ export const App: React.FC = () => {
       });
 
       try {
-        const listing = await filerApi.storage.listDirectory(address, {
-          includeHidden: showHiddenRef.current,
-        });
+        const includeHidden = showHiddenRef.current;
+        const listing = await filerApi.storage.listDirectory(address, { includeHidden });
         if (folderRequestGenerationRef.current.get(folderKey) !== folderRequestGen) {
           return;
         }
-        mergeDirectoryListing(address, listing.entries);
+        mergeDirectoryListing(address, listing.entries, includeHidden);
       } catch (err: unknown) {
         if (folderRequestGenerationRef.current.get(folderKey) !== folderRequestGen) {
           return;

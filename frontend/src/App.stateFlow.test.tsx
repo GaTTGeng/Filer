@@ -569,6 +569,82 @@ describe('App core state flows', () => {
       ));
     });
 
+    describe('filtered directory reconciliation', () => {
+      const listing = (entries: FileNode[]) => ({
+        address: root, entries, listedAtUtc: new Date().toISOString(),
+      });
+      const startUnfiltered = (entry: FileNode) => {
+        vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+          ...defaultConfig, ui: { ...defaultConfig.ui, showHiddenFiles: true },
+        });
+        listDirectoryMock.mockResolvedValueOnce(listing([...rootEntries, entry]));
+      };
+      const refreshRoot = () => act(async () => {
+        listeners.directoryChanged.forEach((notify) => notify({ ...root, folderId: mockLocalVolume.rootFolderId }));
+      });
+      const toggle = () => act(async () => { fireEvent.keyDown(window, { key: 'h', ctrlKey: true }); });
+
+      it.each([
+        ['c', 'copy', hidden],
+        ['x', 'move', { ...hidden, id: 'vol-local-c:/settings', path: '/settings', name: 'settings' }],
+      ] as const)('preserves a hidden %s source across repeated filtered refreshes', async (key, operation, source) => {
+        startUnfiltered(source);
+        render(<App />);
+        fireEvent.click(await screen.findByText(source.name));
+        fireEvent.keyDown(window, { key, ctrlKey: true });
+        await toggle();
+        await refreshRoot();
+        expect(screen.queryByText(source.name)).toBeNull();
+        expect(filerApi.storage.listDirectory).toHaveBeenLastCalledWith(root, { includeHidden: false });
+        fireEvent.doubleClick(screen.getByText('Projects'));
+        await screen.findByText('filer-spec.txt');
+        vi.mocked(filerApi.transfer.enqueue).mockResolvedValueOnce({
+          id: 'transfer', status: 'pending', title: source.name, totalBytes: 1, transferredBytes: 0,
+          sourceLabel: 'source', targetLabel: 'target', speedLabel: '', protocolHint: 'local',
+        });
+        await act(async () => { fireEvent.keyDown(window, { key: 'v', ctrlKey: true }); });
+        expect(filerApi.transfer.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+          operation, source: { ...root, path: source.path },
+          destination: { ...root, path: '/Projects/' + source.name },
+        }));
+      });
+
+      it.each([false, true])('preserves a favorite below an omitted folder (known=%s)', async (known) => {
+        const parent = { ...rootEntries[0], name: 'Private', path: '/Private', id: 'vol-local-c:/Private', isSystem: true };
+        const child = {
+          ...projectsEntries[0], parentId: parent.id, parentPath: parent.path,
+          path: '/Private/filer-spec.txt', id: 'vol-local-c:/Private/filer-spec.txt',
+        };
+        vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+          ...defaultConfig, ui: { ...defaultConfig.ui, showHiddenFiles: known },
+          favorites: [{ ...root, path: child.path }],
+        });
+        vi.mocked(filerApi.config.resolvePaths)
+          .mockResolvedValueOnce({ valid: [child], invalid: [] })
+          .mockRejectedValueOnce(new Error('Cannot revalidate while offline'));
+        if (known) listDirectoryMock.mockResolvedValueOnce(listing([...rootEntries, parent]));
+        render(<App />);
+        await screen.findByText('Projects');
+        if (known) await toggle();
+        await refreshRoot();
+        await act(async () => { fireEvent.click(screen.getByText('星标收藏')); });
+        expect(screen.getByText(child.name)).toBeTruthy();
+      });
+
+      it.each([false, true])('clears a deleted source with includeHidden=%s', async (includeHidden) => {
+        const source = includeHidden ? hidden : rootEntries[1];
+        if (includeHidden) startUnfiltered(source);
+        render(<App />);
+        fireEvent.click(await screen.findByText(source.name));
+        fireEvent.keyDown(window, { key: 'c', ctrlKey: true });
+        listDirectoryMock.mockResolvedValueOnce(listing([rootEntries[0]]));
+        await refreshRoot();
+        expect(screen.queryByText(source.name)).toBeNull();
+        fireEvent.contextMenu(screen.getByText('Projects').closest('table')!);
+        expect(screen.getByText('粘贴项目').closest('button')!.disabled).toBe(true);
+      });
+    });
+
     it('hydrates the preference, reruns search and leaves editable fields alone', async () => {
       vi.mocked(filerApi.config.get).mockResolvedValueOnce({
         ...defaultConfig, ui: { ...defaultConfig.ui, showHiddenFiles: true },
