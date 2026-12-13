@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Filer.Host.Bridge;
 using Filer.Host.Storage;
@@ -75,6 +76,86 @@ public sealed class LocalVolumeDiscoveryTests
         Assert.Equal("NAS Share (Z:)", networkMapped.Name);
         Assert.Equal("网络驱动器 · FAT32", networkMapped.Subtitle);
         Assert.Equal(LocalDriveType.Network, networkMapped.DriveType);
+    }
+
+    [Fact]
+    public void MappedDrive_UsesExplorerLabelOrShareNameAndPreservesDriveIdentity()
+    {
+        var snapshot = new LocalDriveSnapshot
+        {
+            RootNativePath = @"S:\",
+            DriveLetter = "S:",
+            DriveType = LocalDriveType.Network,
+            RemotePath = @"\\server\datasets",
+            VolumeLabel = "归档",
+            IsReady = true,
+        };
+
+        var custom = LocalStorageProvider.ToVolumeDto(snapshot);
+        Assert.Equal("归档 (S:)", custom.Name);
+        Assert.Equal(@"\\server\datasets", custom.Subtitle);
+        Assert.Equal("vol-local-s:/", custom.RootFolderId);
+        Assert.Equal("/", custom.RootPath);
+        Assert.False(custom.Capabilities.SupportsRecycleBin);
+
+        var share = LocalStorageProvider.ToVolumeDto(snapshot with { VolumeLabel = "" });
+        Assert.Equal("datasets (S:)", share.Name);
+        Assert.Equal(custom.Subtitle, share.Subtitle);
+    }
+
+    [Fact]
+    public void MappedDrive_RetriesLongUnicodeTargetsAndFallsBackOnLookupFailure()
+    {
+        var unc = @"\\server\共享\" + new string('x', 260);
+        var calls = 0;
+        var path = WindowsMappedDrive.GetRemotePath("Z:", (string drive, StringBuilder buffer, ref int length) =>
+        {
+            Assert.Equal("Z:", drive);
+            calls++;
+            if (length <= unc.Length)
+            {
+                length = unc.Length + 1;
+                return 234; // ERROR_MORE_DATA
+            }
+
+            buffer.Append(unc);
+            return 0;
+        });
+        Assert.Equal(unc, path);
+        Assert.Equal(2, calls);
+
+        var failed = WindowsMappedDrive.GetRemotePath("Z:",
+            (string drive, StringBuilder buffer, ref int length) => 2250); // ERROR_NOT_CONNECTED
+        var fallback = LocalStorageProvider.ToVolumeDto(new LocalDriveSnapshot
+        {
+            DriveType = LocalDriveType.Network,
+            DriveLetter = "Z:",
+            RootNativePath = @"Z:\",
+            FileSystem = "NTFS",
+            RemotePath = failed,
+        });
+        Assert.Equal("网络驱动器 (Z:)", fallback.Name);
+        Assert.Equal("网络驱动器 · NTFS", fallback.Subtitle);
+        Assert.False(fallback.Capabilities.SupportsRecycleBin);
+    }
+
+    [Fact]
+    public async Task LocalVolumeManager_RefreshesRemappedDriveEvenWhenOnlyUncChanges()
+    {
+        var mapping = new LocalDriveSnapshot
+        {
+            DriveLetter = "S:",
+            RootNativePath = @"S:\",
+            DriveType = LocalDriveType.Network,
+            RemotePath = @"\\first\datasets",
+            IsReady = true,
+        };
+        var registry = new StorageRegistry();
+        using var manager = new LocalVolumeManager(registry, new FakeDriveEnumerator(() => [mapping]));
+        manager.RefreshVolumes();
+        mapping = mapping with { RemotePath = @"\\second\datasets" };
+        Assert.Equal(["vol-local-s"], manager.RefreshVolumes().UpdatedVolumeIds);
+        Assert.Equal(mapping.RemotePath, (await registry.GetVolumeInfoAsync("vol-local-s")).Subtitle);
     }
 
     [Fact]

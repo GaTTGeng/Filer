@@ -557,6 +557,26 @@ public sealed class LocalFileOperationsTests : IDisposable
     }
 
     [Fact]
+    public async Task MappedDrive_RejectsRecycleRequestsWithoutPermanentFallback()
+    {
+        var shell = new FakeLocalShellFileOperations(supportsRecycleBin: true);
+        var provider = CreateProvider(shellOperations: shell);
+        Assert.True((await provider.GetVolumeInfoAsync()).Capabilities.SupportsRecycleBin);
+        provider.UpdateSnapshot(provider.CurrentSnapshot with { DriveType = LocalDriveType.Network });
+        Assert.False(provider.Capabilities.SupportsRecycleBin);
+        Assert.False((await provider.GetVolumeInfoAsync()).Capabilities.SupportsRecycleBin);
+
+        var file = Path.Combine(_tempRoot, "keep.txt");
+        await File.WriteAllTextAsync(file, "keep");
+        var error = await Assert.ThrowsAsync<StorageException>(() =>
+            provider.DeleteAsync("/keep.txt", new DeleteOptions { UseRecycleBin = true }));
+        Assert.Equal(StorageErrorCode.UnsupportedOperation, error.ErrorCode);
+        Assert.True(File.Exists(file));
+        Assert.Empty(shell.RecycledPaths);
+        Assert.Empty(shell.PermanentlyDeletedPaths);
+    }
+
+    [Fact]
     public async Task DeleteAsync_UseRecycleBinDelegatesToShellServiceAndRespectsCapability()
     {
         var fakeShell = new FakeLocalShellFileOperations(supportsRecycleBin: true);

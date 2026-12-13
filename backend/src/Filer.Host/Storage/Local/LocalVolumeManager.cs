@@ -214,6 +214,7 @@ public sealed class LocalVolumeManager : IDisposable
 
     private static bool HasVolumeMetadataChanged(LocalDriveSnapshot previous, LocalDriveSnapshot current) =>
         !string.Equals(previous.VolumeLabel, current.VolumeLabel, StringComparison.Ordinal) ||
+        !string.Equals(previous.RemotePath, current.RemotePath, StringComparison.Ordinal) ||
         !string.Equals(previous.FileSystem, current.FileSystem, StringComparison.Ordinal) ||
         previous.DriveType != current.DriveType ||
         previous.TotalBytes != current.TotalBytes ||

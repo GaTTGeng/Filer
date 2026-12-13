@@ -2732,6 +2732,8 @@ export const App: React.FC = () => {
     (volumeId?: string | null): boolean => {
       if (!volumeId) return false;
       const vol = volumesRef.current.find((v) => v.id === volumeId);
+      // A mapped share is a local provider, but never a local Recycle Bin target.
+      if (vol?.driveType === 'network') return false;
       if (vol?.capabilities) {
         return vol.capabilities.supportsRecycleBin;
       }
@@ -2745,8 +2747,10 @@ export const App: React.FC = () => {
       let deletedCount = 0;
       const deletedRoots: Array<{ address: StorageAddress; isNfs: boolean }> = [];
 
+      // A refresh during a batch must not turn a recycle request into an
+      // unconfirmed permanent delete. The provider rejects stale requests.
+      const useRecycleBin = !permanent;
       for (const node of nodes) {
-        const useRecycleBin = !permanent && volumeSupportsRecycleBin(node.volumeId);
         const addr = getNodeAddress(node);
         try {
           await filerApi.storage.delete(addr, {
@@ -2885,13 +2889,11 @@ export const App: React.FC = () => {
         showToast(
           permanent
             ? `已永久删除 ${deletedCount} 个项目`
-            : volumeSupportsRecycleBin(nodes[0]?.volumeId)
-              ? `已将 ${deletedCount} 个项目移至回收站`
-              : `已删除 ${deletedCount} 个项目`
+            : `已将 ${deletedCount} 个项目移至回收站`
         );
       }
     },
-    [volumeSupportsRecycleBin, isNfsVolume, refreshRecycleBinInfo, refreshDirectory, showToast]
+    [isNfsVolume, refreshRecycleBinInfo, refreshDirectory, showToast]
   );
 
   const handlePermanentDeleteSelected = useCallback(() => {
@@ -4187,7 +4189,9 @@ export const App: React.FC = () => {
           contextMenuTargetNode || activeTab.location.type === 'folder'
         )}
         canMoveToTrash={Boolean(
-          contextMenuTargetNode && volumeSupportsRecycleBin(contextMenuTargetNode.volumeId)
+          contextMenuTargetNode &&
+            volumeSupportsRecycleBin(contextMenuTargetNode.volumeId) &&
+            selectedNodes.every((node) => volumeSupportsRecycleBin(node.volumeId))
         )}
         onClose={() => setContextMenu(null)}
         onOpen={handleOpenNode}
