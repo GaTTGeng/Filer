@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FileViews } from './FileViews';
 import { InspectorPanel } from './InspectorPanel';
@@ -70,6 +70,74 @@ function renderFileViews(overrides: Partial<React.ComponentProps<typeof FileView
     />
   );
 }
+
+describe('Expanded folder status rows (issue #66)', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps loading, empty and error rows aligned with the visible columns as the list resizes', () => {
+    let notifyResize: () => void;
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) {
+        notifyResize = callback;
+      }
+      observe = observe;
+      disconnect = disconnect;
+    });
+
+    const folders: FileNode[] = ['Loading', 'Empty', 'Denied'].map((name) => ({
+      ...sampleItems[0],
+      id: `${mockVolume.id}:/${name}`,
+      name,
+      path: `/${name}`,
+      kind: 'folder',
+      kindLabel: '文件夹',
+    }));
+    const onExpandFolder = vi.fn();
+    const { unmount } = renderFileViews({
+      items: folders,
+      allFiles: folders,
+      selectedIds: [folders[0].id],
+      expandedFolderLoading: { [folders[0].id]: true },
+      loadedFolderKeys: { [folders[1].id]: true },
+      expandedFolderErrors: {
+        [folders[2].id]: { code: 'PERMISSION_DENIED', message: '没有权限访问目录' },
+      },
+      onExpandFolder,
+    });
+    const table = screen.getByRole('table') as HTMLTableElement;
+    expect(observe).toHaveBeenCalledWith(table.parentElement);
+    expect(table.classList.contains('w-full')).toBe(true);
+    for (const folder of folders) {
+      fireEvent.click(screen.getByRole('button', { name: `展开 ${folder.name}` }));
+    }
+
+    // jsdom has no layout engine. Apply the actual container query classes to the cells.
+    for (const [width, count] of [[839, 4], [640, 4], [639, 3], [500, 3], [499, 2], [840, 5]]) {
+      for (const cell of table.querySelectorAll<HTMLElement>('th, td')) {
+        const breakpoint = cell.className.match(/@\[(\d+)px\]:table-cell/);
+        if (breakpoint) cell.style.display = width < Number(breakpoint[1]) ? 'none' : 'table-cell';
+      }
+      act(() => notifyResize());
+      for (const row of table.rows) {
+        const visible = Array.from(row.cells).filter((cell) => cell.style.display !== 'none');
+        expect(visible.reduce((sum, cell) => sum + cell.colSpan, 0)).toBe(count);
+      }
+    }
+    expect(table.tBodies[0].rows).toHaveLength(6);
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(onExpandFolder).toHaveBeenLastCalledWith(
+      { volumeId: mockVolume.id, path: '/Denied' },
+      { force: true }
+    );
+    unmount();
+    expect(disconnect).toHaveBeenCalled();
+  });
+});
 
 describe('FileViews and InspectorPanel responsive layout regressions (issue #60)', () => {
   if (!Element.prototype.scrollTo) {

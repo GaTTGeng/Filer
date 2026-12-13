@@ -169,6 +169,22 @@ export const FileViews: React.FC<FileViewsProps> = ({
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
   const [dragOverCanvas, setDragOverCanvas] = useState(false);
   const [dragOverColumnId, setDragOverColumnId] = useState<string | null>(null);
+  const [listColumnCount, setListColumnCount] = useState(2);
+
+  // A span wider than the visible header creates phantom columns in a fixed-layout table.
+  // Read the container queries' result instead of duplicating their breakpoints in JS.
+  const observeListTable = React.useCallback((table: HTMLTableElement | null) => {
+    if (!table?.parentElement || !table.tHead) return;
+    const headers = table.tHead.rows[0].cells;
+    const syncColumns = () => {
+      setListColumnCount(Array.from(headers).filter((cell) => getComputedStyle(cell).display !== 'none').length);
+    };
+    syncColumns();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncColumns);
+    observer.observe(table.parentElement);
+    return () => observer.disconnect();
+  }, []);
 
   // Rubber-band marquee selection state
   const [marqueeBox, setMarqueeBox] = useState<MarqueeBox | null>(null);
@@ -982,7 +998,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                   onClick={(e) => e.stopPropagation()}
                   className="h-[32px] text-[12px] text-neutral-400 dark:text-neutral-500 select-none"
                 >
-                  <td colSpan={5} className="pl-3 pr-3 py-1">
+                  <td colSpan={listColumnCount} className="pl-3 pr-3 py-1">
                     <div
                       className="flex items-center gap-2"
                       style={{ paddingLeft: `${(depth + 1) * 18 + 20}px` }}
@@ -997,7 +1013,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                   onClick={(e) => e.stopPropagation()}
                   className="h-[34px] text-[12px] text-rose-600 dark:text-rose-400 bg-rose-50/60 dark:bg-rose-500/[0.06] select-none"
                 >
-                  <td colSpan={5} className="pl-3 pr-3 py-1">
+                  <td colSpan={listColumnCount} className="pl-3 pr-3 py-1">
                     <div
                       className="flex items-center gap-2 min-w-0"
                       style={{ paddingLeft: `${(depth + 1) * 18 + 20}px` }}
@@ -1035,7 +1051,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                   onClick={(e) => e.stopPropagation()}
                   className="h-[32px] text-[12px] text-neutral-400 dark:text-neutral-500 italic select-none"
                 >
-                  <td colSpan={5} className="pl-3 pr-3 py-1">
+                  <td colSpan={listColumnCount} className="pl-3 pr-3 py-1">
                     <div
                       className="flex items-center gap-2"
                       style={{ paddingLeft: `${(depth + 1) * 18 + 20}px` }}
@@ -1068,7 +1084,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
               : ''
           }`}
         >
-          <table className="w-full min-w-[340px] table-fixed border-collapse text-left">
+          <table ref={observeListTable} className="w-full min-w-[340px] table-fixed border-collapse text-left">
             <thead
               onClick={(e) => e.stopPropagation()}
               className="sticky top-0 z-10 bg-[#F8F9FA]/95 dark:bg-[#1B1C20]/95 backdrop-blur-md border-b border-neutral-200/90 dark:border-white/[0.08] text-[11.5px] font-medium text-neutral-500 dark:text-neutral-400 select-none"
