@@ -38,7 +38,7 @@ export const PathStatusBar: React.FC<PathStatusBarProps> = ({
         <span>
           {selectedCount > 0 ? `已选 ${selectedCount} / 共 ${itemCount} 项` : `${itemCount} 项`}
         </span>
-        {volume && (
+        {volume && volume.totalBytes > 0 && (
           <>
             <span aria-hidden="true">·</span>
             <span>

@@ -75,6 +75,7 @@ interface WindowHeaderProps {
   isDemoMode?: boolean;
   isMaximized: boolean;
   hasSelection: boolean;
+  canCreateFolder: boolean;
   tabs: FinderTab[];
   activeTabId: string;
   getTabTitle: (tab: FinderTab) => string;
@@ -140,6 +141,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   isDemoMode = false,
   isMaximized,
   hasSelection,
+  canCreateFolder,
   tabs,
   activeTabId,
   getTabTitle,
@@ -743,11 +745,13 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
           <div className="h-4 w-px mx-0.5 bg-neutral-200 dark:bg-white/[0.1]" />
 
           {/* New Folder */}
-          <Tooltip label="新建文件夹">
+          <Tooltip label="新建文件夹" disabled={!canCreateFolder}>
             <button
               type="button"
+              aria-label="新建文件夹"
               onClick={onNewFolder}
-              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+              disabled={!canCreateFolder}
+              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
             >
               <FolderPlus className="w-4 h-4" />
             </button>
@@ -769,6 +773,9 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
           <Tooltip label="传输任务队列">
             <button
               type="button"
+              aria-label="传输任务队列"
+              aria-controls="transfer-queue"
+              aria-expanded={transferPopoverOpen}
               onClick={onToggleTransferPopover}
               className={`relative flex items-center gap-1 p-1.5 rounded-[7px] text-[12px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 transferPopoverOpen

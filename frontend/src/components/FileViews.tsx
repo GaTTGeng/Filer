@@ -842,7 +842,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
       const protocolCell =
         vol?.category === 'nfs'
-          ? `${formatPosixMode(node.posixMode, node.kind === 'folder', node.kind === 'symlink')} · ${node.uid ?? 1000}:${node.gid ?? 1000}`
+          ? `${formatPosixMode(node.posixMode, node.kind === 'folder', node.kind === 'symlink')} · ${node.uid ?? '--'}:${node.gid ?? '--'}`
           : vol?.category === 'cloud'
             ? `${vol.fileSystem === '云盘' ? vol.fileSystem : (vol.cloudConfig?.provider ?? '云盘')} · ${node.cloudStatus ?? '已同步'}`
             : getVolumeCategoryLabel(vol);

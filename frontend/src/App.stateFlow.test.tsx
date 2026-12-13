@@ -1222,6 +1222,141 @@ describe('App core state flows', () => {
     expect(screen.queryByText('移到废纸篓')).toBeNull();
   });
 
+  describe('volume and action boundaries', () => {
+    const button = (label: string) => screen.getByText(label).closest('button')!;
+    const newFolder = () => screen.getByRole<HTMLButtonElement>('button', { name: '新建文件夹' });
+
+    it.each([0, -1])('hides unknown capacity (%i) in the inspector and status bar', async (totalBytes) => {
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([
+        mockLocalVolume, { ...mockNfsVolume, totalBytes, usedBytes: 0 },
+      ]);
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.keyDown(window, { key: 'i', ctrlKey: true });
+      const inspector = screen.getByTestId('inspector-panel');
+      const status = screen.getByRole('contentinfo');
+      expect(inspector.textContent).toContain('可用空间：300.0 GB');
+      expect(status.textContent).toContain('可用 300.0 GB');
+      fireEvent.click(screen.getByText('Lab NFS'));
+      expect(inspector.textContent).toContain('NFSv3');
+      expect(inspector.textContent).not.toMatch(/可用空间|已用|NaN/);
+      expect(status.textContent).not.toContain('可用');
+    });
+
+    it.each(['folder', 'document'] as const)('follows a resolved NFS %s link without inventing ownership', async (kind) => {
+      const link: FileNode = {
+        ...rootEntries[0], kind, id: 'vol-nfs-lab:/link', volumeId: mockNfsVolume.id,
+        parentId: mockNfsVolume.rootFolderId, path: '/link', name: 'link',
+        isSymlink: true, symlinkTarget: '/target', posixMode: 0o755, uid: 0,
+      };
+      const target = {
+        ...link, id: 'vol-nfs-lab:/target', path: '/target', name: 'target',
+        isSymlink: false, symlinkTarget: undefined, uid: undefined,
+      };
+      listDirectoryMock.mockImplementation(async (address) => ({
+        address, entries: address.volumeId === mockNfsVolume.id ? [link, target] : rootEntries,
+        listedAtUtc: new Date().toISOString(),
+      }));
+      vi.mocked(filerApi.nfs.resolveSymlink).mockResolvedValueOnce({
+        volumeId: mockNfsVolume.id, linkPath: '/link', rawTarget: '/target',
+        targetPath: '/target', targetNode: target,
+      });
+      render(<App />);
+      fireEvent.click(await screen.findByText('Lab NFS'));
+      const item = await screen.findByText('link');
+      expect(item.closest('tr')?.textContent).toContain('0:--');
+      expect(screen.getByText('target').closest('tr')?.textContent).toContain('--:--');
+      fireEvent.click(item);
+      fireEvent.keyDown(window, { key: 'i', ctrlKey: true });
+      expect(screen.getByTestId('inspector-panel').textContent).toContain('0:--');
+      fireEvent.click(screen.getByTitle('跳转到符号链接目标'));
+      expect(filerApi.nfs.resolveSymlink).toHaveBeenCalledWith({ volumeId: mockNfsVolume.id, path: '/link' });
+      expect(await screen.findByText('已跳转至符号链接目标：/target')).toBeTruthy();
+    });
+
+    it('disables writes on a read-only volume but preserves copy and file preview', async () => {
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([{ ...mockLocalVolume, readOnly: true }]);
+      render(<App />);
+      const folder = await screen.findByText('Projects');
+      expect(newFolder().disabled).toBe(true);
+      fireEvent.contextMenu(folder);
+      expect(screen.queryByText('快速预览')).toBeNull();
+      for (const action of ['重命名', '剪切', '移到废纸篓', '永久删除…']) {
+        expect(button(action).disabled).toBe(true);
+      }
+      expect(button('拷贝').disabled).toBe(false);
+      fireEvent.contextMenu(screen.getByText('readme.md'));
+      expect(button('快速预览').disabled).toBe(false);
+      fireEvent.keyDown(document, { key: 'Escape' });
+      fireEvent.keyDown(window, { key: 'F2' });
+      expect(screen.queryByDisplayValue('readme.md')).toBeNull();
+      expect(createDirectoryMock).not.toHaveBeenCalled();
+    });
+
+    it('guards the whole selection when a writable item precedes a read-only NFS favorite', async () => {
+      const remote = {
+        ...rootEntries[1], name: 'remote.md', path: '/remote.md', id: 'vol-nfs-lab:/remote.md',
+        volumeId: mockNfsVolume.id, parentId: mockNfsVolume.rootFolderId,
+      };
+      const favorites = [rootEntries[1], remote];
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([
+        mockLocalVolume, { ...mockNfsVolume, nfsConfig: { ...mockNfsVolume.nfsConfig!, readOnly: true } },
+      ]);
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+        ...defaultConfig, favorites: favorites.map(({ volumeId, path }) => ({ volumeId, path: path! })),
+      });
+      // The app resolves favorites during bootstrap and again when opening the view.
+      vi.mocked(filerApi.config.resolvePaths)
+        .mockResolvedValueOnce({ valid: favorites, invalid: [] })
+        .mockResolvedValueOnce({ valid: favorites, invalid: [] });
+      render(<App />);
+      await screen.findByText('Projects');
+      expect(newFolder().disabled).toBe(false);
+      fireEvent.click(screen.getByText('星标收藏'));
+      const remoteItem = await screen.findByText('remote.md');
+      expect(newFolder().disabled).toBe(true);
+      const localItem = screen.getByText('readme.md');
+      fireEvent.click(localItem);
+      fireEvent.click(remoteItem, { ctrlKey: true });
+      fireEvent.contextMenu(localItem);
+      expect(button('剪切').disabled).toBe(true);
+      expect(button('删除…').disabled).toBe(true);
+      expect(button('拷贝').disabled).toBe(false);
+      fireEvent.keyDown(document, { key: 'Escape' });
+      fireEvent.keyDown(window, { key: 'x', ctrlKey: true });
+      expect(screen.getByText(/Lab NFS.*无法剪切移动/)).toBeTruthy();
+      for (const shiftKey of [false, true]) {
+        fireEvent.keyDown(window, { key: 'Delete', shiftKey });
+        expect(screen.queryByRole('alertdialog')).toBeNull();
+        expect(screen.getByText(/Lab NFS.*无法删除/)).toBeTruthy();
+      }
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByText('最近使用'));
+      expect(newFolder().disabled).toBe(true);
+      fireEvent.click(screen.getByText('废纸篓'));
+      expect(newFolder().disabled).toBe(true);
+    });
+
+    it('dismisses transfers on Escape, outside presses and a second toolbar click only', async () => {
+      render(<App />);
+      await screen.findByText('Projects');
+      const toggle = screen.getByRole('button', { name: '传输任务队列' });
+      const queue = () => screen.queryByText('跨存储传输队列');
+      fireEvent.click(toggle);
+      fireEvent.mouseDown(queue()!);
+      expect(queue()).toBeTruthy();
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(queue()).toBeNull();
+      fireEvent.click(toggle);
+      fireEvent.mouseDown(document.body);
+      expect(queue()).toBeNull();
+      fireEvent.click(toggle);
+      fireEvent.mouseDown(toggle.querySelector('svg')!);
+      fireEvent.click(toggle);
+      expect(queue()).toBeNull();
+    });
+  });
+
   it('shows the mapped UNC path and requires confirmation for both menu and keyboard deletion', async () => {
     const mapped: StorageVolume = {
       ...mockLocalVolume,

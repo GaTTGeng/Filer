@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -31,6 +31,28 @@ export const TransferPopover: React.FC<TransferPopoverProps> = ({
   onCancelTask,
   onRetryTask,
 }) => {
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleOutside = (event: MouseEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node) || panelRef.current?.contains(target)) return;
+      // The toolbar button toggles the queue itself on click.
+      if (target instanceof Element && target.closest('[aria-controls="transfer-queue"]')) return;
+      onClose();
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.addEventListener('mousedown', handleOutside, true);
+    window.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside, true);
+      window.removeEventListener('keydown', handleEscape);
+    };
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const hasClearable = tasks.some(
@@ -38,8 +60,12 @@ export const TransferPopover: React.FC<TransferPopoverProps> = ({
   );
 
   return (
-    <div className="fixed top-[58px] right-5 z-40 w-[372px] rounded-[12px] bg-white/96 dark:bg-[#23252A]/96 backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-2xl overflow-hidden select-none">
-      <div className="px-3.5 py-2.5 border-b border-neutral-200/80 dark:border-white/[0.08] flex items-center justify-between">
+    <div
+      ref={panelRef}
+      id="transfer-queue"
+      className="absolute top-1 right-2 z-40 flex flex-col w-[372px] max-w-[calc(100%-1rem)] max-h-[calc(100%-0.5rem)] rounded-[12px] bg-white/96 dark:bg-[#23252A]/96 backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-2xl overflow-hidden select-none"
+    >
+      <div className="shrink-0 px-3.5 py-2.5 border-b border-neutral-200/80 dark:border-white/[0.08] flex items-center justify-between">
         <span className="text-[12.5px] font-semibold text-neutral-900 dark:text-white">
           跨存储传输队列
         </span>
@@ -57,6 +83,7 @@ export const TransferPopover: React.FC<TransferPopoverProps> = ({
           )}
           <button
             type="button"
+            aria-label="关闭传输队列"
             onClick={onClose}
             className="p-1 rounded text-neutral-400 hover:text-neutral-800 dark:hover:text-white hover:bg-black/[0.06] dark:hover:bg-white/[0.08] cursor-pointer"
           >

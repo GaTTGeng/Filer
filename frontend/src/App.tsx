@@ -27,6 +27,7 @@ import {
   ViewMode,
   VolumeConnectionState,
 } from './types';
+import { isVolumeReadOnly, findReadOnlySource } from './utils/volumeAccess';
 import { Sidebar } from './components/Sidebar';
 import { WindowHeader } from './components/WindowHeader';
 import { FileViews } from './components/FileViews';
@@ -2437,6 +2438,11 @@ export const App: React.FC = () => {
   reconcileMovedSubtreeRef.current = reconcileMovedSubtree;
 
   // File Operations
+  const selectedReadOnlyVolume = useMemo(
+    () => findReadOnlySource(volumes, selectedNodes),
+    [volumes, selectedNodes]
+  );
+
   const handleNewFolder = useCallback(() => {
     if (activeTab.location.type !== 'folder') {
       showToast('请先进入一个可写存储目录再新建文件夹');
@@ -2445,12 +2451,13 @@ export const App: React.FC = () => {
 
     const targetDir = activeTab.location.address;
     const vol = volumes.find((v) => v.id === targetDir.volumeId);
-    if (vol?.readOnly || vol?.nfsConfig?.readOnly) {
+    if (!vol?.mounted) return;
+    if (isVolumeReadOnly(vol)) {
       showToast(`存储卷「${vol.name}」为只读挂载，无法创建文件夹`);
       return;
     }
 
-    const isNfs = vol ? vol.category === 'nfs' : isNfsVolume(targetDir.volumeId);
+    const isNfs = vol.category === 'nfs';
     const folderKey = getStorageAddressKey(targetDir, isNfs);
     const existingNames = new Set(
       files.filter((f) => f.parentId === folderKey && !f.trashed).map((f) => f.name)
@@ -2489,7 +2496,7 @@ export const App: React.FC = () => {
       const target = allKnownNodesMap.get(nodeId);
       if (!target || target.trashed) return;
       const vol = volumes.find((v) => v.id === target.volumeId);
-      if (vol?.readOnly || vol?.nfsConfig?.readOnly) {
+      if (vol && isVolumeReadOnly(vol)) {
         showToast(`存储卷「${vol.name}」为只读挂载，无法重命名`);
         return;
       }
@@ -2555,9 +2562,8 @@ export const App: React.FC = () => {
 
   const handleCut = useCallback(() => {
     if (selectedNodes.length === 0) return;
-    const vol = volumes.find((v) => v.id === selectedNodes[0].volumeId);
-    if (vol?.readOnly || vol?.nfsConfig?.readOnly) {
-      showToast(`存储卷「${vol.name}」为只读挂载，无法剪切移动`);
+    if (selectedReadOnlyVolume) {
+      showToast(`存储卷「${selectedReadOnlyVolume.name}」为只读挂载，无法剪切移动`);
       return;
     }
     setClipboard({
@@ -2566,7 +2572,7 @@ export const App: React.FC = () => {
       sourceVolumeId: selectedNodes[0].volumeId,
     });
     showToast(`已剪切 ${selectedNodes.length} 个项目`);
-  }, [selectedNodes, volumes, showToast]);
+  }, [selectedNodes, selectedReadOnlyVolume, showToast]);
 
   // Unified transfer handler (drag-drop & paste) routed through filerApi.transfer.enqueue
   const performTransferToFolder = useCallback(
@@ -2576,7 +2582,7 @@ export const App: React.FC = () => {
         showToast('目标存储卷未挂载，无法执行传输');
         return;
       }
-      if (targetVol.readOnly || targetVol.nfsConfig?.readOnly) {
+      if (isVolumeReadOnly(targetVol)) {
         showToast(`存储卷「${targetVol.name}」为只读挂载，无法写入`);
         return;
       }
@@ -2611,6 +2617,11 @@ export const App: React.FC = () => {
         }
 
         if (itemsToTransfer.length === 0) return;
+        const readOnlySource = mode === 'cut' && findReadOnlySource(volumes, itemsToTransfer);
+        if (readOnlySource) {
+          showToast(`存储卷「${readOnlySource.name}」为只读挂载，无法剪切移动`);
+          return;
+        }
 
         let rememberedResolution: Exclude<ConflictResolution, 'fail'> | null = null;
         let enqueuedCount = 0;
@@ -2934,9 +2945,8 @@ export const App: React.FC = () => {
 
   const handlePermanentDeleteSelected = useCallback(() => {
     if (selectedNodes.length === 0) return;
-    const firstVol = volumes.find((v) => v.id === selectedNodes[0].volumeId);
-    if (firstVol?.readOnly || firstVol?.nfsConfig?.readOnly) {
-      showToast(`存储卷「${firstVol.name}」为只读挂载，无法删除`);
+    if (selectedReadOnlyVolume) {
+      showToast(`存储卷「${selectedReadOnlyVolume.name}」为只读挂载，无法删除`);
       return;
     }
 
@@ -2948,13 +2958,12 @@ export const App: React.FC = () => {
       destructive: true,
       onConfirm: () => executeDeleteNodes(selectedNodes, true),
     });
-  }, [selectedNodes, volumes, executeDeleteNodes, showToast]);
+  }, [selectedNodes, selectedReadOnlyVolume, executeDeleteNodes, showToast]);
 
   const handleDeleteSelected = useCallback(() => {
     if (selectedNodes.length === 0) return;
-    const firstVol = volumes.find((v) => v.id === selectedNodes[0].volumeId);
-    if (firstVol?.readOnly || firstVol?.nfsConfig?.readOnly) {
-      showToast(`存储卷「${firstVol.name}」为只读挂载，无法删除`);
+    if (selectedReadOnlyVolume) {
+      showToast(`存储卷「${selectedReadOnlyVolume.name}」为只读挂载，无法删除`);
       return;
     }
 
@@ -2979,7 +2988,7 @@ export const App: React.FC = () => {
     });
   }, [
     selectedNodes,
-    volumes,
+    selectedReadOnlyVolume,
     volumeSupportsRecycleBin,
     isNfsVolume,
     activeTab.location.type,
@@ -3212,7 +3221,7 @@ export const App: React.FC = () => {
       if (!targetNode || !isNfsVolume(targetNode.volumeId)) return;
 
       const vol = volumes.find((v) => v.id === targetNode.volumeId);
-      if (vol?.readOnly || vol?.nfsConfig?.readOnly) {
+      if (vol && isVolumeReadOnly(vol)) {
         showToast(`存储卷「${vol.name}」为只读挂载，无法修改权限`);
         return;
       }
@@ -3918,8 +3927,7 @@ export const App: React.FC = () => {
 
   const canCreateFolderInActiveDir =
     activeTab.location.type === 'folder' &&
-    !locationInfo.volume?.readOnly &&
-    !locationInfo.volume?.nfsConfig?.readOnly;
+    Boolean(locationInfo.volume?.mounted && !isVolumeReadOnly(locationInfo.volume));
 
   const useSimulatedBrowserFrame = !isDesktopHost && !isMaximized;
   const useDesktopInnerFrame = isDesktopHost && !isMaximized;
@@ -4009,6 +4017,7 @@ export const App: React.FC = () => {
             isDemoMode={isDemoMode}
             isMaximized={isMaximized}
             hasSelection={selectedIds.length > 0}
+            canCreateFolder={canCreateFolderInActiveDir}
             tabs={tabs}
             activeTabId={activeTab.id}
             getTabTitle={getTabTitle}
@@ -4146,6 +4155,15 @@ export const App: React.FC = () => {
                 onFollowSymlink={(node) => void handleFollowSymlink(node)}
               />
             )}
+
+            <TransferPopover
+              open={transferPopoverOpen}
+              tasks={transfers}
+              onClose={() => setTransferPopoverOpen(false)}
+              onClearCompleted={handleClearCompletedTransfers}
+              onCancelTask={handleCancelTransfer}
+              onRetryTask={handleRetryTransfer}
+            />
           </div>
 
           {/* Bottom Status Bar */}
@@ -4212,11 +4230,10 @@ export const App: React.FC = () => {
       <ContextMenu
         menu={contextMenu}
         targetNode={contextMenuTargetNode}
-        canPaste={
-          Boolean(clipboard) &&
-          activeTab.location.type === 'folder' &&
-          !locationInfo.volume?.readOnly &&
-          !locationInfo.volume?.nfsConfig?.readOnly
+        canPaste={Boolean(clipboard) && canCreateFolderInActiveDir}
+        canModifySelection={
+          !selectedReadOnlyVolume &&
+          (!contextMenuTargetNode || !findReadOnlySource(volumes, [contextMenuTargetNode]))
         }
         isTrashView={!isSearching && activeTab.location.type === 'trash'}
         canCreateFolder={canCreateFolderInActiveDir}
@@ -4293,15 +4310,6 @@ export const App: React.FC = () => {
         onCancel={() => {
           conflictPrompt?.resolve(null);
         }}
-      />
-
-      <TransferPopover
-        open={transferPopoverOpen}
-        tasks={transfers}
-        onClose={() => setTransferPopoverOpen(false)}
-        onClearCompleted={handleClearCompletedTransfers}
-        onCancelTask={handleCancelTransfer}
-        onRetryTask={handleRetryTransfer}
       />
 
       <UpdateModal
