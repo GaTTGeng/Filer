@@ -13,6 +13,9 @@ import {
   RotateCcw,
   FolderSearch,
   Link2,
+  Star,
+  RefreshCw,
+  X,
 } from 'lucide-react';
 import { ContextMenuState, FileNode, StorageAddress } from '../types';
 import { STORAGE_ROOT_PATH } from '../utils/storagePath';
@@ -42,6 +45,9 @@ interface ContextMenuProps {
   onRestore: () => void;
   onShowInfo: () => void;
   onNewFolder: () => void;
+  onToggleStar: (id: string) => void;
+  onRemoveRecent?: (node: FileNode) => void;
+  onRefresh: () => void;
 }
 
 export const ContextMenu: React.FC<ContextMenuProps> = ({
@@ -69,6 +75,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onRestore,
   onShowInfo,
   onNewFolder,
+  onToggleStar,
+  onRemoveRecent,
+  onRefresh,
 }) => {
   const ref = useRef<HTMLDivElement>(null);
 
@@ -105,7 +114,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     <div
       ref={ref}
       style={{ left, top }}
-      className="fixed z-50 w-[224px] p-1.5 rounded-[11px] bg-white/95 dark:bg-[#26282C]/96 backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-xl select-none"
+      className="fixed z-50 w-[224px] max-h-[calc(100vh-16px)] overflow-y-auto p-1.5 rounded-[11px] bg-white/95 dark:bg-[#26282C]/96 backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-xl select-none"
     >
       {targetNode ? (
         <>
@@ -176,6 +185,37 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             </span>
             <span className="text-[11px] opacity-60">Ctrl+I</span>
           </button>
+
+          {!isTrashView && !targetNode.trashed && (
+            <button
+              type="button"
+              className={itemCls}
+              onClick={() => {
+                onToggleStar(targetNode.id);
+                onClose();
+              }}
+            >
+              <span className="flex items-center gap-2">
+                <Star className="w-3.5 h-3.5" fill={targetNode.starred ? 'currentColor' : 'none'} />
+                <span>{targetNode.starred ? '取消收藏' : '收藏'}</span>
+              </span>
+            </button>
+          )}
+          {onRemoveRecent && (
+            <button
+              type="button"
+              className={itemCls}
+              onClick={() => {
+                onRemoveRecent(targetNode);
+                onClose();
+              }}
+            >
+              <span className="flex items-center gap-2">
+                <X className="w-3.5 h-3.5" />
+                <span>从最近使用中移除</span>
+              </span>
+            </button>
+          )}
 
           {!isTrashView && (canRevealInExplorer || canCopyPath) && (
             <>
@@ -338,6 +378,19 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       ) : (
         /* Empty canvas menu */
         <>
+          <button
+            type="button"
+            className={itemCls}
+            onClick={() => {
+              onRefresh();
+              onClose();
+            }}
+          >
+            <span className="flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>刷新</span>
+            </span>
+          </button>
           <button
             type="button"
             disabled={!canCreateFolder}

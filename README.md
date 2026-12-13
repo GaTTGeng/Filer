@@ -24,6 +24,12 @@ English | [简体中文](README.zh-CN.md)
 - **Finder-Inspired Workspace**: Multi-tab browsing, 4 view modes (Icons, List, Miller Columns, Gallery), async search (current folder or all mounted volumes), light/dark themes, keyboard shortcuts, and persisted UI/session/mount preferences.
 - **Diagnostics & Reliability**: Startup WebView2 Runtime probe with guided download, structured rolling logs (`%LOCALAPPDATA%\Filer\logs`) accessible directly from the toolbar.
 
+### Navigation and sidebar shortcuts
+
+- Click an empty part of the path bar or press `Ctrl+L` / `Alt+D`. Enter a folder path such as `C:\Users` or `nas:/export/docs` on a mounted volume. Press `Enter` to navigate or `Esc` to cancel.
+- Drag items to Desktop, Documents or Downloads to move them. Hold `Ctrl` to copy. The Trash shortcut accepts only local items that can be recycled; it never switches to permanent deletion.
+- Right-click an item to star or unstar it, or right-click empty space to refresh. In Recents, remove an individual entry via its menu or clear the history from the header. Neither action deletes files.
+
 ### Planned Beyond v1.0
 
 - Mapping NFS mounts to Windows drive letters (e.g. `W:\`, tracked in [#19](https://github.com/GaTTGeng/Filer/issues/19))

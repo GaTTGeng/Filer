@@ -1335,6 +1335,209 @@ describe('App core state flows', () => {
     expect(screen.queryByText('移到废纸篓')).toBeNull();
   });
 
+  describe('address, sidebar and context actions', () => {
+    const addressInput = () => screen.getByRole<HTMLInputElement>('textbox', { name: '输入目录路径' });
+    const enterPath = (value: string) => {
+      fireEvent.change(addressInput(), { target: { value } });
+      fireEvent.keyDown(addressInput(), { key: 'Enter' });
+    };
+
+    it('edits paths without hijacking crumbs, checks folders and keeps navigation history', async () => {
+      render(<App />);
+      await screen.findByText('Projects');
+      const bar = screen.getByRole('navigation', { name: '面包屑路径栏' });
+      fireEvent.click(bar.querySelector('button')!);
+      expect(screen.queryByLabelText('输入目录路径')).toBeNull();
+      fireEvent.click(bar);
+      expect(addressInput().value).toBe('C:\\');
+      fireEvent.keyDown(addressInput(), { key: 'Escape' });
+      expect(screen.queryByLabelText('输入目录路径')).toBeNull();
+
+      fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+      expect(document.activeElement).toBe(addressInput());
+      expect(addressInput().selectionEnd).toBe(3);
+      enterPath('Z:\\unmounted');
+      expect(await screen.findByRole('alert')).toBeTruthy();
+      expect(filerApi.storage.getNode).not.toHaveBeenCalled();
+      vi.mocked(filerApi.storage.getNode).mockResolvedValueOnce(rootEntries[1]);
+      enterPath('C:\\readme.md');
+      expect(await screen.findByText(/该路径指向文件/)).toBeTruthy();
+      expect(screen.getByText('Projects')).toBeTruthy();
+      enterPath('C:\\Projects');
+      expect(await screen.findByText('filer-spec.txt')).toBeTruthy();
+
+      fireEvent.keyDown(window, { key: 'd', altKey: true });
+      expect(addressInput().value).toBe('C:\\Projects');
+      const address = { volumeId: mockNfsVolume.id, path: '/data' };
+      vi.mocked(filerApi.storage.getNode).mockResolvedValueOnce({
+        ...rootEntries[0], ...address, name: 'data', id: 'vol-nfs-lab:/data',
+      });
+      enterPath('10.0.0.8:/export/data');
+      await waitFor(() => expect(listDirectoryMock).toHaveBeenCalledWith(address));
+      fireEvent.click(document.querySelector('.lucide-chevron-left')!.closest('button')!);
+      expect(await screen.findByText('filer-spec.txt')).toBeTruthy();
+    });
+
+    it.each([true, false])('keeps the outer volume on unchanged Enter (nested mounted: %s)', async (mounted) => {
+      const nested = {
+        ...mockNfsVolume, id: 'nested', name: 'Private', mounted, rootFolderId: 'nested:/',
+        nfsConfig: { ...mockNfsVolume.nfsConfig!, exportPath: '/export/private' },
+      };
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([mockLocalVolume, mockNfsVolume, nested]);
+      const outer = { volumeId: mockNfsVolume.id, path: '/private/docs' };
+      const folder = { ...rootEntries[0], ...outer, id: 'vol-nfs-lab:/private/docs', name: 'docs' };
+      vi.mocked(filerApi.storage.getNode).mockResolvedValueOnce(folder).mockResolvedValueOnce(folder);
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+      enterPath('vol-nfs-lab:/private/docs');
+      await waitFor(() => expect(listDirectoryMock).toHaveBeenCalledWith(outer));
+
+      fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+      expect(addressInput().value).toBe('vol-nfs-lab:/private/docs');
+      fireEvent.keyDown(addressInput(), { key: 'Enter' });
+      await waitFor(() => expect(screen.queryByLabelText('输入目录路径')).toBeNull());
+      expect(filerApi.storage.getNode).toHaveBeenLastCalledWith(outer);
+      expect(listDirectoryMock).not.toHaveBeenCalledWith(expect.objectContaining({ volumeId: nested.id }));
+    });
+
+    it('keeps the exact NFS directory on unchanged Enter when a trimmed sibling exists', async () => {
+      const volumeId = mockNfsVolume.id;
+      const folders = ['docs', 'docs '].map((name) => ({
+        ...rootEntries[0], volumeId, name, path: '/' + name, id: volumeId + ':/' + name,
+        parentId: mockNfsVolume.rootFolderId,
+      }));
+      const lookup = async (address: StorageAddress) =>
+        folders.find((node) => node.volumeId === address.volumeId && node.path === address.path)!;
+      vi.mocked(filerApi.storage.getNode).mockImplementationOnce(lookup).mockImplementationOnce(lookup);
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+      enterPath('"vol-nfs-lab:/docs "');
+      const target = { volumeId, path: '/docs ' };
+      await waitFor(() => expect(listDirectoryMock).toHaveBeenCalledWith(target));
+
+      fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+      expect(addressInput().value.endsWith('/docs ')).toBe(true);
+      fireEvent.keyDown(addressInput(), { key: 'Enter' });
+      await waitFor(() => expect(screen.queryByLabelText('输入目录路径')).toBeNull());
+      expect(filerApi.storage.getNode).toHaveBeenLastCalledWith(target);
+      expect(listDirectoryMock).not.toHaveBeenCalledWith({ volumeId, path: '/docs' });
+    });
+
+    it('ignores a late lookup after cancelling or editing the draft', async () => {
+      render(<App />);
+      await screen.findByText('Projects');
+      for (const cancel of [false, true]) {
+        let finish!: (node: FileNode) => void;
+        vi.mocked(filerApi.storage.getNode).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+        fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+        enterPath('C:\\Projects');
+        if (cancel) fireEvent.keyDown(addressInput(), { key: 'Escape' });
+        else fireEvent.change(addressInput(), { target: { value: 'C:\\other' } });
+        await act(async () => finish(rootEntries[0]));
+        expect(screen.queryByText('filer-spec.txt')).toBeNull();
+      }
+    });
+
+    const startDrag = (source: HTMLElement) => {
+      const payload = new Map<string, string>();
+      const dataTransfer = {
+        setData: (key: string, value: string) => payload.set(key, value),
+        getData: (key: string) => payload.get(key) ?? '',
+      };
+      fireEvent.dragStart(source.closest('tr')!, { dataTransfer });
+      return dataTransfer;
+    };
+
+    it.each(['move', 'copy'] as const)('routes a %s to the system folder address', async (operation) => {
+      const address = { volumeId: mockLocalVolume.id, path: '/Users/Test/Downloads' };
+      vi.mocked(filerApi.storage.listSystemFolders).mockResolvedValueOnce([{
+        key: 'downloads', name: '下载', exists: true, address, nativePath: 'C:\\Users\\Test\\Downloads',
+        nodeId: 'vol-local-c:/Users/Test/Downloads',
+      }]);
+      vi.mocked(filerApi.transfer.enqueue).mockResolvedValueOnce({
+        id: 'test', status: 'pending', title: 'readme.md', totalBytes: 1, transferredBytes: 0,
+        sourceLabel: 'source', targetLabel: 'target', speedLabel: '', protocolHint: 'local',
+      });
+      render(<App />);
+      const dataTransfer = startDrag(await screen.findByText('readme.md'));
+      const target = screen.getByText('下载');
+      // jsdom's generic drop event omits keyboard modifiers.
+      const drop = new MouseEvent('drop', { bubbles: true, ctrlKey: operation === 'copy' });
+      Object.defineProperty(drop, 'dataTransfer', { value: dataTransfer });
+      fireEvent(target, drop);
+      await waitFor(() => expect(filerApi.transfer.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+        operation, source: { volumeId: mockLocalVolume.id, path: '/readme.md' },
+        destination: { ...address, path: '/Users/Test/Downloads/readme.md' },
+      })));
+    });
+
+    it('only recycles the actual drag and refuses forged, stale and mapped-drive drops', async () => {
+      render(<App />);
+      const item = await screen.findByText('readme.md');
+      const trash = screen.getByText('废纸篓');
+      const forged = { getData: () => JSON.stringify([rootEntries[0].id]) };
+      fireEvent.drop(trash, { dataTransfer: forged });
+      fireEvent.click(screen.getByText('Projects'));
+      const dataTransfer = startDrag(item);
+      fireEvent.drop(trash, { dataTransfer: forged });
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.drop(trash, { dataTransfer }); });
+      fireEvent.drop(trash, { dataTransfer });
+      expect(filerApi.storage.delete).toHaveBeenCalledTimes(1);
+      expect(filerApi.storage.delete).toHaveBeenCalledWith(
+        { volumeId: mockLocalVolume.id, path: '/readme.md' }, { recursive: true, useRecycleBin: true }
+      );
+      cleanup();
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([{ ...mockLocalVolume, driveType: 'network' }]);
+      render(<App />);
+      const mappedDrag = startDrag(await screen.findByText('readme.md'));
+      fireEvent.drop(screen.getByText('废纸篓'), { dataTransfer: mappedDrag });
+      expect(screen.getByText(/未删除任何项目/)).toBeTruthy();
+      expect(filerApi.storage.delete).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+    });
+
+    it('refreshes the canvas and toggles stars without the inspector', async () => {
+      render(<App />);
+      const folder = await screen.findByText('Projects');
+      const initial = listDirectoryMock.mock.calls.length;
+      fireEvent.contextMenu(folder.closest('table')!);
+      fireEvent.click(screen.getByText('刷新'));
+      await waitFor(() => expect(listDirectoryMock.mock.calls.length).toBeGreaterThan(initial));
+      fireEvent.contextMenu(await screen.findByText('Projects'));
+      fireEvent.click(screen.getByText('收藏'));
+      expect(filerApi.config.setFavorites).toHaveBeenCalledWith([expect.objectContaining({ path: '/Projects' })]);
+      fireEvent.contextMenu(screen.getByText('Projects'));
+      fireEvent.click(screen.getByText('取消收藏'));
+      expect(filerApi.config.setFavorites).toHaveBeenLastCalledWith([]);
+    });
+
+    it('removes one or all recent records without deleting their files or leaving a stale selection', async () => {
+      const items = [rootEntries[1], projectsEntries[0]];
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+        ...defaultConfig, recents: items.map(({ volumeId, path }) => ({ volumeId, path: path! })),
+      });
+      vi.mocked(filerApi.config.resolvePaths)
+        .mockResolvedValueOnce({ valid: items, invalid: [] })
+        .mockResolvedValueOnce({ valid: items, invalid: [] });
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.click(screen.getByText('最近使用'));
+      fireEvent.contextMenu(await screen.findByText('filer-spec.txt'));
+      fireEvent.click(screen.getByText('从最近使用中移除'));
+      expect(filerApi.config.setRecents).toHaveBeenLastCalledWith([expect.objectContaining({ path: '/readme.md' })]);
+      fireEvent.keyDown(window, { key: 'Delete' });
+      fireEvent.click(screen.getByText('readme.md'));
+      fireEvent.click(screen.getByRole('button', { name: '清空最近记录' }));
+      expect(filerApi.config.setRecents).toHaveBeenLastCalledWith([]);
+      expect(screen.queryByText('readme.md')).toBeNull();
+      fireEvent.keyDown(window, { key: 'Delete' });
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+    });
+  });
+
   describe('volume and action boundaries', () => {
     const button = (label: string) => screen.getByText(label).closest('button')!;
     const newFolder = () => screen.getByRole<HTMLButtonElement>('button', { name: '新建文件夹' });

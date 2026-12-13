@@ -45,11 +45,18 @@ import {
   ViewMode,
 } from '../types';
 import { Tooltip } from './Tooltip';
+import { AddressInput } from './AddressInput';
 
 interface WindowHeaderProps {
   title: string;
   breadcrumbs: BreadcrumbItem[];
   activeLocation: SpecialLocation;
+  addressEditing: boolean;
+  addressValue: string;
+  onAddressEditingChange: (open: boolean) => void;
+  onResolveAddress: (value: string) => Promise<StorageAddress>;
+  hasRecents: boolean;
+  onClearRecents: () => void;
   volume?: StorageVolume;
   canGoBack: boolean;
   canGoForward: boolean;
@@ -116,6 +123,12 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   title,
   breadcrumbs,
   activeLocation,
+  addressEditing,
+  addressValue,
+  onAddressEditingChange,
+  onResolveAddress,
+  hasRecents,
+  onClearRecents,
   volume,
   canGoBack,
   canGoForward,
@@ -222,10 +235,11 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   }, []);
 
   useEffect(() => {
-    if (searchOpen) {
-      setTimeout(() => searchInputRef.current?.focus(), 20);
+    if (searchOpen && !addressEditing) {
+      const timer = window.setTimeout(() => searchInputRef.current?.focus(), 20);
+      return () => window.clearTimeout(timer);
     }
-  }, [searchOpen]);
+  }, [searchOpen, addressEditing]);
 
   const runningTransfers = transfers.filter((t) => t.status === 'running').length;
 
@@ -432,7 +446,18 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
 
         {/* Center Primary Area: Full Clickable Breadcrumb Path Bar (or Expanded Search Input) */}
         <div className="flex-1 min-w-0">
-          {searchOpen ? (
+          {addressEditing ? (
+            <AddressInput
+              key={activeTabId}
+              initialValue={addressValue}
+              onResolve={onResolveAddress}
+              onNavigate={(address) => {
+                onAddressEditingChange(false);
+                onNavigateFolder(address);
+              }}
+              onCancel={() => onAddressEditingChange(false)}
+            />
+          ) : searchOpen ? (
             <div className="h-[32px] w-full flex items-center gap-2 px-3 rounded-[8px] bg-white dark:bg-[#16171A] border border-[#007AFF]/70 shadow-[0_0_0_2px_rgba(0,122,255,0.12)]">
               {searchLoading ? (
                 <Loader2 className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF] animate-spin" />
@@ -499,6 +524,10 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
           ) : (
             <nav
               aria-label="面包屑路径栏"
+              aria-keyshortcuts="Control+L Alt+D"
+              onClick={(event) => {
+                if (!(event.target as Element).closest('button')) onAddressEditingChange(true);
+              }}
               className="h-[32px] w-full px-2.5 rounded-[8px] bg-white/90 dark:bg-[#16171A]/90 border border-neutral-200/90 dark:border-white/[0.09] flex items-center justify-between gap-3 overflow-hidden"
             >
               <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
@@ -581,6 +610,17 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                   </div>
                 )}
               </div>
+
+              {activeLocation.type === 'recents' && (
+                <button
+                  type="button"
+                  disabled={!hasRecents}
+                  onClick={onClearRecents}
+                  className="ml-auto shrink-0 rounded px-1.5 py-0.5 text-xs text-[#007AFF] dark:text-[#409CFF] hover:bg-[#007AFF]/10 cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                >
+                  清空最近记录
+                </button>
+              )}
 
               {/* Quiet protocol context on the right edge of the address bar */}
               <div className="hidden lg:flex items-center gap-2 shrink-0">
