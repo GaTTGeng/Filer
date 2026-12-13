@@ -82,7 +82,7 @@ public sealed class LocalStorageProvider : IStorageProvider
 
         if (_snapshotRefresher is null)
         {
-            return ToVolumeDto(CurrentSnapshot);
+            return ToVolumeDto(CurrentSnapshot, _shellOperations.SupportsRecycleBin);
         }
 
         Task<LocalDriveSnapshot?> refreshTask;
@@ -91,7 +91,7 @@ public sealed class LocalStorageProvider : IStorageProvider
             if (_snapshotCacheTtl > TimeSpan.Zero &&
                 DateTimeOffset.UtcNow - _lastRefreshedAtUtc < _snapshotCacheTtl)
             {
-                return ToVolumeDto(_snapshot);
+                return ToVolumeDto(_snapshot, _shellOperations.SupportsRecycleBin);
             }
 
             if (_inFlightRefresh is null || _inFlightRefresh.IsCompleted)
@@ -111,7 +111,7 @@ public sealed class LocalStorageProvider : IStorageProvider
             // Keep last known snapshot if live refresh stalls so volume listing never times out.
         }
 
-        return ToVolumeDto(CurrentSnapshot);
+        return ToVolumeDto(CurrentSnapshot, _shellOperations.SupportsRecycleBin);
     }
 
     private LocalDriveSnapshot? RefreshSnapshotCore()
@@ -854,7 +854,7 @@ public sealed class LocalStorageProvider : IStorageProvider
         var useRecycleBin = options?.UseRecycleBin ?? false;
         var recursive = options?.Recursive ?? false;
 
-        if (useRecycleBin && !_shellOperations.SupportsRecycleBin)
+        if (useRecycleBin && !Capabilities.SupportsRecycleBin)
         {
             throw new StorageException(
                 StorageErrorCode.UnsupportedOperation,
@@ -1673,7 +1673,7 @@ public sealed class LocalStorageProvider : IStorageProvider
         return false;
     }
 
-    public static StorageVolumeDto ToVolumeDto(LocalDriveSnapshot snapshot)
+    public static StorageVolumeDto ToVolumeDto(LocalDriveSnapshot snapshot, bool? supportsRecycleBin = null)
     {
         var volumeId = string.IsNullOrWhiteSpace(snapshot.VolumeId)
             ? LocalVolumeId.FromDriveRoot(snapshot.RootNativePath)
@@ -1694,7 +1694,7 @@ public sealed class LocalStorageProvider : IStorageProvider
             FileSystem = snapshot.FileSystem,
             DriveLetter = snapshot.DriveLetter,
             DriveType = snapshot.DriveType,
-            Capabilities = BuildCapabilities(snapshot),
+            Capabilities = BuildCapabilities(snapshot, supportsRecycleBin),
         };
     }
 
@@ -1702,6 +1702,13 @@ public sealed class LocalStorageProvider : IStorageProvider
     {
         var label = snapshot.VolumeLabel?.Trim();
         var letter = snapshot.DriveLetter?.Trim();
+
+        if (string.IsNullOrEmpty(label) && snapshot.DriveType == LocalDriveType.Network &&
+            !string.IsNullOrWhiteSpace(snapshot.RemotePath))
+        {
+            var target = snapshot.RemotePath.TrimEnd('\\');
+            label = target[(target.LastIndexOf('\\') + 1)..];
+        }
 
         if (!string.IsNullOrEmpty(letter))
         {
@@ -1729,6 +1736,11 @@ public sealed class LocalStorageProvider : IStorageProvider
 
     public static string FormatSubtitle(LocalDriveSnapshot snapshot)
     {
+        if (snapshot.DriveType == LocalDriveType.Network && !string.IsNullOrWhiteSpace(snapshot.RemotePath))
+        {
+            return snapshot.RemotePath;
+        }
+
         var typeLabel = snapshot.DriveType switch
         {
             LocalDriveType.Removable => "可移动磁盘",
@@ -1746,7 +1758,8 @@ public sealed class LocalStorageProvider : IStorageProvider
         bool? supportsRecycleBin = null) => new()
     {
         SupportsPosixMode = !OperatingSystem.IsWindows(),
-        SupportsRecycleBin = supportsRecycleBin ?? OperatingSystem.IsWindows(),
+        SupportsRecycleBin = snapshot.DriveType != LocalDriveType.Network &&
+            (supportsRecycleBin ?? OperatingSystem.IsWindows()),
         SupportsSymlinks = true,
         SupportsDirectoryWatch = true,
         SupportsStreamingRead = true,

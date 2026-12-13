@@ -442,7 +442,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <h3 className="text-[14px] font-semibold text-neutral-900 dark:text-white truncate">
                   {currentVolume.name}
                 </h3>
-                <p className="text-[12px] text-neutral-500 dark:text-neutral-400 truncate font-mono">
+                <p
+                  className={`text-[12px] text-neutral-500 dark:text-neutral-400 font-mono ${
+                    currentVolume.driveType === 'network' ? 'break-all select-text' : 'truncate'
+                  }`}
+                >
                   {currentVolume.subtitle}
                 </p>
               </div>

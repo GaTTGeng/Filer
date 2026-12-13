@@ -293,7 +293,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
             </div>
             <div className="mt-0.5 flex items-center justify-between gap-2 text-[10.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
-              <span className="truncate">{vol.subtitle}</span>
+              <span className="truncate" title={vol.driveType === 'network' ? vol.subtitle : undefined}>
+                {vol.subtitle}
+              </span>
               {vol.mounted && hasCapacity && !isNfsDisconnected && (
                 <span className="shrink-0 opacity-80">{formatCapacity(freeBytes)} 空闲</span>
               )}

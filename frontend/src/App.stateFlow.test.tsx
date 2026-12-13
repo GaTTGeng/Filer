@@ -994,6 +994,61 @@ describe('App core state flows', () => {
     expect(screen.queryByText('移到废纸篓')).toBeNull();
   });
 
+  it('shows the mapped UNC path and requires confirmation for both menu and keyboard deletion', async () => {
+    const mapped: StorageVolume = {
+      ...mockLocalVolume,
+      id: 'vol-local-s',
+      name: 'datasets (S:)',
+      subtitle: String.raw`\\fileserver\datasets`,
+      rootFolderId: 'vol-local-s:/',
+      driveLetter: 'S:',
+      driveType: 'network',
+      // Even a host that omits capabilities must not advertise local recycling.
+      capabilities: undefined,
+    };
+    const item = {
+      ...rootEntries[1],
+      id: 'vol-local-s:/remote.md',
+      volumeId: mapped.id,
+      parentId: mapped.rootFolderId,
+      name: 'remote.md',
+      path: '/remote.md',
+    };
+    vi.mocked(filerApi.storage.listVolumes).mockResolvedValue([mockLocalVolume, mapped]);
+    listDirectoryMock.mockImplementation(async (address: StorageAddress) => ({
+      address,
+      entries: address.volumeId === mapped.id ? [item] : rootEntries,
+      listedAtUtc: new Date().toISOString(),
+    }));
+    try {
+      render(<App />);
+      fireEvent.click(await screen.findByText(mapped.name));
+      await screen.findByText(item.name);
+      expect(screen.getByTitle(mapped.subtitle).textContent).toBe(mapped.subtitle);
+      fireEvent.keyDown(window, { key: 'i', ctrlKey: true });
+      expect((await screen.findByTestId('inspector-panel')).textContent).toContain(mapped.subtitle);
+      fireEvent.keyDown(window, { key: 'i', ctrlKey: true });
+
+      fireEvent.contextMenu(screen.getByText(item.name));
+      expect(screen.queryByText('移到废纸篓')).toBeNull();
+      fireEvent.click(screen.getByText('删除…'));
+      expect(screen.getByRole('alertdialog').textContent).toContain('不支持系统回收站');
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(window, { key: 'Delete' });
+      expect(screen.getByRole('alertdialog')).toBeTruthy();
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: '永久删除' }));
+      await waitFor(() => expect(filerApi.storage.delete).toHaveBeenCalledWith(
+        { volumeId: mapped.id, path: item.path },
+        { recursive: true, useRecycleBin: false }
+      ));
+    } finally {
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValue([mockLocalVolume, mockNfsVolume]);
+    }
+  });
+
   it('preserves Space QuickLook when a Gallery filmstrip button is focused', async () => {
     render(<App />);
 

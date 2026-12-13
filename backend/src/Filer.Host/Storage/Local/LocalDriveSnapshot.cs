@@ -9,6 +9,7 @@ public sealed record LocalDriveSnapshot
     public string Name { get; init; } = string.Empty;
     public string RootNativePath { get; init; } = string.Empty;
     public string? DriveLetter { get; init; }
+    public string? RemotePath { get; init; }
     public string VolumeLabel { get; init; } = string.Empty;
     public LocalDriveType DriveType { get; init; } = LocalDriveType.Fixed;
     public string FileSystem { get; init; } = string.Empty;
@@ -464,10 +465,21 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
             var totalBytes = SafeGetLong(() => drive.TotalSize);
             var freeBytes = SafeGetLong(() => drive.TotalFreeSpace);
             var availableFreeBytes = SafeGetLong(() => drive.AvailableFreeSpace);
-            var label = SafeGetString(() => drive.VolumeLabel);
             var format = SafeGetString(() => drive.DriveFormat);
             var driveLetter = LocalVolumeId.ExtractDriveLetter(rootPath)
                 ?? LocalVolumeId.ExtractDriveLetter(drive.Name);
+
+            // Resolve a mapping only inside the time-bounded drive probe. Never use its
+            // UNC target for local I/O, volume identity or the virtual root.
+            var remotePath = candidate.DriveType == LocalDriveType.Network && driveLetter is not null
+                ? SafeGetString(() => WindowsMappedDrive.GetRemotePath(driveLetter))
+                : null;
+
+            // A remote disk's physical label can be identical across multiple shares.
+            // Prefer Explorer's per-user label, then let the formatter use the share name.
+            var label = !string.IsNullOrEmpty(remotePath)
+                ? SafeGetString(() => WindowsMappedDrive.GetCustomLabel(remotePath))
+                : SafeGetString(() => drive.VolumeLabel);
 
             return new LocalDriveSnapshot
             {
@@ -475,6 +487,7 @@ public sealed class SystemLocalDriveEnumerator : ILocalDriveEnumerator
                 Name = drive.Name,
                 RootNativePath = rootPath,
                 DriveLetter = driveLetter,
+                RemotePath = remotePath,
                 VolumeLabel = label,
                 DriveType = candidate.DriveType,
                 FileSystem = format,
