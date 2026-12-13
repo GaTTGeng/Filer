@@ -46,13 +46,13 @@ import {
 } from '../types';
 import { Tooltip } from './Tooltip';
 import { AddressInput } from './AddressInput';
-import { formatAddress } from '../utils/addressBar';
 
 interface WindowHeaderProps {
   title: string;
   breadcrumbs: BreadcrumbItem[];
   activeLocation: SpecialLocation;
   addressEditing: boolean;
+  addressValue: string;
   onAddressEditingChange: (open: boolean) => void;
   onResolveAddress: (value: string) => Promise<StorageAddress>;
   hasRecents: boolean;
@@ -124,6 +124,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   breadcrumbs,
   activeLocation,
   addressEditing,
+  addressValue,
   onAddressEditingChange,
   onResolveAddress,
   hasRecents,
@@ -448,7 +449,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
           {addressEditing ? (
             <AddressInput
               key={activeTabId}
-              initialValue={activeLocation.type === 'folder' ? formatAddress(activeLocation.address, volume) : ''}
+              initialValue={addressValue}
               onResolve={onResolveAddress}
               onNavigate={(address) => {
                 onAddressEditingChange(false);

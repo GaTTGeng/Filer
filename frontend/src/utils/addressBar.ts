@@ -6,14 +6,22 @@ function driveLetter(volume: StorageVolume) {
   return letter?.replace(/:$/, '').toUpperCase();
 }
 
-export function formatAddress(address: StorageAddress, volume?: StorageVolume): string {
+export function formatAddress(address: StorageAddress, volumes: StorageVolume[]): string {
+  const volume = volumes.find((vol) => vol.id === address.volumeId);
   if (volume?.category === 'local' && driveLetter(volume)) {
     return driveLetter(volume) + ':' + address.path.replaceAll('/', '\\');
   }
   if (volume?.category === 'nfs' && volume.nfsConfig) {
     const { host, exportPath } = volume.nfsConfig;
     const root = exportPath.replace(/\/+$/, '');
-    return host + ':' + (root && address.path === '/' ? root : root + address.path);
+    const candidate = host + ':' + (root && address.path === '/' ? root : root + address.path);
+    // A nested export may shadow this path, even when that mount is offline.
+    try {
+      const resolved = parseAddress(candidate, volumes);
+      if (resolved.volumeId === address.volumeId && resolved.path === address.path) return candidate;
+    } catch {
+      // Keep the explicit volume ID when the host path cannot be resolved uniquely.
+    }
   }
   return address.volumeId + ':' + address.path;
 }

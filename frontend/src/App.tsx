@@ -3193,8 +3193,7 @@ export const App: React.FC = () => {
           // Fall back to virtual path.
         }
       } else {
-        const vol = volumes.find((v) => v.id === targetAddress.volumeId);
-        pathToCopy = formatAddress(targetAddress, vol);
+        pathToCopy = formatAddress(targetAddress, volumes);
       }
 
       try {
@@ -4099,6 +4098,11 @@ export const App: React.FC = () => {
           <WindowHeader
             title={locationInfo.title}
             addressEditing={addressEditing}
+            addressValue={
+              addressEditing && activeTab.location.type === 'folder'
+                ? formatAddress(activeTab.location.address, volumes)
+                : ''
+            }
             onAddressEditingChange={setAddressEditing}
             onResolveAddress={resolveEnteredAddress}
             hasRecents={recentNodes.length > 0 || persistedRecentsRef.current.length > 0}

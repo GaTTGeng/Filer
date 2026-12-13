@@ -1375,6 +1375,29 @@ describe('App core state flows', () => {
       expect(await screen.findByText('filer-spec.txt')).toBeTruthy();
     });
 
+    it.each([true, false])('keeps the outer volume on unchanged Enter (nested mounted: %s)', async (mounted) => {
+      const nested = {
+        ...mockNfsVolume, id: 'nested', name: 'Private', mounted, rootFolderId: 'nested:/',
+        nfsConfig: { ...mockNfsVolume.nfsConfig!, exportPath: '/export/private' },
+      };
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([mockLocalVolume, mockNfsVolume, nested]);
+      const outer = { volumeId: mockNfsVolume.id, path: '/private/docs' };
+      const folder = { ...rootEntries[0], ...outer, id: 'vol-nfs-lab:/private/docs', name: 'docs' };
+      vi.mocked(filerApi.storage.getNode).mockResolvedValueOnce(folder).mockResolvedValueOnce(folder);
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+      enterPath('vol-nfs-lab:/private/docs');
+      await waitFor(() => expect(listDirectoryMock).toHaveBeenCalledWith(outer));
+
+      fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+      expect(addressInput().value).toBe('vol-nfs-lab:/private/docs');
+      fireEvent.keyDown(addressInput(), { key: 'Enter' });
+      await waitFor(() => expect(screen.queryByLabelText('输入目录路径')).toBeNull());
+      expect(filerApi.storage.getNode).toHaveBeenLastCalledWith(outer);
+      expect(listDirectoryMock).not.toHaveBeenCalledWith(expect.objectContaining({ volumeId: nested.id }));
+    });
+
     it('ignores a late lookup after cancelling or editing the draft', async () => {
       render(<App />);
       await screen.findByText('Projects');

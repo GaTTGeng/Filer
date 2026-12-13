@@ -20,11 +20,24 @@ describe('address bar', () => {
     expect(parseAddress('"d:\\A B\\..\\文稿"', volumes)).toEqual({ volumeId: drive.id, path: '/文稿' });
     for (const [volume, path] of [[drive, '/'], [share, '/'], [share, '/A B\\c']] as const) {
       const address = { volumeId: volume.id, path };
-      expect(parseAddress(formatAddress(address, volume), volumes)).toEqual(address);
+      expect(parseAddress(formatAddress(address, volumes), volumes)).toEqual(address);
     }
     for (const path of ['NAS:/export/child', 'nfs://nas/export/child', 'remote:/child', 'X:\\child', '/child']) {
       expect(parseAddress(path, volumes, share)).toEqual({ volumeId: share.id, path: '/child' });
     }
+  });
+
+  it('formats only round-trippable NFS paths using the host name', () => {
+    const nested = { ...share, id: 'nested', nfsConfig: { ...share.nfsConfig!, exportPath: '/export/private' } };
+    const mounts = [...volumes, nested];
+    const outer = { volumeId: share.id, path: '/private/docs' };
+    const inner = { volumeId: nested.id, path: '/docs' };
+    const hostPath = 'nas:/export/private/docs';
+    expect(formatAddress(outer, mounts)).toBe('remote:/private/docs');
+    expect(formatAddress(inner, mounts)).toBe(hostPath);
+    expect(parseAddress(hostPath, mounts)).toEqual(inner);
+    expect(formatAddress(outer, [...volumes, { ...share, id: 'duplicate' }])).toBe('remote:/private/docs');
+    expect(formatAddress({ ...outer, path: '/private-other' }, mounts)).toBe('nas:/export/private-other');
   });
 
   it('uses exact export boundaries and rejects ambiguous, unmounted or escaping destinations', () => {
