@@ -179,6 +179,24 @@ export const FileViews: React.FC<FileViewsProps> = ({
   const [dragOverColumnId, setDragOverColumnId] = useState<string | null>(null);
   const [listColumnCount, setListColumnCount] = useState(2);
 
+  // A visibility change invalidates listings, not the user's expanded rows.
+  // Reload only visible branches, never every cached directory or inactive share.
+  useEffect(() => {
+    if (viewMode !== 'list' || isTrashView || !onExpandFolder || !loadedFolderKeys) return;
+    const refreshExpanded = (nodes: FileNode[]) => {
+      for (const node of nodes) {
+        if (node.kind !== 'folder' || !expandedFolderIds[node.id]) continue;
+        if (loadedFolderKeys[node.id]) {
+          refreshExpanded(allFiles.filter((child) => child.parentId === node.id && !child.trashed));
+        } else if (!expandedFolderLoading?.[node.id] && !expandedFolderErrors?.[node.id]) {
+          onExpandFolder(getNodeAddress(node));
+        }
+      }
+    };
+    refreshExpanded(items);
+  }, [viewMode, isTrashView, items, allFiles, expandedFolderIds, loadedFolderKeys,
+    expandedFolderLoading, expandedFolderErrors, onExpandFolder]);
+
   // A span wider than the visible header creates phantom columns in a fixed-layout table.
   // Read the container queries' result instead of duplicating their breakpoints in JS.
   const observeListTable = React.useCallback((table: HTMLTableElement | null) => {

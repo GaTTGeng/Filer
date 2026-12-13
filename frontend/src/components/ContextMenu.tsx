@@ -9,6 +9,7 @@ import {
   Trash2,
   Info,
   FolderPlus,
+  FilePlus,
   ExternalLink,
   RotateCcw,
   FolderSearch,
@@ -45,6 +46,7 @@ interface ContextMenuProps {
   onRestore: () => void;
   onShowInfo: () => void;
   onNewFolder: () => void;
+  onNewFile: () => void;
   onToggleStar: (id: string) => void;
   onRemoveRecent?: (node: FileNode) => void;
   onRefresh: () => void;
@@ -75,6 +77,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onRestore,
   onShowInfo,
   onNewFolder,
+  onNewFile,
   onToggleStar,
   onRemoveRecent,
   onRefresh,
@@ -403,6 +406,21 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             <span className="flex items-center gap-2">
               <FolderPlus className="w-3.5 h-3.5" />
               <span>新建文件夹</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!canCreateFolder}
+            onClick={() => {
+              onNewFile();
+              onClose();
+            }}
+            className={itemCls}
+          >
+            <span className="flex items-center gap-2">
+              <FilePlus className="w-3.5 h-3.5" />
+              <span>新建文件</span>
             </span>
           </button>
 

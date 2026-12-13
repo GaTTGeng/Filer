@@ -62,6 +62,42 @@ public sealed class StorageSearchTests : IDisposable
         Assert.Contains(result.Entries, e => e.Name == "nfs_protocol.cs" && e.Path == "/src/client/nfs_protocol.cs");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BridgeDispatcher_AppliesHiddenPreferenceToListingAndRecursiveSearch(bool showHidden)
+    {
+        Directory.CreateDirectory(Path.Combine(_tempRoot, ".private"));
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, ".private", "report.txt"), "fixture");
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, ".report"), "fixture");
+        if (OperatingSystem.IsWindows())
+        {
+            var systemFile = Path.Combine(_tempRoot, "system-report.txt");
+            await File.WriteAllTextAsync(systemFile, "fixture");
+            File.SetAttributes(systemFile, FileAttributes.System);
+        }
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("vol-local-a", "Disk A", _tempRoot));
+        using var dispatcher = new BridgeDispatcher(storageRegistry: registry);
+        foreach (var method in new[] { "storage.listDirectory", "storage.search" })
+        {
+            var request = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 1,
+                method,
+                @params = new { volumeId = "vol-local-a", path = "/", query = "report", includeHidden = showHidden },
+            });
+            using var response = JsonDocument.Parse(await dispatcher.DispatchJsonAsync(request));
+            var entries = response.RootElement.GetProperty("result").GetProperty("entries");
+            var paths = entries.EnumerateArray().Select(entry => entry.GetProperty("path").GetString()).ToArray();
+            Assert.Equal(showHidden, paths.Contains("/.report"));
+            Assert.Equal(showHidden, paths.Contains(method == "storage.search" ? "/.private/report.txt" : "/.private"));
+            if (OperatingSystem.IsWindows()) Assert.Equal(showHidden, paths.Contains("/system-report.txt"));
+        }
+    }
+
     [Fact]
     public async Task SearchAsync_AllVolumes_RespectsMaxResultsAndMaxDepth()
     {

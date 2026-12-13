@@ -18,6 +18,7 @@ import {
   Power,
   PlugZap,
   RefreshCw,
+  Activity,
   Loader2,
   X,
 } from 'lucide-react';
@@ -36,6 +37,10 @@ interface SidebarProps {
   volumes: StorageVolume[];
   systemFolders: SystemFolder[];
   volumesLoading?: boolean;
+  refreshingDisks: boolean;
+  checkingNfsId: string | null;
+  onRefreshDisks: () => void;
+  onCheckNfs: (volumeId: string) => void;
   activeLocation: SpecialLocation;
   trashCount: number;
   collapsedSections?: SidebarSectionCollapsed;
@@ -55,6 +60,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   volumes,
   systemFolders,
   volumesLoading = false,
+  refreshingDisks,
+  checkingNfsId,
+  onRefreshDisks,
+  onCheckNfs,
   activeLocation,
   trashCount,
   collapsedSections,
@@ -142,6 +151,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
         <span>{label}</span>
       </button>
+      {key === 'local' && (
+        <Tooltip label="刷新磁盘" placement="right">
+          <button
+            type="button"
+            aria-label="刷新磁盘"
+            aria-busy={refreshingDisks}
+            disabled={volumesLoading || refreshingDisks}
+            onClick={onRefreshDisks}
+            className="p-0.5 rounded text-neutral-400 hover:text-[#007AFF] hover:bg-[#007AFF]/12 disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshingDisks ? 'animate-spin' : ''}`} />
+          </button>
+        </Tooltip>
+      )}
       {onQuickAdd && (
         <Tooltip label={addTitle ?? '添加存储'} placement="right">
           <button
@@ -352,6 +375,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           {vol.category !== 'local' && (
             <div className="flex items-center gap-0.5 shrink-0">
+              {isNfs && vol.mounted && !isNfsReconnecting && (
+                <Tooltip label="检查连接 / 刷新容量" placement="right">
+                  <button
+                    type="button"
+                    aria-label={`检查连接 / 刷新容量：${vol.name}`}
+                    aria-busy={checkingNfsId === vol.id}
+                    disabled={checkingNfsId !== null}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCheckNfs(vol.id);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 focus:opacity-100 aria-busy:opacity-100 p-1 rounded-md text-neutral-400 hover:text-[#007AFF] hover:bg-[#007AFF]/12 transition-colors cursor-pointer"
+                  >
+                    {checkingNfsId === vol.id ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Activity className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </Tooltip>
+              )}
               {isNfs && vol.nfsConfig && !isNfsReconnecting && (
                 <Tooltip label="编辑配置" placement="right">
                   <button

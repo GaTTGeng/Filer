@@ -112,6 +112,7 @@ public sealed class AppConfigStore
                 SidebarSections = patch.SidebarSections ?? current.SidebarSections,
                 InspectorOpen = patch.InspectorOpen ?? current.InspectorOpen,
                 ShowJunctions = patch.ShowJunctions ?? current.ShowJunctions,
+                ShowHiddenFiles = patch.ShowHiddenFiles ?? current.ShowHiddenFiles,
                 RestoreTabsOnStartup = patch.RestoreTabsOnStartup ?? current.RestoreTabsOnStartup,
                 RememberWindowBounds = patch.RememberWindowBounds ?? current.RememberWindowBounds,
             });
@@ -835,6 +836,7 @@ public sealed class AppConfigStore
             SidebarSections = ui.SidebarSections ?? new SidebarSectionCollapsedDto(),
             InspectorOpen = ui.InspectorOpen,
             ShowJunctions = ui.ShowJunctions,
+            ShowHiddenFiles = ui.ShowHiddenFiles,
             RestoreTabsOnStartup = ui.RestoreTabsOnStartup,
             RememberWindowBounds = ui.RememberWindowBounds,
         };

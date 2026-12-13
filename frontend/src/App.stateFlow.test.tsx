@@ -134,6 +134,7 @@ const {
       sidebarSections: { favorites: false, local: false, cloud: false, nfs: false },
       inspectorOpen: false,
       showJunctions: false,
+      showHiddenFiles: false,
       restoreTabsOnStartup: true,
       rememberWindowBounds: true,
     },
@@ -214,7 +215,7 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         refreshLocalVolumes: vi.fn().mockResolvedValue([mockLocalVolume]),
         listSystemFolders: vi.fn().mockResolvedValue([]),
         getVolume: vi.fn().mockResolvedValue(mockLocalVolume),
-        listDirectory: (addr: StorageAddress) => listDirectoryMock(addr),
+        listDirectory: vi.fn((addr: StorageAddress) => listDirectoryMock(addr)),
         getNode: vi.fn().mockResolvedValue(rootEntries[0]),
         createDirectory: (...args: unknown[]) => createDirectoryMock(...args),
         createFile: vi.fn(),
@@ -512,6 +513,303 @@ describe('App core state flows', () => {
 
     await waitFor(() => {
       expect(screen.getByText('readme.md')).toBeTruthy();
+    });
+  });
+
+  describe('storage controls', () => {
+    const newFile = () => screen.getByRole<HTMLButtonElement>('button', { name: '新建文件' });
+    const checkNfs = () => screen.getByRole<HTMLButtonElement>('button', {
+      name: '检查连接 / 刷新容量：Lab NFS',
+    });
+    const root = { volumeId: mockLocalVolume.id, path: '/' };
+    const hidden = {
+      ...rootEntries[1], name: '.settings', path: '/.settings', id: 'vol-local-c:/.settings', isHidden: true,
+    };
+    const blank: FileNode = {
+      ...rootEntries[1], name: '新建文件.txt', path: '/新建文件.txt', id: 'vol-local-c:/新建文件.txt',
+      kind: 'document', kindLabel: '文本文档', sizeBytes: 0, extension: 'txt',
+    };
+
+    it('refreshes the directory and expanded rows, persists the switch and clears hidden selection', async () => {
+      const child = {
+        ...projectsEntries[0], name: 'private.txt', path: '/Projects/private.txt',
+        id: 'vol-local-c:/Projects/private.txt', isHidden: true,
+      };
+      listDirectoryMock.mockImplementation(async (address) => ({
+        address,
+        listedAtUtc: new Date().toISOString(),
+        entries: address.path === '/' ? [...rootEntries, hidden] : [...projectsEntries, child],
+      }));
+      render(<App />);
+      fireEvent.click(await screen.findByRole('button', { name: '展开 Projects' }));
+      await screen.findByText('filer-spec.txt');
+      expect(filerApi.storage.listDirectory).toHaveBeenCalledWith(root, { includeHidden: false });
+      expect(screen.queryByText(hidden.name)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+      const toggle = screen.getByRole('switch', { name: '显示隐藏文件' });
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+      fireEvent.click(toggle);
+      await screen.findByText(child.name);
+      expect(filerApi.storage.listDirectory).toHaveBeenCalledWith(root, { includeHidden: true });
+      expect(filerApi.storage.listDirectory).toHaveBeenCalledWith(
+        { ...root, path: '/Projects' }, { includeHidden: true }
+      );
+      await waitFor(() => expect(filerApi.config.updateUi).toHaveBeenCalledWith(
+        expect.objectContaining({ showHiddenFiles: true })
+      ));
+      fireEvent.click(screen.getByText(hidden.name));
+      fireEvent.keyDown(window, { key: '>', code: 'Period', ctrlKey: true, shiftKey: true });
+      await screen.findByText('filer-spec.txt');
+      expect(screen.queryByText(child.name)).toBeNull();
+      expect(screen.queryByText(hidden.name)).toBeNull();
+      fireEvent.keyDown(window, { key: 'Delete' });
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+      await waitFor(() => expect(filerApi.config.updateUi).toHaveBeenLastCalledWith(
+        expect.objectContaining({ showHiddenFiles: false })
+      ));
+    });
+
+    describe('filtered directory reconciliation', () => {
+      const listing = (entries: FileNode[]) => ({
+        address: root, entries, listedAtUtc: new Date().toISOString(),
+      });
+      const startUnfiltered = (entry: FileNode) => {
+        vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+          ...defaultConfig, ui: { ...defaultConfig.ui, showHiddenFiles: true },
+        });
+        listDirectoryMock.mockResolvedValueOnce(listing([...rootEntries, entry]));
+      };
+      const refreshRoot = () => act(async () => {
+        listeners.directoryChanged.forEach((notify) => notify({ ...root, folderId: mockLocalVolume.rootFolderId }));
+      });
+      const toggle = () => act(async () => { fireEvent.keyDown(window, { key: 'h', ctrlKey: true }); });
+
+      it.each([
+        ['c', 'copy', hidden],
+        ['x', 'move', { ...hidden, id: 'vol-local-c:/settings', path: '/settings', name: 'settings' }],
+      ] as const)('preserves a hidden %s source across repeated filtered refreshes', async (key, operation, source) => {
+        startUnfiltered(source);
+        render(<App />);
+        fireEvent.click(await screen.findByText(source.name));
+        fireEvent.keyDown(window, { key, ctrlKey: true });
+        await toggle();
+        await refreshRoot();
+        expect(screen.queryByText(source.name)).toBeNull();
+        expect(filerApi.storage.listDirectory).toHaveBeenLastCalledWith(root, { includeHidden: false });
+        fireEvent.doubleClick(screen.getByText('Projects'));
+        await screen.findByText('filer-spec.txt');
+        vi.mocked(filerApi.transfer.enqueue).mockResolvedValueOnce({
+          id: 'transfer', status: 'pending', title: source.name, totalBytes: 1, transferredBytes: 0,
+          sourceLabel: 'source', targetLabel: 'target', speedLabel: '', protocolHint: 'local',
+        });
+        await act(async () => { fireEvent.keyDown(window, { key: 'v', ctrlKey: true }); });
+        expect(filerApi.transfer.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+          operation, source: { ...root, path: source.path },
+          destination: { ...root, path: '/Projects/' + source.name },
+        }));
+      });
+
+      it.each([false, true])('preserves a favorite below an omitted folder (known=%s)', async (known) => {
+        const parent = { ...rootEntries[0], name: 'Private', path: '/Private', id: 'vol-local-c:/Private', isSystem: true };
+        const child = {
+          ...projectsEntries[0], parentId: parent.id, parentPath: parent.path,
+          path: '/Private/filer-spec.txt', id: 'vol-local-c:/Private/filer-spec.txt',
+        };
+        vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+          ...defaultConfig, ui: { ...defaultConfig.ui, showHiddenFiles: known },
+          favorites: [{ ...root, path: child.path }],
+        });
+        vi.mocked(filerApi.config.resolvePaths)
+          .mockResolvedValueOnce({ valid: [child], invalid: [] })
+          .mockRejectedValueOnce(new Error('Cannot revalidate while offline'));
+        if (known) listDirectoryMock.mockResolvedValueOnce(listing([...rootEntries, parent]));
+        render(<App />);
+        await screen.findByText('Projects');
+        if (known) await toggle();
+        await refreshRoot();
+        await act(async () => { fireEvent.click(screen.getByText('星标收藏')); });
+        expect(screen.getByText(child.name)).toBeTruthy();
+      });
+
+      it.each([false, true])('clears a deleted source with includeHidden=%s', async (includeHidden) => {
+        const source = includeHidden ? hidden : rootEntries[1];
+        if (includeHidden) startUnfiltered(source);
+        render(<App />);
+        fireEvent.click(await screen.findByText(source.name));
+        fireEvent.keyDown(window, { key: 'c', ctrlKey: true });
+        listDirectoryMock.mockResolvedValueOnce(listing([rootEntries[0]]));
+        await refreshRoot();
+        expect(screen.queryByText(source.name)).toBeNull();
+        fireEvent.contextMenu(screen.getByText('Projects').closest('table')!);
+        expect(screen.getByText('粘贴项目').closest('button')!.disabled).toBe(true);
+      });
+    });
+
+    it('hydrates the preference, reruns search and leaves editable fields alone', async () => {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+        ...defaultConfig, ui: { ...defaultConfig.ui, showHiddenFiles: true },
+      });
+      const result = {
+        query: 'settings', entries: [hidden], truncated: false, scannedDirectories: 1, durationMs: 1,
+      };
+      vi.mocked(filerApi.storage.search)
+        .mockResolvedValueOnce(result)
+        .mockResolvedValueOnce({ ...result, entries: [] });
+      render(<App />);
+      await screen.findByText('Projects');
+      expect(filerApi.storage.listDirectory).toHaveBeenCalledWith(root, { includeHidden: true });
+      fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
+      const search = screen.getByPlaceholderText(/异步搜索/);
+      fireEvent.keyDown(search, { key: 'h', ctrlKey: true });
+      fireEvent.change(search, { target: { value: 'settings' } });
+      await screen.findByText(hidden.name);
+      expect(newFile().disabled).toBe(true);
+      expect(filerApi.storage.search).toHaveBeenCalledWith(
+        expect.objectContaining({ query: 'settings', includeHidden: true }), expect.anything()
+      );
+      search.blur();
+      fireEvent.keyDown(window, { key: 'h', ctrlKey: true });
+      await waitFor(() => expect(filerApi.storage.search).toHaveBeenLastCalledWith(
+        expect.objectContaining({ query: 'settings', includeHidden: false }), expect.anything()
+      ));
+      expect(screen.queryByText(hidden.name)).toBeNull();
+    });
+
+    it('creates a blank file from the canvas without overwriting, then starts inline rename', async () => {
+      const second = { ...blank, name: '新建文件 2.txt', path: '/新建文件 2.txt', id: 'vol-local-c:/新建文件 2.txt' };
+      listDirectoryMock.mockResolvedValueOnce({
+        address: root, entries: [...rootEntries, blank], listedAtUtc: new Date().toISOString(),
+      });
+      vi.mocked(filerApi.storage.createFile).mockResolvedValueOnce(second);
+      vi.mocked(filerApi.storage.move).mockResolvedValueOnce({
+        ...second, name: 'notes.txt', id: 'vol-local-c:/notes.txt', path: '/notes.txt',
+      });
+      render(<App />);
+      fireEvent.contextMenu((await screen.findByText('Projects')).closest('table')!);
+      fireEvent.click(screen.getByText('新建文件'));
+      const editor = await screen.findByDisplayValue(second.name);
+      expect(filerApi.storage.createFile).toHaveBeenCalledWith(
+        { ...root, path: second.path }, { overwrite: false }
+      );
+      fireEvent.change(editor, { target: { value: 'notes.txt' } });
+      fireEvent.keyDown(editor, { key: 'Enter' });
+      await screen.findByText('notes.txt');
+      expect(filerApi.storage.move).toHaveBeenCalledWith(
+        { ...root, path: second.path }, { ...root, path: '/notes.txt' }, 'fail'
+      );
+    });
+
+    it('does not leave an invisible deletion target after renaming the new file to a dotfile', async () => {
+      vi.mocked(filerApi.storage.createFile).mockResolvedValueOnce(blank);
+      vi.mocked(filerApi.storage.move).mockResolvedValueOnce(hidden);
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.click(newFile());
+      const editor = await screen.findByDisplayValue(blank.name);
+      fireEvent.change(editor, { target: { value: hidden.name } });
+      fireEvent.keyDown(editor, { key: 'Enter' });
+      await screen.findByText('已重命名为「.settings」');
+      expect(screen.queryByText(hidden.name)).toBeNull();
+      fireEvent.keyDown(window, { key: 'Delete' });
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+    });
+
+    it('does not start editing in another directory after a slow toolbar create', async () => {
+      let finish!: (node: FileNode) => void;
+      vi.mocked(filerApi.storage.createFile).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      render(<App />);
+      const folder = await screen.findByText('Projects');
+      fireEvent.click(newFile());
+      expect(newFile().disabled).toBe(true);
+      fireEvent.doubleClick(folder);
+      await screen.findByText('filer-spec.txt');
+      await act(async () => finish(blank));
+      expect(screen.queryByDisplayValue(blank.name)).toBeNull();
+      expect(screen.getByText('filer-spec.txt')).toBeTruthy();
+      expect(newFile().disabled).toBe(false);
+    });
+
+    it('blocks new files on read-only mounts and virtual views', async () => {
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([
+        { ...mockLocalVolume, readOnly: true }, { ...mockNfsVolume, readOnly: true },
+      ]);
+      render(<App />);
+      const folder = await screen.findByText('Projects');
+      expect(newFile().disabled).toBe(true);
+      fireEvent.contextMenu(folder.closest('table')!);
+      expect(screen.getByText('新建文件').closest('button')!.disabled).toBe(true);
+      fireEvent.keyDown(document, { key: 'Escape' });
+      for (const label of ['Lab NFS', '星标收藏', '最近使用', '废纸篓']) {
+        fireEvent.click(screen.getByText(label));
+        expect(newFile().disabled).toBe(true);
+      }
+      expect(filerApi.storage.createFile).not.toHaveBeenCalled();
+    });
+
+    it('reconciles a local disk refresh without dropping or probing remote mounts', async () => {
+      const usb = { ...mockLocalVolume, id: 'vol-usb', name: 'Fixture USB', rootFolderId: 'vol-usb:/' };
+      vi.mocked(filerApi.storage.refreshLocalVolumes)
+        .mockRejectedValueOnce(new Error('枚举磁盘失败'))
+        .mockResolvedValueOnce([mockLocalVolume, usb]);
+      render(<App />);
+      await screen.findByText('Projects');
+      const refresh = screen.getByRole('button', { name: '刷新磁盘' });
+      fireEvent.click(refresh);
+      await screen.findByText('枚举磁盘失败');
+      fireEvent.click(refresh);
+      await screen.findByText(usb.name);
+      expect(screen.getByText(mockNfsVolume.name)).toBeTruthy();
+      expect(filerApi.storage.refreshLocalVolumes).toHaveBeenCalledTimes(2);
+      expect(filerApi.storage.listVolumes).toHaveBeenCalledTimes(1);
+      expect(filerApi.nfs.checkHealth).not.toHaveBeenCalled();
+    });
+
+    it('checks only the chosen NFS mount, refreshes its capacity and skips stats on disconnect', async () => {
+      const gb = 1024 ** 3;
+      vi.mocked(filerApi.nfs.getVolumeStat).mockResolvedValueOnce({
+        volumeId: mockNfsVolume.id, totalBytes: 50 * gb, usedBytes: 7 * gb,
+        freeBytes: 43 * gb, availableBytes: 43 * gb, totalFiles: 10, freeFiles: 5, availableFiles: 5,
+      });
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.click(checkNfs());
+      expect(checkNfs().disabled).toBe(true);
+      await screen.findByText('43.0 GB 空闲');
+      expect(filerApi.nfs.checkHealth).toHaveBeenCalledWith(mockNfsVolume.id);
+      expect(filerApi.nfs.getVolumeStat).toHaveBeenCalledWith(mockNfsVolume.id);
+      expect(screen.getByText('Projects')).toBeTruthy();
+      vi.mocked(filerApi.nfs.checkHealth).mockResolvedValueOnce([{
+        ...mockNfsVolume, connectionState: 'disconnected', connectionError: 'NFS 测试连接超时',
+      }]);
+      fireEvent.click(checkNfs());
+      await screen.findByText('已断开');
+      expect(screen.queryByText('43.0 GB 空闲')).toBeNull();
+      expect(filerApi.nfs.getVolumeStat).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores late health replies after a mount disappears', async () => {
+      let finish!: (volumes: StorageVolume[]) => void;
+      vi.mocked(filerApi.nfs.checkHealth).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.click(checkNfs());
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([mockLocalVolume]);
+      await act(async () => {
+        listeners.volumesChanged.forEach((fn) => fn({ volumeId: mockNfsVolume.id, action: 'unregistered' }));
+        finish([mockNfsVolume]);
+      });
+      expect(filerApi.nfs.getVolumeStat).not.toHaveBeenCalled();
+      expect(screen.queryByRole('button', { name: /检查连接/ })).toBeNull();
+    });
+
+    it('does not offer health checks for unmounted NFS records', async () => {
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([
+        mockLocalVolume, { ...mockNfsVolume, mounted: false },
+      ]);
+      render(<App />);
+      await screen.findByText('Projects');
+      expect(screen.queryByRole('button', { name: /检查连接/ })).toBeNull();
     });
   });
 

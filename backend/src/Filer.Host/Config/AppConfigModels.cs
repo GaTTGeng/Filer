@@ -28,6 +28,7 @@ public sealed record UiPreferencesDto
     public SidebarSectionCollapsedDto SidebarSections { get; init; } = new();
     public bool InspectorOpen { get; init; } = true;
     public bool ShowJunctions { get; init; }
+    public bool ShowHiddenFiles { get; init; }
     public bool RestoreTabsOnStartup { get; init; } = true;
     public bool RememberWindowBounds { get; init; } = true;
 }
@@ -42,6 +43,7 @@ public sealed record UiPreferencesPatchDto
     public SidebarSectionCollapsedDto? SidebarSections { get; init; }
     public bool? InspectorOpen { get; init; }
     public bool? ShowJunctions { get; init; }
+    public bool? ShowHiddenFiles { get; init; }
     public bool? RestoreTabsOnStartup { get; init; }
     public bool? RememberWindowBounds { get; init; }
 }

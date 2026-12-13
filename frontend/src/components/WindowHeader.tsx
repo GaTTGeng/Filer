@@ -9,6 +9,7 @@ import {
   GalleryHorizontal,
   ArrowUpDown,
   FolderPlus,
+  FilePlus,
   Search,
   PanelLeft,
   PanelRight,
@@ -73,6 +74,7 @@ interface WindowHeaderProps {
   restoreTabsOnStartup?: boolean;
   rememberWindowBounds?: boolean;
   showJunctions?: boolean;
+  showHiddenFiles?: boolean;
   autoCheckUpdates?: boolean;
   appVersion?: string;
   checkingForUpdates?: boolean;
@@ -99,6 +101,7 @@ interface WindowHeaderProps {
   onSearchOpenChange: (open: boolean) => void;
   onSearchScopeChange?: (scope: 'current' | 'all') => void;
   onNewFolder: () => void;
+  onNewFile: () => void;
   onQuickLook: () => void;
   onToggleSidebar?: () => void;
   onToggleInspector: () => void;
@@ -106,6 +109,7 @@ interface WindowHeaderProps {
   onToggleRestoreTabs?: () => void;
   onToggleRememberWindowBounds?: () => void;
   onToggleShowJunctions?: () => void;
+  onToggleShowHiddenFiles?: () => void;
   onToggleAutoCheckUpdates?: () => void;
   onCheckForUpdates?: () => void;
   onOpenLogDirectory?: () => void;
@@ -145,6 +149,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   restoreTabsOnStartup = true,
   rememberWindowBounds = true,
   showJunctions = false,
+  showHiddenFiles = false,
   autoCheckUpdates = true,
   appVersion,
   checkingForUpdates = false,
@@ -171,6 +176,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   onSearchOpenChange,
   onSearchScopeChange,
   onNewFolder,
+  onNewFile,
   onQuickLook,
   onToggleSidebar,
   onToggleInspector,
@@ -178,6 +184,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   onToggleRestoreTabs,
   onToggleRememberWindowBounds,
   onToggleShowJunctions,
+  onToggleShowHiddenFiles,
   onToggleAutoCheckUpdates,
   onCheckForUpdates,
   onOpenLogDirectory,
@@ -797,6 +804,19 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
             </button>
           </Tooltip>
 
+          {/* New File */}
+          <Tooltip label="新建文件" disabled={!canCreateFolder}>
+            <button
+              type="button"
+              aria-label="新建文件"
+              onClick={onNewFile}
+              disabled={!canCreateFolder}
+              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+            >
+              <FilePlus className="w-4 h-4" />
+            </button>
+          </Tooltip>
+
           {/* Quick Look */}
           <Tooltip label="快速预览" shortcut="Space" disabled={!hasSelection}>
             <button
@@ -862,6 +882,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
           {(onToggleRestoreTabs ||
             onToggleRememberWindowBounds ||
             onToggleShowJunctions ||
+            onToggleShowHiddenFiles ||
             onToggleAutoCheckUpdates ||
             onCheckForUpdates ||
             onOpenLogDirectory) && (
@@ -899,7 +920,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               </Tooltip>
 
               {settingsMenuOpen && (
-                <div className="absolute right-0 mt-1.5 w-68 p-2 rounded-[10px] bg-white/98 dark:bg-[#2A2C30]/98 backdrop-blur-xl border border-neutral-200/90 dark:border-white/[0.12] shadow-xl z-50">
+                <div className="absolute right-0 mt-1.5 w-68 max-h-[calc(100vh-110px)] overflow-y-auto p-2 rounded-[10px] bg-white/98 dark:bg-[#2A2C30]/98 backdrop-blur-xl border border-neutral-200/90 dark:border-white/[0.12] shadow-xl z-50">
                   <div className="px-2 py-1 text-[11px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400">
                     浏览与会话偏好
                   </div>
@@ -951,6 +972,28 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                       <span
                         className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center ${
                           showJunctions
+                            ? 'bg-[#007AFF] justify-end'
+                            : 'bg-neutral-300 dark:bg-neutral-600 justify-start'
+                        }`}
+                      >
+                        <span className="w-3 h-3 rounded-full bg-white shadow-xs" />
+                      </span>
+                    </button>
+                  )}
+                  {onToggleShowHiddenFiles && (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-keyshortcuts="Control+h Control+Shift+."
+                      title="Ctrl+H / Ctrl+Shift+."
+                      aria-checked={showHiddenFiles}
+                      onClick={onToggleShowHiddenFiles}
+                      className="w-full px-2 py-2 rounded-[6px] text-left text-[12.5px] flex items-center justify-between gap-2 text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.05] dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
+                    >
+                      <span>显示隐藏文件</span>
+                      <span
+                        className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center ${
+                          showHiddenFiles
                             ? 'bg-[#007AFF] justify-end'
                             : 'bg-neutral-300 dark:bg-neutral-600 justify-start'
                         }`}
