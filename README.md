@@ -17,7 +17,7 @@ English | [简体中文](README.zh-CN.md)
   Mapped drives show the Explorer label or share name and the UNC target when available. Deleting from a mapped drive requires confirmation and bypasses the local Recycle Bin.
 - **Native NFSv3 (TCP) via NfsSharp**: Portmap (`rpcbind`) export discovery, `AUTH_SYS` UID/GID credentials, privileged/non-privileged source port toggle, symlink target resolution, interactive POSIX permission (`SETATTR`) matrix, and automatic disconnect detection with one-click reconnect.
 - **Unified Async Transfer Engine**: Streaming copy and move across `Local ↔ Local`, `Local ↔ NFS`, and `NFS ↔ NFS`, with conflict resolution prompts (Overwrite / Keep Both / Skip / Apply to All), live progress & speed telemetry, and task cancel/retry.
-- **QuickLook Preview (`Space`)**: Instant preview for text/code files (with safe truncation for large files), images, and audio/video via HTTP Range streaming.
+- **QuickLook Preview (`Space`)**: Instant preview for text/code files (with safe truncation for large files), images, and audio/video via HTTP Range streaming. File shortcuts are suspended while previewing. Use `Ctrl+C` to copy selected text, `Space` on the player to toggle playback, or `Esc` to close.
 - **Finder-Inspired Workspace**: Multi-tab browsing, 4 view modes (Icons, List, Miller Columns, Gallery), async search (current folder or all mounted volumes), light/dark themes, keyboard shortcuts, and persisted UI/session/mount preferences.
 - **Diagnostics & Reliability**: Startup WebView2 Runtime probe with guided download, structured rolling logs (`%LOCALAPPDATA%\Filer\logs`) accessible directly from the toolbar.
 
