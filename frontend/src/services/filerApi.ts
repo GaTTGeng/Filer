@@ -41,6 +41,7 @@ import {
   NfsVolumeStat,
   PersistedPathEntry,
   RecycleBinInfo,
+  RecycleBinItem,
   ResolvePersistedPathsResult,
   SavedCloudMount,
   SavedNfsMount,
@@ -1221,6 +1222,9 @@ export class FilerApiService {
       if (this.isDemoMode) return { cancelled: true, searchId };
       return hostBridge.storage.cancelSearch(searchId);
     },
+    listRecycleBinItems: (): Promise<RecycleBinItem[]> => hostBridge.storage.listRecycleBinItems(),
+    restoreRecycleBinItems: (ids: string[]) => hostBridge.storage.restoreRecycleBinItems(ids),
+    deleteRecycleBinItems: (ids: string[]) => hostBridge.storage.deleteRecycleBinItems(ids),
     getRecycleBinInfo: async (): Promise<RecycleBinInfo> => {
       if (this.isDemoMode) {
         const trashed = this.demo.listTrashed();

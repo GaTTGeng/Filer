@@ -89,6 +89,9 @@ interface FileViewsProps {
   onCancelRename: () => void;
   onNewFolder: () => void;
   onRestoreFromTrash: (ids: string[]) => void;
+  onDeleteFromTrash?: () => void;
+  trashLoading?: boolean;
+  trashError?: string | null;
   onEmptyTrash: () => void;
   recycleBinInfo?: RecycleBinInfo | null;
   onOpenSystemRecycleBin?: () => void;
@@ -155,6 +158,9 @@ export const FileViews: React.FC<FileViewsProps> = ({
   onCancelRename,
   onNewFolder,
   onRestoreFromTrash,
+  onDeleteFromTrash,
+  trashLoading,
+  trashError,
   onEmptyTrash,
   recycleBinInfo,
   onOpenSystemRecycleBin,
@@ -462,6 +468,88 @@ export const FileViews: React.FC<FileViewsProps> = ({
         松开鼠标以移动到「{currentFolderName}」
       </div>
     ) : null;
+
+  // Shell items are not browsable storage addresses. Never attach file-opening,
+  // transfer or thumbnail handlers to these rows, regardless of directory view mode.
+  if (isTrashView && !isDemoMode) {
+    const count = recycleBinInfo?.itemCount ?? 0;
+    const button = 'px-2.5 py-1.5 rounded-md hover:bg-black/[0.06] dark:hover:bg-white/10 disabled:opacity-40 disabled:pointer-events-none cursor-pointer';
+    const selectedSet = new Set(selectedIds);
+    const selectionDisabled = Boolean(trashLoading || trashError || !selectedSet.size);
+    return (
+      <section className="flex-1 min-w-0 flex flex-col text-neutral-800 dark:text-neutral-100" aria-busy={trashLoading}>
+        <div className="flex flex-wrap gap-1 items-center px-3 py-2 bg-neutral-50 dark:bg-white/[0.03] border-b border-neutral-200 dark:border-white/10 text-[12px]">
+          <span className="mr-auto font-medium px-1">
+            {trashLoading ? '正在读取回收站…' : !recycleBinInfo?.supported ? '废纸篓'
+              : count ? `Windows 系统回收站中有 ${count} 个项目` : 'Windows 系统回收站是空的'}
+          </span>
+          <button type="button" className={button} onClick={onRefreshRecycleBin} disabled={trashLoading}>刷新状态</button>
+          <button type="button" className={button} onClick={onOpenSystemRecycleBin}>打开系统回收站</button>
+          {items.length > 0 && (
+            <>
+              <button type="button" className={button} disabled={selectionDisabled} onClick={() => onRestoreFromTrash(selectedIds)}>还原所选</button>
+              <button type="button" className={button + ' text-rose-600 dark:text-rose-400'} disabled={selectionDisabled} onClick={onDeleteFromTrash}>永久删除所选…</button>
+            </>
+          )}
+          {count > 0 && (
+            <button type="button" className={button + ' text-rose-600 dark:text-rose-400'} disabled={trashLoading} onClick={onEmptySystemRecycleBin}>清空系统回收站</button>
+          )}
+        </div>
+        {trashError ? (
+          <p role="alert" className="m-auto p-6 text-sm text-amber-700 dark:text-amber-300">
+            {trashError} 可在系统回收站中查看并管理项目。
+          </p>
+        ) : !items.length ? (
+          <div className="m-auto flex flex-col items-center gap-3 p-6 text-sm text-neutral-500">
+            {trashLoading ? <Loader2 className="animate-spin" /> : <><Trash2 className="w-10 h-10" />废纸篓是空的</>}
+          </div>
+        ) : (
+          <div className="flex-1 overflow-auto" onClick={() => onSelect([])}>
+            <table className="w-full min-w-[660px] table-fixed text-left text-[12.5px]">
+              <thead className="sticky top-0 bg-neutral-100 dark:bg-[#242529] text-neutral-500 dark:text-neutral-400">
+                <tr>
+                  <th className="w-9 p-2"><input type="checkbox" aria-label="全选回收站项目" checked={selectedIds.length === items.length}
+                    onClick={(e) => e.stopPropagation()} onChange={(e) => onSelect(e.target.checked ? items.map((n) => n.id) : [])} /></th>
+                  <th className="p-2 w-[26%]">名称</th>
+                  <th className="p-2">原路径</th>
+                  <th className="p-2 w-40">删除时间</th>
+                  <th className="p-2 w-24 text-right">大小</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((node) => {
+                  const entry = node.recycleBinItem!;
+                  const selected = selectedSet.has(node.id);
+                  return (
+                    <tr key={node.id} data-file-item="true" aria-selected={selected}
+                      className={selected ? 'bg-blue-500/15' : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.05]'}
+                      onClick={(e) => handleRowClick(e, node)}
+                      onContextMenu={(e) => {
+                        if (!selected) onSelect([node.id]);
+                        onContextMenu(e, node.id);
+                      }}>
+                      <td className="p-2">
+                        <input type="checkbox" checked={selected} aria-label={'选择 ' + node.name}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => onSelect(selected ? selectedIds.filter((id) => id !== node.id) : [...selectedIds, node.id])} />
+                      </td>
+                      <td className="p-2"><div className="flex items-center gap-2">
+                        <FileIcon node={node} size="sm" showThumbnail={false} />
+                        <span className="truncate" title={node.name}>{node.name}</span>
+                      </div></td>
+                      <td className="p-2 truncate" title={entry.originalPath ?? undefined}>{entry.originalPath || '未知'}</td>
+                      <td className="p-2">{entry.deletedAtUtc ? formatDateTime(entry.deletedAtUtc) : '未知'}</td>
+                      <td className="p-2 text-right">{entry.sizeBytes == null ? '—' : formatBytes(entry.sizeBytes)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    );
+  }
 
   // 1. Error state (Permission Denied / Network Disconnected / Path Not Found / Generic)
   if (error && items.length === 0) {

@@ -29,6 +29,7 @@ import {
   NfsVolumeStat,
   PersistedPathEntry,
   RecycleBinInfo,
+  RecycleBinItem,
   ResolvePersistedPathsResult,
   SavedCloudMount,
   SavedNfsMount,
@@ -481,6 +482,12 @@ export class HostBridgeClient {
         },
         LONG_RUNNING_RPC_TIMEOUT_MS
       ),
+    listRecycleBinItems: (): Promise<RecycleBinItem[]> =>
+      this.call<RecycleBinItem[]>('shell.listRecycleBinItems', undefined, LONG_RUNNING_RPC_TIMEOUT_MS),
+    restoreRecycleBinItems: (ids: string[]): Promise<{ count: number }> =>
+      this.call('shell.restoreRecycleBinItems', { ids, confirmed: true }, LONG_RUNNING_RPC_TIMEOUT_MS),
+    deleteRecycleBinItems: (ids: string[]): Promise<{ count: number }> =>
+      this.call('shell.deleteRecycleBinItems', { ids, confirmed: true }, LONG_RUNNING_RPC_TIMEOUT_MS),
     getRecycleBinInfo: (): Promise<RecycleBinInfo> =>
       this.call<RecycleBinInfo>('storage.getRecycleBinInfo'),
     openRecycleBin: (): Promise<{ opened: boolean }> =>

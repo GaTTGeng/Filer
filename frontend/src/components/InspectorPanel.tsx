@@ -7,6 +7,7 @@ import {
   Cloud,
   HardDrive,
   ShieldCheck,
+  Trash2,
   ArrowUpRight,
 } from 'lucide-react';
 import { FileNode, StorageVolume } from '../types';
@@ -94,7 +95,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
       {/* Body */}
       <div className="flex-1 overflow-y-auto p-4 space-y-5">
-        {singleNode ? (
+        {singleNode?.recycleBinItem ? (
+          <div className="space-y-3 text-[13px] break-all select-text text-neutral-800 dark:text-neutral-200">
+            <Trash2 className="h-9 w-9 text-neutral-400" />
+            <h3 className="font-medium">{singleNode.name}</h3>
+            <p>{singleNode.kindLabel} · {singleNode.recycleBinItem.sizeBytes == null ? '大小未知' : formatBytes(singleNode.sizeBytes)}</p>
+            <p>原路径：{singleNode.recycleBinItem.originalPath || '未知'}</p>
+            <p>删除时间：{singleNode.recycleBinItem.deletedAtUtc ? formatDateTime(singleNode.modifiedAt) : '未知'}</p>
+          </div>
+        ) : singleNode ? (
           <>
             {/* Preview & Title */}
             <div className="flex flex-col items-center text-center pb-4 border-b border-neutral-200/80 dark:border-white/[0.07]">

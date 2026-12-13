@@ -224,6 +224,9 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         search: vi.fn().mockResolvedValue({ searchId: 's1', query: '', matches: [], truncated: false }),
         cancelSearch: vi.fn().mockResolvedValue({ cancelled: true, searchId: 's1' }),
         getRecycleBinInfo: vi.fn().mockResolvedValue({ supported: true, itemCount: 0, totalBytes: 0 }),
+        listRecycleBinItems: vi.fn().mockResolvedValue([]),
+        restoreRecycleBinItems: vi.fn().mockResolvedValue({ count: 1 }),
+        deleteRecycleBinItems: vi.fn().mockResolvedValue({ count: 1 }),
         openRecycleBin: vi.fn().mockResolvedValue({ opened: true }),
         emptyRecycleBin: vi.fn().mockResolvedValue({ emptied: true }),
         listDemoTrash: vi.fn().mockReturnValue([]),
@@ -2052,8 +2055,10 @@ describe('App core state flows', () => {
       vi.mocked(filerApi.storage.getRecycleBinInfo).mockResolvedValueOnce({
         supported: true, itemCount: 3, totalBytes: 2048,
       });
+      vi.mocked(filerApi.storage.listRecycleBinItems).mockRejectedValueOnce(new Error('无法列出明细'));
       fireEvent.click(screen.getByText('废纸篓'));
       await screen.findByText('Windows 系统回收站中有 3 个项目');
+      expect(screen.getByRole('alert').textContent).toContain('无法列出明细');
       expect(screen.getByRole('button', { name: '清空系统回收站' })).toBeTruthy();
       fireEvent.click(screen.getByRole('button', { name: '打开系统回收站' }));
       expect(filerApi.storage.openRecycleBin).toHaveBeenCalledOnce();
@@ -2764,4 +2769,80 @@ describe('App core state flows', () => {
     });
     expect(screen.queryByText('空文件夹')).toBeNull();
   });
+  describe('Windows Recycle Bin', () => {
+    const first = {
+      id: 'A'.repeat(64), name: 'summary.txt', originalPath: 'C:\\Work\\summary.txt',
+      deletedAtUtc: '2026-01-01T00:00:00Z', isFolder: false, sizeBytes: 1024, typeName: '文本文档',
+    };
+    const second = {
+      ...first, id: 'B'.repeat(64), name: 'archive', originalPath: 'C:\\Work\\archive',
+      isFolder: true, sizeBytes: 2048, typeName: '文件夹',
+    };
+
+    const openTrash = async () => {
+      render(<App />);
+      await screen.findByText('Projects');
+      expect(filerApi.storage.listRecycleBinItems).not.toHaveBeenCalled();
+      vi.mocked(filerApi.storage.listRecycleBinItems).mockResolvedValueOnce([first, second]);
+      fireEvent.click(screen.getByText('废纸篓'));
+      await screen.findByText(first.originalPath);
+      expect(screen.getByText('Windows 系统回收站中有 2 个项目')).toBeTruthy();
+    };
+
+    it('inspects a Shell row and confirms a single restore before refreshing', async () => {
+      await openTrash();
+      fireEvent.contextMenu(screen.getByText(first.name));
+      expect(screen.queryByText('快速预览')).toBeNull();
+      fireEvent.click(screen.getByText('显示简介'));
+      const inspector = await screen.findByTestId('inspector-panel');
+      expect(inspector.textContent).toContain(first.originalPath);
+      expect(inspector.textContent).toContain('删除时间');
+      fireEvent.contextMenu(screen.getByText(first.originalPath));
+      fireEvent.click(screen.getByText('放回原处'));
+      expect(screen.getByRole('alertdialog').textContent).toContain(first.originalPath);
+      expect(filerApi.storage.restoreRecycleBinItems).not.toHaveBeenCalled();
+      vi.mocked(filerApi.storage.listRecycleBinItems).mockResolvedValueOnce([second]);
+      fireEvent.click(screen.getByRole('button', { name: '放回原处' }));
+      await screen.findByText('Windows 系统回收站中有 1 个项目');
+      expect(filerApi.storage.restoreRecycleBinItems).toHaveBeenCalledWith([first.id]);
+      expect(screen.queryByText(first.name)).toBeNull();
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+    });
+
+    it('cancels and confirms batch deletion by ID only, never by path or emptying the bin', async () => {
+      await openTrash();
+      fireEvent.click(screen.getByLabelText('全选回收站项目'));
+      fireEvent.keyDown(window, { key: 'Delete' });
+      expect(screen.getByRole('alertdialog').textContent).toContain('永久删除 2 个项目');
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      expect(filerApi.storage.deleteRecycleBinItems).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByText('永久删除所选…'));
+      fireEvent.click(screen.getByRole('button', { name: '永久删除' }));
+      await screen.findByText('Windows 系统回收站是空的');
+      expect(filerApi.storage.deleteRecycleBinItems).toHaveBeenCalledOnce();
+      expect(new Set(vi.mocked(filerApi.storage.deleteRecycleBinItems).mock.calls[0][0]))
+        .toEqual(new Set([first.id, second.id]));
+      expect(filerApi.storage.emptyRecycleBin).not.toHaveBeenCalled();
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+    });
+
+    it('refreshes after a partial Shell failure and separately confirms emptying the bin', async () => {
+      await openTrash();
+      fireEvent.click(screen.getByText(first.name));
+      fireEvent.click(screen.getByText(second.name), { ctrlKey: true });
+      fireEvent.click(screen.getByText('还原所选'));
+      vi.mocked(filerApi.storage.restoreRecycleBinItems).mockRejectedValueOnce(new Error('存在同名项目'));
+      vi.mocked(filerApi.storage.listRecycleBinItems).mockResolvedValueOnce([second]);
+      fireEvent.click(screen.getByRole('button', { name: '放回原处' }));
+      await screen.findByText('存在同名项目');
+      await screen.findByText('Windows 系统回收站中有 1 个项目');
+      expect(screen.queryByText(first.name)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '清空系统回收站' }));
+      expect(filerApi.storage.emptyRecycleBin).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: '清空废纸篓' }));
+      await screen.findByText('Windows 系统回收站是空的');
+      expect(filerApi.storage.emptyRecycleBin).toHaveBeenCalledOnce();
+    });
+  });
+
 });

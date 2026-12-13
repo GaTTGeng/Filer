@@ -690,6 +690,112 @@ public sealed class LocalFileOperationsTests : IDisposable
         Assert.Equal(0, afterEmpty.ItemCount);
     }
 
+    [Fact]
+    public async Task RecycleBinRpc_RequiresConfirmationAndOpaqueUniqueIds_AndNeverDeletesByPath()
+    {
+        var shell = new FakeLocalShellFileOperations(true);
+        using var dispatcher = new BridgeDispatcher(shellFileOperations: shell);
+        var listed = await dispatcher.DispatchAsync(new RpcRequest { Method = "shell.listRecycleBinItems" });
+        Assert.Null(listed.Error);
+        var items = Assert.IsAssignableFrom<IReadOnlyList<RecycleBinItemDto>>(listed.Result);
+        var ids = items.Select(i => i.Id).ToArray();
+        Assert.Equal(2, ids.Distinct().Count());
+        Assert.Equal(items[0].OriginalPath, items[1].OriginalPath);
+
+        Task<RpcResponse> Run(string action, string[] selection, bool confirmed = true) =>
+            dispatcher.DispatchAsync(new RpcRequest
+            {
+                Method = "shell." + action + "RecycleBinItems",
+                Params = JsonSerializer.SerializeToElement(new { ids = selection, confirmed }),
+            });
+
+        Assert.NotNull((await Run("delete", ids, false)).Error);
+        Assert.NotNull((await Run("restore", ids, false)).Error);
+        Assert.NotNull((await Run("delete", [])).Error);
+        Assert.NotNull((await Run("delete", [ids[0], ids[0]])).Error);
+        Assert.NotNull((await Run("delete", [ids[0], @"C:\data\report.txt"])).Error);
+        Assert.Empty(shell.ShellRestores);
+        Assert.Empty(shell.ShellDeletes);
+
+        Assert.Null((await Run("restore", [ids[0]])).Error);
+        Assert.Null((await Run("delete", ids)).Error);
+        Assert.Equal([ids[0]], shell.ShellRestores);
+        Assert.Equal(ids, shell.ShellDeletes);
+        Assert.Empty(shell.PermanentlyDeletedPaths);
+        Assert.Equal(0, shell.EmptyRecycleBinCalls);
+    }
+
+    [Fact]
+    public void RecycleBinSelection_RejectsStaleOrAmbiguousIdsAndRestoreCollisionsBeforeAnyAction()
+    {
+        var path = Path.Combine(_tempRoot, "report.txt");
+        var a = new RecycleBinItemDto(new string('A', 64), "report.txt", path, null, 42, false, null);
+        var b = a with { Id = new string('B', 64) };
+        var selected = RecycleBinSelection.Validate([a.Id, b.Id]);
+        Assert.Throws<StorageException>(() => RecycleBinSelection.CheckTargets([a], selected, false));
+        Assert.Throws<StorageException>(() => RecycleBinSelection.CheckTargets([a, a], selected, false));
+        RecycleBinSelection.CheckTargets([a, b], selected, false);
+        var duplicate = Assert.Throws<StorageException>(() => RecycleBinSelection.CheckTargets([a, b], selected, true));
+        Assert.Equal(StorageErrorCode.AlreadyExists, duplicate.ErrorCode);
+
+        var single = RecycleBinSelection.Validate([a.Id]);
+        RecycleBinSelection.CheckTargets([a], single, true);
+        var missing = a with { OriginalPath = Path.Combine(_tempRoot, "missing", a.Name) };
+        Assert.Equal(StorageErrorCode.PathNotFound,
+            Assert.Throws<StorageException>(() => RecycleBinSelection.CheckTargets([missing], single, true)).ErrorCode);
+        File.WriteAllText(path, "do not overwrite");
+        Assert.Equal(StorageErrorCode.AlreadyExists,
+            Assert.Throws<StorageException>(() => RecycleBinSelection.CheckTargets([a], single, true)).ErrorCode);
+        Assert.Equal("do not overwrite", File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void RecycleBinItems_UnsupportedOffWindows()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var shell = WindowsShellFileOperations.Instance;
+        Assert.Equal(StorageErrorCode.UnsupportedOperation,
+            Assert.Throws<StorageException>(() => shell.ListRecycleBinItems()).ErrorCode);
+        Assert.Throws<StorageException>(() => shell.RestoreRecycleBinItems([new string('A', 64)]));
+        Assert.Throws<StorageException>(() => shell.DeleteRecycleBinItemsPermanently([new string('A', 64)]));
+    }
+
+    [WindowsRecycleBinFact]
+    public void WindowsRecycleBin_RestoreAndDiscardOnlyOwnDisposableItems()
+    {
+        // Opt-in on an isolated Windows test account with a local, recycle-enabled TEMP.
+        // Never empty the bin. Only select the exact paths created by this test.
+        var shell = WindowsShellFileOperations.Instance;
+        var keep = Path.Combine(_tempRoot, $"restore-{Guid.NewGuid():N}.txt");
+        var discard = Path.Combine(_tempRoot, $"discard-{Guid.NewGuid():N}");
+        File.WriteAllText(keep, "restore me");
+        Directory.CreateDirectory(discard);
+        File.WriteAllText(Path.Combine(discard, "sample.txt"), "temporary");
+        shell.MoveToRecycleBin(keep);
+        shell.MoveToRecycleBin(discard);
+
+        var items = shell.ListRecycleBinItems();
+        var file = Assert.Single(items, i => string.Equals(i.OriginalPath, keep, StringComparison.OrdinalIgnoreCase));
+        var folder = Assert.Single(items, i => string.Equals(i.OriginalPath, discard, StringComparison.OrdinalIgnoreCase));
+        Assert.True(folder.IsFolder);
+        Assert.False(file.IsFolder);
+        Assert.NotNull(file.DeletedAtUtc);
+        Assert.True(file.SizeBytes > 0);
+        shell.RestoreRecycleBinItems([file.Id]);
+        Assert.Equal("restore me", File.ReadAllText(keep));
+        shell.DeleteRecycleBinItemsPermanently([folder.Id]);
+        Assert.DoesNotContain(shell.ListRecycleBinItems(), i => i.Id == folder.Id || i.Id == file.Id);
+    }
+
+    private sealed class WindowsRecycleBinFactAttribute : FactAttribute
+    {
+        public WindowsRecycleBinFactAttribute()
+        {
+            if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("FILER_RUN_WINDOWS_RECYCLE") != "1")
+                Skip = "Requires an isolated Windows test account and FILER_RUN_WINDOWS_RECYCLE=1.";
+        }
+    }
+
     private sealed class FakeLocalShellFileOperations : ILocalShellFileOperations
     {
         public FakeLocalShellFileOperations(bool supportsRecycleBin)
@@ -703,6 +809,17 @@ public sealed class LocalFileOperationsTests : IDisposable
         public int OpenRecycleBinCalls { get; private set; }
         public int EmptyRecycleBinCalls { get; private set; }
         private long _recycledBytes;
+        public List<string> ShellDeletes { get; } = new();
+        public List<string> ShellRestores { get; } = new();
+
+        public IReadOnlyList<RecycleBinItemDto> ListRecycleBinItems() =>
+        [
+            new(new string('A', 64), "report.txt", @"C:\data\report.txt", DateTimeOffset.UtcNow, 42, false, "Text"),
+            new(new string('B', 64), "report.txt", @"C:\data\report.txt", DateTimeOffset.UtcNow, 84, false, "Text"),
+        ];
+
+        public void RestoreRecycleBinItems(IReadOnlyList<string> ids) => ShellRestores.AddRange(ids);
+        public void DeleteRecycleBinItemsPermanently(IReadOnlyList<string> ids) => ShellDeletes.AddRange(ids);
 
         public void MoveToRecycleBin(string nativePath)
         {

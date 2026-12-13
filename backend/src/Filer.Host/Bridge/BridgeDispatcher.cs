@@ -457,6 +457,14 @@ public sealed class BridgeDispatcher : IDisposable
                 return _shellFileOperations.GetRecycleBinInfo();
             }, ct));
 
+        Register("shell.listRecycleBinItems", (_, ct) =>
+            Task.Run<object?>(() => _shellFileOperations.ListRecycleBinItems(), ct));
+
+        Register("shell.restoreRecycleBinItems", (parameters, ct) =>
+            ChangeRecycleBinItemsAsync(parameters, restore: true, ct));
+        Register("shell.deleteRecycleBinItems", (parameters, ct) =>
+            ChangeRecycleBinItemsAsync(parameters, restore: false, ct));
+
         Register("storage.openRecycleBin", (_, ct) =>
             Task.Run<object?>(() =>
             {
@@ -1241,6 +1249,27 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record CreateDirectoryParams(string VolumeId, string? Path, bool? CreateParents, int? PosixMode);
     private sealed record CreateFileParams(string VolumeId, string? Path, bool? Overwrite, int? PosixMode);
     private sealed record MoveParams(StorageAddress? Source, StorageAddress? Destination, ConflictResolution? ConflictResolution);
+    private sealed record RecycleBinSelectionParams(string[]? Ids, bool Confirmed);
+
+    private Task<object?> ChangeRecycleBinItemsAsync(JsonElement? parameters, bool restore, CancellationToken ct)
+    {
+        var method = restore ? "shell.restoreRecycleBinItems" : "shell.deleteRecycleBinItems";
+        var request = DeserializeRequiredParams<RecycleBinSelectionParams>(parameters, method);
+        if (!request.Confirmed)
+        {
+            throw new BridgeException(RpcErrorCodes.InvalidParams, "请先确认回收站操作。");
+        }
+
+        var ids = RecycleBinSelection.Validate(request.Ids).ToArray();
+        return Task.Run<object?>(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (restore) _shellFileOperations.RestoreRecycleBinItems(ids);
+            else _shellFileOperations.DeleteRecycleBinItemsPermanently(ids);
+            return new { count = ids.Length };
+        }, ct);
+    }
+
     private sealed record DeleteParams(string VolumeId, string? Path, bool? Recursive, bool? UseRecycleBin);
     private sealed record WatchDirectoryParams(string VolumeId, string? Path, string? WatchKey);
     private sealed record UnwatchDirectoryParams(string? WatchKey);

@@ -23,6 +23,15 @@ public interface ILocalShellFileOperations
 
     void EmptyRecycleBin();
 
+    IReadOnlyList<RecycleBinItemDto> ListRecycleBinItems() =>
+        throw new StorageException(StorageErrorCode.UnsupportedOperation, "当前系统不支持列出回收站项目。");
+
+    void RestoreRecycleBinItems(IReadOnlyList<string> ids) =>
+        throw new StorageException(StorageErrorCode.UnsupportedOperation, "当前系统不支持还原回收站项目。");
+
+    void DeleteRecycleBinItemsPermanently(IReadOnlyList<string> ids) =>
+        throw new StorageException(StorageErrorCode.UnsupportedOperation, "当前系统不支持删除回收站项目。");
+
     void OpenWithDefaultApp(string nativePath);
 
     void RevealInExplorer(string nativePath);
@@ -35,7 +44,7 @@ public interface ILocalShellFileOperations
 /// (<c>IFileOperation</c> with <c>SHFileOperationW</c> fallback, <c>SHQueryRecycleBinW</c>,
 /// <c>SHEmptyRecycleBinW</c>, and Explorer <c>shell:RecycleBinFolder</c>).
 /// </summary>
-public sealed class WindowsShellFileOperations : ILocalShellFileOperations
+public sealed partial class WindowsShellFileOperations : ILocalShellFileOperations
 {
     public static WindowsShellFileOperations Instance { get; } = new();
 
