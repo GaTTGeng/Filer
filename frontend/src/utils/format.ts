@@ -28,25 +28,30 @@ export function formatDateTime(iso: string): string {
 }
 
 export function formatPosixMode(mode?: number, isDir?: boolean, isSymlink?: boolean): string {
-  if (mode === undefined) return '----------';
+  if (mode === undefined) return '权限未知';
+  const exec = (bit: number, special: number, letter: 's' | 't') => {
+    const executable = (mode & bit) !== 0;
+    if (!(mode & special)) return executable ? 'x' : '-';
+    return executable ? letter : letter.toUpperCase();
+  };
   const prefix = isSymlink ? 'l' : isDir ? 'd' : '-';
   const bits = [
     (mode & 0o400) ? 'r' : '-',
     (mode & 0o200) ? 'w' : '-',
-    (mode & 0o100) ? 'x' : '-',
+    exec(0o100, 0o4000, 's'),
     (mode & 0o040) ? 'r' : '-',
     (mode & 0o020) ? 'w' : '-',
-    (mode & 0o010) ? 'x' : '-',
+    exec(0o010, 0o2000, 's'),
     (mode & 0o004) ? 'r' : '-',
     (mode & 0o002) ? 'w' : '-',
-    (mode & 0o001) ? 'x' : '-',
+    exec(0o001, 0o1000, 't'),
   ];
   return prefix + bits.join('');
 }
 
 export function formatPosixOctal(mode?: number): string {
-  if (mode === undefined) return '0000';
-  return '0' + (mode & 0o777).toString(8).padStart(3, '0');
+  if (mode === undefined) return '----';
+  return (mode & 0o7777).toString(8).padStart(4, '0');
 }
 
 export function getVolumeCategoryLabel(volume?: StorageVolume): string {
