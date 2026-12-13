@@ -14,6 +14,7 @@ import {
   ChevronDown,
   ChevronRight,
   Plus,
+  Pencil,
   Power,
   PlugZap,
   RefreshCw,
@@ -43,7 +44,7 @@ interface SidebarProps {
   onToggleMount: (volumeId: string) => void;
   onReconnectVolume?: (volumeId: string) => void;
   onRemoveSavedVolume?: (volumeId: string) => void;
-  onOpenMountModal: (defaultTab: 'nfs' | 'cloud') => void;
+  onOpenMountModal: (defaultTab: 'nfs' | 'cloud', target?: StorageVolume) => void;
   onDropOnVolume: (targetVolumeId: string, draggedIds: string[]) => void;
 }
 
@@ -121,6 +122,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <Tooltip label={addTitle ?? '添加存储'} placement="right">
           <button
             type="button"
+            aria-label={addTitle}
             onClick={onQuickAdd}
             className="p-0.5 rounded text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
           >
@@ -245,6 +247,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
+              // Let nested actions (notably Edit on an offline share) activate
+              // without also navigating to or mounting the volume.
+              if (e.target !== e.currentTarget) {
+                e.stopPropagation();
+                return;
+              }
               e.preventDefault();
               if (isNfsReconnecting) return;
               if (vol.mounted) {
@@ -320,6 +328,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           {vol.category !== 'local' && (
             <div className="flex items-center gap-0.5 shrink-0">
+              {isNfs && vol.nfsConfig && !isNfsReconnecting && (
+                <Tooltip label="编辑配置" placement="right">
+                  <button
+                    type="button"
+                    aria-label={`编辑配置：${vol.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenMountModal('nfs', vol);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 focus:opacity-100 shrink-0 p-1 rounded-md text-neutral-400 hover:text-[#007AFF] hover:bg-[#007AFF]/12 transition-colors cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                </Tooltip>
+              )}
               {isNfs && isNfsReconnecting ? (
                 <span className="p-1 text-amber-500 dark:text-amber-400" title="正在重新连接...">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -343,6 +366,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <Tooltip label={vol.mounted ? '卸载该存储卷' : '一键重新挂载该存储卷'} placement="right">
                   <button
                     type="button"
+                    aria-label={`${vol.mounted ? '卸载' : '重新挂载'}：${vol.name}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (!vol.mounted && isNfs && onReconnectVolume) {

@@ -659,7 +659,7 @@ public sealed class BridgeDispatcher : IDisposable
                         Config = reconnected.NfsConfig,
                         AutoMount = true,
                         LastMountedAtUtc = DateTimeOffset.UtcNow,
-                    });
+                    }, preserveSavedConfig: true);
                 }
                 catch
                 {
@@ -878,7 +878,10 @@ public sealed class BridgeDispatcher : IDisposable
             var mount = DeserializeRequiredParams<SavedNfsMountDto>(parameters, "config.saveNfsMount");
             try
             {
-                return Task.FromResult<object?>(_appConfigStore.UpsertSavedNfsMount(mount));
+                // Validate offline edits like a mount, without opening a network session.
+                var config = NfsConfigValidator.NormalizeAndValidate(
+                    mount.Config, requireExportPath: true, volumeId: mount.VolumeId);
+                return Task.FromResult<object?>(_appConfigStore.UpsertSavedNfsMount(mount with { Config = config }));
             }
             catch (ArgumentException ex)
             {

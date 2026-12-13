@@ -331,8 +331,12 @@ export const App: React.FC = () => {
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
   const [quickLookId, setQuickLookId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [mountModalOpen, setMountModalOpen] = useState(false);
-  const [mountModalTab, setMountModalTab] = useState<'nfs' | 'cloud'>('cloud');
+  const [mountModal, setMountModal] = useState<{
+    tab: 'nfs' | 'cloud';
+    editingNfs?: SavedNfsMount;
+  } | null>(null);
+  const mountModalOpen = mountModal !== null;
+  const editingNfs = mountModal?.editingNfs;
   const [transfers, setTransfers] = useState<TransferTask[]>([]);
   const [transferPopoverOpen, setTransferPopoverOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -598,7 +602,13 @@ export const App: React.FC = () => {
               });
             }
           }
-          return [...allVolumes, ...placeholderById.values()];
+          // Demo mode can return unmounted volumes alongside live providers.
+          const listed = allVolumes.map((v) => {
+            if (v.category !== 'nfs' || v.mounted) return v;
+            const saved = savedNfsList.find((m) => m.volumeId === v.id);
+            return saved ? savedNfsToPlaceholderVolume(saved) : v;
+          });
+          return [...listed, ...placeholderById.values()];
         });
 
         // Drop cached nodes and selections belonging to volumes that are no longer registered.
@@ -3362,12 +3372,15 @@ export const App: React.FC = () => {
           }
 
           nfsConnectionStatesRef.current.set(reconnected.id, 'connected');
+          // A reconnect reuses the live session's config; edits apply only on remount.
+          const saved = savedNfsMountsRef.current.find((m) => m.volumeId === reconnected.id);
           savedNfsMountsRef.current = [
             ...savedNfsMountsRef.current.filter((m) => m.volumeId !== reconnected.id),
             {
               volumeId: reconnected.id,
               displayName: reconnected.name,
               config: reconnected.nfsConfig ?? target.nfsConfig!,
+              ...saved,
               autoMount: true,
               lastMountedAtUtc: new Date().toISOString(),
             },
@@ -3641,8 +3654,33 @@ export const App: React.FC = () => {
     [showToast]
   );
 
-  const handleMountNewNfs = useCallback(
+  const handleSubmitNfs = useCallback(
     async (displayName: string, config: NfsMountConfig) => {
+      if (editingNfs) {
+        const { volumeId } = editingNfs;
+        const current = savedNfsMountsRef.current.find((m) => m.volumeId === volumeId);
+        const records = await filerApi.config.saveNfsMount({
+          ...(current ?? editingNfs),
+          displayName,
+          config,
+        });
+        const saved = records.find((m) => m.volumeId === volumeId);
+        if (!saved) throw new Error('未能保存 NFS 配置，请重试。');
+
+        savedNfsMountsRef.current = [
+          ...savedNfsMountsRef.current.filter((m) => m.volumeId !== volumeId),
+          saved,
+        ];
+        // Keep the running provider, including its read-only flag, until explicit remount.
+        setVolumes((prev) => prev.map((v) =>
+          v.id === volumeId && !v.mounted ? savedNfsToPlaceholderVolume(saved) : v
+        ));
+        showToast(volumesRef.current.find((v) => v.id === volumeId)?.mounted
+          ? '配置已保存，请卸载并重新挂载后生效'
+          : '已保存 NFS 配置');
+        return;
+      }
+
       const mountedVol = await filerApi.nfs.mount({ displayName, config });
       savedNfsMountsRef.current = [
         ...savedNfsMountsRef.current.filter((m) => m.volumeId !== mountedVol.id),
@@ -3669,7 +3707,7 @@ export const App: React.FC = () => {
       navigateTo({ type: 'folder', address: getVolumeRootAddress(mountedVol) });
       showToast(`已挂载 ${config.host}:${config.exportPath}`);
     },
-    [isDemoMode, syncAllVolumes, navigateTo, showToast]
+    [editingNfs, isDemoMode, syncAllVolumes, navigateTo, showToast]
   );
 
   const finishCloudMount = useCallback(
@@ -3961,9 +3999,17 @@ export const App: React.FC = () => {
             onToggleMount={handleToggleMount}
             onReconnectVolume={handleReconnectNfs}
             onRemoveSavedVolume={handleRemoveSavedVolume}
-            onOpenMountModal={(defaultTab) => {
-              setMountModalTab(defaultTab);
-              setMountModalOpen(true);
+            onOpenMountModal={(tab, target) => {
+              const saved = savedNfsMountsRef.current.find((m) => m.volumeId === target?.id);
+              setMountModal({
+                tab,
+                editingNfs: saved ?? (target?.nfsConfig ? {
+                  volumeId: target.id,
+                  displayName: target.name.replace(/\s*\(未挂载\)$/, ''),
+                  config: target.nfsConfig,
+                  autoMount: target.mounted,
+                } : undefined),
+              });
             }}
             onDropOnVolume={(targetVolId, draggedIds) => {
               const vol = volumes.find((v) => v.id === targetVolId);
@@ -4202,9 +4248,11 @@ export const App: React.FC = () => {
 
       <MountModal
         open={mountModalOpen}
-        defaultTab={mountModalTab}
-        onClose={() => setMountModalOpen(false)}
-        onMountNfs={handleMountNewNfs}
+        defaultTab={mountModal?.tab}
+        editingNfs={editingNfs}
+        editingMounted={editingNfs && volumes.find((v) => v.id === editingNfs.volumeId)?.mounted}
+        onClose={() => setMountModal(null)}
+        onMountNfs={handleSubmitNfs}
         onMountCloud={handleMountNewCloud}
         onSignInCloud={handleSignInCloud}
       />

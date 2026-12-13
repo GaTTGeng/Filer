@@ -59,8 +59,9 @@
    /srv/datasets 192.168.10.0/24(rw,sync,no_subtree_check,insecure,all_squash,anonuid=1000,anongid=1000)
    ```
    执行 `sudo exportfs -ra` 使导出生效。
-2. 启动 **Filer**，点击侧边栏左下角的 **「挂载 NFS 共享盘」**。
-3. 输入服务端 IP 或主机名，点击 **「探测导出目录」** 通过 Portmap 自动发现导出路径，选择目标导出并填写匹配的 `AUTH_SYS UID/GID`，点击 **「通过 NfsSharp 挂载」** 即可浏览与传输文件。
+2. 启动 **Filer**，点击侧边栏「NFS 共享盘」旁的 **+**。
+3. 输入服务端 IP 或主机名，点击 **「探测导出目录」**，选择导出路径并填写匹配的 `AUTH_SYS UID/GID`，点击 **「挂载 NFS」**。
+4. 如需修改，将鼠标悬停在已保存的共享盘上，点击铅笔图标 **「编辑配置」**。保存不会中断当前连接，已挂载的共享盘需卸载后再挂载以应用新配置。非默认 `rpcbind` 端口填在「Portmap 端口」，TCP 端口保留 `2049`。
 
 > 遇到 Windows 防火墙、Linux `/etc/exports` 的 `insecure`/UID 映射或 `rpcbind` 端口问题？请查阅 [NFSv3 连接与排障指南](docs/nfs-troubleshooting.md)。
 

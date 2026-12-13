@@ -171,7 +171,9 @@ public sealed class AppConfigStore
         });
     }
 
-    public IReadOnlyList<SavedNfsMountDto> UpsertSavedNfsMount(SavedNfsMountDto mount)
+    public IReadOnlyList<SavedNfsMountDto> UpsertSavedNfsMount(
+        SavedNfsMountDto mount,
+        bool preserveSavedConfig = false)
     {
         ArgumentNullException.ThrowIfNull(mount);
         var sanitized = SanitizeSavedNfsMount(mount)
@@ -179,10 +181,20 @@ public sealed class AppConfigStore
 
         return MutateAndSave(doc =>
         {
-            var list = doc.SavedNfsMounts
-                .Where(m => !string.Equals(m.VolumeId, sanitized.VolumeId, StringComparison.Ordinal))
-                .ToList();
-            list.Add(sanitized);
+            var list = doc.SavedNfsMounts.ToList();
+            var index = list.FindIndex(m => string.Equals(m.VolumeId, sanitized.VolumeId, StringComparison.Ordinal));
+            if (index < 0)
+            {
+                list.Add(sanitized);
+            }
+            else
+            {
+                // A live session can reconnect with its old settings after the user
+                // has saved different ones for the next mount.
+                list[index] = preserveSavedConfig
+                    ? list[index] with { AutoMount = sanitized.AutoMount, LastMountedAtUtc = sanitized.LastMountedAtUtc }
+                    : sanitized;
+            }
 
             var nextDoc = doc with { SavedNfsMounts = list };
             return (nextDoc, true, nextDoc.SavedNfsMounts);

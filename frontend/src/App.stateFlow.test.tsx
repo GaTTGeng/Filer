@@ -750,6 +750,116 @@ describe('App core state flows', () => {
     });
   });
 
+  describe('saved NFS mounts', () => {
+    const input = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
+    const fill = (label: string, value: string) => fireEvent.change(input(label), { target: { value } });
+    const openNew = () => fireEvent.click(screen.getByRole('button', { name: '挂载 NFS 导出' }));
+
+    it('starts blank on every open and isolates late discovery from the new draft', async () => {
+      let finish!: () => void;
+      vi.mocked(filerApi.nfs.discoverExports).mockImplementationOnce(() => new Promise((resolve) => {
+        finish = () => resolve({
+          host: 'test.invalid', protocol: 'NFSv3 (TCP)', exports: [{ path: '/stale', groups: [] }],
+        });
+      }));
+      render(<App />);
+      await screen.findByText('Lab NFS');
+      openNew();
+      expect(input('NFS 服务端主机 / IP').value).toBe('');
+      expect(input('导出路径 (Export Path)').value).toBe('');
+      expect(input('显示名称').value).toBe('');
+      fill('NFS 服务端主机 / IP', 'test.invalid');
+      fill('显示名称', 'Draft');
+      fill('Portmap 端口', '3111');
+      fill('AUTH_SYS UID', '44');
+      fireEvent.click(input('只读挂载'));
+      fireEvent.click(screen.getByText('探测导出目录'));
+      expect(filerApi.nfs.discoverExports).toHaveBeenCalledWith(expect.objectContaining({
+        host: 'test.invalid', portmapPort: 3111, uid: 44,
+      }));
+
+      fireEvent.keyDown(window, { key: 'Escape' });
+      openNew();
+      await act(async () => finish());
+      expect(input('NFS 服务端主机 / IP').value).toBe('');
+      expect(input('显示名称').value).toBe('');
+      expect(input('Portmap 端口').value).toBe('111');
+      expect(input('AUTH_SYS UID').value).toBe('1000');
+      expect(input('只读挂载').checked).toBe(false);
+      expect(input('导出路径 (Export Path)').value).toBe('');
+      expect(screen.queryByText('/stale')).toBeNull();
+      expect(filerApi.nfs.mount).not.toHaveBeenCalled();
+    });
+
+    it('edits an unmounted share in place, retains metadata and uses saved values for remount', async () => {
+      const saved = {
+        volumeId: 'vol-nfs-offline',
+        displayName: 'Cold archive',
+        autoMount: false,
+        lastMountedAtUtc: '2026-01-01T00:00:00Z',
+        credentialKey: 'test-key',
+        config: { ...mockNfsVolume.nfsConfig!, driveLetter: 'S:', portmapPort: 2111, uid: 0 },
+      };
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({ ...defaultConfig, savedNfsMounts: [saved] });
+      vi.mocked(filerApi.config.saveNfsMount)
+        .mockRejectedValueOnce(new Error('无法写入配置'))
+        .mockImplementationOnce(async (record) => [record]);
+      render(<App />);
+      const edit = await screen.findByRole('button', { name: /编辑配置：Cold archive/ });
+      expect(fireEvent.keyDown(edit, { key: 'Enter' })).toBe(true);
+      fireEvent.click(edit);
+      expect(input('显示名称').value).toBe('Cold archive');
+      expect(input('NFS 服务端主机 / IP').value).toBe(saved.config.host);
+      expect(input('TCP 端口').value).toBe('2049');
+      expect(input('Portmap 端口').value).toBe('2111');
+      expect(input('AUTH_SYS UID').value).toBe('0');
+      expect(input('导出路径 (Export Path)').value).toBe(saved.config.exportPath);
+      fill('显示名称', ' Backup ');
+      fill('NFS 服务端主机 / IP', ' backup.test ');
+      fill('导出路径 (Export Path)', '/archive');
+      fill('Portmap 端口', '3111');
+      fill('AUTH_SYS UID', '1024');
+      fill('AUTH_SYS GID', '0');
+      fireEvent.click(input('启用目录缓存 (READDIRPLUS)'));
+      fireEvent.click(input('使用特权源端口'));
+      fireEvent.click(input('只读挂载'));
+      fireEvent.click(screen.getByText('保存配置'));
+      await screen.findByText('无法写入配置');
+      expect(input('显示名称').value).toBe(' Backup ');
+      fireEvent.click(screen.getByText('保存配置'));
+      await screen.findByText('Backup (未挂载)');
+      const config = {
+        ...saved.config, host: 'backup.test', exportPath: '/archive', portmapPort: 3111,
+        uid: 1024, gid: 0, directoryCache: false, privilegedSourcePort: true, readOnly: true,
+      };
+      expect(filerApi.config.saveNfsMount).toHaveBeenLastCalledWith({ ...saved, displayName: 'Backup', config });
+      expect(filerApi.nfs.mount).not.toHaveBeenCalled();
+      expect(filerApi.config.removeNfsMount).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: /重新挂载：Backup/ }));
+      await waitFor(() => expect(filerApi.nfs.mount).toHaveBeenCalledWith({
+        volumeId: saved.volumeId, displayName: 'Backup', config,
+      }));
+    });
+
+    it('prompts for remount instead of interrupting a live connection, and reopens the saved draft', async () => {
+      vi.mocked(filerApi.config.saveNfsMount).mockImplementationOnce(async (record) => [record]);
+      render(<App />);
+      const edit = await screen.findByRole('button', { name: '编辑配置：Lab NFS' });
+      fireEvent.click(edit);
+      expect(screen.getByText(/保存不会中断当前连接/)).toBeTruthy();
+      fill('显示名称', 'New name');
+      fireEvent.click(screen.getByText('保存配置'));
+      await screen.findByText('配置已保存，请卸载并重新挂载后生效');
+      expect(filerApi.nfs.unmount).not.toHaveBeenCalled();
+      expect(filerApi.nfs.mount).not.toHaveBeenCalled();
+      fireEvent.click(edit);
+      expect(input('显示名称').value).toBe('New name');
+      fireEvent.click(screen.getByText('取消'));
+      openNew();
+      expect(input('显示名称').value).toBe('');
+    });
+  });
+
   it('signs in and mounts a managed cloud drive from Filer and still connects to a custom Nextcloud server', async () => {
     render(<App />);
 
