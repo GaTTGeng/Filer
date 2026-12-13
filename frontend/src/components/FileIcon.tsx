@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   FileCode2,
   FileText,
@@ -10,20 +10,22 @@ import {
   CornerUpRight,
   Image as ImageIcon,
 } from 'lucide-react';
-import { FileNode } from '../types';
+import { FileNode, StorageVolume } from '../types';
+import { useInlinePreview } from '../services/inlinePreview';
 
 interface FileIconProps {
   node: FileNode;
   size?: 'sm' | 'md' | 'lg' | 'xl';
   showThumbnail?: boolean;
+  volume?: StorageVolume;
 }
 
 export const FileIcon: React.FC<FileIconProps> = ({
   node,
   size = 'md',
   showThumbnail = true,
+  volume,
 }) => {
-  const [imgError, setImgError] = useState(false);
 
   const boxDims = {
     sm: 'w-5 h-5',
@@ -32,26 +34,8 @@ export const FileIcon: React.FC<FileIconProps> = ({
     xl: 'w-24 h-24',
   }[size];
 
-  if (node.kind === 'image' && node.imageUrl && showThumbnail && !imgError && size !== 'sm') {
-    const thumbSize = {
-      md: 'w-9 h-7 rounded-[4px]',
-      lg: 'w-20 h-15 rounded-md',
-      xl: 'w-28 h-20 rounded-lg',
-    }[size];
-
-    return (
-      <div
-        className={`${thumbSize} relative overflow-hidden bg-neutral-200 dark:bg-neutral-800 ring-1 ring-black/10 dark:ring-white/15 shadow-xs shrink-0 flex items-center justify-center`}
-      >
-        <img
-          src={node.imageUrl}
-          alt={node.name}
-          referrerPolicy="no-referrer"
-          onError={() => setImgError(true)}
-          className="w-full h-full object-cover"
-        />
-      </div>
-    );
+  if (node.kind === 'image' && showThumbnail && size !== 'sm') {
+    return <ImageThumbnail node={node} volume={volume} size={size} />;
   }
 
   if (node.kind === 'folder') {
@@ -182,3 +166,49 @@ export const FileIcon: React.FC<FileIconProps> = ({
     </div>
   );
 };
+
+const thumbnailTargets = new Map<Element, (visible: boolean) => void>();
+let thumbnailObserver: IntersectionObserver | undefined;
+
+function ImageThumbnail({ node, volume, size }: FileIconProps & { size: 'md' | 'lg' | 'xl' }) {
+  const holder = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+  const [broken, setBroken] = useState<string>();
+  useEffect(() => {
+    const target = holder.current;
+    if (!target || typeof IntersectionObserver === 'undefined') return;
+    thumbnailObserver ??= new IntersectionObserver((entries) => {
+      for (const entry of entries) thumbnailTargets.get(entry.target)?.(entry.isIntersecting);
+    });
+    thumbnailTargets.set(target, setVisible);
+    thumbnailObserver.observe(target);
+    return () => {
+      thumbnailObserver?.unobserve(target);
+      thumbnailTargets.delete(target);
+      if (!thumbnailTargets.size) {
+        thumbnailObserver?.disconnect();
+        thumbnailObserver = undefined;
+      }
+    };
+  }, []);
+
+  const { content } = useInlinePreview(node, volume, true, visible);
+  const thumbSize = {
+    md: 'w-9 h-7 rounded-[4px]',
+    lg: 'w-20 h-15 rounded-md',
+    xl: 'w-28 h-20 rounded-lg',
+  }[size];
+
+  return (
+    <div ref={holder} className="flex items-center justify-center shrink-0">
+      {content?.imageUrl && content.imageUrl !== broken ? (
+        <img src={content.imageUrl} alt={node.name} title={content.imageDimensions} draggable={false} referrerPolicy="no-referrer"
+          className={`${thumbSize} object-cover ring-1 ring-black/10 dark:ring-white/15 shadow-xs`}
+          onError={() => setBroken(content.imageUrl)}
+        />
+      ) : (
+        <FileIcon node={node} size={size} showThumbnail={false} />
+      )}
+    </div>
+  );
+}

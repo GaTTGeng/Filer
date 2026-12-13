@@ -237,6 +237,54 @@ public sealed class NfsMutationsAndQuickLookTests
         Assert.True(subIndex >= 0 && parentIndex > subIndex);
     }
 
+    private sealed class TestThumbnailEncoder : IThumbnailEncoder
+    {
+        public ThumbnailDto Encode(Stream source, int maxEdge, CancellationToken cancellationToken)
+        {
+            Assert.Equal(160, maxEdge);
+            Assert.Equal(2048, source.Length);
+            return new ThumbnailDto([0xff, 0xd8, 0xff, 0xd9], 1200, 600);
+        }
+    }
+
+    [Fact]
+    public async Task Thumbnail_SkipsLargeNfsImagesAndOnlyReturnsTheResizedPayload()
+    {
+        var session = new MutableInMemoryNfsSession();
+        session.AddVirtualLargeFile("huge.jpg", 2 * 1024 * 1024 + 1, [1, 2, 3]);
+        session.AddFile("small.png", new byte[2048]);
+        var registry = new StorageRegistry();
+        using var manager = new NfsVolumeManager(registry, new SingleSessionFactory(session));
+        using var dispatcher = new BridgeDispatcher(storageRegistry: registry, nfsVolumeManager: manager,
+            thumbnailEncoder: new TestThumbnailEncoder());
+        await manager.MountAsync(new NfsMountRequest
+        {
+            VolumeId = "nfs-photos", DisplayName = "Photos",
+            Config = new NfsMountConfigDto { Host = "10.0.0.20", ExportPath = "/exports/photos", ReadOnly = true },
+        });
+
+        Task<RpcResponse> Thumbnail(string path) => dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement(path),
+            Method = "storage.getThumbnail",
+            Params = JsonSerializer.SerializeToElement(new { volumeId = "nfs-photos", path }, BridgeJsonOptions.Default),
+        });
+
+        var huge = await Thumbnail("/huge.jpg");
+        Assert.Null(huge.Error);
+        Assert.Null(huge.Result);
+        Assert.Equal(0, session.ReadAtCallCount);
+        var small = await Thumbnail("/small.png");
+        Assert.Null(small.Error);
+        var thumbnail = Assert.IsType<ThumbnailDto>(small.Result);
+        Assert.Equal(1200, thumbnail.Width);
+        Assert.Equal(600, thumbnail.Height);
+        Assert.Equal(4, thumbnail.Jpeg.Length);
+        Assert.Equal(2048, session.TotalBytesReadViaReadAt);
+        Assert.Equal(0, session.ReadAsyncCallCount);
+        Assert.Equal(0, Assert.IsType<StreamContentRegistry>(dispatcher.StreamRegistry).Count);
+    }
+
     [Fact]
     public async Task QuickLookTextPreview_UsesReadAtAsyncBoundedReads_WithoutReadingFullLargeFile()
     {

@@ -39,7 +39,8 @@ public sealed class LocalPreviewAndShellTests : IDisposable
         }
     }
 
-    private (StorageRegistry Registry, LocalStorageProvider Provider, BridgeDispatcher Dispatcher, RecordingShellOperations Shell) CreateHarness()
+    private (StorageRegistry Registry, LocalStorageProvider Provider, BridgeDispatcher Dispatcher, RecordingShellOperations Shell)
+        CreateHarness(IThumbnailEncoder? thumbnailEncoder = null)
     {
         var shell = new RecordingShellOperations();
         var registry = new StorageRegistry();
@@ -60,8 +61,60 @@ public sealed class LocalPreviewAndShellTests : IDisposable
 
         var dispatcher = new BridgeDispatcher(
             storageRegistry: registry,
-            shellFileOperations: shell);
+            shellFileOperations: shell,
+            thumbnailEncoder: thumbnailEncoder);
         return (registry, provider, dispatcher, shell);
+    }
+
+    [Fact]
+    public async Task InlinePreview_BoundsTextAndSkipsLargeImagesWithoutChangingQuickLook()
+    {
+        var (_, _, dispatcher, _) = CreateHarness();
+        using var _ = dispatcher;
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "log.txt"), new string('a', 20000));
+        var text = await DispatchAsync(dispatcher, "storage.getPreview", new
+        {
+            volumeId = "local-test", path = "/log.txt", inline = true, maxTextBytes = 100000,
+        });
+        Assert.Equal(8192, Assert.IsType<FilePreviewDto>(text.Result).BytesRead);
+
+        using (var stream = File.Create(Path.Combine(_tempRoot, "big.jpg"))) stream.SetLength(17 * 1024 * 1024);
+        var inline = await DispatchAsync(dispatcher, "storage.getPreview",
+            new { volumeId = "local-test", path = "/big.jpg", inline = true });
+        Assert.Equal(FilePreviewKind.Unsupported, Assert.IsType<FilePreviewDto>(inline.Result).Kind);
+        var quickLook = await DispatchAsync(dispatcher, "storage.getPreview",
+            new { volumeId = "local-test", path = "/big.jpg" });
+        Assert.NotNull(Assert.IsType<FilePreviewDto>(quickLook.Result).StreamId);
+    }
+
+    private sealed class WaitingEncoder : IThumbnailEncoder
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ThumbnailDto? Encode(Stream source, int maxEdge, CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+            cancellationToken.ThrowIfCancellationRequested();
+            return null;
+        }
+    }
+
+    [Fact]
+    public async Task CancelPreview_StopsAnInFlightThumbnailAndRemovesItsRequestId()
+    {
+        var encoder = new WaitingEncoder();
+        var (_, _, dispatcher, _) = CreateHarness(encoder);
+        using var _ = dispatcher;
+        await File.WriteAllBytesAsync(Path.Combine(_tempRoot, "small.png"), [1, 2, 3]);
+        var requestId = Guid.NewGuid();
+        var work = DispatchAsync(dispatcher, "storage.getThumbnail",
+            new { volumeId = "local-test", path = "/small.png", requestId });
+        await encoder.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await DispatchAsync(dispatcher, "storage.cancelPreview", new { requestId });
+        Assert.Equal(RpcErrorCodes.Cancelled, (await work).Error?.Code);
+        var again = await DispatchAsync(dispatcher, "storage.cancelPreview", new { requestId });
+        Assert.False(JsonSerializer.SerializeToElement(again.Result).GetProperty("cancelled").GetBoolean());
     }
 
     [Fact]

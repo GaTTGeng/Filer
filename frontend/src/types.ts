@@ -440,6 +440,12 @@ export interface RecycleBinInfo {
 
 export type FilePreviewKind = 'text' | 'image' | 'video' | 'audio' | 'unsupported';
 
+export interface FileThumbnail {
+  jpeg: string; // Base64-encoded, bounded JPEG; dimensions refer to the original.
+  width: number;
+  height: number;
+}
+
 export interface FilePreview {
   kind: FilePreviewKind;
   mimeType: string;

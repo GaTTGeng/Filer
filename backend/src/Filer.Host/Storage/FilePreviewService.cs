@@ -28,20 +28,63 @@ public sealed class FilePreviewService
 
     private readonly StorageRegistry _storageRegistry;
     private readonly IStreamContentRegistry _streamRegistry;
+    private readonly IThumbnailEncoder? _thumbnailEncoder;
+    private readonly SemaphoreSlim _thumbnailSlots = new(2);
 
-    public FilePreviewService(StorageRegistry storageRegistry, IStreamContentRegistry streamRegistry)
+    public FilePreviewService(StorageRegistry storageRegistry, IStreamContentRegistry streamRegistry,
+        IThumbnailEncoder? thumbnailEncoder = null)
     {
         _storageRegistry = storageRegistry ?? throw new ArgumentNullException(nameof(storageRegistry));
         _streamRegistry = streamRegistry ?? throw new ArgumentNullException(nameof(streamRegistry));
+        _thumbnailEncoder = thumbnailEncoder;
+    }
+
+    private static bool AllowsAutomaticPreview(IStorageProvider provider) =>
+        provider.Category is StorageCategory.Local or StorageCategory.Nfs &&
+        provider is not Local.LocalStorageProvider { CurrentSnapshot.DriveType: LocalDriveType.Network };
+
+    public async Task<ThumbnailDto?> GetThumbnailAsync(StorageAddress address, CancellationToken cancellationToken)
+    {
+        if (_thumbnailEncoder is null) return null;
+        var provider = _storageRegistry.GetProvider(address.VolumeId);
+        if (!AllowsAutomaticPreview(provider)) return null;
+        var remote = provider.Category == StorageCategory.Nfs;
+        var limit = (remote ? 2 : 8) * 1024 * 1024;
+        await _thumbnailSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var node = await _storageRegistry.GetNodeAsync(address, cancellationToken).ConfigureAwait(false);
+            if (node.Kind != FileKind.Image || node.IsSymlink == true || node.IsJunction == true ||
+                node.SizeBytes <= 0 || node.SizeBytes > limit ||
+                ResolveExtension(node) is not ("jpg" or "jpeg" or "png" or "gif" or "bmp" or "webp"))
+                return null;
+
+            var (buffer, length, truncated) = await ReadBoundedAsync(provider, address, (int)node.SizeBytes, cancellationToken)
+                .ConfigureAwait(false);
+            if (truncated || length != node.SizeBytes) return null;
+
+            // WIC is synchronous: keep decoding off the WebView/UI thread.
+            using var source = new MemoryStream(buffer, 0, length, writable: false);
+            var result = await Task.Run(() => _thumbnailEncoder.Encode(source, 160, cancellationToken), cancellationToken)
+                .ConfigureAwait(false);
+            return result is { Jpeg.Length: > 0 and <= 65536, Width: > 0, Height: > 0 } ? result : null;
+        }
+        finally
+        {
+            _thumbnailSlots.Release();
+        }
     }
 
     public async Task<FilePreviewDto> GetPreviewAsync(
         StorageAddress address,
         int? maxTextBytes = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool inline = false)
     {
         ArgumentNullException.ThrowIfNull(address);
         var provider = _storageRegistry.GetProvider(address.VolumeId);
+        if (inline && !AllowsAutomaticPreview(provider))
+            return new FilePreviewDto { Kind = FilePreviewKind.Unsupported };
         var normalized = provider.Category == StorageCategory.Nfs
             ? StorageAddress.CreatePosix(provider.VolumeId, address.Path)
             : StorageAddress.Create(provider.VolumeId, address.Path);
@@ -58,7 +101,7 @@ public sealed class FilePreviewService
             };
         }
 
-        if (node.Kind == FileKind.Symlink)
+        if (node.Kind == FileKind.Symlink || (inline && (node.IsSymlink == true || node.IsJunction == true)))
         {
             return new FilePreviewDto
             {
@@ -73,6 +116,10 @@ public sealed class FilePreviewService
 
         var ext = ResolveExtension(node);
         var (category, mimeType) = ClassifyPreviewTarget(node.Name, ext);
+        if (inline && category == FilePreviewKind.Image &&
+            (ext == "svg" || node.SizeBytes <= 0 ||
+             node.SizeBytes > (provider.Category == StorageCategory.Nfs ? 8 : 16) * 1024 * 1024))
+            return new FilePreviewDto { Kind = FilePreviewKind.Unsupported };
 
         if (category is FilePreviewKind.Image or FilePreviewKind.Video or FilePreviewKind.Audio)
         {
@@ -110,6 +157,7 @@ public sealed class FilePreviewService
         }
 
         var byteLimit = ClampTextLimit(maxTextBytes);
+        if (inline) byteLimit = Math.Min(byteLimit, 8 * 1024);
         var (buffer, totalRead, truncated) = await ReadBoundedAsync(provider, normalized, byteLimit, cancellationToken)
             .ConfigureAwait(false);
 

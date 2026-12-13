@@ -18,7 +18,7 @@ import {
   formatPosixOctal,
 } from '../utils/format';
 import { isVolumeReadOnly } from '../utils/volumeAccess';
-import { FileIcon } from './FileIcon';
+import { InlinePreview } from './InlinePreview';
 import { Tooltip } from './Tooltip';
 
 interface InspectorPanelProps {
@@ -98,20 +98,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <>
             {/* Preview & Title */}
             <div className="flex flex-col items-center text-center pb-4 border-b border-neutral-200/80 dark:border-white/[0.07]">
-              {singleNode.imageUrl ? (
-                <div className="w-full aspect-16/10 rounded-lg overflow-hidden bg-neutral-200 dark:bg-neutral-800 ring-1 ring-black/10 dark:ring-white/10 mb-3">
-                  <img
-                    src={singleNode.imageUrl}
-                    alt={singleNode.name}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
-                </div>
-              ) : (
-                <div className="my-2">
-                  <FileIcon node={singleNode} size="xl" showThumbnail={false} />
-                </div>
-              )}
+              <InlinePreview node={singleNode} volume={nodeVolume} />
 
               <h3 className="mt-1 text-[13.5px] font-semibold text-neutral-900 dark:text-white break-all">
                 {singleNode.name}
@@ -186,14 +173,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">状态变更</dt>
                     <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
                       {formatDateTime(singleNode.changedAt)}
-                    </dd>
-                  </div>
-                )}
-                {singleNode.imageDimensions && (
-                  <div className="flex justify-between gap-3">
-                    <dt className="text-neutral-500 dark:text-neutral-400 shrink-0">尺寸</dt>
-                    <dd className="text-neutral-800 dark:text-neutral-200 font-mono-tabular text-right">
-                      {singleNode.imageDimensions}
                     </dd>
                   </div>
                 )}

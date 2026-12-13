@@ -41,6 +41,7 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly ILogger<BridgeDispatcher> _logger;
     private readonly ILogger _clientErrorLogger;
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeSearches = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _activePreviews = new();
     private readonly bool _ownsDirectoryWatcherManager;
     private readonly bool _ownsNfsVolumeManager;
     private readonly bool _ownsCloudGatewayService;
@@ -77,7 +78,8 @@ public sealed class BridgeDispatcher : IDisposable
         AppUpdateService? updateService = null,
         CloudVolumeManager? cloudVolumeManager = null,
         IWebLoginBroker? webLoginBroker = null,
-        CloudWebDavGatewayService? cloudGatewayService = null)
+        CloudWebDavGatewayService? cloudGatewayService = null,
+        IThumbnailEncoder? thumbnailEncoder = null)
     {
         _logHost = logHost ?? FilerLogHost.CreateNull();
         _logger = _logHost.CreateLogger<BridgeDispatcher>();
@@ -93,7 +95,7 @@ public sealed class BridgeDispatcher : IDisposable
         _directoryWatcherManager = directoryWatcherManager ?? new LocalDirectoryWatcherManager(_storageRegistry);
         _shellFileOperations = shellFileOperations ?? WindowsShellFileOperations.Instance;
         _streamRegistry = streamRegistry ?? new StreamContentRegistry();
-        _filePreviewService = new FilePreviewService(_storageRegistry, _streamRegistry);
+        _filePreviewService = new FilePreviewService(_storageRegistry, _streamRegistry, thumbnailEncoder);
         _storageSearchService = new StorageSearchService(_storageRegistry);
         _ownsTransferManager = transferManager is null;
         _transferManager = transferManager ?? new TransferManager(_storageRegistry);
@@ -495,7 +497,23 @@ public sealed class BridgeDispatcher : IDisposable
         {
             var request = DeserializeRequiredParams<GetPreviewParams>(parameters, "storage.getPreview");
             var address = CreateAddressForVolume(request.VolumeId, request.Path);
-            return await _filePreviewService.GetPreviewAsync(address, request.MaxTextBytes, ct).ConfigureAwait(false);
+            return await RunPreviewAsync(request.RequestId, ct, token =>
+                _filePreviewService.GetPreviewAsync(address, request.MaxTextBytes, token, request.Inline)).ConfigureAwait(false);
+        });
+
+        Register("storage.getThumbnail", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<GetPreviewParams>(parameters, "storage.getThumbnail");
+            var address = CreateAddressForVolume(request.VolumeId, request.Path);
+            return await RunPreviewAsync(request.RequestId, ct, token =>
+                _filePreviewService.GetThumbnailAsync(address, token)).ConfigureAwait(false);
+        });
+
+        Register("storage.cancelPreview", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<CancelPreviewParams>(parameters, "storage.cancelPreview");
+            var cancelled = CancelPreview(request.RequestId);
+            return Task.FromResult<object?>(new { cancelled });
         });
 
         Register("storage.releasePreview", (parameters, _) =>
@@ -1175,6 +1193,36 @@ public sealed class BridgeDispatcher : IDisposable
     private static string SerializeResponse(RpcResponse response) =>
         JsonSerializer.Serialize(response, BridgeJsonOptions.Default);
 
+    private async Task<T> RunPreviewAsync<T>(Guid? requestId, CancellationToken ct, Func<CancellationToken, Task<T>> action)
+    {
+        if (requestId is not { } id) return await action(ct).ConfigureAwait(false);
+        using var source = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (!_activePreviews.TryAdd(id, source))
+            throw new BridgeException(RpcErrorCodes.InvalidParams, "Duplicate preview request id.");
+        try
+        {
+            return await action(source.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _activePreviews.TryRemove(id, out _);
+        }
+    }
+
+    private bool CancelPreview(Guid id)
+    {
+        if (!_activePreviews.TryGetValue(id, out var source)) return false;
+        try
+        {
+            source.Cancel();
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -1183,6 +1231,7 @@ public sealed class BridgeDispatcher : IDisposable
         }
 
         _disposed = true;
+        foreach (var id in _activePreviews.Keys) CancelPreview(id);
         foreach (var pair in _activeSearches)
         {
             if (_activeSearches.TryRemove(pair.Key, out var cts))
@@ -1244,7 +1293,8 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record DeleteParams(string VolumeId, string? Path, bool? Recursive, bool? UseRecycleBin);
     private sealed record WatchDirectoryParams(string VolumeId, string? Path, string? WatchKey);
     private sealed record UnwatchDirectoryParams(string? WatchKey);
-    private sealed record GetPreviewParams(string VolumeId, string? Path, int? MaxTextBytes);
+    private sealed record GetPreviewParams(string VolumeId, string? Path, int? MaxTextBytes, Guid? RequestId, bool Inline = false);
+    private sealed record CancelPreviewParams(Guid RequestId);
     private sealed record ReleasePreviewParams(string StreamId);
     private sealed record TransferTaskIdParams(string TaskId);
     private sealed record TransferRetryParams(string TaskId, ConflictResolution? ConflictResolution);

@@ -115,6 +115,23 @@ describe('hostBridge', () => {
     unsub2();
   });
 
+  it('cancels the matching inline preview without losing a late stream id', async () => {
+    const client = new HostBridgeClient();
+    let complete!: (result: unknown) => void;
+    const call = vi.spyOn(client, 'call')
+      .mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }))
+      .mockResolvedValueOnce({ cancelled: true });
+    const controller = new AbortController();
+    const address = { volumeId: 'test', path: '/photo.png' };
+    const loading = client.storage.getPreview(address, 8192, controller.signal);
+    const params = call.mock.calls[0][1] as { requestId: string };
+    expect(params).toMatchObject({ ...address, maxTextBytes: 8192, inline: true, requestId: expect.any(String) });
+    controller.abort();
+    expect(call).toHaveBeenLastCalledWith('storage.cancelPreview', { requestId: params.requestId });
+    complete({ kind: 'image', streamId: 'late-stream' });
+    await expect(loading).resolves.toMatchObject({ streamId: 'late-stream' });
+  });
+
   it('rejects WebView2 RPC calls on AbortSignal and timeout', async () => {
     vi.useFakeTimers();
     const listeners = new Set<(evt: { data: unknown }) => void>();

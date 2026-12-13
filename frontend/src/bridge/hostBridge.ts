@@ -18,6 +18,7 @@ import {
   DirectoryWatchResult,
   FileNode,
   FilePreview,
+  FileThumbnail,
   ListDirectoryOptions,
   LogDiagnosticsInfo,
   NfsConnectionStateChangedEvent,
@@ -399,6 +400,27 @@ export class HostBridgeClient {
       this.call<{ dragging: boolean }>('window.startDrag'),
   };
 
+  private async callPreview<T>(
+    method: 'storage.getPreview' | 'storage.getThumbnail',
+    address: StorageAddress,
+    signal: AbortSignal,
+    maxTextBytes?: number
+  ): Promise<T> {
+    signal.throwIfAborted();
+    const requestId = crypto.randomUUID();
+    const cancel = () => {
+      void this.call('storage.cancelPreview', { requestId }).catch(() => {});
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      // Keep the reply listener: if cancellation races with stream registration
+      // the preview owner still needs the returned id in order to release it.
+      return await this.call<T>(method, { ...address, requestId, maxTextBytes, inline: true });
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
+  }
+
   readonly storage = {
     listVolumes: (category?: StorageCategory): Promise<StorageVolume[]> =>
       this.call<StorageVolume[]>('storage.listVolumes', category ? { category } : undefined),
@@ -509,13 +531,18 @@ export class HostBridgeClient {
       ),
     getPreview: (
       address: StorageAddress,
-      maxTextBytes?: number
+      maxTextBytes?: number,
+      signal?: AbortSignal
     ): Promise<FilePreview> =>
-      this.call<FilePreview>('storage.getPreview', {
-        volumeId: address.volumeId,
-        path: address.path,
-        ...(maxTextBytes !== undefined ? { maxTextBytes } : {}),
-      }),
+      signal
+        ? this.callPreview<FilePreview>('storage.getPreview', address, signal, maxTextBytes)
+        : this.call<FilePreview>('storage.getPreview', {
+            volumeId: address.volumeId,
+            path: address.path,
+            ...(maxTextBytes !== undefined ? { maxTextBytes } : {}),
+          }),
+    getThumbnail: (address: StorageAddress, signal: AbortSignal): Promise<FileThumbnail | null> =>
+      this.callPreview('storage.getThumbnail', address, signal),
     releasePreview: (streamId: string): Promise<{ released: boolean }> =>
       this.call<{ released: boolean }>('storage.releasePreview', { streamId }),
     openWithDefaultApp: (
