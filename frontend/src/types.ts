@@ -355,6 +355,7 @@ export interface FileNode {
   changedAt?: string;
   starred?: boolean;
   trashed?: boolean;
+  recycleBinItem?: RecycleBinItem;
   originalParentId?: string | null;
   isHidden?: boolean;
   isReadOnly?: boolean;
@@ -430,6 +431,16 @@ export interface CreateFileOptions {
 export interface DeleteOptions {
   recursive?: boolean;
   useRecycleBin?: boolean;
+}
+
+export interface RecycleBinItem {
+  id: string;
+  name: string;
+  originalPath?: string | null;
+  deletedAtUtc?: string | null;
+  sizeBytes?: number | null;
+  isFolder: boolean;
+  typeName?: string | null;
 }
 
 export interface RecycleBinInfo {

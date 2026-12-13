@@ -27,6 +27,8 @@
   - [ ] 分栏单击目录可在右侧预览并保留父列，双击或按 `Enter` 进入；各列排序一致，权限错误可就地重试，空目录和废纸篓仍有对应操作入口
   - [ ] 成功探测并挂载一台真实 Linux NFSv3 服务端，完成目录浏览、QuickLook 预览、POSIX 权限修改与跨卷复制/移动
   - [ ] 重启应用后 UI 偏好、标签页与已保存 NFS 挂载自动恢复
+  - [ ] 在独立 Windows 测试账号、可用回收站的本地临时目录下运行 PowerShell：`$env:FILER_RUN_WINDOWS_RECYCLE='1'; dotnet test Filer.sln -c Release --filter FullyQualifiedName~WindowsRecycleBin_RestoreAndDiscardOnlyOwnDisposableItems`。该测试只选择自行创建的唯一临时路径，不清空回收站。
+  - [ ] WebView2：将一次性文件及文件夹移入回收站，核对侧边栏计数、原路径、删除时间和大小。测试同名冲突及原目录缺失提示，取消操作后文件不变；多选还原、单条永久删除后与资源管理器一致。仅在回收站内全为一次性测试数据时测试清空与空状态。
   - [ ] 卸载后无残留进程与多余文件
 
 ### 1.3 文档与仓库就绪

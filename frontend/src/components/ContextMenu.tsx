@@ -109,20 +109,22 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     >
       {targetNode ? (
         <>
-          <button
-            type="button"
-            onClick={() => {
-              onOpen(targetNode);
-              onClose();
-            }}
-            className={itemCls}
-          >
-            <span className="flex items-center gap-2">
-              <FolderOpen className="w-3.5 h-3.5" />
-              <span>打开</span>
-            </span>
-            <span className="text-[11px] opacity-60">Enter</span>
-          </button>
+          {!targetNode.recycleBinItem && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpen(targetNode);
+                onClose();
+              }}
+              className={itemCls}
+            >
+              <span className="flex items-center gap-2">
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>打开</span>
+              </span>
+              <span className="text-[11px] opacity-60">Enter</span>
+            </button>
+          )}
 
           {targetNode.kind === 'folder' && !isTrashView && (
             <button
@@ -143,7 +145,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             </button>
           )}
 
-          {targetNode.kind !== 'folder' && (
+          {targetNode.kind !== 'folder' && !targetNode.recycleBinItem && (
             <button
               type="button"
               onClick={() => {

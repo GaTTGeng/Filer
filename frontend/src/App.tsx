@@ -12,6 +12,7 @@ import {
   PersistedPathEntry,
   PersistedTab,
   RecycleBinInfo,
+  RecycleBinItem,
   SavedCloudMount,
   SavedNfsMount,
   SidebarSectionCollapsed,
@@ -230,6 +231,26 @@ function savedCloudToPlaceholderVolume(saved: SavedCloudMount): StorageVolume {
   };
 }
 
+// Synthetic addresses are for selection only. Shell operations receive the
+// opaque ID, never the original path or an address usable by storage.delete.
+function recycleBinNode(item: RecycleBinItem): FileNode {
+  const address = { volumeId: 'system-recycle-bin', path: '/' + item.id };
+  const deleted = item.deletedAtUtc ?? '1970-01-01T00:00:00Z';
+  return {
+    ...address,
+    id: toStorageNodeId(address),
+    parentId: null,
+    name: item.name,
+    kind: item.isFolder ? 'folder' : 'binary',
+    kindLabel: item.typeName || (item.isFolder ? '文件夹' : '文件'),
+    sizeBytes: item.sizeBytes ?? 0,
+    createdAt: deleted,
+    modifiedAt: deleted,
+    trashed: true,
+    recycleBinItem: item,
+  };
+}
+
 export const App: React.FC = () => {
   const isDesktopHost = filerApi.isDesktopHost;
   const isDemoMode = filerApi.isDemoMode;
@@ -244,7 +265,11 @@ export const App: React.FC = () => {
   const starredNodesRef = useRef<Map<string, FileNode>>(starredNodes);
   starredNodesRef.current = starredNodes;
   const [recentNodes, setRecentNodes] = useState<FileNode[]>([]);
-  const [demoTrashNodes, setDemoTrashNodes] = useState<FileNode[]>([]);
+  const [trashNodes, setTrashNodes] = useState<FileNode[]>([]);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [trashError, setTrashError] = useState<string | null>(null);
+  const trashVisible = useRef(false);
+  const trashGeneration = useRef(0);
 
   const [tabs, setTabs] = useState<FinderTab[]>([DEFAULT_INITIAL_TAB]);
   const [activeTabId, setActiveTabId] = useState<string>(DEFAULT_INITIAL_TAB.id);
@@ -410,16 +435,41 @@ export const App: React.FC = () => {
   }, []);
 
   const refreshRecycleBinInfo = useCallback(async () => {
+    const generation = ++trashGeneration.current;
+    const loadItems = isDesktopHost && trashVisible.current;
+    setTrashLoading(loadItems);
+    setTrashError(null);
     try {
       const info = await filerApi.storage.getRecycleBinInfo();
+      if (generation !== trashGeneration.current) return;
       setRecycleBinInfo(info);
       if (isDemoMode) {
-        setDemoTrashNodes(filerApi.storage.listDemoTrash());
+        setTrashNodes(filerApi.storage.listDemoTrash());
+      } else if (loadItems && info.supported) {
+        const entries = await filerApi.storage.listRecycleBinItems();
+        if (generation !== trashGeneration.current) return;
+        const nodes = entries.map(recycleBinNode);
+        setTrashNodes(nodes);
+        setRecycleBinInfo({ ...info, itemCount: entries.length });
+        const valid = new Set(nodes.map((node) => node.id));
+        setTabs((prev) => prev.map((tab) => {
+          if (tab.location.type !== 'trash') return tab;
+          const remaining = tab.selectedAddresses.filter((a) => valid.has(getStorageAddressKey(a)));
+          return remaining.length === tab.selectedAddresses.length ? tab : { ...tab, selectedAddresses: remaining };
+        }));
+      } else if (loadItems) {
+        setTrashNodes([]);
+        setTrashError('当前系统不支持查看回收站明细。');
       }
-    } catch {
-      // Ignore transient errors querying system Recycle Bin.
+    } catch (err) {
+      if (generation === trashGeneration.current && loadItems) {
+        setTrashNodes([]);
+        setTrashError(err instanceof Error ? err.message : '无法读取回收站明细，请刷新或打开系统回收站。');
+      }
+    } finally {
+      if (generation === trashGeneration.current) setTrashLoading(false);
     }
-  }, [isDemoMode]);
+  }, [isDesktopHost, isDemoMode]);
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -1081,6 +1131,8 @@ export const App: React.FC = () => {
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
     [tabs, activeTabId]
   );
+
+  trashVisible.current = activeTab.location.type === 'trash';
 
   // Re-validate persisted favorites/recents paths when user opens those views so externally deleted paths are handled gracefully.
   useEffect(() => {
@@ -1806,7 +1858,7 @@ export const App: React.FC = () => {
     });
   }, [updateActiveTab]);
 
-  // Unified lookup map covering cached directory nodes, search results, recents, starred, and demo trash.
+  // Unified lookup map covering cached directory nodes, search results, recents, starred, and trash.
   const allKnownNodesMap = useMemo(() => {
     const map = new Map<string, FileNode>();
     const put = (n: FileNode) => {
@@ -1815,11 +1867,11 @@ export const App: React.FC = () => {
     };
     for (const n of recentNodes) put(n);
     for (const n of starredNodes.values()) put(n);
-    for (const n of demoTrashNodes) put(n);
+    for (const n of trashNodes) put(n);
     for (const n of files) put(n);
     for (const n of searchResults) put(n);
     return map;
-  }, [files, searchResults, recentNodes, starredNodes, demoTrashNodes]);
+  }, [files, searchResults, recentNodes, starredNodes, trashNodes]);
 
   const handleSelectIds = useCallback(
     (ids: string[]) => {
@@ -1968,7 +2020,7 @@ export const App: React.FC = () => {
     } else if (loc.type === 'favorites') {
       list = Array.from(starredNodes.values());
     } else if (loc.type === 'trash') {
-      list = demoTrashNodes;
+      list = trashNodes;
     } else {
       const folderKey = getStorageAddressKey(loc.address);
       list = files.filter((f) => f.parentId === folderKey && !f.trashed);
@@ -1983,7 +2035,7 @@ export const App: React.FC = () => {
     searchResults,
     recentNodes,
     starredNodes,
-    demoTrashNodes,
+    trashNodes,
     files,
     sortField,
     sortDirection,
@@ -2054,11 +2106,11 @@ export const App: React.FC = () => {
   const trashCount = useMemo(
     () =>
       isDemoMode
-        ? demoTrashNodes.length
+        ? trashNodes.length
         : recycleBinInfo?.supported
           ? recycleBinInfo.itemCount
           : 0,
-    [isDemoMode, demoTrashNodes.length, recycleBinInfo]
+    [isDemoMode, trashNodes.length, recycleBinInfo]
   );
 
   // Transfer popover actions
@@ -2522,7 +2574,7 @@ export const App: React.FC = () => {
   );
 
   const handleCopy = useCallback(() => {
-    if (selectedNodes.length === 0) return;
+    if (selectedNodes.length === 0 || selectedNodes.some((node) => node.trashed)) return;
     setClipboard({
       mode: 'copy',
       items: selectedNodes.map(getNodeAddress),
@@ -2532,7 +2584,7 @@ export const App: React.FC = () => {
   }, [selectedNodes, showToast]);
 
   const handleCut = useCallback(() => {
-    if (selectedNodes.length === 0) return;
+    if (selectedNodes.length === 0 || selectedNodes.some((node) => node.trashed)) return;
     if (selectedReadOnlyVolume) {
       showToast(`存储卷「${selectedReadOnlyVolume.name}」为只读挂载，无法剪切移动`);
       return;
@@ -2760,6 +2812,43 @@ export const App: React.FC = () => {
     [isLocalVolume]
   );
 
+  const confirmRecycleBinItems = useCallback(
+    (ids: string[], restore: boolean) => {
+      const wanted = new Set(ids);
+      const items = trashNodes.filter((n) => wanted.has(n.id) && n.recycleBinItem);
+      if (trashLoading || !ids.length || items.length !== ids.length) {
+        showToast('回收站项目已变化，请刷新后重新选择');
+        return;
+      }
+
+      const shellIds = items.map((n) => n.recycleBinItem!.id);
+      setConfirmDialog({
+        title: restore ? `将 ${items.length} 个项目放回原处？` : `永久删除 ${items.length} 个项目？`,
+        description: restore
+          ? '这些项目将恢复到各自的原位置。遇到同名项目时不会自动覆盖。'
+          : '将从系统回收站永久删除所选项目，此操作无法撤销。',
+        details: items.slice(0, 5).map((n) => n.recycleBinItem!.originalPath || n.name),
+        confirmLabel: restore ? '放回原处' : '永久删除',
+        destructive: !restore,
+        onConfirm: async () => {
+          try {
+            if (restore) await filerApi.storage.restoreRecycleBinItems(shellIds);
+            else await filerApi.storage.deleteRecycleBinItems(shellIds);
+            showToast(restore ? `已还原 ${items.length} 个项目` : `已永久删除 ${items.length} 个项目`);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : '回收站操作未完成，请刷新后重试');
+          } finally {
+            // A Shell batch can be partially completed on cancellation or error.
+            await refreshRecycleBinInfo();
+          }
+        },
+      });
+    },
+    [trashNodes, trashLoading, showToast, refreshRecycleBinInfo]
+  );
+
+  const systemTrashView = !isDemoMode && !isSearching && activeTab.location.type === 'trash';
+
   const executeDeleteNodes = useCallback(
     async (nodes: FileNode[], permanent: boolean) => {
       let deletedCount = 0;
@@ -2915,6 +3004,10 @@ export const App: React.FC = () => {
   );
 
   const handlePermanentDeleteSelected = useCallback(() => {
+    if (systemTrashView || selectedNodes.some((n) => n.recycleBinItem)) {
+      confirmRecycleBinItems(selectedIds, false);
+      return;
+    }
     if (selectedNodes.length === 0) return;
     if (selectedReadOnlyVolume) {
       showToast(`存储卷「${selectedReadOnlyVolume.name}」为只读挂载，无法删除`);
@@ -2929,9 +3022,13 @@ export const App: React.FC = () => {
       destructive: true,
       onConfirm: () => executeDeleteNodes(selectedNodes, true),
     });
-  }, [selectedNodes, selectedReadOnlyVolume, executeDeleteNodes, showToast]);
+  }, [systemTrashView, selectedIds, confirmRecycleBinItems, selectedNodes, selectedReadOnlyVolume, executeDeleteNodes, showToast]);
 
   const handleDeleteSelected = useCallback(() => {
+    if (systemTrashView || selectedNodes.some((n) => n.recycleBinItem)) {
+      confirmRecycleBinItems(selectedIds, false);
+      return;
+    }
     if (selectedNodes.length === 0) return;
     if (selectedReadOnlyVolume) {
       showToast(`存储卷「${selectedReadOnlyVolume.name}」为只读挂载，无法删除`);
@@ -2958,6 +3055,9 @@ export const App: React.FC = () => {
       onConfirm: () => executeDeleteNodes(selectedNodes, true),
     });
   }, [
+    systemTrashView,
+    selectedIds,
+    confirmRecycleBinItems,
     selectedNodes,
     selectedReadOnlyVolume,
     volumeSupportsRecycleBin,
@@ -2969,16 +3069,20 @@ export const App: React.FC = () => {
 
   const handleRestoreFromTrash = useCallback(
     (ids: string[]) => {
-      if (!isDemoMode || ids.length === 0) return;
+      if (!isDemoMode) {
+        confirmRecycleBinItems(ids, true);
+        return;
+      }
+      if (ids.length === 0) return;
       const addresses = ids
         .map((id) => parseStorageNodeId(id))
         .filter((a): a is StorageAddress => Boolean(a));
       filerApi.storage.restoreDemoTrash(addresses);
-      setDemoTrashNodes(filerApi.storage.listDemoTrash());
+      setTrashNodes(filerApi.storage.listDemoTrash());
       void refreshRecycleBinInfo();
       showToast(`已还原 ${addresses.length} 个项目`);
     },
-    [isDemoMode, refreshRecycleBinInfo, showToast]
+    [isDemoMode, confirmRecycleBinItems, refreshRecycleBinInfo, showToast]
   );
 
   const handleEmptyTrash = useCallback(() => {
@@ -2991,12 +3095,13 @@ export const App: React.FC = () => {
         try {
           await filerApi.storage.emptyRecycleBin();
           if (isDemoMode) {
-            setDemoTrashNodes([]);
+            setTrashNodes([]);
           }
-          await refreshRecycleBinInfo();
           showToast('已清空废纸篓');
         } catch (err: unknown) {
           showToast(err instanceof Error ? err.message : '清空废纸篓失败');
+        } finally {
+          await refreshRecycleBinInfo();
         }
       },
     });
@@ -3802,6 +3907,7 @@ export const App: React.FC = () => {
         if (selectedIds.length > 0) {
           e.preventDefault();
           const first = allKnownNodesMap.get(selectedIds[0]);
+          if (first?.recycleBinItem) return;
           if (first) recordRecentNode(first);
           setQuickLookId(selectedIds[0]);
         }
@@ -4047,6 +4153,7 @@ export const App: React.FC = () => {
             onQuickLook={() => {
               if (selectedIds[0]) {
                 const first = allKnownNodesMap.get(selectedIds[0]);
+                if (first?.recycleBinItem) return;
                 if (first) recordRecentNode(first);
                 setQuickLookId(selectedIds[0]);
               }
@@ -4127,6 +4234,9 @@ export const App: React.FC = () => {
               onCancelRename={() => setRenamingId(null)}
               onNewFolder={handleNewFolder}
               onRestoreFromTrash={handleRestoreFromTrash}
+              onDeleteFromTrash={handlePermanentDeleteSelected}
+              trashLoading={trashLoading}
+              trashError={trashError}
               onEmptyTrash={handleEmptyTrash}
               recycleBinInfo={recycleBinInfo}
               onOpenSystemRecycleBin={handleOpenSystemRecycleBin}
