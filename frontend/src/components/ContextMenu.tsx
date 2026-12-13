@@ -89,7 +89,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       }
     };
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key !== 'Escape') return;
+      // Consume this before the window's selection handler runs.
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
     };
     document.addEventListener('mousedown', handleOutside);
     document.addEventListener('keydown', handleEsc);

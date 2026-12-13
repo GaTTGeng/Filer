@@ -46,6 +46,7 @@ import {
   isPosixVolume,
 } from '../utils/storagePath';
 import { FileIcon } from './FileIcon';
+import { useFileSelection, type FileSelectionHandle } from './useFileSelection';
 import { InlinePreview } from './InlinePreview';
 import { compareFiles } from '../utils/fileSort';
 
@@ -77,6 +78,7 @@ interface FileViewsProps {
   onClearSearch?: () => void;
   onEnterDemoMode?: () => void;
   onSelect: (ids: string[]) => void;
+  selectionRef?: React.Ref<FileSelectionHandle>;
   onOpenNode: (node: FileNode) => void;
   onNavigateFolder: (address: StorageAddress) => void;
   isDemoMode?: boolean;
@@ -145,7 +147,8 @@ export const FileViews: React.FC<FileViewsProps> = ({
   onGoParent,
   onClearSearch,
   onEnterDemoMode,
-  onSelect,
+  onSelect: commitSelection,
+  selectionRef,
   onOpenNode,
   onNavigateFolder,
   isDemoMode,
@@ -196,8 +199,14 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
   // Rubber-band marquee selection state
   const [marqueeBox, setMarqueeBox] = useState<MarqueeBox | null>(null);
-  const marqueeContainerRef = useRef<HTMLDivElement>(null);
+  const selectedSet = React.useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selection = useFileSelection(viewMode, selectedIds, commitSelection);
+  React.useImperativeHandle(selectionRef, () => selection);
+  const { root: selectionRoot, click: handleRowClick, select: onSelect } = selection;
+  const [marqueeColumn, setMarqueeColumn] = useState<string | null>(null);
   const suppressNextClickRef = useRef(false);
+  const marqueeCleanup = useRef<(() => void) | null>(null);
+  useEffect(() => () => marqueeCleanup.current?.(), []);
 
   const renameInputRef = useRef<HTMLInputElement>(null);
   const columnsContainerRef = useRef<HTMLDivElement>(null);
@@ -229,7 +238,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
   useEffect(() => {
     if (viewMode === 'columns' && columnsContainerRef.current) {
-      columnsContainerRef.current.scrollTo({
+      columnsContainerRef.current.scrollTo?.({
         left: columnsContainerRef.current.scrollWidth,
         behavior: 'smooth',
       });
@@ -273,7 +282,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   };
 
   // Start rubber-band marquee selection on canvas mousedown
-  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>, adjacent?: StorageAddress | null) => {
     if (e.button !== 0 || renamingId) return;
     const target = e.target as HTMLElement;
     // Do not start marquee when pressing directly on a file item, header, input, or button
@@ -286,19 +295,22 @@ export const FileViews: React.FC<FileViewsProps> = ({
       return;
     }
 
-    const container = marqueeContainerRef.current;
-    if (!container) return;
+    marqueeCleanup.current?.();
+    const container = e.currentTarget;
+    setMarqueeColumn(container.dataset.columnId ?? null);
 
     const startClientX = e.clientX;
     const startClientY = e.clientY;
     const additive = e.ctrlKey || e.metaKey || e.shiftKey;
-    const initialSelection = additive ? [...selectedIds] : [];
+    const initialSelection = additive && !adjacent ? [...selectedIds] : [];
     let hasMoved = false;
 
     const handleMouseMove = (moveEvt: MouseEvent) => {
       const dx = moveEvt.clientX - startClientX;
       const dy = moveEvt.clientY - startClientY;
       if (!hasMoved && Math.hypot(dx, dy) < 4) return;
+      if (!container.isConnected) return;
+      if (!hasMoved && adjacent) onNavigateFolder(adjacent);
       hasMoved = true;
 
       const rect = container.getBoundingClientRect();
@@ -343,8 +355,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
     };
 
     const handleMouseUp = () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
+      marqueeCleanup.current?.();
       setMarqueeBox(null);
       if (hasMoved) {
         suppressNextClickRef.current = true;
@@ -356,6 +367,13 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
+    window.addEventListener('blur', handleMouseUp);
+    marqueeCleanup.current = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('blur', handleMouseUp);
+      marqueeCleanup.current = null;
+    };
   };
 
   const handleCanvasClick = () => {
@@ -390,32 +408,30 @@ export const FileViews: React.FC<FileViewsProps> = ({
     onDragEndIds();
   };
 
-  const handleRowClick = (e: React.MouseEvent, node: FileNode) => {
+  // A collapse, filter or view switch must not leave hidden rows targeted
+  // by a subsequent context action or file shortcut.
+  React.useLayoutEffect(() => {
+    if (!selectedIds.length || loading || trashLoading || error || renamingId) return;
+    const visible = new Set(Array.from(
+      selectionRoot.current?.querySelectorAll<HTMLElement>('[data-file-id]') ?? [],
+      (row) => row.dataset.fileId
+    ));
+    const next = selectedIds.filter((id) => visible.has(id));
+    if (next.length !== selectedIds.length) commitSelection(next);
+  }, [
+    items, allFiles, viewMode, expandedFolderIds, loading, trashLoading,
+    error, renamingId, selectedIds, selectionRoot, commitSelection,
+  ]);
+
+  const openItemMenu = (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
-    if (e.ctrlKey || e.metaKey) {
-      if (selectedIds.includes(node.id)) {
-        onSelect(selectedIds.filter((id) => id !== node.id));
-      } else {
-        onSelect([...selectedIds, node.id]);
-      }
-    } else if (e.shiftKey && selectedIds.length > 0) {
-      const lastId = selectedIds[selectedIds.length - 1];
-      const idxA = items.findIndex((i) => i.id === lastId);
-      const idxB = items.findIndex((i) => i.id === node.id);
-      if (idxA !== -1 && idxB !== -1) {
-        const [start, end] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
-        onSelect(items.slice(start, end + 1).map((i) => i.id));
-      } else {
-        onSelect([node.id]);
-      }
-    } else {
-      onSelect([node.id]);
-    }
+    if (!selectedSet.has(id)) onSelect([id]);
+    onContextMenu(e, id);
   };
 
   const handleDragStart = (e: React.DragEvent, node: FileNode) => {
-    const ids = selectedIds.includes(node.id) ? selectedIds : [node.id];
-    if (!selectedIds.includes(node.id)) {
+    const ids = selectedSet.has(node.id) ? selectedIds : [node.id];
+    if (!selectedSet.has(node.id)) {
       onSelect(ids);
     }
     e.dataTransfer.setData('application/x-findawin-ids', JSON.stringify(ids));
@@ -462,6 +478,10 @@ export const FileViews: React.FC<FileViewsProps> = ({
     />
   );
 
+  const marquee = marqueeBox && (
+    <div style={marqueeBox} className="absolute z-20 pointer-events-none bg-[#007AFF]/14 border border-[#007AFF]/70 rounded-[3px]" />
+  );
+
   // Subtle floating hint when dragging onto the current directory canvas
   const CanvasDropIndicator =
     dragOverCanvas && !dragOverFolderId && currentFolderName ? (
@@ -475,7 +495,6 @@ export const FileViews: React.FC<FileViewsProps> = ({
   if (isTrashView && !isDemoMode) {
     const count = recycleBinInfo?.itemCount ?? 0;
     const button = 'px-2.5 py-1.5 rounded-md hover:bg-black/[0.06] dark:hover:bg-white/10 disabled:opacity-40 disabled:pointer-events-none cursor-pointer';
-    const selectedSet = new Set(selectedIds);
     const selectionDisabled = Boolean(trashLoading || trashError || !selectedSet.size);
     return (
       <section className="flex-1 min-w-0 flex flex-col text-neutral-800 dark:text-neutral-100" aria-busy={trashLoading}>
@@ -505,7 +524,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
             {trashLoading ? <Loader2 className="animate-spin" /> : <><Trash2 className="w-10 h-10" />废纸篓是空的</>}
           </div>
         ) : (
-          <div className="flex-1 overflow-auto" onClick={() => onSelect([])}>
+          <div ref={selectionRoot} className="flex-1 overflow-auto" onClick={handleCanvasClick}>
             <table className="w-full min-w-[660px] table-fixed text-left text-[12.5px]">
               <thead className="sticky top-0 bg-neutral-100 dark:bg-[#242529] text-neutral-500 dark:text-neutral-400">
                 <tr>
@@ -522,7 +541,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                   const entry = node.recycleBinItem!;
                   const selected = selectedSet.has(node.id);
                   return (
-                    <tr key={node.id} data-file-item="true" aria-selected={selected}
+                    <tr key={node.id} data-file-item="true" data-file-id={node.id} tabIndex={-1} aria-selected={selected}
                       className={selected ? 'bg-blue-500/15' : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.05]'}
                       onClick={(e) => handleRowClick(e, node)}
                       onContextMenu={(e) => {
@@ -909,7 +928,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
     };
 
     const renderListRow = (node: FileNode, depth = 0) => {
-      const selected = selectedIds.includes(node.id);
+      const selected = selectedSet.has(node.id);
       const isExpanded = !!expandedFolderIds[node.id];
       const vol = volumes.find((v) => v.id === node.volumeId);
       const folderAddress = getNodeAddress(node);
@@ -941,6 +960,8 @@ export const FileViews: React.FC<FileViewsProps> = ({
         <React.Fragment key={node.id}>
           <tr
             data-file-id={node.id}
+            tabIndex={-1}
+            aria-selected={selected}
             draggable={!isTrashView && renamingId !== node.id}
             onDragStart={(e) => handleDragStart(e, node)}
             onDragEnd={handleDragEnd}
@@ -972,11 +993,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
               e.stopPropagation();
               onOpenNode(node);
             }}
-            onContextMenu={(e) => {
-              e.stopPropagation();
-              if (!selectedIds.includes(node.id)) onSelect([node.id]);
-              onContextMenu(e, node.id);
-            }}
+            onContextMenu={(e) => openItemMenu(e, node.id)}
             className={`h-[36px] text-[13px] transition-colors cursor-default select-none ${
               isDragOver
                 ? 'bg-[#007AFF]/18 ring-1 ring-inset ring-[#007AFF]'
@@ -1164,7 +1181,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
       <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
         {TrashBanner}
         <div
-          ref={marqueeContainerRef}
+          ref={selectionRoot}
           onMouseDown={handleCanvasMouseDown}
           onClick={handleCanvasClick}
           onContextMenu={(e) => onContextMenu(e, null)}
@@ -1235,18 +1252,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
             <tbody>{items.map((node) => renderListRow(node, 0))}</tbody>
           </table>
 
-          {/* Rubber-band Marquee Selection Rectangle */}
-          {marqueeBox && (
-            <div
-              style={{
-                left: marqueeBox.left,
-                top: marqueeBox.top,
-                width: marqueeBox.width,
-                height: marqueeBox.height,
-              }}
-              className="absolute z-20 pointer-events-none bg-[#007AFF]/14 border border-[#007AFF]/70 rounded-[3px]"
-            />
-          )}
+          {marquee}
           {CanvasDropIndicator}
         </div>
       </div>
@@ -1259,7 +1265,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
       <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
         {TrashBanner}
         <div
-          ref={marqueeContainerRef}
+          ref={selectionRoot}
           onMouseDown={handleCanvasMouseDown}
           onClick={handleCanvasClick}
           onContextMenu={(e) => onContextMenu(e, null)}
@@ -1272,14 +1278,17 @@ export const FileViews: React.FC<FileViewsProps> = ({
               : ''
           }`}
         >
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3">
+          <div role="listbox" aria-label="图标" aria-multiselectable="true" className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3">
             {items.map((node) => {
-              const selected = selectedIds.includes(node.id);
+              const selected = selectedSet.has(node.id);
               const isDragOver = dragOverFolderId === node.id;
               return (
                 <div
                   key={node.id}
                   data-file-id={node.id}
+                  tabIndex={-1}
+                  role="option"
+                  aria-selected={selected}
                   draggable={!isTrashView && renamingId !== node.id}
                   onDragStart={(e) => handleDragStart(e, node)}
                   onDragEnd={handleDragEnd}
@@ -1311,11 +1320,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                     e.stopPropagation();
                     onOpenNode(node);
                   }}
-                  onContextMenu={(e) => {
-                    e.stopPropagation();
-                    if (!selectedIds.includes(node.id)) onSelect([node.id]);
-                    onContextMenu(e, node.id);
-                  }}
+                  onContextMenu={(e) => openItemMenu(e, node.id)}
                   className={`group flex flex-col items-center p-3 rounded-[10px] transition-colors cursor-default select-none ${
                     isDragOver
                       ? 'bg-[#007AFF]/15 ring-1 ring-[#007AFF]'
@@ -1352,18 +1357,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
             })}
           </div>
 
-          {/* Rubber-band Marquee Selection Rectangle */}
-          {marqueeBox && (
-            <div
-              style={{
-                left: marqueeBox.left,
-                top: marqueeBox.top,
-                width: marqueeBox.width,
-                height: marqueeBox.height,
-              }}
-              className="absolute z-20 pointer-events-none bg-[#007AFF]/14 border border-[#007AFF]/70 rounded-[3px]"
-            />
-          )}
+          {marquee}
           {CanvasDropIndicator}
         </div>
       </div>
@@ -1450,15 +1444,20 @@ export const FileViews: React.FC<FileViewsProps> = ({
               expandedFolderLoading?.[col.id] ||
               (!columnError && loadedFolderKeys && !loadedFolderKeys[col.id])
             );
-            const selectEntry = (entry: FileNode) => {
-              // A click in an adjacent column promotes its container, not the
-              // selected folder, so that the next preview keeps its parent visible.
-              if (adjacentAddress) onNavigateFolder(adjacentAddress);
-              onSelect([entry.id]);
-            };
             return (
               <div
                 key={`${col.id}-${colIdx}`}
+                data-column-id={col.id}
+                ref={adjacentAddress ? undefined : selectionRoot}
+                onMouseDown={(e) => handleCanvasMouseDown(e, adjacentAddress)}
+                onClick={(e) => {
+                  if (!(e.target as Element).closest('button')) handleCanvasClick();
+                }}
+                onContextMenu={(e) => {
+                  e.stopPropagation();
+                  if (adjacentAddress) onNavigateFolder(adjacentAddress);
+                  onContextMenu(e, null);
+                }}
                 onDragOver={(e) => {
                   if (!col.address || isTrashView) return;
                   e.preventDefault();
@@ -1480,12 +1479,13 @@ export const FileViews: React.FC<FileViewsProps> = ({
                   if (ids.length > 0) onDropOnFolder(col.address, ids);
                   onDragEndIds();
                 }}
-                className={`w-[248px] shrink-0 h-full overflow-y-auto py-1.5 px-1.5 transition-colors ${
+                className={`relative w-[248px] shrink-0 h-full overflow-y-auto py-1.5 px-1.5 transition-colors ${
                   isColDragOver && !dragOverFolderId
                     ? 'bg-[#007AFF]/[0.05] ring-2 ring-inset ring-[#007AFF]/45'
                     : 'bg-white dark:bg-[#141517]'
                 }`}
               >
+                {marqueeColumn === col.id && marquee}
                 {columnLoading ? (
                   <div role="status" className="flex items-center justify-center gap-2 p-4 text-[12px] text-neutral-500 dark:text-neutral-400">
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1511,15 +1511,18 @@ export const FileViews: React.FC<FileViewsProps> = ({
                     空文件夹
                   </div>
                 ) : (
-                  <div className="space-y-0.5 pb-16">
+                  <div role="listbox" aria-label="分栏" aria-multiselectable="true" className="space-y-0.5 pb-16">
                     {col.entries.map((entry) => {
                       const isActive = col.activeId === entry.id;
-                      const isPrimarySelected = selectedIds.includes(entry.id);
+                      const isPrimarySelected = selectedSet.has(entry.id);
                       const isEntryDragOver = dragOverFolderId === entry.id;
                       return (
                         <div
                           key={entry.id}
                           data-file-id={entry.id}
+                          tabIndex={-1}
+                          role="option"
+                          aria-selected={isPrimarySelected}
                           draggable={!isTrashView && renamingId !== entry.id}
                           onDragStart={(e) => handleDragStart(e, entry)}
                           onDragEnd={handleDragEnd}
@@ -1548,10 +1551,16 @@ export const FileViews: React.FC<FileViewsProps> = ({
                           }}
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (isSearching && entry.kind === 'folder' && activeLocation.type === 'folder') {
+                            if (adjacentAddress) {
+                              // Promote only the containing directory. Never combine
+                              // entries from an ancestor with the active selection.
+                              onNavigateFolder(adjacentAddress);
+                              onSelect([entry.id]);
+                            } else if (isSearching && entry.kind === 'folder' && activeLocation.type === 'folder' &&
+                              !e.ctrlKey && !e.metaKey && !e.shiftKey) {
                               onNavigateFolder(getNodeAddress(entry));
                             } else {
-                              selectEntry(entry);
+                              handleRowClick(e, entry);
                             }
                           }}
                           onDoubleClick={(e) => {
@@ -1559,9 +1568,8 @@ export const FileViews: React.FC<FileViewsProps> = ({
                             onOpenNode(entry);
                           }}
                           onContextMenu={(e) => {
-                            e.stopPropagation();
-                            selectEntry(entry);
-                            onContextMenu(e, entry.id);
+                            if (adjacentAddress) onNavigateFolder(adjacentAddress);
+                            openItemMenu(e, entry.id);
                           }}
                           className={`flex items-center gap-2 px-2 py-[6px] rounded-[6px] text-[13px] transition-colors cursor-default select-none ${
                             isEntryDragOver
@@ -1657,7 +1665,9 @@ export const FileViews: React.FC<FileViewsProps> = ({
   }
 
   // ================= 4. GALLERY VIEW =================
-  const activeGalleryNode = items.find((i) => i.id === selectedIds[0]) ?? items[0];
+  const isPreviewContent = (target: EventTarget) =>
+    target instanceof Element && target.closest('figure, pre, audio, video, img, svg, h2, input');
+  const activeGalleryNode = items.find((i) => i.id === selection.focus) ?? items[0];
 
   return (
     <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
@@ -1671,7 +1681,16 @@ export const FileViews: React.FC<FileViewsProps> = ({
             ? 'bg-[#007AFF]/[0.04] ring-2 ring-inset ring-[#007AFF]/45'
             : 'bg-[#F8F9FA] dark:bg-[#111214]'
         }`}
-        onContextMenu={(e) => onContextMenu(e, activeGalleryNode?.id ?? null)}
+        onClick={(e) => {
+          if (!isPreviewContent(e.target)) handleCanvasClick();
+        }}
+        onContextMenu={(e) => {
+          if (activeGalleryNode && isPreviewContent(e.target)) {
+            openItemMenu(e, activeGalleryNode.id);
+          } else {
+            onContextMenu(e, null);
+          }
+        }}
       >
         {activeGalleryNode && (
           <div className="w-full max-w-3xl h-full min-w-0 flex flex-col items-center justify-center">
@@ -1721,28 +1740,47 @@ export const FileViews: React.FC<FileViewsProps> = ({
       </div>
 
       {/* Bottom Filmstrip */}
-      <div className="h-[112px] shrink-0 px-4 py-2.5 bg-white dark:bg-[#18191D] border-t border-neutral-200/90 dark:border-white/[0.08] flex items-center gap-2.5 overflow-x-auto">
+      <div ref={selectionRoot} onClick={handleCanvasClick} onContextMenu={(e) => onContextMenu(e, null)}
+        className="h-[112px] shrink-0 px-4 py-2.5 bg-white dark:bg-[#18191D] border-t border-neutral-200/90 dark:border-white/[0.08] flex items-center gap-2.5 overflow-x-auto">
         {items.map((node) => {
-          const isCurrent = activeGalleryNode?.id === node.id;
+          const selected = selectedSet.has(node.id);
+          const dropTarget = node.kind === 'folder' && !isTrashView &&
+            draggingIds.length > 0 && !draggingIds.includes(node.id);
           return (
             <button
               key={node.id}
               type="button"
               data-file-item="true"
+              data-file-id={node.id}
+              aria-pressed={selected}
               draggable={!isTrashView && renamingId !== node.id}
               onDragStart={(e) => handleDragStart(e, node)}
               onDragEnd={handleDragEnd}
-              onClick={() => onSelect([node.id])}
-              onDoubleClick={() => onOpenNode(node)}
-              onContextMenu={(e) => {
-                e.stopPropagation();
-                onSelect([node.id]);
-                onContextMenu(e, node.id);
+              onDragOver={(e) => {
+                if (!dropTarget) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                setDragOverFolderId(node.id);
               }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOverFolderId(null);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                if (!dropTarget) return;
+                // Only transfer files from this window's current drag.
+                onDropOnFolder(getNodeAddress(node), draggingIds);
+                handleDragEnd();
+              }}
+              onClick={(e) => handleRowClick(e, node)}
+              onDoubleClick={() => onOpenNode(node)}
+              onContextMenu={(e) => openItemMenu(e, node.id)}
               className={`w-[96px] h-[88px] shrink-0 rounded-[9px] p-2 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                isCurrent
-                  ? 'bg-[#007AFF]/12 ring-2 ring-[#007AFF] dark:ring-[#0A84FF]'
-                  : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+                dragOverFolderId === node.id
+                  ? 'bg-[#007AFF]/20 ring-2 ring-inset ring-[#007AFF]'
+                  : selected
+                    ? 'bg-[#007AFF]/12 ring-2 ring-[#007AFF] dark:ring-[#0A84FF]'
+                    : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
               }`}
             >
               <div className="h-11 flex items-center justify-center">

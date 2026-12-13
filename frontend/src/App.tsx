@@ -33,6 +33,7 @@ import { formatAddress, parseAddress } from './utils/addressBar';
 import { Sidebar } from './components/Sidebar';
 import { WindowHeader } from './components/WindowHeader';
 import { FileViews } from './components/FileViews';
+import type { FileSelectionHandle } from './components/useFileSelection';
 import { compareFiles } from './utils/fileSort';
 import { InspectorPanel } from './components/InspectorPanel';
 import { QuickLookModal } from './components/QuickLookModal';
@@ -2891,8 +2892,17 @@ export const App: React.FC = () => {
       // A refresh during a batch must not turn a recycle request into an
       // unconfirmed permanent delete. The provider rejects stale requests.
       const useRecycleBin = !permanent;
+      // A visible range can include an expanded folder and its descendants.
+      // Submit each recursive root only once, even if the parent request fails.
+      const folders = new Set(nodes.filter((node) => node.kind === 'folder').map((node) => node.id));
       for (const node of nodes) {
         const addr = getNodeAddress(node);
+        const posix = isNfsVolume(addr.volumeId);
+        let parent = getParentStoragePath(addr.path, posix);
+        while (parent !== null && !folders.has(getStorageAddressKey({ ...addr, path: parent }, posix))) {
+          parent = getParentStoragePath(parent, posix);
+        }
+        if (parent !== null) continue;
         try {
           await filerApi.storage.delete(addr, {
             recursive: true,
@@ -3932,21 +3942,65 @@ export const App: React.FC = () => {
 
   const quickLookNode = quickLookId ? allKnownNodesMap.get(quickLookId) ?? null : null;
 
+  const selectionRef = useRef<FileSelectionHandle>(null);
+
+  // Use the latest directory, history and rendered rows, including changes
+  // between repeats of a held arrow key.
+  const handleNavigationKey = React.useEffectEvent((e: KeyboardEvent) => {
+    const selection = selectionRef.current;
+    if (!selection) return false;
+    const command = (e.ctrlKey || e.metaKey) && !e.altKey;
+    const plain = !command && !e.altKey;
+    const key = e.key.toLowerCase();
+    const unshifted = !e.shiftKey;
+    const alt = e.altKey && !e.ctrlKey && !e.metaKey && unshifted;
+    const parent = (restoreSelection = false) => {
+      if (!activeParentAddress || activeTab.location.type !== 'folder') return;
+      navigateTo({ type: 'folder', address: activeParentAddress });
+      if (restoreSelection) selection.select([getStorageAddressKey(activeTab.location.address)]);
+    };
+
+    if (command && unshifted && key === 'w') {
+      if (!e.repeat) handleCloseTab(activeTab.id);
+    } else if (alt && e.key === 'ArrowLeft') {
+      handleGoBack();
+    } else if (alt && e.key === 'ArrowRight') {
+      handleGoForward();
+    } else if ((plain && unshifted && e.key === 'Backspace') || (alt && e.key === 'ArrowUp')) {
+      parent();
+    } else if (unshifted && ((plain && e.key === 'F5') || (command && key === 'r'))) {
+      if (!e.repeat) handleRetryActiveView();
+    } else if (command && e.shiftKey && key === 'n') {
+      if (!e.repeat && canCreateFolderInActiveDir && !isSearching && !activeLoading && !activeError) {
+        handleNewFolder();
+      }
+    } else if (plain && unshifted && e.key === 'Escape') {
+      selection.select([]);
+    } else if (command && unshifted && key === 'a') {
+      // Direct entries only: never select a parent and its cached descendants.
+      if (selection.root.current) selection.select(displayedItems.map((node) => node.id));
+    } else if (plain && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+      const columns = unshifted && showDirectoryColumns && selection.root.current;
+      const folder = columns && selectedIds.length === 1 && selectedColumnFolder;
+      if (columns && e.key === 'ArrowLeft' && activeParentAddress) parent(true);
+      else if (folder && e.key === 'ArrowRight') handleOpenNode(folder);
+      else selection.move(e.key, e.shiftKey);
+    } else {
+      return false;
+    }
+    e.preventDefault();
+    return true;
+  });
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Leave native selection, clipboard and player shortcuts to the preview.
-      if (quickLookNode) return;
+      if (e.defaultPrevented || e.isComposing || quickLookNode || mountModalOpen ||
+        confirmDialog || conflictPrompt || updateModalOpen || contextMenu || transferPopoverOpen) return;
 
-      const target = e.target as HTMLElement | null;
-      const inInput =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
-
-      if (mountModalOpen || confirmDialog || conflictPrompt || updateModalOpen || e.isComposing) return;
+      const target = e.target instanceof Element ? e.target : document.activeElement;
+      const inInput = target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], video, audio');
       if (
         !renamingId && !e.shiftKey &&
         ((e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'l') ||
@@ -3958,29 +4012,23 @@ export const App: React.FC = () => {
         setAddressEditing(true);
         return;
       }
-      if (inInput || addressEditing) return;
+      if (inInput || addressEditing || renamingId) return;
 
-      const onFileItem = Boolean(
-        typeof target?.closest === 'function' && target.closest('[data-file-item="true"]')
-      );
-      const onInteractiveControl = Boolean(
-        !onFileItem &&
-          typeof target?.closest === 'function' &&
-          target.closest('button, a, [role="button"], [role="tab"], [role="menuitem"]')
-      );
+      const onInteractiveControl = !target?.closest('[data-file-item="true"]') &&
+        target?.closest('button, a, [role="button"], [role="tab"], [role="menuitem"]');
+      const fileKey = ['Delete', 'F2', 'Enter', ' '].includes(e.key);
+      if (onInteractiveControl && (fileKey || (!e.altKey && (e.key.startsWith('Arrow') || e.key === 'Backspace')))) return;
+      if (handleNavigationKey(e)) return;
+      const clipboardKey = (e.ctrlKey || e.metaKey) && ['c', 'x'].includes(e.key.toLowerCase());
+      if ((fileKey || clipboardKey) && selectedIds.length && !selectionRef.current?.isVisible()) return;
 
-      if (
-        e.key === 'Enter' &&
-        !onInteractiveControl &&
-        !renamingId &&
-        selectedIds.length === 1
-      ) {
+      if (e.key === 'Enter' && selectedIds.length === 1) {
         const targetNode = allKnownNodesMap.get(selectedIds[0]);
         if (targetNode) {
           e.preventDefault();
           handleOpenNode(targetNode);
         }
-      } else if (e.key === ' ' && !onInteractiveControl) {
+      } else if (e.key === ' ') {
         if (selectedIds.length > 0) {
           e.preventDefault();
           const first = allKnownNodesMap.get(selectedIds[0]);
@@ -3992,6 +4040,7 @@ export const App: React.FC = () => {
         e.preventDefault();
         handleStartRename(selectedIds[0]);
       } else if (e.key === 'Delete' && selectedIds.length > 0) {
+        if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || draggingIds.length) return;
         e.preventDefault();
         if (e.shiftKey) {
           handlePermanentDeleteSelected();
@@ -4034,6 +4083,9 @@ export const App: React.FC = () => {
     selectedIds,
     allKnownNodesMap,
     quickLookNode,
+    contextMenu,
+    transferPopoverOpen,
+    draggingIds,
     addressEditing,
     updateModalOpen,
     renamingId,
@@ -4332,6 +4384,7 @@ export const App: React.FC = () => {
               }}
               onEnterDemoMode={handleEnterDemoMode}
               onSelect={handleSelectIds}
+              selectionRef={selectionRef}
               onOpenNode={handleOpenNode}
               onNavigateFolder={(address) => navigateTo({ type: 'folder', address })}
               isDemoMode={isDemoMode}
