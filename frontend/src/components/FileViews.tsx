@@ -46,6 +46,7 @@ import {
   isPosixVolume,
 } from '../utils/storagePath';
 import { FileIcon } from './FileIcon';
+import { compareFiles } from '../utils/fileSort';
 
 interface FileViewsProps {
   viewMode: ViewMode;
@@ -641,7 +642,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   }
 
   // 3. Empty state (also accepts drops directly into current directory!)
-  if (items.length === 0 && viewMode !== 'columns') {
+  if (items.length === 0) {
     const isRecents = !isSearching && activeLocation.type === 'recents';
     const isFavorites = !isSearching && activeLocation.type === 'favorites';
 
@@ -1292,6 +1293,9 @@ export const FileViews: React.FC<FileViewsProps> = ({
     const columns: ColumnSpec[] = [];
 
     if (activeLocation.type === 'folder' && !isSearching) {
+      const compare = compareFiles(sortField, sortDirection);
+      const childrenOf = (parentId: string) =>
+        allFiles.filter((f) => f.parentId === parentId && !f.trashed).sort(compare);
       const addr = activeLocation.address;
       const preserveBackslashes = isVolumePosix(addr.volumeId);
       const segments = getStoragePathSegments(addr.path, preserveBackslashes);
@@ -1309,33 +1313,20 @@ export const FileViews: React.FC<FileViewsProps> = ({
             ? getStorageAddressKey(chainAddresses[idx + 1], preserveBackslashes)
             : null;
         const isLastCol = idx === chainAddresses.length - 1;
-        const children = isLastCol
-          ? items
-          : allFiles
-              .filter((f) => f.parentId === colKey && !f.trashed)
-              .sort((a, b) => {
-                if (a.kind === 'folder' && b.kind !== 'folder') return -1;
-                if (a.kind !== 'folder' && b.kind === 'folder') return 1;
-                return a.name.localeCompare(b.name, 'zh-CN');
-              });
-
         columns.push({
           id: colKey,
           address: colAddr,
-          entries: children,
+          entries: isLastCol ? items : childrenOf(colKey),
           activeId: isLastCol ? selectedIds[0] ?? null : nextColKey,
         });
       });
 
-      const selNode = allFiles.find((f) => f.id === selectedIds[0]);
-      if (selNode && selNode.kind === 'folder' && selNode.parentId === activeFolderKey) {
-        const subChildren = allFiles
-          .filter((f) => f.parentId === selNode.id && !f.trashed)
-          .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+      const selNode = selectedIds.length === 1 ? items.find((f) => f.id === selectedIds[0]) : undefined;
+      if (selNode?.kind === 'folder') {
         columns.push({
           id: selNode.id,
           address: getNodeAddress(selNode),
-          entries: subChildren,
+          entries: childrenOf(selNode.id),
           activeId: null,
         });
       }
@@ -1364,6 +1355,18 @@ export const FileViews: React.FC<FileViewsProps> = ({
         >
           {columns.map((col, colIdx) => {
             const isColDragOver = col.address !== null && dragOverColumnId === col.id;
+            const adjacentAddress = col.id !== activeFolderKey ? col.address : null;
+            const columnError = adjacentAddress ? expandedFolderErrors?.[col.id] : undefined;
+            const columnLoading = adjacentAddress && (
+              expandedFolderLoading?.[col.id] ||
+              (!columnError && loadedFolderKeys && !loadedFolderKeys[col.id])
+            );
+            const selectEntry = (entry: FileNode) => {
+              // A click in an adjacent column promotes its container, not the
+              // selected folder, so that the next preview keeps its parent visible.
+              if (adjacentAddress) onNavigateFolder(adjacentAddress);
+              onSelect([entry.id]);
+            };
             return (
               <div
                 key={`${col.id}-${colIdx}`}
@@ -1394,7 +1397,27 @@ export const FileViews: React.FC<FileViewsProps> = ({
                     : 'bg-white dark:bg-[#141517]'
                 }`}
               >
-                {col.entries.length === 0 ? (
+                {columnLoading ? (
+                  <div role="status" className="flex items-center justify-center gap-2 p-4 text-[12px] text-neutral-500 dark:text-neutral-400">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    正在加载子目录...
+                  </div>
+                ) : columnError ? (
+                  <div role="alert" className="flex flex-col items-center gap-2 p-4 text-center text-[12px] text-rose-600 dark:text-rose-400">
+                    {columnError.code === 'PERMISSION_DENIED' ? <ShieldAlert size={18} /> : <AlertCircle size={18} />}
+                    <span className="max-w-full break-words">{columnError.message}</span>
+                    {onExpandFolder && adjacentAddress && (
+                      <button
+                        type="button"
+                        onClick={() => onExpandFolder(adjacentAddress, { force: true })}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-current cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        重试
+                      </button>
+                    )}
+                  </div>
+                ) : col.entries.length === 0 ? (
                   <div className="h-full flex items-center justify-center text-[12px] text-neutral-400 dark:text-neutral-500">
                     空文件夹
                   </div>
@@ -1436,10 +1459,10 @@ export const FileViews: React.FC<FileViewsProps> = ({
                           }}
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (entry.kind === 'folder' && activeLocation.type === 'folder') {
+                            if (isSearching && entry.kind === 'folder' && activeLocation.type === 'folder') {
                               onNavigateFolder(getNodeAddress(entry));
                             } else {
-                              onSelect([entry.id]);
+                              selectEntry(entry);
                             }
                           }}
                           onDoubleClick={(e) => {
@@ -1448,7 +1471,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                           }}
                           onContextMenu={(e) => {
                             e.stopPropagation();
-                            onSelect([entry.id]);
+                            selectEntry(entry);
                             onContextMenu(e, entry.id);
                           }}
                           className={`flex items-center gap-2 px-2 py-[6px] rounded-[6px] text-[13px] transition-colors cursor-default select-none ${
