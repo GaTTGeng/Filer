@@ -71,10 +71,11 @@ public sealed class NfsVolumeLifecycleTests
     }
 
     [Theory]
-    [InlineData("NFSv4.1 (实验)")]
-    [InlineData("NFSv4.1")]
+    [InlineData("NFSv4.0")]
+    [InlineData("NFSv4.2")]
+    [InlineData("NFSv4.10")]
     [InlineData("v4")]
-    public async Task ProtocolBoundary_RejectsNfsV4_WithoutOpeningConnection(string protocol)
+    public async Task ProtocolBoundary_RejectsUnsupportedVersions_WithoutOpeningConnection(string protocol)
     {
         var factory = new FakeNfsClientFactory(_ => new FakeNfsClientSession());
         var registry = new StorageRegistry();
@@ -461,9 +462,9 @@ public sealed class NfsVolumeLifecycleTests
             Assert.Equal(500L * 1024 * 1024 * 1024, result.GetProperty("freeBytes").GetInt64());
         }
 
-        // 4. Reject NFSv4.1 via RPC with structured StorageErrorPayload
+        // 4. Reject NFSv4.2 via RPC with structured StorageErrorPayload
         var v4Json = await dispatcher.DispatchJsonAsync(
-            """{"jsonrpc":"2.0","id":"4","method":"nfs.mount","params":{"displayName":"v4","config":{"host":"nas.local","exportPath":"/srv/projects","protocol":"NFSv4.1 (实验)"}}}""");
+            """{"jsonrpc":"2.0","id":"4","method":"nfs.mount","params":{"displayName":"v4","config":{"host":"nas.local","exportPath":"/srv/projects","protocol":"NFSv4.2"}}}""");
         using (var doc = JsonDocument.Parse(v4Json))
         {
             var error = doc.RootElement.GetProperty("error");

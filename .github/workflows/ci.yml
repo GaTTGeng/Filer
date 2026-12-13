@@ -102,7 +102,7 @@ jobs:
           if-no-files-found: ignore
 
   nfs-v3-integration:
-    name: NFSv3 integration tests (NFS-Ganesha)
+    name: NFSv3 and NFSv4.1 integration tests (NFS-Ganesha)
     runs-on: ubuntu-latest
 
     steps:
@@ -114,12 +114,13 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Start NFSv3 test server
+      - name: Start NFS test server
         run: docker compose -f compose.integration.yml up --build --detach --wait --wait-timeout 90
 
-      - name: Run NFSv3 integration tests
+      - name: Run NFSv3 and NFSv4.1 integration tests
         env:
           FILER_RUN_NFSV3_INTEGRATION: "1"
+          FILER_RUN_NFSV41_INTEGRATION: "1"
           FILER_NFS_SERVER: 127.0.0.1
           FILER_NFS_PORTMAP_PORT: "111"
           FILER_NFS_EXPORT: /export
@@ -133,14 +134,14 @@ jobs:
           --logger trx
           --results-directory TestResults/NfsV3Integration
 
-      - name: Capture NFSv3 server logs
+      - name: Capture NFS server logs
         if: always()
         run: |
           mkdir -p TestResults/NfsV3Integration
           docker compose -f compose.integration.yml ps --all > TestResults/NfsV3Integration/compose-ps.txt
           docker compose -f compose.integration.yml logs --no-color > TestResults/NfsV3Integration/nfs-server.log
 
-      - name: Upload NFSv3 integration results
+      - name: Upload NFS integration results
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -148,6 +149,6 @@ jobs:
           path: TestResults/NfsV3Integration
           if-no-files-found: error
 
-      - name: Stop NFSv3 test server
+      - name: Stop NFS test server
         if: always()
         run: docker compose -f compose.integration.yml down --volumes --remove-orphans

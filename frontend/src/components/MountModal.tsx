@@ -260,8 +260,11 @@ const MountForm: React.FC<MountModalProps> = ({
 
   const validNumber = (value: string, min: number, max: number) =>
     value.trim() !== '' && Number.isInteger(Number(value)) && Number(value) >= min && Number(value) <= max;
-  const canDiscover = Boolean(host.trim()) && !isExperimentalV4 && Number(port) === 2049 &&
-    validNumber(portmapPort, 1, 65535) && validNumber(uid, 0, 2147483647) && validNumber(gid, 0, 2147483647);
+  const validEndpoint = isExperimentalV4
+    ? validNumber(port, 1, 65535)
+    : Number(port) === 2049 && validNumber(portmapPort, 1, 65535);
+  const canDiscover = Boolean(host.trim()) && validEndpoint &&
+    validNumber(uid, 0, 2147483647) && validNumber(gid, 0, 2147483647);
   const canSubmitNfs = canDiscover && Boolean(exportPath.trim());
 
   const buildCloudMountRequest = (override?: {
@@ -431,7 +434,7 @@ const MountForm: React.FC<MountModalProps> = ({
     if (!filerApi.isDesktopHost && !filerApi.isDemoMode) {
       setDiscovering(false);
       setDiscoveredExports([]);
-      setDiscoverError('当前未连接到 Filer 桌面后端服务，无法发起真实 Portmap/RPC 网络探测。');
+      setDiscoverError('当前未连接到 Filer 桌面后端服务，无法探测 NFS 目录。');
       return;
     }
 
@@ -439,24 +442,26 @@ const MountForm: React.FC<MountModalProps> = ({
       const result = await filerApi.nfs.discoverExports({
         host: trimmedHost,
         port: Number(port),
-        portmapPort: Number(portmapPort),
+        portmapPort: isExperimentalV4 ? undefined : Number(portmapPort),
         protocol,
         uid: Number(uid),
         gid: Number(gid),
-        privilegedSourcePort,
+        privilegedSourcePort: !isExperimentalV4 && privilegedSourcePort,
       });
 
       if (requestId !== discoveryId.current) return;
       setDiscoveredExports(result.exports);
       if (result.exports.length === 0) {
-        setDiscoverNotice(`已连接到 ${result.host}，但服务端未返回任何可见的 NFS 导出目录。`);
+        setDiscoverNotice(isExperimentalV4
+          ? '伪根中没有可见的子目录。可填写 / 或服务端提供的完整路径。'
+          : `已连接到 ${result.host}，但服务端未返回任何可见的 NFS 导出目录。`);
       } else {
         setExportPath((prev) => prev.trim() ? prev : result.exports[0].path);
       }
     } catch (err: unknown) {
       if (requestId !== discoveryId.current) return;
       setDiscoveredExports([]);
-      const message = err instanceof Error ? err.message : 'Portmap 导出目录探测失败';
+      const message = err instanceof Error ? err.message : isExperimentalV4 ? '伪根目录读取失败' : 'Portmap 导出目录探测失败';
       setDiscoverError(message);
     } finally {
       if (requestId === discoveryId.current) setDiscovering(false);
@@ -474,13 +479,13 @@ const MountForm: React.FC<MountModalProps> = ({
         ...initial,
         host: host.trim(),
         port: Number(port),
-        portmapPort: Number(portmapPort),
+        portmapPort: isExperimentalV4 ? undefined : Number(portmapPort),
         exportPath: exportPath.trim(),
         protocol,
         uid: Number(uid),
         gid: Number(gid),
-        privilegedSourcePort,
-        directoryCache,
+        privilegedSourcePort: !isExperimentalV4 && privilegedSourcePort,
+        directoryCache: !isExperimentalV4 && directoryCache,
         readOnly,
         authMode: initial?.authMode ?? 'AUTH_SYS',
       });
@@ -746,7 +751,7 @@ const MountForm: React.FC<MountModalProps> = ({
                 </p>
               )}
               <div className="grid grid-cols-4 gap-3">
-                <div className="col-span-2">
+                <div className={isExperimentalV4 ? 'col-span-3' : 'col-span-2'}>
                   <label htmlFor="nfs-host" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
                     NFS 服务端主机 / IP
                   </label>
@@ -775,23 +780,25 @@ const MountForm: React.FC<MountModalProps> = ({
                     className={`${inputClass} font-mono-tabular`}
                   />
                 </div>
-                <div>
-                  <label htmlFor="nfs-portmap" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
-                    Portmap 端口
-                  </label>
-                  <input
-                    id="nfs-portmap"
-                    type="number"
-                    required
-                    min={1}
-                    max={65535}
-                    value={portmapPort}
-                    onChange={(e) => setPortmapPort(e.target.value)}
-                    className={inputClass}
-                  />
-                </div>
+                {!isExperimentalV4 && (
+                  <div>
+                    <label htmlFor="nfs-portmap" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
+                      Portmap 端口
+                    </label>
+                    <input
+                      id="nfs-portmap"
+                      type="number"
+                      required
+                      min={1}
+                      max={65535}
+                      value={portmapPort}
+                      onChange={(e) => setPortmapPort(e.target.value)}
+                      className={inputClass}
+                    />
+                  </div>
+                )}
               </div>
-              {Number(port) !== 2049 && (
+              {!isExperimentalV4 && Number(port) !== 2049 && (
                 <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">
                   当前客户端通过 Portmap 发现服务，请将 TCP 端口保留为 2049。如需自定义端口，请修改 Portmap 端口。
                 </p>
@@ -814,7 +821,11 @@ const MountForm: React.FC<MountModalProps> = ({
                     ) : (
                       <Search className="w-3 h-3" />
                     )}
-                    <span>{discovering ? '正在通过 Portmap 探测...' : '探测导出目录'}</span>
+                    <span>
+                      {isExperimentalV4
+                        ? discovering ? '正在读取伪根...' : '浏览伪根目录'
+                        : discovering ? '正在通过 Portmap 探测...' : '探测导出目录'}
+                    </span>
                   </button>
                 </div>
                 <input
@@ -842,7 +853,9 @@ const MountForm: React.FC<MountModalProps> = ({
                 {discoveredExports.length > 0 && (
                   <div className="mt-2 p-2 rounded-lg bg-white dark:bg-[#141518] border border-neutral-200 dark:border-white/[0.1] space-y-1.5">
                     <div className="text-[11px] text-neutral-500 dark:text-neutral-400 px-1">
-                      通过 Portmap 发现 {discoveredExports.length} 个可用导出（单击选择）：
+                      {isExperimentalV4
+                        ? `伪根下的 ${discoveredExports.length} 个目录（单击选择，也可手动输入更深路径）：`
+                        : `通过 Portmap 发现 ${discoveredExports.length} 个可用导出（单击选择）：`}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {discoveredExports.map((ep) => (
@@ -896,6 +909,7 @@ const MountForm: React.FC<MountModalProps> = ({
                     onChange={(e) => {
                       const next = e.target.value as 'NFSv3 (TCP)' | 'NFSv4.1 (实验)';
                       setProtocol(next);
+                      if (next === 'NFSv4.1 (实验)') setReadOnly(true);
                       setMountError(null);
                       setDiscoverError(null);
                     }}
@@ -942,8 +956,8 @@ const MountForm: React.FC<MountModalProps> = ({
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
                   <div className="flex-1 space-y-1.5">
                     <p>
-                      当前版本推荐使用成熟的 <span className="font-semibold">NFSv3 (TCP)</span>。NFSv4.1
-                      目前仍为实验性支持，暂未开放挂载入口。
+                      NFSv4.1 通过 TCP 直连（默认 2049）。请填写相对伪根的路径，例如 /projects。
+                      仅支持 AUTH_SYS 非特权源端口，建议先以只读方式试用。
                     </p>
                     <button
                       type="button"
@@ -967,7 +981,8 @@ const MountForm: React.FC<MountModalProps> = ({
                 <label className="inline-flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={directoryCache}
+                    disabled={isExperimentalV4}
+                    checked={!isExperimentalV4 && directoryCache}
                     onChange={(e) => setDirectoryCache(e.target.checked)}
                     className="accent-[#007AFF] rounded"
                   />
@@ -976,7 +991,8 @@ const MountForm: React.FC<MountModalProps> = ({
                 <label className="inline-flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={privilegedSourcePort}
+                    disabled={isExperimentalV4}
+                    checked={!isExperimentalV4 && privilegedSourcePort}
                     onChange={(e) => setPrivilegedSourcePort(e.target.checked)}
                     className="accent-[#007AFF] rounded"
                   />

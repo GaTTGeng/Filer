@@ -107,6 +107,12 @@ export interface NfsVolumeStat {
   availableFiles: number;
 }
 
+export interface NfsAcl {
+  owner?: string;
+  group?: string;
+  entries?: { type: number; flags: number; mask: number; who: string }[];
+}
+
 export interface NfsSetPosixModeRequest {
   volumeId: string;
   path: string;

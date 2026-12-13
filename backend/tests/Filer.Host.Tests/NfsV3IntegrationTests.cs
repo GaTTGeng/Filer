@@ -34,10 +34,25 @@ public sealed class NfsV3IntegrationTests : IDisposable
     private readonly int _uid;
     private readonly int _gid;
 
-    public NfsV3IntegrationTests()
+    private readonly string _protocol;
+
+    public NfsV3IntegrationTests() : this(false) { }
+
+    internal NfsV3IntegrationTests(bool useV41)
     {
+        _protocol = useV41 ? NfsConfigValidator.Protocol41 : NfsConfigValidator.DefaultProtocol;
         _tempLocalRoot = Path.Combine(Path.GetTempPath(), $"filer-nfs-itest-{Guid.NewGuid():N}");
         Directory.CreateDirectory(_tempLocalRoot);
+
+        if (useV41)
+        {
+            // V4 integration is separately opt-in, always restricted to our loopback MEM fixture.
+            _serverHost = "127.0.0.1";
+            _portmapPort = 1; // no Portmap service
+            _primaryExport = "/export";
+            _secondaryExport = "/export2";
+            return;
+        }
 
         _serverHost = Environment.GetEnvironmentVariable("FILER_NFS_SERVER") ?? "127.0.0.1";
         _portmapPort = int.TryParse(Environment.GetEnvironmentVariable("FILER_NFS_PORTMAP_PORT"), out var pm) ? pm : 111;
@@ -69,7 +84,7 @@ public sealed class NfsV3IntegrationTests : IDisposable
             Port = 2049,
             PortmapPort = _portmapPort,
             ExportPath = exportPath,
-            Protocol = "NFSv3 (TCP)",
+            Protocol = _protocol,
             Uid = _uid,
             Gid = _gid,
             PrivilegedSourcePort = false,
@@ -154,6 +169,7 @@ public sealed class NfsV3IntegrationTests : IDisposable
             Host = _serverHost,
             Port = 2049,
             PortmapPort = _portmapPort,
+            Protocol = _protocol,
             Uid = _uid,
             Gid = _gid,
         });
@@ -526,7 +542,7 @@ public sealed class NfsV3IntegrationTests : IDisposable
             jsonrpc = "2.0",
             id = "1",
             method = "nfs.discoverExports",
-            @params = new { host = _serverHost, port = 2049, portmapPort = _portmapPort, uid = _uid, gid = _gid },
+            @params = new { host = _serverHost, protocol = _protocol, port = 2049, portmapPort = _portmapPort, uid = _uid, gid = _gid },
         }));
         using (var doc = JsonDocument.Parse(discoverJson))
         {
@@ -550,7 +566,7 @@ public sealed class NfsV3IntegrationTests : IDisposable
                     port = 2049,
                     portmapPort = _portmapPort,
                     exportPath = _primaryExport,
-                    protocol = "NFSv3 (TCP)",
+                    protocol = _protocol,
                     uid = _uid,
                     gid = _gid,
                     privilegedSourcePort = false,
