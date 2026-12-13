@@ -65,6 +65,10 @@ public sealed class Nfs41IntegrationTests : IDisposable
         Assert.Equal(StorageErrorCode.ReadOnlyVolume, rejected.ErrorCode);
         await provider.Session.DisposeAsync();
         Assert.False(await provider.ProbeHealthAsync());
+        // Volume refresh must still offer reconnect, not a second mount of the same ID.
+        var offline = await provider.GetVolumeInfoAsync();
+        Assert.True(offline.Mounted);
+        Assert.Equal(VolumeConnectionState.Disconnected, offline.ConnectionState);
         var reconnected = await manager.ReconnectAsync(volume.Id);
         Assert.Equal(volume.Id, reconnected.Id);
         Assert.Equal(volume.NfsConfig, reconnected.NfsConfig);

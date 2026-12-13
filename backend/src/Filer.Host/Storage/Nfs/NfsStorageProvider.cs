@@ -1930,9 +1930,18 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         };
 
         // Direct mounts can use the same host and export as a v3 mount or another TCP endpoint.
-        return Config.Protocol == NfsConfigValidator.Protocol41
-            ? volume with { FileSystem = FileSystem, Subtitle = $"{Config.Host}:{Config.Port}{Config.ExportPath}" }
-            : volume;
+        if (Config.Protocol != NfsConfigValidator.Protocol41) return volume;
+        return volume with
+        {
+            FileSystem = FileSystem,
+            Subtitle = $"{Config.Host}:{Config.Port}{Config.ExportPath}",
+            // A lost fore channel retires the session, not this registered mount. The
+            // sidebar must request reconnect rather than registering the same ID again.
+            Mounted = Volatile.Read(ref _unmounted) == 0,
+            ConnectionState = connectionState == VolumeConnectionState.Connected && !_session.IsConnected
+                ? VolumeConnectionState.Disconnected
+                : connectionState,
+        };
     }
 
     private void EnsureMounted(string path)
