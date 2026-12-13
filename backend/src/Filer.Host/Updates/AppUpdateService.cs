@@ -5,6 +5,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Filer.Host.Config;
+using Filer.Host.Host;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -961,6 +962,12 @@ public sealed class AppUpdateService : IDisposable
 
     private bool IsTrustedReleasePageUrl(string candidate)
     {
+        // The release template links to this specific runtime prerequisite, not its entire domain.
+        if (string.Equals(candidate, WebView2RuntimeProbe.OfficialDownloadPageUrl, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
         if (!IsHttpsUri(candidate, out var uri))
         {
             return false;

@@ -13,6 +13,8 @@ import {
 import { UpdateCheckResult, UpdateDownloadProgressEvent } from '../types';
 import { formatBytes, formatDateTime } from '../utils/format';
 
+const ReleaseNotes = React.lazy(() => import('./ReleaseNotes'));
+
 interface UpdateModalProps {
   open: boolean;
   checking: boolean;
@@ -176,8 +178,18 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <div className="text-[12px] font-medium text-neutral-500 dark:text-neutral-400 mb-1.5">
                   更新说明（Release Notes）
                 </div>
-                <div className="max-h-52 overflow-y-auto rounded-[9px] bg-neutral-50 dark:bg-[#191B1F] border border-neutral-200/80 dark:border-white/[0.08] p-3 text-[12.5px] leading-relaxed whitespace-pre-wrap text-neutral-700 dark:text-neutral-200">
-                  {release.releaseNotes.trim() || '此版本未提供详细变更说明。'}
+                <div
+                  role="region"
+                  aria-label="更新说明"
+                  className="min-w-0 max-w-full max-h-52 overflow-x-hidden overflow-y-auto [overflow-wrap:anywhere] select-text space-y-2 rounded-[9px] bg-neutral-50 dark:bg-[#191B1F] border border-neutral-200/80 dark:border-white/[0.08] p-3 text-[12.5px] leading-relaxed text-neutral-700 dark:text-neutral-200"
+                >
+                  {release.releaseNotes.trim() ? (
+                    <React.Suspense fallback="正在加载更新说明...">
+                      <ReleaseNotes text={release.releaseNotes} onOpenReleasePage={onOpenReleasePage} />
+                    </React.Suspense>
+                  ) : (
+                    '此版本未提供详细变更说明。'
+                  )}
                 </div>
               </div>
 
