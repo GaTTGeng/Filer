@@ -16,7 +16,64 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
     private const Access ReadAccess = Access.ReadData | Access.ReadAttributes | Access.ReadExtendedAttributes |
         Access.ReadPermissions | Access.Execute | Access.Synchronize | Access.GenericRead | Access.GenericExecute;
 
-    private sealed record Handle(FileNodeDto Node, Stream? Stream);
+    private const Access DataRead = Access.ReadData | Access.GenericRead;
+    private const Access Reader = DataRead | Access.Execute | Access.GenericExecute;
+
+    private sealed class Handle(FileNodeDto node, Stream? stream, bool canRead, Action? release)
+    {
+        public FileNodeDto Node { get; } = node;
+        public Stream? Stream { get; private set; } = stream;
+        public bool CanRead { get; } = canRead;
+        public bool Cleaned { get; private set; }
+
+        public void Cleanup()
+        {
+            if (Cleaned) return;
+            Cleaned = true;
+            release?.Invoke();
+        }
+
+        public void Close()
+        {
+            Cleanup();
+            Stream?.Dispose();
+            Stream = null;
+        }
+    }
+
+    private sealed class ReadGroup(bool shared)
+    {
+        public bool Shared { get; } = shared;
+        public int Count { get; set; } = 1;
+    }
+
+    // Only data readers and executors participate on this write-protected drive.
+    // Scope by mount and NFS object identity so case aliases and hard links agree.
+    private readonly Dictionary<(ulong FileSystem, ulong Inode), ReadGroup> _readers = new();
+
+    private Action? TryReserveRead((ulong FileSystem, ulong Inode) key, bool shareRead)
+    {
+        lock (_readers)
+        {
+            if (_readers.TryGetValue(key, out var existing))
+            {
+                if (!shareRead || !existing.Shared) return null;
+                existing.Count++;
+            }
+            else
+            {
+                _readers.Add(key, new ReadGroup(shareRead));
+            }
+        }
+
+        return () =>
+        {
+            lock (_readers)
+            {
+                if (--_readers[key].Count == 0) _readers.Remove(key);
+            }
+        };
+    }
 
     private static readonly ListDirectoryOptions Listing = new()
     {
@@ -131,12 +188,35 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
 
         return Run(ct =>
         {
+            if (info.Context is not null) return InvalidHandle;
             var node = Resolve(fileName, ct);
             if (info.IsDirectory && node.Kind != FileKind.Folder) return NotADirectory;
             info.IsDirectory = node.Kind == FileKind.Folder;
-            var stream = info.IsDirectory ? null : provider.OpenDriveReadAsync(node, ct).GetAwaiter().GetResult();
-            info.Context = new Handle(node, stream);
-            return Success;
+            if (info.IsDirectory || (access & Reader) == 0)
+            {
+                info.Context = new Handle(node, null, false, null);
+                return Success;
+            }
+
+            if (node.Inode is not { } inode) return FileNotFound;
+            var release = TryReserveRead((node.NfsFileSystemId, inode), share.HasFlag(FileShare.Read));
+            if (release is null) return SharingViolation;
+
+            // Reserve before OPEN, but never hold the sharing lock across network I/O.
+            Stream? stream = null;
+            try
+            {
+                stream = provider.OpenDriveReadAsync(node, ct).GetAwaiter().GetResult();
+                ct.ThrowIfCancellationRequested();
+                info.Context = new Handle(node, stream, (access & DataRead) != 0, release);
+                return Success;
+            }
+            catch
+            {
+                release();
+                stream?.Dispose();
+                throw;
+            }
         });
     }
 
@@ -146,9 +226,12 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         var status = Run(ct =>
         {
             if (offset < 0) return InvalidParameter;
-            if (info.Context is not Handle { Stream: { } stream }) return InvalidHandle;
-            lock (stream)
+            if (info.Context is not Handle handle || handle.Node.Kind == FileKind.Folder) return InvalidHandle;
+            lock (handle)
             {
+                if (handle.Cleaned && !info.PagingIo) return InvalidHandle;
+                if (!handle.CanRead && !info.PagingIo) return AccessDenied;
+                if (handle.Stream is not { } stream) return AccessDenied;
                 if (offset >= stream.Length) return Success;
                 stream.Seek(offset, SeekOrigin.Begin);
                 while (total < buffer.Length)
@@ -185,7 +268,8 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         {
             var node = Resolve(fileName, ct);
             if (node.Kind != FileKind.Folder) return NotADirectory;
-            if (info.Context is Handle h && node.Inode != h.Node.Inode) return InvalidHandle;
+            if (info.Context is Handle h &&
+                (node.Inode != h.Node.Inode || node.NfsFileSystemId != h.Node.NfsFileSystemId)) return InvalidHandle;
             result.AddRange(Children(node.Path, ct).Select(Describe));
             return Success;
         });
@@ -227,13 +311,21 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         return Success;
     }
 
-    // Paging reads can still arrive between Cleanup and CloseFile. Never act on DeletePending.
-    public void Cleanup(string path, IDokanFileInfo info) { }
+    // Cleanup drops the share reservation; paging reads can still arrive until CloseFile.
+    // Neither callback may act on DeletePending on a read-only mount.
+    public void Cleanup(string path, IDokanFileInfo info)
+    {
+        if (info.Context is Handle handle)
+        {
+            lock (handle) handle.Cleanup();
+        }
+    }
+
     public void CloseFile(string path, IDokanFileInfo info)
     {
-        if (info.Context is Handle { Stream: { } stream })
+        if (info.Context is Handle handle)
         {
-            lock (stream) stream.Dispose();
+            lock (handle) handle.Close();
         }
         info.Context = null;
     }

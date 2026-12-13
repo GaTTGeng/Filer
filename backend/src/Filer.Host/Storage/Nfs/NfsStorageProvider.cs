@@ -893,6 +893,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             Gid = attr.Gid == uint.MaxValue ? null : gid,
             Inode = inode != 0 ? inode : null,
             IsRegularDriveEntry = attr.Type is NfsType.Dir or NfsType.Reg,
+            NfsFileSystemId = attr.FileSystemId,
         };
     }
 
@@ -1369,7 +1370,8 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         {
             var lookup = await _session.OpenFileAsync(nfsPath, cancellationToken).ConfigureAwait(false);
             if (expected is not null &&
-                (expected.Inode is null || lookup?.Attr?.Type != NfsType.Reg || lookup.Attr.FileId != expected.Inode))
+                (expected.Inode is null || lookup?.Attr?.Type != NfsType.Reg ||
+                    lookup.Attr.FileSystemId != expected.NfsFileSystemId || lookup.Attr.FileId != expected.Inode))
             {
                 throw new StorageException(StorageErrorCode.PathNotFound, "NFS 文件已变化，请刷新后重试。", VolumeId, normalized);
             }

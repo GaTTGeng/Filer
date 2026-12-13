@@ -374,6 +374,25 @@ public sealed class NfsV3IntegrationTests : IDisposable
                 Assert.Equal(bytes.Length, length);
                 Assert.Equal(bytes, buffer);
                 Assert.Equal(DokanNet.DokanResult.AccessDenied, drive.DeleteFile(path, info));
+
+                var exclusive = new NfsDriveTests.FileInfoStub();
+                Assert.Equal(DokanNet.DokanResult.SharingViolation, drive.CreateFile(
+                    path, DokanNet.FileAccess.ReadData, FileShare.None, FileMode.Open, 0, 0, exclusive));
+                Assert.Null(exclusive.Context);
+                drive.Cleanup(path, info);
+                Assert.Equal(DokanNet.DokanResult.Success, drive.CreateFile(
+                    path, DokanNet.FileAccess.ReadData, FileShare.None, FileMode.Open, 0, 0, exclusive));
+                try
+                {
+                    Assert.Equal(DokanNet.DokanResult.Success, drive.ReadFile(
+                        path, buffer, out var remaining, bytes.Length - 3, exclusive));
+                    Assert.Equal(3, remaining);
+                    Assert.Equal(bytes[^3..], buffer[..3]);
+                }
+                finally
+                {
+                    drive.CloseFile(path, exclusive);
+                }
             }
             finally
             {
