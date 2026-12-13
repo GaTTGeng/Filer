@@ -32,6 +32,41 @@ interface QuickLookModalProps {
   onOpenExternal?: (node: FileNode) => void;
 }
 
+function CopyPreviewButton({ text }: { text: string }) {
+  const [status, setStatus] = useState<'idle' | 'pending' | 'copied' | 'failed'>('idle');
+
+  useEffect(() => {
+    if (status !== 'copied' && status !== 'failed') return;
+    const timer = window.setTimeout(() => setStatus('idle'), status === 'failed' ? 4000 : 1600);
+    return () => window.clearTimeout(timer);
+  }, [status]);
+
+  const handleCopyText = async () => {
+    setStatus('pending');
+    try {
+      await navigator.clipboard.writeText(text);
+      setStatus('copied');
+    } catch {
+      // Clipboard access can be missing or denied in an embedded browser.
+      setStatus('failed');
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleCopyText}
+      disabled={status === 'pending'}
+      className="flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-[12px] font-medium bg-black/[0.05] dark:bg-white/[0.08] text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.09] dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+    >
+      {status === 'copied' ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+      <span aria-live="polite">
+        {status === 'copied' ? '已复制' : status === 'failed' ? '复制失败，请手动复制' : '复制内容'}
+      </span>
+    </button>
+  );
+}
+
 export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   node,
   volume,
@@ -46,7 +81,8 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   onOpenNode,
   onOpenExternal,
 }) => {
-  const [copied, setCopied] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const isOpen = Boolean(node);
   const [preview, setPreview] = useState<FilePreview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -67,7 +103,6 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   };
 
   useEffect(() => {
-    setCopied(false);
     setNaturalDimensions(null);
     setError(null);
     setPreview(null);
@@ -122,8 +157,25 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   }, [node?.id, node?.modifiedAt, node?.sizeBytes, isRealHostNode, reloadNonce]);
 
   useEffect(() => {
+    if (!isOpen) return;
+    const opener = document.activeElement;
+    dialogRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
     if (!node) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (
+        e.key !== 'Escape' &&
+        target?.closest('video, audio, input, textarea, select, [contenteditable="true"], [role="slider"]')
+      ) return;
+      if (e.key === ' ' && target?.closest('button, a[href], [role="button"]')) return;
+
       if (e.key === 'Escape' || e.key === ' ') {
         e.preventDefault();
         onClose();
@@ -155,19 +207,17 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
     Boolean(onOpenExternal) && isRealLocal && node.kind !== 'folder' && !node.trashed;
   const displayedDimensions = naturalDimensions ?? node.imageDimensions;
 
-  const handleCopyText = () => {
-    if (effectiveTextContent === undefined) return;
-    void navigator.clipboard?.writeText(effectiveTextContent);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1600);
-  };
-
   return (
     <div
       className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-6"
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`快速预览：${node.name}`}
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-3xl max-h-[84vh] rounded-[14px] bg-white/96 dark:bg-[#1E1F23]/96 backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden"
       >
@@ -177,6 +227,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
             <Tooltip label="关闭预览" shortcut="Esc">
               <button
                 type="button"
+                aria-label="关闭预览"
                 onClick={onClose}
                 className="p-1.5 rounded-md text-neutral-500 hover:text-neutral-900 dark:hover:text-white hover:bg-black/[0.06] dark:hover:bg-white/[0.08] cursor-pointer"
               >
@@ -212,14 +263,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
 
           <div className="flex items-center gap-2 shrink-0">
             {isTextPreview && effectiveTextContent !== undefined && effectiveTextContent.length > 0 && (
-              <button
-                type="button"
-                onClick={handleCopyText}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-[12px] font-medium bg-black/[0.05] dark:bg-white/[0.08] text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.09] dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
-              >
-                {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copied ? '已复制' : '复制内容'}</span>
-              </button>
+              <CopyPreviewButton key={node.id} text={effectiveTextContent} />
             )}
             {canOpenInDefaultApp && onOpenExternal && (
               <button

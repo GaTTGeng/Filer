@@ -789,6 +789,110 @@ describe('App core state flows', () => {
     expect(filerApi.cloud.startWebLogin).not.toHaveBeenCalled();
   });
 
+  describe('QuickLook keyboard and clipboard handling', () => {
+    const openPreview = async () => {
+      render(<App />);
+      const item = await screen.findByText('readme.md');
+      fireEvent.click(item);
+      // Prime the file clipboard so a leaked paste would have a source.
+      fireEvent.keyDown(window, { key: 'c', ctrlKey: true });
+      fireEvent.keyDown(window, { key: ' ' });
+      return item;
+    };
+
+    it('preserves native text selection shortcuts and blocks background file operations until close', async () => {
+      const item = await openPreview();
+      const text = await screen.findByText('# Filer README');
+      const dialog = screen.getByRole('dialog', { name: '快速预览：readme.md' });
+      expect(document.activeElement).toBe(dialog);
+      expect(item.closest('[inert]')).not.toBeNull();
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+      for (const key of ['c', 'x', 'v']) {
+        expect(fireEvent.keyDown(text, { key, ctrlKey: true })).toBe(true);
+        expect(fireEvent.keyDown(text, { key, metaKey: true })).toBe(true);
+      }
+      expect(window.getSelection()?.toString()).toBe('# Filer README');
+      fireEvent.keyDown(text, { key: 'F2' });
+      fireEvent.keyDown(text, { key: 'Delete' });
+      fireEvent.keyDown(text, { key: 'Delete', shiftKey: true });
+      fireEvent.keyDown(text, { key: 'Enter' });
+      expect(screen.queryByDisplayValue('readme.md')).toBeNull();
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(filerApi.storage.delete).not.toHaveBeenCalled();
+      expect(filerApi.storage.openWithDefaultApp).not.toHaveBeenCalled();
+      expect(filerApi.transfer.enqueue).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(dialog, { key: 'Escape' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(item.closest('[inert]')).toBeNull();
+      fireEvent.keyDown(window, { key: 'F2' });
+      expect(await screen.findByDisplayValue('readme.md')).toBeTruthy();
+    });
+
+    it.each(['video', 'audio'] as const)('leaves Space and seeking to the %s player but still accepts Escape', async (kind) => {
+      vi.mocked(filerApi.storage.getPreview).mockResolvedValueOnce({
+        kind, mimeType: kind + '/mp4', streamId: 'stream', sizeBytes: 128, bytesRead: 0, truncated: false,
+      });
+      vi.mocked(filerApi.getPreviewStreamUrl).mockReturnValue('/stream/test');
+      try {
+        await openPreview();
+        const player = await waitFor(() => {
+          const el = document.querySelector(kind + '[controls]');
+          expect(el).not.toBeNull();
+          return el!;
+        });
+        expect(fireEvent.keyDown(player, { key: ' ' })).toBe(true);
+        expect(fireEvent.keyDown(player, { key: 'ArrowLeft' })).toBe(true);
+        expect(player.isConnected).toBe(true);
+        fireEvent.keyDown(player, { key: 'Escape' });
+        expect(screen.queryByRole('dialog')).toBeNull();
+        expect(filerApi.storage.releasePreview).toHaveBeenCalledWith('stream');
+      } finally {
+        vi.mocked(filerApi.getPreviewStreamUrl).mockReturnValue(null);
+      }
+    });
+
+    it('only confirms a completed clipboard write and keeps Space native on the copy button', async () => {
+      let finish!: () => void;
+      const writeText = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+      vi.stubGlobal('navigator', { clipboard: { writeText } });
+      try {
+        await openPreview();
+        const copy = await screen.findByRole('button', { name: '复制内容' });
+        expect(fireEvent.keyDown(copy, { key: ' ' })).toBe(true);
+        fireEvent.click(copy);
+        expect(writeText).toHaveBeenCalledWith('# Filer README');
+        expect(screen.queryByText('已复制')).toBeNull();
+        await act(async () => finish());
+        expect(screen.getByText('已复制')).toBeTruthy();
+        fireEvent.keyDown(screen.getByText('# Filer README'), { key: ' ' });
+        expect(screen.queryByRole('dialog')).toBeNull();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it.each(['unavailable', 'denied'])('offers manual copying when clipboard access is %s', async (reason) => {
+      const clipboard = reason === 'denied'
+        ? { writeText: vi.fn().mockRejectedValue(new Error('denied')) }
+        : undefined;
+      vi.stubGlobal('navigator', { clipboard });
+      try {
+        await openPreview();
+        fireEvent.click(await screen.findByRole('button', { name: '复制内容' }));
+        expect(await screen.findByText('复制失败，请手动复制')).toBeTruthy();
+        expect(screen.queryByText('已复制')).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: '关闭预览' }));
+        expect(screen.queryByRole('dialog')).toBeNull();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
   it('loads host-backed preview content in QuickLookModal for mounted cloud files', async () => {
     const cloudVolume: StorageVolume = {
       id: 'vol-cloud-webdav-preview',

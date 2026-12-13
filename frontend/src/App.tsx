@@ -3716,9 +3716,14 @@ export const App: React.FC = () => {
     );
   }, []);
 
+  const quickLookNode = quickLookId ? allKnownNodesMap.get(quickLookId) ?? null : null;
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Leave native selection, clipboard and player shortcuts to the preview.
+      if (quickLookNode) return;
+
       const target = e.target as HTMLElement | null;
       const inInput =
         target &&
@@ -3741,7 +3746,6 @@ export const App: React.FC = () => {
       if (
         e.key === 'Enter' &&
         !onInteractiveControl &&
-        !quickLookId &&
         !renamingId &&
         selectedIds.length === 1
       ) {
@@ -3750,7 +3754,7 @@ export const App: React.FC = () => {
           e.preventDefault();
           handleOpenNode(targetNode);
         }
-      } else if (e.key === ' ' && !quickLookId && !onInteractiveControl) {
+      } else if (e.key === ' ' && !onInteractiveControl) {
         if (selectedIds.length > 0) {
           e.preventDefault();
           const first = allKnownNodesMap.get(selectedIds[0]);
@@ -3802,7 +3806,7 @@ export const App: React.FC = () => {
   }, [
     selectedIds,
     allKnownNodesMap,
-    quickLookId,
+    quickLookNode,
     renamingId,
     mountModalOpen,
     confirmDialog,
@@ -3819,7 +3823,6 @@ export const App: React.FC = () => {
     handleNewTab,
   ]);
 
-  const quickLookNode = quickLookId ? allKnownNodesMap.get(quickLookId) ?? null : null;
   const quickLookIndex = quickLookNode
     ? displayedItems.findIndex((i) => i.id === quickLookNode.id)
     : -1;
@@ -3897,6 +3900,7 @@ export const App: React.FC = () => {
     >
       {/* Main Desktop Application Window */}
       <div
+        inert={Boolean(quickLookNode)}
         className={`w-full h-full flex overflow-hidden bg-white dark:bg-[#141517] text-neutral-900 dark:text-neutral-100 transition-all duration-200 ${
           useSimulatedBrowserFrame
             ? 'rounded-[14px] border border-black/[0.13] dark:border-white/[0.15] shadow-[0_22px_60px_-12px_rgba(15,23,42,0.26),0_4px_16px_-2px_rgba(15,23,42,0.10)] dark:shadow-[0_26px_70px_-12px_rgba(0,0,0,0.72),0_4px_18px_-2px_rgba(0,0,0,0.45)]'
