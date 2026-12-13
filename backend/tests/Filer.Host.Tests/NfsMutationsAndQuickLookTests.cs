@@ -501,7 +501,8 @@ public sealed class NfsMutationsAndQuickLookTests
             ulong FileId,
             byte[]? Content = null,
             long? VirtualLength = null,
-            string? SymlinkTarget = null);
+            string? SymlinkTarget = null,
+            ulong FileSystemId = 1);
 
         private readonly Dictionary<string, NodeEntry> _nodes = new(StringComparer.Ordinal);
         private readonly Dictionary<ulong, string> _handleToPath = new();
@@ -540,6 +541,12 @@ public sealed class NfsMutationsAndQuickLookTests
         {
             _nodes[nfsPath] = new NodeEntry(NfsType.Reg, mode, _nextInode++, Content: content);
         }
+
+        public Action<string>? BeforeOpen { get; set; }
+
+        public void AddHardLink(string name, string target) => _nodes[name] = _nodes[target];
+
+        public void ChangeFileSystem(string name, ulong id) => _nodes[name] = _nodes[name] with { FileSystemId = id };
 
         public void AddVirtualLargeFile(string nfsPath, long virtualLength, byte[] prefix, uint mode = 0x1A4)
         {
@@ -742,6 +749,7 @@ public sealed class NfsMutationsAndQuickLookTests
         public Task<NfsLookup> OpenFileAsync(string path, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            BeforeOpen?.Invoke(path);
             if (!_nodes.TryGetValue(path, out var entry))
             {
                 throw new NfsException($"File '{path}' not found.", NfsV3Status.NoEnt);
@@ -848,6 +856,7 @@ public sealed class NfsMutationsAndQuickLookTests
                 Uid = 1000,
                 Gid = 1000,
                 FileId = entry.FileId,
+                FileSystemId = entry.FileSystemId,
             };
         }
     }

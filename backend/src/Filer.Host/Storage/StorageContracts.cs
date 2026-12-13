@@ -220,6 +220,7 @@ public sealed record FileNodeDto
 {
     // Only regular files and directories are representable on a read-only Windows drive.
     internal bool IsRegularDriveEntry { get; init; }
+    internal ulong NfsFileSystemId { get; init; }
     public string Id { get; init; } = string.Empty;
     public string? ParentId { get; init; }
     public string VolumeId { get; init; } = string.Empty;

@@ -19,7 +19,7 @@ public sealed class NfsDriveTests
         public bool DeletePending { get; set; }
         public bool IsDirectory { get; set; }
         public bool NoCache => false;
-        public bool PagingIo => false;
+        public bool PagingIo { get; set; }
         public int ProcessId => 42;
         public bool SynchronousIo => true;
         public bool WriteToEndOfFile => false;
@@ -156,6 +156,164 @@ public sealed class NfsDriveTests
         await manager.SetDriveAsync(volume.Id, "U:", true);
         await manager.DisposeAsync();
         Assert.True(host.Leases.Last().Revoked);
+    }
+
+    private static NtStatus Open(ReadOnlyNfsDrive drive, FileInfoStub info, FileShare share,
+        Access access = Access.GenericRead, string path = @"\report.txt") =>
+        drive.CreateFile(path, access, share, FileMode.Open, 0, 0, info);
+
+    [Fact]
+    public async Task SharedReaders_RejectAnExclusiveOpenUntilTheLastCleanup_EvenForHardLinks()
+    {
+        var factory = new Factory();
+        await using var manager = new NfsVolumeManager(new StorageRegistry(), factory);
+        await manager.MountAsync(Request());
+        var session = factory.Last;
+        session.AddFile("Report.txt", [42]);
+        session.AddHardLink("alias", "Report.txt");
+        var drive = new ReadOnlyNfsDrive(Assert.Single(manager.GetMountedProviders()), CancellationToken.None, () => { });
+        var first = new FileInfoStub();
+        var second = new FileInfoStub();
+        var exclusive = new FileInfoStub();
+
+        Assert.Equal(Success, Open(drive, first, FileShare.Read, Access.ReadData));
+        Assert.Equal(Success, Open(drive, second, FileShare.ReadWrite, path: @"\ALIAS"));
+        Assert.Equal(SharingViolation, Open(drive, exclusive, FileShare.None));
+        Assert.Null(exclusive.Context);
+        drive.Cleanup(@"\report.txt", first);
+        drive.Cleanup(@"\report.txt", first);
+        drive.CloseFile(@"\report.txt", first);
+        Assert.Equal(SharingViolation, Open(drive, exclusive, FileShare.Delete));
+        drive.Cleanup(@"\alias", second);
+        Assert.Equal(Success, Open(drive, exclusive, FileShare.None));
+        drive.CloseFile(@"\alias", second);
+
+        var other = new FileInfoStub();
+        Assert.Equal(SharingViolation, Open(drive, other, FileShare.Read, Access.Execute, @"\alias"));
+        Assert.Equal(SharingViolation, Open(drive, other, FileShare.ReadWrite));
+        drive.CloseFile(@"\report.txt", exclusive); // Also releases if the driver skipped Cleanup.
+        Assert.Equal(Success, Open(drive, other, FileShare.Read));
+        drive.CloseFile(@"\report.txt", other);
+        Assert.Equal(0, session.ReadAtCallCount);
+    }
+
+    [Fact]
+    public async Task MetadataAccess_DoesNotReserveOrReadData_AndCleanupOnlyAllowsPagingReads()
+    {
+        var factory = new Factory();
+        await using var manager = new NfsVolumeManager(new StorageRegistry(), factory);
+        await manager.MountAsync(Request());
+        factory.Last.AddFile("report.txt", [7, 8]);
+        var drive = new ReadOnlyNfsDrive(Assert.Single(manager.GetMountedProviders()), CancellationToken.None, () => { });
+        var reader = new FileInfoStub();
+        const string path = @"\report.txt";
+        Assert.Equal(Success, Open(drive, reader, FileShare.None));
+        var bytes = new byte[2];
+        factory.Last.BeforeOpen = _ => throw new InvalidOperationException("Metadata should not open a data stream.");
+        foreach (var access in new[] { Access.None, Access.ReadAttributes | Access.Synchronize, Access.ReadPermissions })
+        {
+            var metadata = new FileInfoStub();
+            Assert.Equal(Success, Open(drive, metadata, FileShare.None, access));
+            Assert.Equal(Success, drive.GetFileInformation(path, out var fileInfo, metadata));
+            Assert.Equal(2, fileInfo.Length);
+            Assert.Equal(AccessDenied, drive.ReadFile(path, bytes, out var read, 0, metadata));
+            Assert.Equal(0, read);
+            metadata.PagingIo = true;
+            Assert.Equal(AccessDenied, drive.ReadFile(path, bytes, out _, 0, metadata));
+            drive.CloseFile(path, metadata);
+        }
+        Assert.Equal(0, factory.Last.ReadAtCallCount);
+        drive.Cleanup(path, reader);
+        Assert.Equal(InvalidHandle, drive.ReadFile(path, bytes, out _, 0, reader));
+        reader.PagingIo = true;
+        Assert.Equal(Success, drive.ReadFile(path, bytes, out var count, 0, reader));
+        Assert.Equal(2, count);
+        Assert.Equal(new byte[] { 7, 8 }, bytes);
+        drive.CloseFile(path, reader);
+        Assert.Equal(InvalidHandle, drive.ReadFile(path, bytes, out _, 0, reader));
+    }
+
+    [Fact]
+    public async Task FailedOpen_ReleasesReservation_AndSameInodeOnDifferentFileSystemsIsIndependent()
+    {
+        var factory = new Factory();
+        await using var manager = new NfsVolumeManager(new StorageRegistry(), factory);
+        await manager.MountAsync(Request());
+        var session = factory.Last;
+        session.AddFile("report.txt", [4]);
+        var drive = new ReadOnlyNfsDrive(Assert.Single(manager.GetMountedProviders()), CancellationToken.None, () => { });
+        var original = new FileInfoStub();
+        session.BeforeOpen = _ => throw new OperationCanceledException();
+        Assert.Equal(NotReady, Open(drive, original, FileShare.None));
+        Assert.Null(original.Context);
+        session.BeforeOpen = null;
+        Assert.Equal(Success, Open(drive, original, FileShare.None));
+
+        var replacement = new FileInfoStub();
+        session.ChangeFileSystem("report.txt", 2);
+        session.BeforeOpen = path => session.ChangeFileSystem(path, 3);
+        Assert.Equal(FileNotFound, Open(drive, replacement, FileShare.None));
+        Assert.Null(replacement.Context);
+        session.BeforeOpen = null;
+        session.ChangeFileSystem("report.txt", 2);
+        Assert.Equal(Success, Open(drive, replacement, FileShare.None));
+        drive.CloseFile(@"\report.txt", replacement);
+        drive.CloseFile(@"\report.txt", original);
+    }
+
+    [Fact]
+    public async Task ExecuteOnlyOpen_ParticipatesInSharing_ButCannotReadOrdinaryData()
+    {
+        var factory = new Factory();
+        await using var manager = new NfsVolumeManager(new StorageRegistry(), factory);
+        await manager.MountAsync(Request());
+        factory.Last.AddFile("report.txt", [3]);
+        var drive = new ReadOnlyNfsDrive(Assert.Single(manager.GetMountedProviders()), CancellationToken.None, () => { });
+        var execute = new FileInfoStub();
+        var reader = new FileInfoStub();
+        Assert.Equal(Success, Open(drive, execute, FileShare.None, Access.GenericExecute));
+        Assert.Equal(SharingViolation, Open(drive, reader, FileShare.Read));
+        Assert.Equal(AccessDenied, drive.ReadFile(@"\report.txt", new byte[1], out _, 0, execute));
+        Assert.Equal(0, factory.Last.ReadAtCallCount);
+        drive.CloseFile(@"\report.txt", execute);
+        Assert.Equal(Success, Open(drive, reader, FileShare.Read));
+        drive.CloseFile(@"\report.txt", reader);
+    }
+
+    [Fact]
+    public async Task PendingExclusiveOpen_BlocksCompetingReader_ButNotAnotherFile()
+    {
+        var factory = new Factory();
+        await using var manager = new NfsVolumeManager(new StorageRegistry(), factory);
+        await manager.MountAsync(Request());
+        var session = factory.Last;
+        session.AddFile("report.txt", [1]);
+        session.AddFile("unrelated.txt", [2]);
+        var drive = new ReadOnlyNfsDrive(Assert.Single(manager.GetMountedProviders()), CancellationToken.None, () => { });
+        var first = new FileInfoStub();
+        var other = new FileInfoStub();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        session.BeforeOpen = path =>
+        {
+            if (path == "report.txt" && entered.TrySetResult() && !resume.Wait(TimeSpan.FromSeconds(5)))
+                throw new TimeoutException("First open did not resume.");
+        };
+
+        var pending = Task.Run(() => Open(drive, first, FileShare.None));
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(SharingViolation, Open(drive, other, FileShare.Read));
+            Assert.Equal(Success, Open(drive, other, FileShare.None, path: @"\unrelated.txt"));
+            drive.CloseFile(@"\unrelated.txt", other);
+        }
+        finally
+        {
+            resume.Set();
+        }
+        Assert.Equal(Success, await pending);
+        drive.CloseFile(@"\report.txt", first);
     }
 
     [Fact]
