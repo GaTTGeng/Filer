@@ -38,6 +38,7 @@ import {
   NfsDiscoverExportsResult,
   NfsMountRequest,
   NfsResolvedSymlink,
+  NfsAcl,
   NfsSetPosixModeRequest,
   NfsVolumeStat,
   PersistedPathEntry,
@@ -1373,6 +1374,10 @@ export class FilerApiService {
         };
       }
       return hostBridge.nfs.getVolumeStat(volumeId);
+    },
+    getAcl: async (address: StorageAddress): Promise<NfsAcl> => {
+      if (this.isDemoMode) return {};
+      return hostBridge.nfs.getAcl(address);
     },
     setPosixMode: async (request: NfsSetPosixModeRequest): Promise<FileNode> => {
       if (this.isDemoMode) return this.demo.setPosixMode(request);

@@ -26,6 +26,7 @@ import {
   NfsDiscoverExportsResult,
   NfsMountRequest,
   NfsResolvedSymlink,
+  NfsAcl,
   NfsSetPosixModeRequest,
   NfsVolumeStat,
   PersistedPathEntry,
@@ -614,6 +615,8 @@ export class HostBridgeClient {
       this.call<StorageVolume>(map ? 'nfs.mapDrive' : 'nfs.unmapDrive', { volumeId, driveLetter }, LONG_RUNNING_RPC_TIMEOUT_MS),
     getVolumeStat: (volumeId: string): Promise<NfsVolumeStat> =>
       this.call<NfsVolumeStat>('nfs.getVolumeStat', { volumeId }),
+    getAcl: (address: StorageAddress): Promise<NfsAcl> =>
+      this.call<NfsAcl>('nfs.getAcl', address),
     setPosixMode: (request: NfsSetPosixModeRequest): Promise<FileNode> =>
       this.call<FileNode>('nfs.setPosixMode', request),
     resolveSymlink: (address: StorageAddress): Promise<NfsResolvedSymlink> =>

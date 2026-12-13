@@ -641,6 +641,15 @@ public sealed class BridgeDispatcher : IDisposable
             return await _nfsVolumeManager.GetVolumeStatAsync(request.VolumeId, ct).ConfigureAwait(false);
         });
 
+        Register("nfs.getAcl", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<StorageAddressParams>(parameters, "nfs.getAcl");
+            var address = StorageAddress.CreatePosix(request.VolumeId, request.Path);
+            if (!_nfsVolumeManager.TryGetProvider(address.VolumeId, out var provider) || provider is null)
+                throw new StorageException(StorageErrorCode.VolumeNotFound, "未找到已挂载的 NFS 卷。", address.VolumeId);
+            return await provider.GetAclAsync(address.Path, ct).ConfigureAwait(false);
+        });
+
         Register("nfs.setPosixMode", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<NfsSetPosixModeRequest>(parameters, "nfs.setPosixMode");

@@ -10,7 +10,8 @@ import {
   Trash2,
   ArrowUpRight,
 } from 'lucide-react';
-import { FileNode, StorageVolume } from '../types';
+import { FileNode, NfsAcl, StorageVolume } from '../types';
+import { filerApi } from '../services/filerApi';
 import {
   formatBytes,
   formatCapacity,
@@ -21,6 +22,50 @@ import {
 import { isVolumeReadOnly } from '../utils/volumeAccess';
 import { InlinePreview } from './InlinePreview';
 import { Tooltip } from './Tooltip';
+
+// Load separately: an ACL can be much larger than the regular directory metadata.
+const NfsPermissions = ({ node }: { node: FileNode }) => {
+  const [acl, setAcl] = React.useState<NfsAcl>();
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const load = async () => {
+    if (!node.path || busy) return;
+    setBusy(true);
+    setError('');
+    setAcl(undefined);
+    try {
+      setAcl(await filerApi.nfs.getAcl({ volumeId: node.volumeId, path: node.path }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '无法读取访问控制列表');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mb-3 text-[12px] break-words">
+      <button type="button" disabled={busy} onClick={() => void load()} className="text-[#007AFF] dark:text-[#409CFF] cursor-pointer">
+        {busy ? '正在读取权限…' : '查看 NFSv4 ACL'}
+      </button>
+      {error && <p role="alert" className="text-red-600 dark:text-red-400">{error}</p>}
+      {acl && (
+        <>
+          <p>所有者：{acl.owner ?? '--'} · 组：{acl.group ?? '--'}</p>
+          {!acl.entries && <p>服务端未返回 ACL。</p>}
+          {acl.entries?.length === 0 && <p>ACL 为空。</p>}
+          <ol className="max-h-36 overflow-y-auto">
+            {acl.entries?.map((ace, index) => (
+              <li key={index} className="mt-1">
+                {['允许', '拒绝', '审计', '警报'][ace.type] ?? ace.type} {ace.who}
+                <div className="font-mono text-[11px]">掩码 0x{ace.mask.toString(16)} · 标记 0x{ace.flags.toString(16)}</div>
+              </li>
+            ))}
+          </ol>
+        </>
+      )}
+    </div>
+  );
+};
 
 interface InspectorPanelProps {
   selectedNodes: FileNode[];
@@ -289,6 +334,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       </div>
                     )}
                   </dl>
+
+                  {nodeVolume.nfsConfig?.protocol === 'NFSv4.1 (实验)' && singleNode.path && (
+                    <NfsPermissions node={singleNode} key={[singleNode.id, singleNode.posixMode, singleNode.modifiedAt].join(':')} />
+                  )}
 
                   {/* Interactive POSIX Permission Matrix */}
                   <div className="rounded-lg bg-white dark:bg-[#131417] border border-neutral-200/85 dark:border-white/[0.08] p-2.5">

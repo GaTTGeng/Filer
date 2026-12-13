@@ -198,6 +198,9 @@ public sealed class NfsSharpClientFactory : INfsClientFactory
         ArgumentNullException.ThrowIfNull(config);
         var normalized = NfsConfigValidator.NormalizeAndValidate(config, requireExportPath: false);
 
+        if (normalized.Protocol == NfsConfigValidator.Protocol41)
+            return new Nfs41Session(normalized, _commandTimeout);
+
         var builder = new NfsClientBuilder()
             .WithVersion(NfsVersion.V3)
             .WithCredentials((uint)normalized.Uid, (uint)normalized.Gid)
@@ -216,12 +219,12 @@ public sealed class NfsSharpClientFactory : INfsClientFactory
 }
 
 /// <summary>
-/// Validates and normalizes NFS connection/mount parameters and enforces the v1.0 protocol boundary:
-/// NFSv3 (TCP) is the primary supported protocol; NFSv4.1 (experimental in NfsSharp) is isolated.
+/// Keep the NFSv3 Portmap configuration separate from direct NFSv4.1 TCP sessions.
 /// </summary>
 public static class NfsConfigValidator
 {
     public const string DefaultProtocol = "NFSv3 (TCP)";
+    public const string Protocol41 = "NFSv4.1 (实验)";
     public const int DefaultNfsPort = 2049;
     public const int DefaultPortmapPort = 111;
 
@@ -241,6 +244,12 @@ public static class NfsConfigValidator
                 volumeId: volumeId);
         }
 
+        var normalizedProtocol = ValidateProtocol(config.Protocol, volumeId);
+        var direct = normalizedProtocol == Protocol41;
+        if (direct && config.PrivilegedSourcePort)
+            throw new StorageException(StorageErrorCode.UnsupportedOperation,
+                "NFSv4.1 仅支持非特权源端口。", volumeId);
+
         var port = config.Port == 0 ? DefaultNfsPort : config.Port;
         if (port is < 1 or > 65535)
         {
@@ -250,7 +259,7 @@ public static class NfsConfigValidator
                 volumeId: volumeId);
         }
 
-        if (port != DefaultNfsPort)
+        if (!direct && port != DefaultNfsPort)
         {
             throw new StorageException(
                 StorageErrorCode.UnsupportedOperation,
@@ -259,7 +268,7 @@ public static class NfsConfigValidator
                 details: $"UnsupportedNfsPortOverride={port}");
         }
 
-        var portmapPort = config.PortmapPort == 0 ? DefaultPortmapPort : config.PortmapPort;
+        var portmapPort = direct || config.PortmapPort == 0 ? DefaultPortmapPort : config.PortmapPort;
         if (portmapPort is < 1 or > 65535)
         {
             throw new StorageException(
@@ -276,7 +285,6 @@ public static class NfsConfigValidator
                 volumeId: volumeId);
         }
 
-        var normalizedProtocol = ValidateProtocol(config.Protocol, volumeId);
         var normalizedAuthMode = ValidateAuthMode(config.AuthMode, volumeId);
 
         var exportPath = StoragePath.Root;
@@ -298,6 +306,9 @@ public static class NfsConfigValidator
             exportPath = NormalizeExportPath(config.ExportPath.Trim(), volumeId);
         }
 
+        if (direct && exportPath.Split('/').Any(part => part is "." or ".."))
+            throw new StorageException(StorageErrorCode.InvalidPath, "请填写不含 . 或 .. 的 NFSv4.1 伪根路径。", volumeId);
+
         return config with
         {
             Host = host,
@@ -305,6 +316,7 @@ public static class NfsConfigValidator
             PortmapPort = portmapPort,
             ExportPath = exportPath,
             Protocol = normalizedProtocol,
+            DirectoryCache = !direct && config.DirectoryCache,
             AuthMode = normalizedAuthMode,
             DriveLetter = null, // Drive mappings are opt-in and never restored from saved mounts.
         };
@@ -325,19 +337,15 @@ public static class NfsConfigValidator
             return DefaultProtocol;
         }
 
-        if (trimmed.StartsWith("NFSv4", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("v4", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new StorageException(
-                StorageErrorCode.UnsupportedOperation,
-                "当前版本仅正式支持 NFSv3 (TCP)，NFSv4.1 暂未开放挂载支持，请切换为 NFSv3 (TCP)。",
-                volumeId: volumeId,
-                details: $"UnsupportedProtocol={trimmed}");
-        }
+        if (trimmed.Equals(Protocol41, StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("NFSv4.1", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("NFSv4.1 (TCP)", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("v4.1", StringComparison.OrdinalIgnoreCase))
+            return Protocol41;
 
         throw new StorageException(
             StorageErrorCode.UnsupportedOperation,
-            $"不支持的 NFS 协议版本 '{trimmed}'，请使用 NFSv3 (TCP)。",
+            $"不支持的 NFS 协议版本 '{trimmed}'，请使用 NFSv3 (TCP) 或 NFSv4.1 (实验)。",
             volumeId: volumeId,
             details: $"UnsupportedProtocol={trimmed}");
     }

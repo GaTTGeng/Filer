@@ -1,4 +1,28 @@
-# NFSv3 连接与排障指南
+# NFS 连接与排障指南
+
+## NFSv4.1
+
+在「挂载 NFS 导出」选择 **NFSv4.1 (实验)**，填写服务端、TCP 端口（默认 2049）和已获授权的 AUTH_SYS UID/GID。此模式不调用 Portmap 或 mountd，不会降级连接 NFSv3。只在可信网络使用：AUTH_SYS 不加密传输，仅声明数字身份。此版本不支持特权源端口或 Kerberos。
+
+- 「浏览伪根目录」列出服务端伪根下可见的一级目录，结果不等于完整导出列表。若伪根禁止列举，请按管理员给出的路径填写，例如 `/projects/team` 或 `/`，不一定等同于服务器本地路径。
+- 初次切换为只读。验证浏览、QuickLook、下载、侧边栏健康状态后，可编辑配置并重新挂载以启用写入。简介面板可修改 POSIX 权限位，并按需查看服务端返回的 ACL（按顺序显示主体、权限掩码和标记，不支持编辑 ACL）。服务端返回名称而非数字时不猜测 UID/GID。修改模式位可能影响服务端 ACL。
+- 上传先在目标目录创建独立临时文件，写入确认后再发布。禁止覆盖时依赖服务端支持硬链接（LINK），不支持时保留现有目标并报告失败；覆盖使用 RENAME 替换文件，不保留旧文件 ACL。连接中断可能遗留 `.filer-*.tmp`，请核对实际结果后再重连或重试。
+- 服务端重启、会话过期或请求中断后，使用侧边栏「重新连接」建立新会话。不会自动重放写入或恢复打开的文件、锁及委派。仅支持单连接、单槽、非 pNFS 的常规文件工作流，非完整协议实现。
+- Filer 将 NfsSharp.Protocol 的 XDR、RPC、位图、状态和数据模型适配到自己的存储接口。NfsSharp.Client 的高层 API 仍限于 v3，实验性 V4Client 不提供这里所需的会话序列管理。会话和属性参照 [RFC 8881](https://www.rfc-editor.org/rfc/rfc8881.html) 和 [RFC 5662](https://www.rfc-editor.org/rfc/rfc5662.html)。
+
+### 在隔离的 Docker 测试环境验证
+
+只在专用测试机运行，先确认本机 2049 端口空闲。测试会在回环地址的 Ganesha 内存导出中创建和删除临时测试数据，不要指向真实共享。
+
+```bash
+docker compose -f compose.integration.yml up -d --build --wait
+FILER_RUN_NFSV41_INTEGRATION=1 dotnet test backend/tests/Filer.Host.Tests/Filer.Host.Tests.csproj --filter 'FullyQualifiedName~Nfs41IntegrationTests'
+docker compose -f compose.integration.yml down --volumes
+```
+
+验证伪根、只读、重连、文件增删改查、POSIX/ACL 查询、QuickLook、流式上传、跨导出传输及 JSON-RPC。Linux 内核服务端和不同 NAS 的 ACL/身份映射、硬链接策略可能不同，上线前仍需在隔离共享中验证。
+
+## NFSv3
 
 > 本文档面向首次在 Windows 上通过 **Filer** 连接 Linux / NAS NFSv3 服务端的用户，涵盖 `/etc/exports` 配置、`rpcbind` 与端口说明、Windows/Linux 防火墙排查以及常见错误定位。
 
@@ -136,7 +160,6 @@ sudo firewall-cmd --reload
 | **可浏览目录但无法新建 / 写入 / 修改 POSIX 权限（`NFS3ERR_ACCES`）** | `AUTH_SYS UID/GID` 与服务端目录属主不匹配，或目录权限不足 | 确认服务端目录权限 `ls -ld <export>`，在 Filer 中填入对应 `UID`/`GID`，或在 `/etc/exports` 中配置 `all_squash,anonuid=...,anongid=...` |
 | **提示只读文件系统（`NFS3ERR_ROFS`）** | 服务端导出为 `ro`，或 Filer 中勾选了「只读挂载」 | 检查 `/etc/exports` 是否为 `rw`，并确认 Filer 挂载表单未勾选「只读挂载」 |
 | **侧边栏显示「已断开」红色状态** | 网络波动、休眠唤醒或服务端重启导致 TCP 会话中断 | 点击侧边栏该卷右侧的 **一键重连** 按钮，或在主视图错误页点击 **一键重连**；Filer 会保留原配置重新建立会话 |
-| **提示 NFSv4.1 暂不支持直接挂载** | v1.0 仅开放成熟的 NFSv3 (TCP) 挂载入口 | 在挂载弹窗中将「协议版本」切换为 **NFSv3 (TCP) · 推荐** |
 
 ---
 

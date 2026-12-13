@@ -1399,6 +1399,9 @@ public sealed class TransferManager : IDisposable
     {
         var sameVolume = string.Equals(source.VolumeId, dest.VolumeId, StringComparison.Ordinal);
 
+        static string Protocol(IStorageProvider provider) =>
+            provider is NfsStorageProvider nfs ? nfs.FileSystem : "NFSv3";
+
         return (source.Category, dest.Category, sameVolume, operation) switch
         {
             (StorageCategory.Local, StorageCategory.Local, true, TransferOperationKind.Move) =>
@@ -1406,13 +1409,13 @@ public sealed class TransferManager : IDisposable
             (StorageCategory.Local, StorageCategory.Local, _, _) =>
                 "本地流式拷贝",
             (StorageCategory.Local, StorageCategory.Nfs, _, _) =>
-                "Local → NFSv3 流式写入 (WRITE + COMMIT)",
+                $"Local → {Protocol(dest)} 流式写入 (WRITE)",
             (StorageCategory.Nfs, StorageCategory.Local, _, _) =>
-                "NFSv3 → Local 流式读取 (READ)",
+                $"{Protocol(source)} → Local 流式读取 (READ)",
             (StorageCategory.Nfs, StorageCategory.Nfs, true, TransferOperationKind.Move) =>
-                "NFSv3 同卷元数据移动 (RENAME)",
+                $"{Protocol(source)} 同卷元数据移动 (RENAME)",
             (StorageCategory.Nfs, StorageCategory.Nfs, _, _) =>
-                "NFSv3 ↔ NFSv3 流式桥接 (READ → WRITE + COMMIT)",
+                $"{Protocol(source)} ↔ {Protocol(dest)} 流式桥接 (READ → WRITE)",
             (StorageCategory.Local, StorageCategory.Cloud, _, _) =>
                 "Local → 云盘流式上传 (PUT)",
             (StorageCategory.Cloud, StorageCategory.Local, _, _) =>
@@ -1424,9 +1427,9 @@ public sealed class TransferManager : IDisposable
             (StorageCategory.Cloud, StorageCategory.Cloud, _, _) =>
                 "云盘 ↔ 云盘流式桥接传输",
             (StorageCategory.Nfs, StorageCategory.Cloud, _, _) =>
-                "NFSv3 → 云盘流式上传",
+                $"{Protocol(source)} → 云盘流式上传",
             (StorageCategory.Cloud, StorageCategory.Nfs, _, _) =>
-                "云盘 → NFSv3 流式写入",
+                $"云盘 → {Protocol(dest)} 流式写入",
             _ =>
                 $"{source.Category} → {dest.Category} 流式传输",
         };

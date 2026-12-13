@@ -1057,6 +1057,36 @@ describe('App core state flows', () => {
     const fill = (label: string, value: string) => fireEvent.change(input(label), { target: { value } });
     const openNew = () => fireEvent.click(screen.getByRole('button', { name: '挂载 NFS 导出' }));
 
+    it('uses direct TCP and pseudo-root paths for 4.1 without carrying v3-only flags', async () => {
+      vi.mocked(filerApi.nfs.discoverExports).mockResolvedValueOnce({
+        host: 'test.invalid', protocol: 'NFSv4.1 (实验)', exports: [{ path: '/projects', groups: [] }],
+      });
+      render(<App />);
+      await screen.findByText('Lab NFS');
+      openNew();
+      fill('NFS 服务端主机 / IP', 'test.invalid');
+      fill('Portmap 端口', '0');
+      fireEvent.click(input('使用特权源端口'));
+      fill('协议版本', 'NFSv4.1 (实验)');
+      expect(screen.queryByLabelText('Portmap 端口')).toBeNull();
+      expect(input('只读挂载').checked).toBe(true);
+      fill('TCP 端口', '3049');
+      fireEvent.click(screen.getByText('浏览伪根目录'));
+      await waitFor(() => expect(input('导出路径 (Export Path)').value).toBe('/projects'));
+      const endpoint = {
+        host: 'test.invalid', port: 3049, protocol: 'NFSv4.1 (实验)',
+        portmapPort: undefined, privilegedSourcePort: false,
+      };
+      expect(filerApi.nfs.discoverExports).toHaveBeenCalledWith(expect.objectContaining(endpoint));
+      fill('导出路径 (Export Path)', '/projects/deep');
+      fireEvent.click(screen.getByText('挂载 NFS'));
+      await waitFor(() => expect(filerApi.nfs.mount).toHaveBeenCalledWith(expect.objectContaining({
+        config: expect.objectContaining({
+          ...endpoint, exportPath: '/projects/deep', readOnly: true, directoryCache: false,
+        }),
+      })));
+    });
+
     it('starts blank on every open and isolates late discovery from the new draft', async () => {
       let finish!: () => void;
       vi.mocked(filerApi.nfs.discoverExports).mockImplementationOnce(() => new Promise((resolve) => {

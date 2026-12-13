@@ -59,6 +59,7 @@ public sealed record StorageErrorContext
     public bool IsNfs { get; init; }
     public string? Host { get; init; }
     public int? PortmapPort { get; init; }
+    public int? DirectNfsPort { get; init; }
     public string? ExportPath { get; init; }
     public int? Uid { get; init; }
     public int? Gid { get; init; }
@@ -73,6 +74,7 @@ public sealed record StorageErrorContext
             IsNfs = true,
             Host = config.Host,
             PortmapPort = config.PortmapPort,
+            DirectNfsPort = config.Protocol == Nfs.NfsConfigValidator.Protocol41 ? config.Port : null,
             ExportPath = config.ExportPath,
             Uid = config.Uid,
             Gid = config.Gid,
@@ -210,6 +212,49 @@ public static partial class StorageErrorMapper
                 volumeId,
                 path,
                 innerException: exception);
+        }
+
+        if (context?.DirectNfsPort is { } port)
+        {
+            var host = FormatHost(context, path);
+            if (exception is TimeoutException or SocketException or EndOfStreamException or Nfs.Nfs41DisconnectedException)
+                return new StorageException(
+                    exception is TimeoutException ? StorageErrorCode.NetworkTimeout : StorageErrorCode.NetworkUnreachable,
+                    $"NFSv4.1 连接失败或已中断，请确认 {host} 的 TCP {port} 可达，然后重新连接。",
+                    volumeId, path, details: exception.Message, innerException: exception);
+
+            if (exception is NfsException { Status: { } status })
+            {
+                var code = status switch
+                {
+                    NfsV4Status.Perm or NfsV4Status.Access or NfsV4Status.WrongSec => StorageErrorCode.PermissionDenied,
+                    NfsV4Status.MinorVersMismatch or NfsV4Status.NotSupp or NfsV4Status.AttrNotSupp => StorageErrorCode.UnsupportedOperation,
+                    NfsV4Status.NoEnt => StorageErrorCode.PathNotFound,
+                    NfsV4Status.RoFs => StorageErrorCode.ReadOnlyVolume,
+                    NfsV4Status.NotSame => StorageErrorCode.InvalidOperation,
+                    NfsV4Status.Stale or NfsV4Status.FhExpired or NfsV4Status.Expired => StorageErrorCode.NetworkUnreachable,
+                    NfsV4Status.Exist => StorageErrorCode.AlreadyExists,
+                    NfsV4Status.NotDir => StorageErrorCode.NotADirectory,
+                    NfsV4Status.IsDir => StorageErrorCode.IsADirectory,
+                    NfsV4Status.NotEmpty => StorageErrorCode.DirectoryNotEmpty,
+                    NfsV4Status.NoSpc or NfsV4Status.Dquot => StorageErrorCode.InsufficientSpace,
+                    NfsV4Status.BadName or NfsV4Status.NamTooLong or NfsV4Status.Inval => StorageErrorCode.InvalidPath,
+                    _ => StorageErrorCode.IoError,
+                };
+                var message = code switch
+                {
+                    StorageErrorCode.PermissionDenied => "NFSv4.1 拒绝访问，请确认目录权限、AUTH_SYS 身份和非特权源端口是否获准。",
+                    StorageErrorCode.UnsupportedOperation => "服务端不支持此 NFSv4.1 操作，请核对协议版本或导出设置。",
+                    StorageErrorCode.PathNotFound => "未找到 NFSv4.1 路径，请核对伪根下的目录名。",
+                    StorageErrorCode.ReadOnlyVolume => "NFSv4.1 目录只读，无法修改。",
+                    StorageErrorCode.InvalidOperation => "文件属性已变化，请刷新后重试。",
+                    StorageErrorCode.NetworkUnreachable => "NFSv4.1 句柄已失效，请重新连接。",
+                    StorageErrorCode.AlreadyExists => "NFSv4.1 目标已存在。",
+                    _ => $"NFSv4.1 操作失败：{NfsV4Status.Describe(status)}。",
+                };
+                return new StorageException(code, message, volumeId, path,
+                    details: exception.Message, innerException: exception);
+            }
         }
 
         if (exception is NfsException nfsEx)

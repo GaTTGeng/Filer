@@ -5,7 +5,7 @@ using NfsSharp.Protocol;
 namespace Filer.Host.Storage.Nfs;
 
 /// <summary>
-/// <see cref="IStorageProvider"/> backed by a mounted <see cref="INfsClientSession"/> (NfsSharp NFSv3).
+/// <see cref="IStorageProvider"/> backed by a mounted <see cref="INfsClientSession"/>.
 /// Supports mount lifecycle, FSSTAT capacity queries, READDIRPLUS/READDIR directory browsing,
 /// READLINK symlink resolution, CHMOD/guarded SETATTR POSIX permission updates, remote file/directory
 /// mutations (MKDIR/CREATE/RENAME/REMOVE/recursive RMDIR), chunked/streaming QuickLook reads,
@@ -62,6 +62,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
     public string VolumeId { get; }
     public string DisplayName { get; }
     public NfsMountConfigDto Config { get; }
+    internal string FileSystem => Config.Protocol == NfsConfigValidator.Protocol41 ? "NFSv4.1" : "NFSv3";
     public StorageCategory Category => StorageCategory.Nfs;
     public StorageCapabilities Capabilities { get; }
     public INfsClientSession Session => _session;
@@ -712,8 +713,24 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
         }
     }
 
+    internal async Task<NfsAclDto> GetAclAsync(string path, CancellationToken ct)
+    {
+        var normalized = StoragePath.NormalizePosix(path, VolumeId);
+        EnsureMounted(normalized);
+        if (_session is not Nfs41Session v41)
+            throw new StorageException(StorageErrorCode.UnsupportedOperation, "读取 NFSv4 ACL 需要 NFSv4.1 挂载。", VolumeId, normalized);
+        try
+        {
+            return await v41.GetAclAsync(ToNfsRelativePath(normalized), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StorageException)
+        {
+            throw HandleNfsFailure(ex, normalized, "getAcl");
+        }
+    }
+
     /// <summary>
-    /// Updates POSIX permission bits via NFSv3 <c>SETATTR</c> (<c>ChmodAsync</c> or <c>SetAttributesGuardedAsync</c>)
+    /// Updates POSIX permission bits via NFS <c>SETATTR</c> (<c>ChmodAsync</c> or <c>SetAttributesGuardedAsync</c>)
     /// and returns the refreshed server-side <see cref="FileNodeDto"/>.
     /// Blocked on read-only mounts before issuing any network RPC.
     /// </summary>
@@ -827,7 +844,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             : FileNodeClassification.ExtractExtension(name);
 
         var (kind, kindLabel) = isRoot
-            ? (FileKind.Folder, "NFSv3 挂载点")
+            ? (FileKind.Folder, $"{FileSystem} 挂载点")
             : ClassifyNfsEntry(name, attr.Type, extension);
 
         var language = isDirectory || isSymlink
@@ -871,9 +888,9 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             Language = language,
             SymlinkTarget = symlinkTarget,
             IsSymlink = isSymlink ? true : null,
-            PosixMode = posixMode,
-            Uid = uid,
-            Gid = gid,
+            PosixMode = attr.Mode == uint.MaxValue ? null : posixMode,
+            Uid = attr.Uid == uint.MaxValue ? null : uid,
+            Gid = attr.Gid == uint.MaxValue ? null : gid,
             Inode = inode != 0 ? inode : null,
             IsRegularDriveEntry = attr.Type is NfsType.Dir or NfsType.Reg,
         };
@@ -1087,6 +1104,12 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
 
         try
         {
+            if (overwrite && _session is Nfs41Session v41)
+            {
+                var attr = await v41.CreateOrTruncateAsync(nfsPath, options?.PosixMode, cancellationToken).ConfigureAwait(false);
+                return CreatedNode(attr);
+            }
+
             var existingAttr = await TryGetAttributesAsync(nfsPath, cancellationToken).ConfigureAwait(false);
             if (existingAttr is not null)
             {
@@ -1117,20 +1140,22 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                 return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
             }
 
-            if (lookup?.Attr is not null)
+            return lookup?.Attr is { } created
+                ? CreatedNode(created)
+                : await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
+
+            FileNodeDto CreatedNode(NfsFattr attr)
             {
                 MarkConnected();
                 return MapNfsFattrToFileNode(
                     name: StoragePath.GetFileNamePosix(normalized),
                     virtualPath: normalized,
                     parentPath: StoragePath.GetParentPathPosix(normalized),
-                    attr: lookup.Attr,
-                    fallbackFileId: lookup.Attr.FileId,
+                    attr: attr,
+                    fallbackFileId: attr.FileId,
                     symlinkTarget: null,
                     isRoot: false);
             }
-
-            return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not StorageException)
         {
@@ -1536,6 +1561,15 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                 }
             }
 
+            if (_session is Nfs41Session v41)
+            {
+                await v41.PublishAsync(nfsPath, source, options ?? new WriteFileOptions(), cancellationToken).ConfigureAwait(false);
+                if (options?.PosixMode is int mode41)
+                    await v41.ChmodAsync(nfsPath, (uint)mode41, cancellationToken).ConfigureAwait(false);
+                MarkConnected();
+                return;
+            }
+
             try
             {
                 await _session.WriteSafelyAsync(nfsPath, source, cancellationToken).ConfigureAwait(false);
@@ -1894,7 +1928,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             lastCheckedAtUtc = _lastCheckedAtUtc;
         }
 
-        return new StorageVolumeDto
+        var volume = new StorageVolumeDto
         {
             Id = VolumeId,
             Name = DisplayName,
@@ -1913,6 +1947,20 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             ConnectionState = connectionState,
             ConnectionError = connectionError,
             LastCheckedAtUtc = lastCheckedAtUtc,
+        };
+
+        // Direct mounts can use the same host and export as a v3 mount or another TCP endpoint.
+        if (Config.Protocol != NfsConfigValidator.Protocol41) return volume;
+        return volume with
+        {
+            FileSystem = FileSystem,
+            Subtitle = $"{Config.Host}:{Config.Port}{Config.ExportPath}",
+            // A lost fore channel retires the session, not this registered mount. The
+            // sidebar must request reconnect rather than registering the same ID again.
+            Mounted = Volatile.Read(ref _unmounted) == 0,
+            ConnectionState = connectionState == VolumeConnectionState.Connected && !_session.IsConnected
+                ? VolumeConnectionState.Disconnected
+                : connectionState,
         };
     }
 

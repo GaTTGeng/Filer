@@ -125,6 +125,10 @@ public sealed record NfsVolumeStatDto
     public long AvailableFiles { get; init; }
 }
 
+public sealed record NfsAceDto(uint Type, uint Flags, uint Mask, string Who);
+
+public sealed record NfsAclDto(string? Owner, string? Group, IReadOnlyList<NfsAceDto>? Entries);
+
 public sealed record NfsSetPosixModeRequest
 {
     public string VolumeId { get; init; } = string.Empty;

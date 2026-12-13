@@ -67,7 +67,7 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Connects to an NFSv3 server via Portmap/mountd and enumerates exported directories.
+    /// Lists NFSv3 exports via mountd or NFSv4.1 pseudo-root directory candidates.
     /// The temporary client session is always disposed when discovery completes or fails.
     /// </summary>
     public async Task<NfsDiscoverExportsResult> DiscoverExportsAsync(
@@ -96,9 +96,9 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
 
         var errorContext = StorageErrorContext.FromNfsConfig(probeConfig, "discover");
         _logger.LogInformation(
-            "Discovering NFS exports on {Host} (portmap={PortmapPort}, protocol={Protocol}, privilegedPort={PrivilegedPort})",
+            "Discovering NFS exports on {Host} (endpoint={Endpoint}, protocol={Protocol}, privilegedPort={PrivilegedPort})",
             probeConfig.Host,
-            probeConfig.PortmapPort,
+            Endpoint(probeConfig),
             probeConfig.Protocol,
             probeConfig.PrivilegedSourcePort);
 
@@ -138,9 +138,9 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
             var mapped = StorageErrorMapper.FromException(ex, path: probeConfig.Host, context: errorContext);
             _logger.LogWarning(
                 mapped,
-                "NFS export discovery failed on {Host} (portmap={PortmapPort}): [{ErrorCode}] {Message}",
+                "NFS export discovery failed on {Host} (endpoint={Endpoint}): [{ErrorCode}] {Message}",
                 probeConfig.Host,
-                probeConfig.PortmapPort,
+                Endpoint(probeConfig),
                 mapped.ErrorCode,
                 mapped.Message);
             throw mapped;
@@ -192,6 +192,8 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
 
             var duplicateTarget = _sessions.Values.FirstOrDefault(p =>
                 string.Equals(p.Config.Host, normalizedConfig.Host, StringComparison.OrdinalIgnoreCase) &&
+                p.Config.Protocol == normalizedConfig.Protocol &&
+                p.Config.Port == normalizedConfig.Port &&
                 p.Config.PortmapPort == normalizedConfig.PortmapPort &&
                 string.Equals(p.Config.ExportPath, normalizedConfig.ExportPath, StringComparison.Ordinal));
 
@@ -204,12 +206,12 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
             }
 
             _logger.LogInformation(
-                "Mounting NFS volume {VolumeId} ({DisplayName}) from {Host}:{ExportPath} (portmap={PortmapPort}, uid={Uid}, gid={Gid}, privilegedPort={PrivilegedPort}, readOnly={ReadOnly})",
+                "Mounting NFS volume {VolumeId} ({DisplayName}) from {Host}:{ExportPath} (endpoint={Endpoint}, uid={Uid}, gid={Gid}, privilegedPort={PrivilegedPort}, readOnly={ReadOnly})",
                 volumeId,
                 displayName,
                 normalizedConfig.Host,
                 normalizedConfig.ExportPath,
-                normalizedConfig.PortmapPort,
+                Endpoint(normalizedConfig),
                 normalizedConfig.Uid,
                 normalizedConfig.Gid,
                 normalizedConfig.PrivilegedSourcePort,
@@ -314,11 +316,11 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
                 $"正在重新连接 {config.Host}:{config.ExportPath}...");
 
             _logger.LogInformation(
-                "Reconnecting NFS volume {VolumeId} ({Host}:{ExportPath}, portmap={PortmapPort}, uid={Uid}, gid={Gid})",
+                "Reconnecting NFS volume {VolumeId} ({Host}:{ExportPath}, endpoint={Endpoint}, uid={Uid}, gid={Gid})",
                 validVolumeId,
                 config.Host,
                 config.ExportPath,
-                config.PortmapPort,
+                Endpoint(config),
                 config.Uid,
                 config.Gid);
 
@@ -681,6 +683,10 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
                 }
             }
 
+            if (!session.IsConnected || !session.IsMounted)
+                throw new StorageException(StorageErrorCode.NetworkUnreachable,
+                    "挂载期间连接已中断，请重试。", volumeId);
+
             var ready = session;
             session = null;
             return (ready, initialStat);
@@ -698,7 +704,9 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
             {
                 var timeoutEx = new StorageException(
                     StorageErrorCode.NetworkTimeout,
-                    $"挂载 NFS 导出 {normalizedConfig.Host}:{normalizedConfig.ExportPath} 超时（超过 {(int)MountLifecycleTimeout.TotalSeconds} 秒）。请确认网络连通性及防火墙已放行 TCP {normalizedConfig.PortmapPort}/2049 与 mountd 端口。",
+                    normalizedConfig.Protocol == NfsConfigValidator.Protocol41
+                        ? $"挂载 NFSv4.1 目录超时，请检查 {normalizedConfig.Host} 的 TCP {normalizedConfig.Port} 端口。"
+                        : $"挂载 NFS 导出 {normalizedConfig.Host}:{normalizedConfig.ExportPath} 超时（超过 {(int)MountLifecycleTimeout.TotalSeconds} 秒）。请确认网络连通性及防火墙已放行 TCP {normalizedConfig.PortmapPort}/2049 与 mountd 端口。",
                     volumeId,
                     normalizedConfig.ExportPath,
                     details: $"MountLifecycleTimeout={(int)MountLifecycleTimeout.TotalSeconds}s",
@@ -826,6 +834,9 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
         }
     }
 
+    private static string Endpoint(NfsMountConfigDto config) =>
+        config.Protocol == NfsConfigValidator.Protocol41 ? $"tcp:{config.Port}" : $"portmap:{config.PortmapPort}";
+
     internal static string BuildDeterministicVolumeId(NfsMountConfigDto config)
     {
         var hostSlugBuilder = new StringBuilder(config.Host.Length);
@@ -851,7 +862,9 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
             hostSlug = hostSlug[..24].TrimEnd('-', '.');
         }
 
-        var fingerprintInput = $"{config.Host.Trim().ToLowerInvariant()}|{config.PortmapPort}|{config.ExportPath}";
+        // Preserve existing v3 IDs, including saved favorites, unchanged.
+        var endpoint = config.Protocol == NfsConfigValidator.Protocol41 ? $"4.1:{config.Port}" : $"{config.PortmapPort}";
+        var fingerprintInput = $"{config.Host.Trim().ToLowerInvariant()}|{endpoint}|{config.ExportPath}";
         var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(fingerprintInput));
         var shortHash = Convert.ToHexString(hashBytes[..4]).ToLowerInvariant();
         return $"vol-nfs-{hostSlug}-{shortHash}";
