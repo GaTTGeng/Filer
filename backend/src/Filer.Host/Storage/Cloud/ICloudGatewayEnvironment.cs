@@ -140,6 +140,7 @@ public sealed class DefaultCloudGatewayEnvironment : ICloudGatewayEnvironment
         Action<string> onErrorLine)
     {
         var startInfo = CreateStartInfo(filePath, arguments, workingDirectory);
+        if (OperatingSystem.IsWindows()) WindowsGatewayProxy.Apply(startInfo.Environment);
         var process = new Process
         {
             StartInfo = startInfo,
