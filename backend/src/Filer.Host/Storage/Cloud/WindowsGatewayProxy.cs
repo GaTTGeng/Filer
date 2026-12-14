@@ -1,6 +1,6 @@
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Microsoft.Win32;
 
 namespace Filer.Host.Storage.Cloud;
 
@@ -14,22 +14,45 @@ internal static class WindowsGatewayProxy
     [SupportedOSPlatform("windows")]
     internal static void Apply(IDictionary<string, string?> environment)
     {
+        WinHttpProxyConfig config = default;
         try
         {
-            using var options = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
-            if (options?.GetValue("ProxyEnable") is not 1 ||
-                options.GetValue("AutoDetect") is 1 ||
-                options.GetValue("AutoConfigURL") is string { Length: > 0 })
+            if (!WinHttpGetIEProxyConfigForCurrentUser(ref config))
                 return;
 
-            ApplyStaticSettings(environment, options.GetValue("ProxyServer") as string,
-                options.GetValue("ProxyOverride") as string);
+            ApplyWindowsSettings(environment, config.AutoDetect != 0,
+                Marshal.PtrToStringUni(config.AutoConfigUrl), Marshal.PtrToStringUni(config.Proxy),
+                Marshal.PtrToStringUni(config.ProxyBypass));
         }
-        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+        finally
         {
-            // Missing or restricted Windows settings must not stop the gateway.
+            if (config.AutoConfigUrl != IntPtr.Zero) GlobalFree(config.AutoConfigUrl);
+            if (config.Proxy != IntPtr.Zero) GlobalFree(config.Proxy);
+            if (config.ProxyBypass != IntPtr.Zero) GlobalFree(config.ProxyBypass);
         }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinHttpProxyConfig
+    {
+        public int AutoDetect;
+        public IntPtr AutoConfigUrl;
+        public IntPtr Proxy;
+        public IntPtr ProxyBypass;
+    }
+
+    [DllImport("winhttp.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool WinHttpGetIEProxyConfigForCurrentUser(ref WinHttpProxyConfig config);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GlobalFree(IntPtr memory);
+
+    internal static bool ApplyWindowsSettings(
+        IDictionary<string, string?> environment, bool autoDetect, string? autoConfigUrl,
+        string? server, string? overrideList)
+        => !autoDetect && string.IsNullOrEmpty(autoConfigUrl) &&
+            ApplyStaticSettings(environment, server, overrideList);
 
     internal static bool ApplyStaticSettings(
         IDictionary<string, string?> environment, string? server, string? overrideList)
@@ -55,20 +78,31 @@ internal static class WindowsGatewayProxy
         {
             "localhost", "127.0.0.1", "::1",
         };
-        foreach (var entry in environment.Where(pair => pair.Key.Equals("NO_PROXY", StringComparison.OrdinalIgnoreCase)))
-        {
-            if (entry.Value is not null)
-                bypass.UnionWith(entry.Value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-        }
         foreach (var rule in (overrideList ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             if (!TryTranslateBypass(rule, out var translated)) return false;
             bypass.Add(translated);
         }
 
-        // Only outbound HTTPS is imported. Keep HTTP and Windows itself unchanged.
+        var existing = environment.Where(pair => pair.Key.Equals("NO_PROXY", StringComparison.OrdinalIgnoreCase))
+            .Select(pair => (pair.Value ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            .ToArray();
+        if (environment.Any(entry => entry.Key.Equals("HTTP_PROXY", StringComparison.OrdinalIgnoreCase) &&
+                                     !string.IsNullOrWhiteSpace(entry.Value)))
+        {
+            // Go shares NO_PROXY between HTTP and HTTPS. Do not rewrite it when
+            // HTTP is explicitly configured, and only import if no new rules are needed.
+            if (existing.Length != 1 ||
+                !bypass.IsSubsetOf(new HashSet<string>(existing[0], StringComparer.OrdinalIgnoreCase)))
+                return false;
+        }
+        else
+        {
+            foreach (var rules in existing) bypass.UnionWith(rules);
+            environment["NO_PROXY"] = string.Join(",", bypass);
+        }
+
         environment["HTTPS_PROXY"] = proxy.GetLeftPart(UriPartial.Authority);
-        environment["NO_PROXY"] = string.Join(",", bypass);
         return true;
     }
 

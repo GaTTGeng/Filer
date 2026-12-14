@@ -10,14 +10,13 @@ public sealed class WindowsGatewayProxyTests
     {
         var environment = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
         {
-            ["HTTP_PROXY"] = "http://127.0.0.1:8001",
             ["NO_PROXY"] = "example.invalid",
         };
 
         Assert.True(WindowsGatewayProxy.ApplyStaticSettings(environment,
             "http=127.0.0.1:8881;https=127.0.0.1:8882", "localhost;127.*;192.168.*;*.corp.invalid"));
         Assert.Equal("http://127.0.0.1:8882", environment["HTTPS_PROXY"]);
-        Assert.Equal("http://127.0.0.1:8001", environment["HTTP_PROXY"]);
+        Assert.False(environment.ContainsKey("HTTP_PROXY"));
         var bypass = environment["NO_PROXY"]!.Split(',');
         Assert.Contains("localhost", bypass);
         Assert.Contains("127.0.0.1", bypass);
@@ -25,6 +24,55 @@ public sealed class WindowsGatewayProxyTests
         Assert.Contains("192.168.0.0/16", bypass);
         Assert.Contains(".corp.invalid", bypass);
         Assert.Contains("example.invalid", bypass);
+    }
+
+    [Theory]
+    [InlineData(true, null)]
+    [InlineData(false, "http://config.invalid/proxy.pac")]
+    public void AutomaticWindowsSettingsPreventStaticFallback(bool autoDetect, string? autoConfigUrl)
+    {
+        var environment = new Dictionary<string, string?>();
+        Assert.False(WindowsGatewayProxy.ApplyWindowsSettings(environment, autoDetect, autoConfigUrl,
+            "127.0.0.1:8888", null));
+        Assert.Empty(environment);
+    }
+
+    [Fact]
+    public void EffectiveManualWindowsSettingsEnableStaticProxy()
+    {
+        var environment = new Dictionary<string, string?>();
+        Assert.True(WindowsGatewayProxy.ApplyWindowsSettings(environment, false, null, "127.0.0.1:8888", null));
+        Assert.Equal("http://127.0.0.1:8888", environment["HTTPS_PROXY"]);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("localhost,127.0.0.1,::1")]
+    public void DeclinesNewHttpsBypassesWhenHttpProxyIsExplicit(string? existingBypass)
+    {
+        var environment = new Dictionary<string, string?> { ["http_proxy"] = "http://127.0.0.1:8001" };
+        if (existingBypass is not null) environment["no_proxy"] = existingBypass;
+        var original = environment.ToArray();
+
+        Assert.False(WindowsGatewayProxy.ApplyStaticSettings(environment, "127.0.0.1:8888", "192.168.*"));
+        Assert.Equal(original, environment.ToArray());
+    }
+
+    [Fact]
+    public void KeepsExistingHttpProxyAndBypassesWhenTheyAlreadyCoverTheImport()
+    {
+        const string existingBypass = "localhost, 127.0.0.1, ::1, 192.168.0.0/16, .existing.invalid";
+        var environment = new Dictionary<string, string?>
+        {
+            ["HTTP_PROXY"] = "http://127.0.0.1:8001",
+            ["no_proxy"] = existingBypass,
+        };
+
+        Assert.True(WindowsGatewayProxy.ApplyStaticSettings(environment, "127.0.0.1:8888", "192.168.*"));
+        Assert.Equal("http://127.0.0.1:8888", environment["HTTPS_PROXY"]);
+        Assert.Equal("http://127.0.0.1:8001", environment["HTTP_PROXY"]);
+        Assert.Equal(existingBypass, environment["no_proxy"]);
+        Assert.False(environment.ContainsKey("NO_PROXY"));
     }
 
     [Theory]
