@@ -190,6 +190,8 @@ function renderList() {
     const head = element('strong', labels[row.category] ?? row.category);
     head.append(element('span', statusLabels[row.status] ?? row.status, 'badge'));
     button.append(head, element('time', timestamp(row.receivedAt, true)), element('span', row.body));
+    if (row.environment?.appVersion) button.append(element('small', `Filer v${row.environment.appVersion}`));
+    if (row.exceptionContextCount) button.append(element('small', `近期异常上下文 · ${row.exceptionContextCount} 条`));
     if (row.attachmentCount || row.diagnosticCount) {
       button.append(element('small', [row.attachmentCount && `${row.attachmentCount} 个附件`, row.diagnosticCount && '含诊断摘要'].filter(Boolean).join('，')));
     }
@@ -231,6 +233,19 @@ async function openDetail(id, explicit = false) {
     const title = element('h2', labels[row.category] ?? row.category);
     title.append(element('span', statusLabels[row.status] ?? row.status, 'badge'));
     detail.replaceChildren(title, element('time', timestamp(row.receivedAt)), element('p', row.body, 'body'), stub);
+
+    if (row.errorMessage) detail.append(element('h3', '错误提示或错误码'), element('p', row.errorMessage, 'body'));
+    if (row.environment) {
+      const info = row.environment;
+      const scopes = { machine: '系统级', user: '当前用户', portable: '便携版', unknown: '未知' };
+      const parts = [
+        info.appVersion && `Filer v${info.appVersion}`,
+        info.windowsVersion && `Windows ${info.windowsVersion}`,
+        info.architecture,
+        scopes[info.installScope],
+      ].filter(Boolean);
+      if (parts.length) detail.append(element('h3', '基础环境'), element('p', parts.join(' · '), 'body'));
+    }
 
     const triage = element('section', '', 'triage');
     const triageRow = element('div', '', 'triage-row');
@@ -310,6 +325,31 @@ async function openDetail(id, explicit = false) {
         wrap.append(card);
       }
       detail.append(wrap);
+    }
+
+    if (row.exceptionContext?.length) {
+      const labels = {
+        google_authorized: 'Google Drive 授权完成',
+        google_registered: 'Google Drive 存储登记完成',
+        google_auth_failed: 'Google Drive 授权失败',
+        google_registration_failed: 'Google Drive 存储登记失败',
+        google_mount_failed: 'Google Drive 挂载验证失败',
+        rpc_failed: '客户端调用失败',
+        storage_failed: '存储调用失败',
+        rpc_unhandled: '客户端调用出现未知异常',
+      };
+      const table = element('table');
+      const header = table.createTHead().insertRow();
+      for (const label of ['时间', '模块', '级别', '事件或错误']) header.append(element('th', label));
+      const body = table.createTBody();
+      for (const entry of row.exceptionContext) {
+        const tr = body.insertRow();
+        const summary = [entry.anchor && '定位事件', labels[entry.event], entry.error].filter(Boolean).join(' · ');
+        for (const value of [timestamp(entry.time), entry.area, entry.level, summary || '仅保留日志元数据']) {
+          tr.append(element('td', value));
+        }
+      }
+      detail.append(element('h3', '近期异常上下文'), table);
     }
 
     if (row.diagnostics?.length) {

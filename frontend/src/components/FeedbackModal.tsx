@@ -55,11 +55,11 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   const versionDisplay = getUpdateVersionDisplay(appVersion);
   const [category, setCategory] = useState<FeedbackCategory>('bug');
   const [content, setContent] = useState('');
+  const [errorMessage, setErrorMessage] = useState('');
   const [contact, setContact] = useState('');
   const [attachments, setAttachments] = useState<FeedbackAttachment[]>([]);
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
-  const [includeLogs, setIncludeLogs] = useState(false);
   const [reviewed, setReviewed] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -81,10 +81,10 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     clearAttachments();
     setCategory('bug');
     setContent('');
+    setErrorMessage('');
     setContact('');
     setAttachmentNotice(null);
     setDragActive(false);
-    setIncludeLogs(false);
     setReviewed(false);
     setSubmitError(null);
     setSubmitting(false);
@@ -169,7 +169,8 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     setSubmitError(null);
     try {
       const result = await submitFeedback({
-        category, body: content, contact, files: attachments.map(item => item.file), includeLogs,
+        category, body: content, errorMessage: category === 'bug' || category === 'performance' ? errorMessage : undefined,
+        includeEnvironment: true, includeExceptionContext: true, contact, files: attachments.map(item => item.file),
       });
       setReceipt(result);
       onSubmitted?.(result);
@@ -205,7 +206,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
               <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 mt-0.5">
                 <span className="font-mono">Filer v{versionDisplay.label}</span>
                 <span className="mx-1.5">·</span>
-                <span>发送至国内反馈服务，默认不附带日志</span>
+                <span>发送至国内反馈服务</span>
               </div>
               {versionDisplay.shortCommit && (
                 <div className="mt-0.5 font-mono text-[10.5px] text-neutral-500 dark:text-neutral-400" title={appVersion}>
@@ -236,8 +237,13 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
             </h3>
             <p className="mt-1.5 text-[12.5px] text-neutral-500 dark:text-neutral-400 max-w-[360px] leading-relaxed">
               反馈已收到，编号：<code className="break-all">{receipt.id}</code>
-              {includeLogs && !receipt.diagnosticsIncluded && '（没有符合条件的诊断记录）'}
+              {!receipt.diagnosticsIncluded && '（没有符合条件的近期异常事件）'}
             </p>
+            {receipt.contentRedacted && (
+              <p className="mt-2 text-[12.5px] text-neutral-500 dark:text-neutral-400">
+                已在发送副本中遮盖检测到的敏感信息，原文和原文件未改动。
+              </p>
+            )}
             <button
               type="button"
               onClick={handleClose}
@@ -303,10 +309,27 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                     maxLength={MAX_BODY_LENGTH}
                     value={content}
                     onChange={(e) => setContent(e.target.value)}
-                    placeholder="请详细描述遇到的问题、操作步骤或您的改进建议…"
+                    placeholder="例如：在哪个功能、做了什么、预期和实际结果分别是什么？也可以写改进建议。"
                     className="w-full px-3 py-2 rounded-[9px] text-[13px] leading-relaxed bg-neutral-50/70 dark:bg-[#1A1C20] border border-neutral-200/90 dark:border-white/[0.1] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:bg-white dark:focus:bg-[#17191D] focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 resize-none transition-colors"
                   />
                 </div>
+
+                {(category === 'bug' || category === 'performance') && (
+                  <div className="space-y-1.5">
+                    <label htmlFor="feedback-error" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
+                      错误提示或错误码（选填）
+                    </label>
+                    <textarea
+                      id="feedback-error"
+                      rows={2}
+                      maxLength={500}
+                      value={errorMessage}
+                      onChange={e => setErrorMessage(e.target.value)}
+                      placeholder="请粘贴相关提示；检测到的账号、网址、路径和密钥会在发送副本中遮盖。"
+                      className="w-full px-3 py-2 rounded-[9px] text-[13px] bg-neutral-50/70 dark:bg-[#1A1C20] border border-neutral-200/90 dark:border-white/[0.1] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/15 resize-none"
+                    />
+                  </div>
+                )}
 
                 {/* Attachments Uploader */}
                 <div className="space-y-2">
@@ -435,7 +458,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                 </div>
 
                 <p className="text-[11.5px] text-neutral-500 dark:text-neutral-400">
-                  单张截图最多 1 MiB，单个 UTF-8 文本最多 64 KiB，合计最多 2 MiB。请勿提交密码、令牌、云盘凭据或隐私信息。
+                  单张截图最多 1 MiB，单个 UTF-8 文本最多 64 KiB，合计最多 2 MiB。正文、错误提示和文本附件中检测到的敏感信息会自动遮盖；仍请勿提交密码、令牌或隐私信息。
                 </p>
                 {attachments.length > 0 && (
                   <label className="flex gap-2 items-start text-[12px] cursor-pointer select-none">
@@ -448,16 +471,12 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                   </label>
                 )}
                 <div className="rounded-[10px] bg-[#007AFF]/[0.045] px-3.5 py-2.5 text-[12px]">
-                  <label className="flex items-center gap-2 font-medium cursor-pointer select-none">
-                    <Checkbox
-                      checked={includeLogs}
-                      onChange={(e) => setIncludeLogs(e.target.checked)}
-                    />
-                    <span>附带最近 3 天的诊断日志摘要（选填）</span>
+                  <p className="flex items-center gap-2 font-medium">
                     <ShieldCheck className="w-4 h-4 text-[#007AFF]" />
-                  </label>
+                    提交时附带的诊断信息
+                  </p>
                   <p className="mt-1 text-neutral-500 dark:text-neutral-400">
-                    仅统计今天、昨天和前天的警告及错误次数，按日期、模块和级别汇总。每天最多读取最近 1 MiB，不发送原始日志、文件名或路径。
+                    发送 Filer 版本、Windows 版本和架构、安装范围。若近 30 分钟有告警或异常，附带前后各最多 10 条事件的时间、模块、级别和可安全识别的报错。不发送原始日志、堆栈、账号或路径。
                   </p>
                   {logDirectoryPath && <p className="mt-1 truncate">本地日志目录：{logDirectoryPath}</p>}
                 </div>
@@ -494,7 +513,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
             {/* Footer */}
             <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-neutral-50 dark:bg-[#1D1F24] border-t border-neutral-200/80 dark:border-white/[0.08]">
               <span className="text-[11.5px] text-neutral-500 dark:text-neutral-400 truncate">
-                {includeLogs ? '附带近 3 天日志摘要' : '不附带日志'}
+                附带基础环境与近期异常摘要
                 {attachments.length > 0 ? ` · ${attachments.length} 个附件` : ''}
               </span>
               <div className="flex items-center gap-2 shrink-0">

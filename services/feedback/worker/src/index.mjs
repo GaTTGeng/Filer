@@ -201,6 +201,9 @@ async function handleSubmitFeedback(request, env) {
 
   const payload = { body: validated.body };
   if (validated.contact !== undefined) payload.contact = validated.contact;
+  if (validated.errorMessage !== undefined) payload.errorMessage = validated.errorMessage;
+  if (validated.environment !== undefined) payload.environment = validated.environment;
+  if (validated.exceptionContext !== undefined) payload.exceptionContext = validated.exceptionContext;
   if (validated.diagnostics !== undefined) payload.diagnostics = validated.diagnostics;
 
   const payloadEnc = await encryptJson(aesKey, id, payload);
@@ -517,6 +520,8 @@ async function handleInbox(request, env, url) {
           category: row.category,
           status: row.status,
           body: payload.body,
+          environment: payload.environment,
+          exceptionContextCount: payload.exceptionContext?.length,
           attachmentCount: row.attachment_count,
           diagnosticCount: row.diagnostic_count,
         });
@@ -555,6 +560,9 @@ async function handleInbox(request, env, url) {
       diagnosticCount: row.diagnostic_count,
     };
     if (payload.diagnostics !== undefined) result.diagnostics = payload.diagnostics;
+    if (payload.environment !== undefined) result.environment = payload.environment;
+    if (payload.errorMessage !== undefined) result.errorMessage = payload.errorMessage;
+    if (payload.exceptionContext !== undefined) result.exceptionContext = payload.exceptionContext;
 
     if (human) {
       if (payload.contact !== undefined) result.contact = payload.contact;

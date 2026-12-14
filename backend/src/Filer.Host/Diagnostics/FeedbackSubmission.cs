@@ -3,7 +3,9 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Runtime.InteropServices;
 using Filer.Host.Bridge;
+using Filer.Host.Updates;
 
 namespace Filer.Host.Diagnostics;
 
@@ -21,7 +23,9 @@ internal static class FeedbackSubmission
     };
 
     private sealed record Attachment(string Type, byte[] Data);
-    private sealed record Form(string Category, string Body, string? Contact, Attachment[] Attachments, bool IncludeLogs);
+    private sealed record Form(string Category, string Body, string? Contact, Attachment[] Attachments, bool IncludeLogs,
+        string? ErrorMessage, bool IncludeEnvironment, bool IncludeExceptionContext);
+    private sealed record ClientEnvironment(string? AppVersion, string InstallScope, string? WindowsVersion, string? Architecture);
     private sealed record Receipt(Guid Id);
     private const int MiB = 1024 * 1024;
 
@@ -44,17 +48,36 @@ internal static class FeedbackSubmission
                 if (form is null) throw InvalidForm();
                 Validate(form);
 
+                var body = RedactText(form.Body);
+                var errorInput = string.IsNullOrWhiteSpace(form.ErrorMessage) ? null : form.ErrorMessage.Trim();
+                var errorMessage = errorInput is null ? null : RedactText(errorInput);
+                var changed = body != form.Body || errorMessage != errorInput;
+                var attachments = form.Attachments.Select(item =>
+                {
+                    if (item.Type != "text/plain") return item;
+                    var original = new UTF8Encoding(false, true).GetString(item.Data);
+                    var safeText = RedactText(original);
+                    if (original == safeText) return item;
+                    changed = true;
+                    return item with { Data = Encoding.UTF8.GetBytes(safeText) };
+                }).ToArray();
+
                 var logs = form.IncludeLogs
                     ? await FeedbackDiagnostics.CollectAsync(dispatcher.LogHost, DateTime.Today, ct).ConfigureAwait(false)
                     : null;
 
+                var events = form.IncludeExceptionContext ? dispatcher.LogHost.GetFeedbackContext() : null;
+
                 using var response = await (client ?? Client).PostAsJsonAsync(uri, new
                 {
                     form.Category,
-                    form.Body,
+                    Body = body,
                     form.Contact,
-                    form.Attachments,
+                    ErrorMessage = errorMessage,
+                    Environment = form.IncludeEnvironment ? GetEnvironment(dispatcher.UpdateService) : null,
+                    Attachments = attachments,
                     Diagnostics = logs,
+                    ExceptionContext = events is { Count: > 0 } ? events : null,
                 }, BridgeJsonOptions.Default, ct).ConfigureAwait(false);
 
                 if (response.StatusCode == HttpStatusCode.TooManyRequests)
@@ -67,7 +90,7 @@ internal static class FeedbackSubmission
 
                 var receipt = await response.Content.ReadFromJsonAsync<Receipt>(ct).ConfigureAwait(false);
                 if (receipt is null || receipt.Id == Guid.Empty) throw NotConfirmed();
-                return new { id = receipt.Id, diagnosticsIncluded = logs is { Count: > 0 } };
+                return new { id = receipt.Id, diagnosticsIncluded = logs is { Count: > 0 } || events is { Count: > 0 }, contentRedacted = changed };
             }
             catch (BridgeException) { throw; }
             catch (DecoderFallbackException) { throw InvalidForm(); }
@@ -84,13 +107,32 @@ internal static class FeedbackSubmission
         });
     }
 
+    private static ClientEnvironment GetEnvironment(AppUpdateService updates)
+    {
+        var status = updates.GetStatus();
+        var scope = status.InstallScope is "machine" or "user" or "portable" ? status.InstallScope : "unknown";
+        var version = RestartLayout.ValidVersion(status.CurrentVersion) && status.CurrentVersion.Length <= 64
+            ? status.CurrentVersion : null;
+        var architecture = RuntimeInformation.OSArchitecture switch
+        {
+            Architecture.X86 => "x86",
+            Architecture.X64 => "x64",
+            Architecture.Arm => "arm",
+            Architecture.Arm64 => "arm64",
+            _ => null,
+        };
+        var os = System.Environment.OSVersion.Version;
+        var windowsVersion = OperatingSystem.IsWindows() ? os.ToString(os.Build >= 0 ? 3 : 2) : null;
+        return new ClientEnvironment(version, scope, windowsVersion, architecture);
+    }
+
     private static BridgeException NotConfirmed() =>
         new(RpcErrorCodes.NetworkUnreachable, "未收到反馈服务确认，请检查网络后重试。");
 
     private static BridgeException InvalidForm() =>
-        new(RpcErrorCodes.InvalidParams, "请检查反馈正文、联系方式和附件格式或大小。");
+        new(RpcErrorCodes.InvalidParams, "请检查反馈正文、错误提示、联系方式和附件格式或大小。");
 
-    // Reject suspect input rather than silently changing the user's report. Never forward original filenames.
+    // Only redact the outgoing copy. Never forward original filenames.
     private const RegexOptions MatchOptions = RegexOptions.CultureInvariant | RegexOptions.IgnoreCase |
                                               RegexOptions.IgnorePatternWhitespace | RegexOptions.NonBacktracking;
     private static readonly Regex Credential = new(
@@ -116,10 +158,60 @@ internal static class FeedbackSubmission
         return Credential.IsMatch(normalized) || PrivateInfo.IsMatch(normalized);
     }
 
-    private static void CheckText(string value)
+    private const string Hidden = "***";
+    private static readonly Regex PemStart = new(@"-----BEGIN[^\r\n]*PRIVATE\s+KEY", MatchOptions);
+    private static readonly Regex PemEnd = new(@"-----END[^\r\n]*PRIVATE\s+KEY", MatchOptions);
+
+    private static readonly Regex InlinePrivate = new(
+        """
+        [a-z]+://[^\s<>"']*
+        | (?:[a-z]:[\\/]|\\\\|/(?:home|users)/)[^\r\n]*
+        | [\w.+-]+@[\w.-]+
+        | \b(?:\d{1,3}\.){3}\d{1,3}\b
+        | 1[3-9]\d{9}
+        | [a-z0-9_+/=-]{40,}
+        """, MatchOptions);
+
+    private static string RedactText(string value)
     {
-        if (value.Contains('\0') || Sensitive(value))
-            throw new BridgeException(RpcErrorCodes.InvalidParams, "检测到可能的敏感信息，请移除正文或文本附件中的凭据、网址、路径及个人信息。");
+        var keyBlock = false;
+        var skipValue = false;
+        // Keep line separators and all untouched text exactly as provided.
+        var safe = Regex.Replace(value, @"[^\r\n]+", reported =>
+        {
+            var original = reported.Value;
+            var normalized = original.Normalize(NormalizationForm.FormKC);
+            if (keyBlock || PemStart.IsMatch(normalized))
+            {
+                keyBlock = !PemEnd.IsMatch(normalized);
+                return Hidden;
+            }
+
+            if (skipValue)
+            {
+                if (string.IsNullOrWhiteSpace(normalized)) return original;
+                skipValue = false;
+                return Hidden;
+            }
+
+            if (Credential.IsMatch(normalized))
+            {
+                var trimmed = normalized.TrimEnd();
+                skipValue = trimmed.EndsWith(':') || trimmed.EndsWith('=') ||
+                    trimmed.EndsWith("Bearer", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.EndsWith("Basic", StringComparison.OrdinalIgnoreCase);
+                return Hidden;
+            }
+
+            if (!PrivateInfo.IsMatch(normalized)) return original;
+            var cleaned = InlinePrivate.Replace(normalized, Hidden);
+            // NFKC can expand characters. Fall back to a marker rather than growing
+            // text or attachments beyond their already checked transport limits.
+            return Sensitive(cleaned) || cleaned.Length > original.Length ||
+                Encoding.UTF8.GetByteCount(cleaned) > Encoding.UTF8.GetByteCount(original) ? Hidden : cleaned;
+        }, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+        // A pattern may span multiple lines even though redaction is line-based.
+        return Sensitive(safe) ? Hidden : safe;
     }
 
     private static void Validate(Form form)
@@ -128,7 +220,11 @@ internal static class FeedbackSubmission
             string.IsNullOrWhiteSpace(form.Body) || form.Body.Length > 2000 ||
             form.Attachments is not { Length: <= 5 })
             throw InvalidForm();
-        CheckText(form.Body);
+        if (form.Body.Contains('\0')) throw InvalidForm();
+        if (form.ErrorMessage is { } errorMessage)
+        {
+            if (errorMessage.Length > 500 || errorMessage.Contains('\0')) throw InvalidForm();
+        }
         if (form.Contact is { } contact &&
             (contact.Length > 254 || !Regex.IsMatch(contact, @"\A(?:@?[A-Za-z0-9-]{1,39}|[^\s@:/=]+@[^\s@:/=]+\.[^\s@:/=]+)\z") ||
              contact.Split('@').Any(Sensitive)))
@@ -141,7 +237,7 @@ internal static class FeedbackSubmission
                 throw InvalidForm();
             if (item.Type == "text/plain" && item.Data.Length <= 65536)
             {
-                CheckText(new UTF8Encoding(false, true).GetString(item.Data));
+                if (new UTF8Encoding(false, true).GetString(item.Data).Contains('\0')) throw InvalidForm();
             }
             else if (item.Type != "image/png" ||
                      !item.Data.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))

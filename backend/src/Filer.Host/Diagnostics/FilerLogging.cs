@@ -91,6 +91,8 @@ public sealed class FilerLogHost : IDisposable
         };
     }
 
+    internal IReadOnlyList<FeedbackExceptionContext.Entry> GetFeedbackContext() => _fileProvider?.GetFeedbackContext() ?? [];
+
     public void Flush()
     {
         _fileProvider?.Flush();
