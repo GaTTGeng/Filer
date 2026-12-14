@@ -202,7 +202,9 @@ public partial class App : Application
             {
                 try
                 {
-                    WindowsShellFileOperations.Instance.OpenDirectory(_logHost?.LogDirectory ?? FilerLogging.DefaultLogDirectory);
+                    var logDirectory = _logHost?.LogDirectory ?? FilerLogging.DefaultLogDirectory;
+                    System.IO.Directory.CreateDirectory(WindowsLongPath.ToIoPath(logDirectory));
+                    WindowsShellFileOperations.Instance.OpenDirectory(logDirectory);
                 }
                 catch (Exception openEx)
                 {

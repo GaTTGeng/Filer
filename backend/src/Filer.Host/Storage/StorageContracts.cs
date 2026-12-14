@@ -314,6 +314,7 @@ public sealed record DirectoryListingDto
 
 public sealed record ListDirectoryOptions
 {
+    public bool BypassCache { get; init; }
     public bool IncludeHidden { get; init; } = true;
     public bool ResolveSymlinks { get; init; } = true;
     public bool StrictAttributes { get; init; }

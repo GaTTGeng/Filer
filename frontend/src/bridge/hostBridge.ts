@@ -560,6 +560,11 @@ export class HostBridgeClient {
         volumeId: address.volumeId,
         path: address.path,
       }),
+    openDirectoryInExplorer: (address: StorageAddress): Promise<{ opened: boolean }> =>
+      this.call<{ opened: boolean }>('storage.openDirectoryInExplorer', {
+        volumeId: address.volumeId,
+        path: address.path,
+      }),
     revealInExplorer: (
       address: StorageAddress
     ): Promise<{ revealed: boolean; nativePath: string }> =>

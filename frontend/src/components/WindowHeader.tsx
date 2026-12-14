@@ -90,7 +90,7 @@ interface WindowHeaderProps {
   hasSelection: boolean;
   canCreateFolder: boolean;
   refreshing?: boolean;
-  canOpenInSystemExplorer: boolean;
+  explorerDisabledReason?: string;
   tabs: FinderTab[];
   activeTabId: string;
   getTabTitle: (tab: FinderTab) => string;
@@ -171,7 +171,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   hasSelection,
   canCreateFolder,
   refreshing = false,
-  canOpenInSystemExplorer,
+  explorerDisabledReason,
   tabs,
   activeTabId,
   getTabTitle,
@@ -842,14 +842,14 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
 
           {/* Open in System Explorer / Recycle Bin */}
           <Tooltip
-            label={activeLocation.type === 'trash' ? '打开系统回收站' : '在系统资源管理器中打开'}
-            disabled={!canOpenInSystemExplorer}
+            label={explorerDisabledReason ?? (activeLocation.type === 'trash' ? '打开系统回收站' : '在系统资源管理器中打开')}
           >
             <button
               type="button"
               aria-label={activeLocation.type === 'trash' ? '打开系统回收站' : '在系统资源管理器中打开'}
               onClick={onOpenInSystemExplorer}
-              disabled={!canOpenInSystemExplorer}
+              aria-description={explorerDisabledReason}
+              disabled={Boolean(explorerDisabledReason)}
               className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
             >
               <ExternalLink className="w-4 h-4" />

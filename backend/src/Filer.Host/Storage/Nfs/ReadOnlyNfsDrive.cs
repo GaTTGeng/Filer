@@ -82,7 +82,7 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         StrictAttributes = true,
     };
 
-    private static bool Representable(string name)
+    internal static bool Representable(string name)
     {
         if (name.Length is 0 or > 255 || name[^1] is ' ' or '.' ||
             name.Any(c => c < 32 || "\\/:*?\"<>|".Contains(c)))

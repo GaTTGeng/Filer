@@ -1308,6 +1308,10 @@ export class FilerApiService {
       }
       return hostBridge.storage.openWithDefaultApp(address);
     },
+    openDirectoryInExplorer: async (address: StorageAddress): Promise<{ opened: boolean }> => {
+      if (!this.isDesktopHost) throw new Error('仅 Windows 桌面端支持打开资源管理器');
+      return hostBridge.storage.openDirectoryInExplorer(address);
+    },
     revealInExplorer: async (
       address: StorageAddress
     ): Promise<{ revealed: boolean; nativePath: string }> => {

@@ -295,6 +295,7 @@ export const App: React.FC = () => {
   const [activeTabId, setActiveTabId] = useState<string>(DEFAULT_INITIAL_TAB.id);
 
   const [directoryLoading, setDirectoryLoading] = useState<boolean>(false);
+  const [directoryRefreshing, setDirectoryRefreshing] = useState(false);
   const [directoryError, setDirectoryError] = useState<DirectoryErrorState | null>(null);
   const loadedFolderKeysRef = useRef<Set<string>>(new Set());
   const [loadedFolderKeys, setLoadedFolderKeys] = useState<Record<string, boolean>>({});
@@ -1241,6 +1242,7 @@ export const App: React.FC = () => {
     address: StorageAddress;
     silentError: boolean;
     forceLoading: boolean;
+    bypassCache: boolean;
   } | null>(null);
   const activeFolderRef = useRef<{ folderKey: string; address: StorageAddress } | null>(null);
 
@@ -1481,11 +1483,12 @@ export const App: React.FC = () => {
   const refreshDirectory = useCallback(
     async (
       address: StorageAddress,
-      options?: { silentError?: boolean; forceLoading?: boolean }
+      options?: { silentError?: boolean; forceLoading?: boolean; bypassCache?: boolean }
     ) => {
       const generation = navGenerationRef.current;
       const silentError = options?.silentError ?? false;
       const forceLoading = options?.forceLoading ?? false;
+      const bypassCache = options?.bypassCache ?? false;
 
       if (inFlightGenerationRef.current === generation) {
         const existingPending = pendingRefreshRef.current;
@@ -1493,12 +1496,14 @@ export const App: React.FC = () => {
           address,
           silentError: existingPending ? existingPending.silentError && silentError : silentError,
           forceLoading: existingPending ? existingPending.forceLoading || forceLoading : forceLoading,
+          bypassCache: bypassCache || Boolean(existingPending?.bypassCache),
         };
         return;
       }
 
       inFlightGenerationRef.current = generation;
-      let currentTarget = { address, silentError, forceLoading };
+      setDirectoryRefreshing(true);
+      let currentTarget = { address, silentError, forceLoading, bypassCache };
 
       while (true) {
         const folderKey = getStorageAddressKey(currentTarget.address);
@@ -1524,7 +1529,10 @@ export const App: React.FC = () => {
 
         try {
           const includeHidden = showHiddenRef.current;
-          const listing = await filerApi.storage.listDirectory(currentTarget.address, { includeHidden });
+          const listing = await filerApi.storage.listDirectory(currentTarget.address, {
+            includeHidden,
+            ...(currentTarget.bypassCache ? { bypassCache: true } : {}),
+          });
           if (navGenerationRef.current !== generation) {
             return;
           }
@@ -1558,6 +1566,7 @@ export const App: React.FC = () => {
         if (!nextPending) {
           if (inFlightGenerationRef.current === generation) {
             inFlightGenerationRef.current = null;
+            setDirectoryRefreshing(false);
           }
           return;
         }
@@ -1815,6 +1824,7 @@ export const App: React.FC = () => {
     navGenerationRef.current += 1;
     pendingRefreshRef.current = null;
     inFlightGenerationRef.current = null;
+    setDirectoryRefreshing(false);
 
     if (activeTab.location.type !== 'folder') {
       activeFolderRef.current = null;
@@ -4584,7 +4594,13 @@ export const App: React.FC = () => {
     return address;
   };
 
+  // Toolbar, keyboard and context menu share a guard. Keep automatic watcher
+  // notifications coalesced separately, even when cached rows stay on screen.
+  const refreshing = activeLoading || (!isSearching && (
+    activeTab.location.type === 'trash' ? trashLoading : directoryRefreshing
+  ));
   const handleRetryActiveView = useCallback(() => {
+    if (refreshing) return;
     if (bootstrapError) {
       void syncAllVolumes(true);
       return;
@@ -4597,6 +4613,7 @@ export const App: React.FC = () => {
       void refreshDirectory(activeTab.location.address, {
         silentError: false,
         forceLoading: true,
+        bypassCache: true,
       });
     } else if (activeTab.location.type === 'trash') {
       void refreshRecycleBinInfo();
@@ -4604,7 +4621,7 @@ export const App: React.FC = () => {
       void resolvePersistedIndexes(false);
     }
   }, [
-    bootstrapError, isSearching, activeTab.location, syncAllVolumes,
+    refreshing, bootstrapError, isSearching, activeTab.location, syncAllVolumes,
     refreshDirectory, refreshRecycleBinInfo, resolvePersistedIndexes,
   ]);
 
@@ -4629,19 +4646,39 @@ export const App: React.FC = () => {
   const reconnectingActiveNfs = activeNfsVolume?.connectionState === 'reconnecting';
 
   const canCreateFolderInActiveDir = Boolean(writableFolder && !creatingEntry);
-  const canOpenInSystemExplorer =
-    (activeTab.location.type === 'folder' &&
-      isLocalVolume(activeTab.location.address.volumeId)) ||
-    (activeTab.location.type === 'trash' &&
-      (!isDemoMode || Boolean(recycleBinInfo?.supported)));
+  const explorerDisabledReason = (() => {
+    if (!isDesktopHost || isDemoMode) return '仅 Windows 桌面端支持此操作';
+    if (isSearching) return '请先退出搜索再打开当前目录';
+    if (activeTab.location.type === 'trash') {
+      return recycleBinInfo?.supported ? undefined : '当前系统回收站不可用';
+    }
+    if (activeTab.location.type !== 'folder') return '请先打开一个目录';
+    const volume = locationInfo.volume;
+    if (!volume?.mounted) return '当前卷尚未挂载';
+    if (volume.category === 'local') return undefined;
+    if (volume.category !== 'nfs' || volume.connectionState !== 'connected' ||
+        !/^[T-W]:$/.test(volume.driveLetter ?? '')) {
+      return '当前远程卷没有可用的 Windows 盘符映射';
+    }
+    if (getStoragePathSegments(activeTab.location.address.path, true).some(
+      (name) => /[\\<>:"|?*\x00-\x1f]|[ .]$/.test(name) || name.length > 255
+    )) return '此目录名不支持 Windows 盘符映射';
+    return undefined;
+  })();
 
-  const handleOpenInSystemExplorer = useCallback(() => {
+  const handleOpenInSystemExplorer = useCallback(async () => {
+    if (explorerDisabledReason) return;
     if (activeTab.location.type === 'trash') {
       handleOpenSystemRecycleBin();
-      return;
+    } else if (activeTab.location.type === 'folder') {
+      try {
+        const result = await filerApi.storage.openDirectoryInExplorer(activeTab.location.address);
+        if (!result.opened) showToast('无法打开当前目录');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '无法打开 Windows 资源管理器');
+      }
     }
-    void handleRevealInExplorer(null);
-  }, [activeTab.location.type, handleOpenSystemRecycleBin, handleRevealInExplorer]);
+  }, [activeTab.location, explorerDisabledReason, handleOpenSystemRecycleBin, showToast]);
 
   const useSimulatedBrowserFrame = !isDesktopHost && !isMaximized;
   const useDesktopInnerFrame = isDesktopHost && !isMaximized;
@@ -4760,8 +4797,8 @@ export const App: React.FC = () => {
             isMaximized={isMaximized}
             hasSelection={selectedIds.length > 0}
             canCreateFolder={canCreateFolderInActiveDir}
-            refreshing={activeTab.location.type === 'trash' && !isDemoMode ? trashLoading : activeLoading}
-            canOpenInSystemExplorer={canOpenInSystemExplorer}
+            refreshing={refreshing}
+            explorerDisabledReason={explorerDisabledReason}
             tabs={tabs}
             activeTabId={activeTab.id}
             getTabTitle={getTabTitle}

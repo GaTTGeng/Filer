@@ -372,6 +372,7 @@ public sealed class BridgeDispatcher : IDisposable
             {
                 IncludeHidden = request.IncludeHidden ?? true,
                 ResolveSymlinks = request.ResolveSymlinks ?? true,
+                BypassCache = request.BypassCache ?? false,
             };
             return await _storageRegistry.ListDirectoryAsync(address, options, ct).ConfigureAwait(false);
         });
@@ -555,6 +556,51 @@ public sealed class BridgeDispatcher : IDisposable
                 _shellFileOperations.RevealInExplorer(nativePath);
                 return new { revealed = true, nativePath };
             }, ct);
+        });
+
+        Register("storage.openDirectoryInExplorer", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<StorageAddressParams>(parameters, "storage.openDirectoryInExplorer");
+            var address = CreateAddressForVolume(request.VolumeId, request.Path);
+            var provider = _storageRegistry.GetProvider(address.VolumeId);
+            string nativePath;
+            CancellationToken mappingLifetime = default;
+            if (provider is NfsStorageProvider nfs)
+            {
+                (nativePath, mappingLifetime) = await _nfsVolumeManager
+                    .ResolveMappedDirectoryAsync(nfs, address.Path, ct).ConfigureAwait(false);
+            }
+            else if (provider is LocalStorageProvider local && local.CurrentSnapshot.IsReady)
+            {
+                nativePath = local.ToNativePath(address.Path);
+            }
+            else
+            {
+                throw new StorageException(StorageErrorCode.UnsupportedOperation,
+                    "当前卷没有可用的 Windows 本地路径。", address.VolumeId, address.Path);
+            }
+
+            return await Task.Run(() =>
+            {
+                // I/O on a mapped drive may block. Recheck the lease and provider
+                // after the probe; the same letter may now belong to another volume.
+                if (provider is NfsStorageProvider &&
+                    (!OperatingSystem.IsWindows() || mappingLifetime.IsCancellationRequested ||
+                     !string.Equals(new DriveInfo(nativePath[..3]).DriveFormat,
+                         ReadOnlyNfsDrive.FileSystemName, StringComparison.OrdinalIgnoreCase)))
+                    throw new StorageException(StorageErrorCode.VolumeNotMounted,
+                        "当前 Windows 盘符映射已失效。", address.VolumeId, address.Path);
+                if (!Directory.Exists(WindowsLongPath.ToIoPath(nativePath)))
+                    throw new StorageException(StorageErrorCode.PathNotFound,
+                        "目录不存在或无法访问。", address.VolumeId, address.Path);
+                ct.ThrowIfCancellationRequested();
+                if (mappingLifetime.IsCancellationRequested || _storageRegistry.GetProvider(address.VolumeId) != provider)
+                    throw new StorageException(StorageErrorCode.VolumeNotMounted,
+                        "挂载已变化，请刷新后重试。", address.VolumeId, address.Path);
+
+                _shellFileOperations.OpenDirectory(nativePath);
+                return new { opened = true };
+            }, ct).ConfigureAwait(false);
         });
 
         Register("storage.resolveNativePath", (parameters, _) =>
@@ -1336,7 +1382,8 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record CloudUnmountParams(string VolumeId, bool? RemoveSaved);
     private sealed record OptionalVolumeIdParams(string? VolumeId);
     private sealed record StorageAddressParams(string VolumeId, string? Path);
-    private sealed record ListDirectoryParams(string VolumeId, string? Path, bool? IncludeHidden, bool? ResolveSymlinks);
+    private sealed record ListDirectoryParams(
+        string VolumeId, string? Path, bool? IncludeHidden, bool? ResolveSymlinks, bool? BypassCache);
     private sealed record CreateDirectoryParams(string VolumeId, string? Path, bool? CreateParents, int? PosixMode);
     private sealed record CreateFileParams(string VolumeId, string? Path, bool? Overwrite, int? PosixMode);
     private sealed record MoveParams(StorageAddress? Source, StorageAddress? Destination, ConflictResolution? ConflictResolution);

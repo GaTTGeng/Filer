@@ -342,9 +342,7 @@ public sealed partial class WindowsShellFileOperations : ILocalShellFileOperatio
                 path: nativePath);
         }
 
-        var ioPath = WindowsLongPath.ToIoPath(nativePath);
-        Directory.CreateDirectory(ioPath);
-
+        // Opening an existing directory must never recreate a deleted folder.
         var shellPath = PrepareShellPath(nativePath);
         try
         {
