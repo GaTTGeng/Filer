@@ -41,6 +41,23 @@ public sealed class RestartTransactionTests : IDisposable
     }
 
     [Theory]
+    [InlineData("Filer Setup (restart-v1)", "1.3.1", "1.3.1", true)]
+    [InlineData("Filer Setup (restart-v1)  ", "1.3.1  ", "1.3.1", true)]
+    [InlineData("Filer Setup (restart-v1) ", Preview + "   ", Preview, true)]
+    [InlineData("Filer Setup ", "1.3.1 ", "1.3.1", false)]
+    [InlineData("Filer Setup (restart-v2) ", "1.3.1 ", "1.3.1", false)]
+    [InlineData("Filer Setup (restart-v1) ", "1.3.10 ", "1.3.1", false)]
+    [InlineData("Filer Setup (restart-v1) ", Preview, "1.4.0", false)]
+    [InlineData(" Filer Setup (restart-v1)", "1.3.1", "1.3.1", false)]
+    [InlineData("Filer Setup (restart-v1)", "1.3.1\t", "1.3.1", false)]
+    [InlineData(null, "1.3.1", "1.3.1", false)]
+    [InlineData("Filer Setup (restart-v1)", null, "1.3.1", false)]
+    public void InstallerIdentityIgnoresOnlyResourcePadding(string? description, string? version, string expected, bool valid)
+    {
+        Assert.Equal(valid, DefaultUpdateEnvironment.HasInstallerIdentity(description, version, expected));
+    }
+
+    [Theory]
     [InlineData("1.3.0", "1.4.0")]
     [InlineData("1.3.0", Preview)]
     [InlineData(Preview, "1.3.1")]
