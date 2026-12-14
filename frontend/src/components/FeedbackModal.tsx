@@ -25,6 +25,7 @@ interface FeedbackAttachment {
   id: string;
   file: File;
   previewUrl?: string;
+  previewFailed?: boolean;
 }
 
 interface FeedbackModalProps {
@@ -153,6 +154,12 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     setAttachmentNotice(null);
   };
 
+  const handleAttachmentPreviewError = (id: string) => {
+    setAttachments((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, previewFailed: true } : item))
+    );
+  };
+
   const canSubmit = content.trim().length > 0 && !submitting && (!attachments.length || reviewed);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -182,7 +189,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
       aria-labelledby="feedback-modal-title"
     >
       <div
-        className="w-full max-w-[540px] max-h-[calc(100vh-32px)] flex flex-col rounded-[14px] bg-white dark:bg-[#23252A] border border-neutral-200/90 dark:border-white/[0.12] shadow-2xl overflow-hidden text-neutral-800 dark:text-neutral-100"
+        className="w-full max-w-[560px] max-h-[calc(100vh-32px)] flex flex-col rounded-[14px] bg-white dark:bg-[#23252A] border border-neutral-200/90 dark:border-white/[0.12] shadow-2xl overflow-hidden text-neutral-800 dark:text-neutral-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -240,240 +247,252 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
             </button>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} className="flex flex-col min-h-0">
-            {/* Scrollable Body */}
-            <fieldset disabled={submitting} className="min-w-0 min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4">
-              {/* Feedback Category */}
-              <div className="space-y-1.5">
-                <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
-                  反馈类型
-                </label>
-                <div
-                  role="radiogroup"
-                  aria-label="反馈类型"
-                  className="grid grid-cols-4 gap-1.5 p-1 rounded-[9px] bg-neutral-100/90 dark:bg-white/[0.05] border border-neutral-200/70 dark:border-white/[0.07]"
-                >
-                  {CATEGORY_OPTIONS.map((opt) => {
-                    const active = category === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        onClick={() => setCategory(opt.id)}
-                        className={`py-1.5 px-2 rounded-[7px] text-[12px] font-medium transition-all cursor-pointer ${
-                          active
-                            ? 'bg-white dark:bg-[#2F3239] text-[#007AFF] dark:text-[#409CFF] shadow-xs ring-1 ring-black/[0.06] dark:ring-white/[0.1]'
-                            : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Feedback Body */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label
-                    htmlFor="feedback-body"
-                    className="text-[12px] font-medium text-neutral-600 dark:text-neutral-300"
-                  >
-                    反馈正文 <span className="text-rose-500">*</span>
+          <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0 overflow-hidden">
+            {/* Scrollable Body (div scroll container required because Chromium fieldset ignores overflow scrolling) */}
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-5 py-4">
+              <fieldset disabled={submitting} className="min-w-0 space-y-3.5 border-0 p-0 m-0">
+                {/* Feedback Category */}
+                <div className="space-y-1.5">
+                  <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
+                    反馈类型
                   </label>
-                  <span className="text-[11px] font-mono tabular-nums text-neutral-400 dark:text-neutral-500">
-                    {content.length} / {MAX_BODY_LENGTH}
-                  </span>
-                </div>
-                <textarea
-                  ref={textareaRef}
-                  id="feedback-body"
-                  rows={5}
-                  maxLength={MAX_BODY_LENGTH}
-                  value={content}
-                  onChange={(e) => setContent(e.target.value)}
-                  placeholder="请详细描述遇到的问题、操作步骤或您的改进建议…"
-                  className="w-full px-3 py-2.5 rounded-[9px] text-[13px] leading-relaxed bg-neutral-50/70 dark:bg-[#1A1C20] border border-neutral-200/90 dark:border-white/[0.1] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:bg-white dark:focus:bg-[#17191D] focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 resize-none transition-colors"
-                />
-              </div>
-
-              {/* Attachments Uploader */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
-                    添加附件（选填）
-                  </span>
-                  <span className="text-[11px] text-neutral-400 dark:text-neutral-500 tabular-nums">
-                    {attachments.length} / {MAX_ATTACHMENTS}
-                  </span>
-                </div>
-
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  accept="image/png,image/jpeg,.txt,.md"
-                  aria-label="选择反馈附件"
-                  className="hidden"
-                  onChange={(e) => {
-                    if (e.target.files) addFiles(e.target.files);
-                    e.target.value = '';
-                  }}
-                />
-
-                <div
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragActive(true);
-                  }}
-                  onDragLeave={(e) => {
-                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                      setDragActive(false);
-                    }
-                  }}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    setDragActive(false);
-                    if (e.dataTransfer.files?.length) {
-                      addFiles(e.dataTransfer.files);
-                    }
-                  }}
-                  onClick={() => !submitting && fileInputRef.current?.click()}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      fileInputRef.current?.click();
-                    }
-                  }}
-                  className={`flex items-center justify-center gap-2.5 px-3.5 py-3 rounded-[9px] border border-dashed transition-colors cursor-pointer select-none ${
-                    dragActive
-                      ? 'border-[#007AFF] bg-[#007AFF]/[0.07] text-[#007AFF] dark:text-[#409CFF]'
-                      : 'border-neutral-300/90 dark:border-white/[0.14] bg-neutral-50/50 dark:bg-white/[0.02] hover:border-[#007AFF]/60 hover:bg-neutral-100/60 dark:hover:bg-white/[0.04] text-neutral-500 dark:text-neutral-400'
-                  }`}
-                >
-                  <Paperclip className="w-4 h-4 shrink-0" />
-                  <div className="text-[12px]">
-                    <span className="font-medium text-neutral-700 dark:text-neutral-200">
-                      点击添加附件
-                    </span>
-                    <span className="mx-1">或拖拽文件至此</span>
-                    <span className="text-neutral-400 dark:text-neutral-500">
-                      （PNG/JPEG、TXT/MD）
-                    </span>
+                  <div
+                    role="radiogroup"
+                    aria-label="反馈类型"
+                    className="grid grid-cols-4 gap-1.5 p-1 rounded-[9px] bg-neutral-100/90 dark:bg-white/[0.05] border border-neutral-200/70 dark:border-white/[0.07]"
+                  >
+                    {CATEGORY_OPTIONS.map((opt) => {
+                      const active = category === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={() => setCategory(opt.id)}
+                          className={`py-1.5 px-2 rounded-[7px] text-[12px] font-medium transition-all cursor-pointer ${
+                            active
+                              ? 'bg-white dark:bg-[#2F3239] text-[#007AFF] dark:text-[#409CFF] shadow-xs ring-1 ring-black/[0.06] dark:ring-white/[0.1]'
+                              : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
-                {attachmentNotice && (
-                  <p className="text-[11.5px] text-amber-600 dark:text-amber-400">
-                    {attachmentNotice}
-                  </p>
-                )}
+                {/* Feedback Body */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="feedback-body"
+                      className="text-[12px] font-medium text-neutral-600 dark:text-neutral-300"
+                    >
+                      反馈正文 <span className="text-rose-500">*</span>
+                    </label>
+                    <span className="text-[11px] font-mono tabular-nums text-neutral-400 dark:text-neutral-500">
+                      {content.length} / {MAX_BODY_LENGTH}
+                    </span>
+                  </div>
+                  <textarea
+                    ref={textareaRef}
+                    id="feedback-body"
+                    rows={4}
+                    maxLength={MAX_BODY_LENGTH}
+                    value={content}
+                    onChange={(e) => setContent(e.target.value)}
+                    placeholder="请详细描述遇到的问题、操作步骤或您的改进建议…"
+                    className="w-full px-3 py-2 rounded-[9px] text-[13px] leading-relaxed bg-neutral-50/70 dark:bg-[#1A1C20] border border-neutral-200/90 dark:border-white/[0.1] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:bg-white dark:focus:bg-[#17191D] focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 resize-none transition-colors"
+                  />
+                </div>
 
-                {attachments.length > 0 && (
-                  <ul className="space-y-1.5">
-                    {attachments.map((item) => {
-                      const isImage = item.file.type.startsWith('image/');
-                      return (
-                        <li
-                          key={item.id}
-                          className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-[8px] bg-neutral-50 dark:bg-white/[0.04] border border-neutral-200/80 dark:border-white/[0.08]"
-                        >
-                          {item.previewUrl ? (
-                            <img
-                              src={item.previewUrl}
-                              alt={item.file.name}
-                              className="w-7 h-7 rounded-[5px] object-cover shrink-0 border border-black/[0.06] dark:border-white/[0.08]"
-                            />
-                          ) : (
-                            <div className="w-7 h-7 rounded-[5px] bg-[#007AFF]/10 text-[#007AFF] dark:text-[#409CFF] flex items-center justify-center shrink-0">
-                              {isImage ? (
-                                <ImageIcon className="w-3.5 h-3.5" />
-                              ) : (
-                                <FileIcon className="w-3.5 h-3.5" />
-                              )}
-                            </div>
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <div className="text-[12px] font-medium text-neutral-800 dark:text-neutral-100 truncate">
-                              {item.file.name}
-                            </div>
-                            <div className="text-[10.5px] text-neutral-400 dark:text-neutral-500 font-mono tabular-nums">
-                              {formatBytes(item.file.size)}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            aria-label={`移除附件 ${item.file.name}`}
-                            onClick={() => handleRemoveAttachment(item.id)}
-                            className="p-1 rounded-[5px] text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+                {/* Attachments Uploader */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
+                      添加附件（选填）
+                    </span>
+                    <span className="text-[11px] text-neutral-400 dark:text-neutral-500 tabular-nums">
+                      {attachments.length} / {MAX_ATTACHMENTS}
+                    </span>
+                  </div>
+
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    accept="image/png,image/jpeg,.txt,.md"
+                    aria-label="选择反馈附件"
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files) addFiles(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragActive(true);
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setDragActive(false);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setDragActive(false);
+                      if (e.dataTransfer.files?.length) {
+                        addFiles(e.dataTransfer.files);
+                      }
+                    }}
+                    onClick={() => !submitting && fileInputRef.current?.click()}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        fileInputRef.current?.click();
+                      }
+                    }}
+                    className={`flex items-center justify-center gap-2.5 px-3.5 py-3 rounded-[9px] border border-dashed transition-colors cursor-pointer select-none ${
+                      dragActive
+                        ? 'border-[#007AFF] bg-[#007AFF]/[0.07] text-[#007AFF] dark:text-[#409CFF]'
+                        : 'border-neutral-300/90 dark:border-white/[0.14] bg-neutral-50/50 dark:bg-white/[0.02] hover:border-[#007AFF]/60 hover:bg-neutral-100/60 dark:hover:bg-white/[0.04] text-neutral-500 dark:text-neutral-400'
+                    }`}
+                  >
+                    <Paperclip className="w-4 h-4 shrink-0" />
+                    <div className="text-[12px]">
+                      <span className="font-medium text-neutral-700 dark:text-neutral-200">
+                        点击添加附件
+                      </span>
+                      <span className="mx-1">或拖拽文件至此</span>
+                      <span className="text-neutral-400 dark:text-neutral-500">
+                        （PNG/JPEG、TXT/MD）
+                      </span>
+                    </div>
+                  </div>
+
+                  {attachmentNotice && (
+                    <p className="text-[11.5px] text-amber-600 dark:text-amber-400">
+                      {attachmentNotice}
+                    </p>
+                  )}
+
+                  {attachments.length > 0 && (
+                    <ul className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {attachments.map((item) => {
+                        const isImage = item.file.type.startsWith('image/');
+                        return (
+                          <li
+                            key={item.id}
+                            className="flex items-center gap-2 px-2.5 py-1.5 rounded-[8px] bg-neutral-50 dark:bg-white/[0.04] border border-neutral-200/80 dark:border-white/[0.08] min-w-0"
                           >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </div>
+                            {item.previewUrl && !item.previewFailed ? (
+                              <img
+                                src={item.previewUrl}
+                                alt={item.file.name}
+                                referrerPolicy="no-referrer"
+                                onError={() => handleAttachmentPreviewError(item.id)}
+                                className="w-7 h-7 rounded-[5px] object-cover shrink-0 border border-black/[0.06] dark:border-white/[0.08]"
+                              />
+                            ) : (
+                              <div className="w-7 h-7 rounded-[5px] bg-[#007AFF]/10 text-[#007AFF] dark:text-[#409CFF] flex items-center justify-center shrink-0">
+                                {isImage ? (
+                                  <ImageIcon className="w-3.5 h-3.5" />
+                                ) : (
+                                  <FileIcon className="w-3.5 h-3.5" />
+                                )}
+                              </div>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div
+                                title={item.file.name}
+                                className="text-[12px] font-medium text-neutral-800 dark:text-neutral-100 truncate"
+                              >
+                                {item.file.name}
+                              </div>
+                              <div className="text-[10.5px] text-neutral-400 dark:text-neutral-500 font-mono tabular-nums">
+                                {formatBytes(item.file.size)}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label={`移除附件 ${item.file.name}`}
+                              onClick={() => handleRemoveAttachment(item.id)}
+                              className="p-1 rounded-[5px] text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer shrink-0"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
 
-              <p className="text-[11.5px] text-neutral-500 dark:text-neutral-400">
-                单张截图最多 1 MiB，单个 UTF-8 文本最多 64 KiB，合计最多 2 MiB。请勿提交密码、令牌、云盘凭据或隐私信息。
-              </p>
-              {attachments.length > 0 && (
-                <label className="flex gap-2 items-start text-[12px] cursor-pointer select-none">
-                  <Checkbox
-                    className="mt-0.5"
-                    checked={reviewed}
-                    onChange={(e) => setReviewed(e.target.checked)}
-                  />
-                  <span>我已检查并遮盖附件中的敏感信息（截图中的文字不会自动打码）</span>
-                </label>
-              )}
-              <div className="rounded-[10px] bg-[#007AFF]/[0.045] px-3.5 py-2.5 text-[12px]">
-                <label className="flex items-center gap-2 font-medium cursor-pointer select-none">
-                  <Checkbox
-                    checked={includeLogs}
-                    onChange={(e) => setIncludeLogs(e.target.checked)}
-                  />
-                  <span>附带最近 3 天的诊断日志摘要（选填）</span>
-                  <ShieldCheck className="w-4 h-4 text-[#007AFF]" />
-                </label>
-                <p className="mt-1 text-neutral-500 dark:text-neutral-400">
-                  仅统计今天、昨天和前天的警告及错误次数，按日期、模块和级别汇总。每天最多读取最近 1 MiB，不发送原始日志、文件名或路径。
+                <p className="text-[11.5px] text-neutral-500 dark:text-neutral-400">
+                  单张截图最多 1 MiB，单个 UTF-8 文本最多 64 KiB，合计最多 2 MiB。请勿提交密码、令牌、云盘凭据或隐私信息。
                 </p>
-                {logDirectoryPath && <p className="mt-1 truncate">本地日志目录：{logDirectoryPath}</p>}
-              </div>
+                {attachments.length > 0 && (
+                  <label className="flex gap-2 items-start text-[12px] cursor-pointer select-none">
+                    <Checkbox
+                      className="mt-0.5"
+                      checked={reviewed}
+                      onChange={(e) => setReviewed(e.target.checked)}
+                    />
+                    <span>我已检查并遮盖附件中的敏感信息（截图中的文字不会自动打码）</span>
+                  </label>
+                )}
+                <div className="rounded-[10px] bg-[#007AFF]/[0.045] px-3.5 py-2.5 text-[12px]">
+                  <label className="flex items-center gap-2 font-medium cursor-pointer select-none">
+                    <Checkbox
+                      checked={includeLogs}
+                      onChange={(e) => setIncludeLogs(e.target.checked)}
+                    />
+                    <span>附带最近 3 天的诊断日志摘要（选填）</span>
+                    <ShieldCheck className="w-4 h-4 text-[#007AFF]" />
+                  </label>
+                  <p className="mt-1 text-neutral-500 dark:text-neutral-400">
+                    仅统计今天、昨天和前天的警告及错误次数，按日期、模块和级别汇总。每天最多读取最近 1 MiB，不发送原始日志、文件名或路径。
+                  </p>
+                  {logDirectoryPath && <p className="mt-1 truncate">本地日志目录：{logDirectoryPath}</p>}
+                </div>
 
-              {/* Optional Contact */}
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="feedback-contact"
-                  className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300"
-                >
-                  联系方式（选填）
-                </label>
-                <input
-                  id="feedback-contact"
-                  maxLength={254}
-                  type="text"
-                  value={contact}
-                  onChange={(e) => setContact(e.target.value)}
-                  placeholder="邮箱或 GitHub 用户名，便于我们同步处理进度"
-                  className="w-full px-3 py-2 rounded-[9px] text-[12.5px] bg-neutral-50/70 dark:bg-[#1A1C20] border border-neutral-200/90 dark:border-white/[0.1] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:bg-white dark:focus:bg-[#17191D] focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 transition-colors"
-                />
-              </div>
-            </fieldset>
+                {/* Optional Contact */}
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="feedback-contact"
+                    className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300"
+                  >
+                    联系方式（选填）
+                  </label>
+                  <input
+                    id="feedback-contact"
+                    maxLength={254}
+                    type="text"
+                    value={contact}
+                    onChange={(e) => setContact(e.target.value)}
+                    placeholder="邮箱或 GitHub 用户名，便于我们同步处理进度"
+                    className="w-full px-3 py-2 rounded-[9px] text-[12.5px] bg-neutral-50/70 dark:bg-[#1A1C20] border border-neutral-200/90 dark:border-white/[0.1] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:bg-white dark:focus:bg-[#17191D] focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 transition-colors"
+                  />
+                </div>
+              </fieldset>
+            </div>
             {submitError && (
-              <p role="alert" className="px-5 pb-2 text-[12px] text-rose-600 dark:text-rose-400">{submitError}</p>
+              <p
+                role="alert"
+                className="shrink-0 px-5 py-2 border-t border-rose-200/70 dark:border-rose-500/20 bg-rose-50/70 dark:bg-rose-500/[0.08] text-[12px] text-rose-600 dark:text-rose-400"
+              >
+                {submitError}
+              </p>
             )}
 
             {/* Footer */}
-            <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-neutral-50/80 dark:bg-[#1D1F24] border-t border-neutral-200/80 dark:border-white/[0.08]">
+            <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-neutral-50 dark:bg-[#1D1F24] border-t border-neutral-200/80 dark:border-white/[0.08]">
               <span className="text-[11.5px] text-neutral-500 dark:text-neutral-400 truncate">
                 {includeLogs ? '附带近 3 天日志摘要' : '不附带日志'}
                 {attachments.length > 0 ? ` · ${attachments.length} 个附件` : ''}
