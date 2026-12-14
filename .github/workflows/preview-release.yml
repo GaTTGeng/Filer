@@ -9,6 +9,12 @@ on:
     secrets:
       TENCENT_PREVIEW_SSH_KEY:
         required: false
+      R2_PREVIEW_ACCESS_KEY_ID:
+        required: false
+      R2_PREVIEW_SECRET_ACCESS_KEY:
+        required: false
+      R2_PREVIEW_NOTIFY_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -93,33 +99,13 @@ jobs:
       !cancelled() && needs.preview-publish.result == 'success' &&
       needs.preview-publish.outputs.retained == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [preview-build, preview-publish]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Sync only published bytes to the dedicated preview receiver
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.preview-build.outputs.tag }}
-          PREVIEW_COMMIT: ${{ inputs.commit }}
-          PREVIEW_SSH_KEY: ${{ secrets.TENCENT_PREVIEW_SSH_KEY }}
-          PREVIEW_SSH_HOST: ${{ vars.TENCENT_PREVIEW_SSH_HOST }}
-          PREVIEW_KNOWN_HOSTS: ${{ vars.TENCENT_PREVIEW_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$PREVIEW_SSH_KEY" ]]; then
-            echo "::warning::Preview receiver not configured; the stable mirror was not contacted."
-            exit 0
-          fi
-          [[ -n "$PREVIEW_KNOWN_HOSTS" && "$PREVIEW_SSH_HOST" =~ ^[a-z_][a-z0-9_-]*@[a-zA-Z0-9.-]+$ ]]
-          umask 077
-          key=$(mktemp)
-          hosts=$(mktemp)
-          trap 'rm -f "$key" "$hosts"' EXIT
-          printf '%s\n' "$PREVIEW_SSH_KEY" > "$key"
-          printf '%s\n' "$PREVIEW_KNOWN_HOSTS" > "$hosts"
-          unset PREVIEW_SSH_KEY
-          python3 scripts/preview_release.py bundle "$TAG" "$PREVIEW_COMMIT" |
-            ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-              -o UserKnownHostsFile="$hosts" -i "$key" "$PREVIEW_SSH_HOST" receive-preview
+    uses: ./.github/workflows/sync-mirror.yml
+    with:
+      channel: preview
+      tag: ${{ needs.preview-build.outputs.tag }}
+      commit: ${{ inputs.commit }}
+    secrets:
+      TENCENT_PREVIEW_SSH_KEY: ${{ secrets.TENCENT_PREVIEW_SSH_KEY }}
+      R2_PREVIEW_ACCESS_KEY_ID: ${{ secrets.R2_PREVIEW_ACCESS_KEY_ID }}
+      R2_PREVIEW_SECRET_ACCESS_KEY: ${{ secrets.R2_PREVIEW_SECRET_ACCESS_KEY }}
+      R2_PREVIEW_NOTIFY_KEY: ${{ secrets.R2_PREVIEW_NOTIFY_KEY }}

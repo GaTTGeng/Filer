@@ -81,6 +81,13 @@ public sealed partial class AppUpdateService : IDisposable
         _trustedReleasePagePrefixes = BuildTrustedReleasePagePrefixes(_latestReleaseUrls);
         _logger = logger ?? NullLogger<AppUpdateService>.Instance;
         _transfers = transfers;
+        if (_environment is DefaultUpdateEnvironment { HasMachineUpdater: true } &&
+            SemanticVersion.TryParse(_environment.CurrentVersion, out var installed))
+        {
+            var pendingStable = _configStore.GetSnapshot().Updates.StableReturnAfterUtc is not null;
+            if (!pendingStable && _configStore.GetSnapshot().Updates.PreviewEnabled != installed.IsPrerelease)
+                _configStore.UpdateUpdatePreferences(new() { PreviewEnabled = installed.IsPrerelease });
+        }
         if (!_environment.IsTrial) ConfirmStableInstall();
     }
 
@@ -135,10 +142,33 @@ public sealed partial class AppUpdateService : IDisposable
         }
 
         var preferences = _configStore.GetSnapshot().Updates;
+        string? machineCandidate = null;
+        if (_environment is DefaultUpdateEnvironment { HasMachineUpdater: true } machine)
+        {
+            var signed = await machine.MachineStatusAsync(preferences.PreviewEnabled, cancellationToken).ConfigureAwait(false);
+            if (signed.Result != "ready" || signed.Version is null)
+            {
+                return StoreCheckResult(channel, new UpdateCheckResult
+                {
+                    CurrentVersion = currentVersion.ToString(),
+                    InstallKind = installation.InstallKind,
+                    InstallScope = installation.InstallScope,
+                    CheckedAtUtc = checkedAt,
+                    Error = signed.Result switch
+                    {
+                        "unenrolled" => "首装版本尚未从签名源完成登记，请先同步当前版本的签名清单。",
+                        "ready" => null,
+                        _ => "暂时无法连接系统级签名更新服务。",
+                    },
+                });
+            }
+            machineCandidate = signed.Version;
+        }
         if (preferences.PreviewEnabled || preferences.StableReturnAfterUtc is not null)
         {
-            return await CheckChannelAsync(preferences, currentVersion, installation, includeSkipped,
-                channel, cancellationToken).ConfigureAwait(false);
+            var result = await CheckChannelAsync(preferences, currentVersion, installation, includeSkipped,
+                channel, cancellationToken, machineCandidate).ConfigureAwait(false);
+            return result;
         }
 
         string? lastError = null;
@@ -167,7 +197,8 @@ public sealed partial class AppUpdateService : IDisposable
 
             var releaseInfo = probe.Release;
             var latestVersion = probe.ParsedVersion;
-            var isNewer = latestVersion > currentVersion;
+            var isNewer = latestVersion > currentVersion &&
+                (machineCandidate is null || releaseInfo.Version == machineCandidate);
             var skippedVersion = _configStore.GetSnapshot().Updates.SkippedVersion;
             var isSkipped = !string.IsNullOrWhiteSpace(skippedVersion) &&
                             SemanticVersion.TryParse(skippedVersion, out var parsedSkipped) &&

@@ -1,0 +1,28 @@
+[Unit]
+Description=Filer R2 release mirror webhook receiver
+After=network.target
+
+[Service]
+Type=simple
+User=filer-r2-notify
+Group=filer-r2-notify
+LoadCredential=stable:/etc/filer-r2/stable
+LoadCredential=preview:/etc/filer-r2/preview
+StateDirectory=filer-r2-queue
+StateDirectoryMode=0755
+UMask=0022
+ExecStart=/usr/bin/python3.12 -I -B /opt/filer-r2/r2_notify.py
+ProtectSystem=strict
+InaccessiblePaths=/etc/filer-r2 /srv/filer-updates /srv/filer-preview
+ProtectHome=true
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectProc=invisible
+CapabilityBoundingSet=
+MemoryMax=128M
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

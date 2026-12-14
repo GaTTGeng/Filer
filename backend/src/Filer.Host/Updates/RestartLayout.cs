@@ -125,6 +125,8 @@ internal sealed class RestartLayout(string root, Func<string, string?>? readProd
     }
 
     internal bool IsPending(Slot slot) => Read(Pending) == slot;
+    internal Slot? PendingSlot => Read(Pending);
+    internal string? ActiveVersion => Read(Active)?.Version;
 
     // Called only by the coordinator holding the restart lease after the relevant
     // processes have exited. Keep pending.json to suppress same-version retries.
@@ -155,7 +157,7 @@ internal sealed class RestartLayout(string root, Func<string, string?>? readProd
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
-    public bool Confirm(string runningDirectory, string version, string? trial)
+    public bool Confirm(string runningDirectory, string version, string? trial, bool pruneOldSlots = true)
     {
         var slot = Read(Pending);
         if (!IsSupportedBase() || slot is null || slot.Id != trial || slot.Version != version ||
@@ -168,7 +170,7 @@ internal sealed class RestartLayout(string root, Func<string, string?>? readProd
         File.Move(Pending, Active, overwrite: true);
 
         // Keep the bootstrap, active and previous version. Never delete an arbitrary marker path.
-        if (previous?.Previous is { } obsolete && ValidId(obsolete) &&
+        if (pruneOldSlots && previous?.Previous is { } obsolete && ValidId(obsolete) &&
             obsolete != slot.Id && obsolete != previous.Id)
         {
             try

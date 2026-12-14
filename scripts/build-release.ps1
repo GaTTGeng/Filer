@@ -21,7 +21,8 @@ param(
     [string]$OutputDir = "",
     [switch]$FrameworkDependent,
     [switch]$SkipFrontend,
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+    [switch]$RequireMachineUpdater
 )
 
 Set-StrictMode -Version Latest
@@ -31,6 +32,7 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $FrontendDir = Join-Path $RepoRoot "frontend"
 $FrontendDistDir = Join-Path $FrontendDir "dist"
 $DesktopProject = Join-Path $RepoRoot "backend\src\Filer.Desktop\Filer.Desktop.csproj"
+$UpdaterProject = Join-Path $RepoRoot "backend/src/Filer.MachineUpdater/Filer.MachineUpdater.csproj"
 $InnoScript = Join-Path $RepoRoot "packaging\windows\Filer.iss"
 
 $CleanVersion = $Version.TrimStart("v", "V")
@@ -201,12 +203,32 @@ if (-not $SkipInstaller) {
         Remove-Item -Path $installerExePath -Force
     }
 
-    Invoke-CheckedCommand -FilePath $iscc -Arguments @(
+    $innoArgs = @(
         "/DMyAppVersion=$CleanVersion",
         "/DPublishDir=$PublishDir",
-        "/DOutputDir=$ReleaseDir",
-        $InnoScript
+        "/DOutputDir=$ReleaseDir"
     )
+    if ($env:FILER_MACHINE_PUBLIC_KEY_PEM) {
+        $pem = $env:FILER_MACHINE_PUBLIC_KEY_PEM.Trim()
+        if ($pem -notmatch '\A-----BEGIN PUBLIC KEY-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\z' -or
+            $pem.Length -gt 8192) {
+            throw "FILER_MACHINE_PUBLIC_KEY_PEM must contain only an SPKI public key."
+        }
+        $updaterDir = Join-Path $ArtifactsRoot "publish/machine-updater"
+        if (Test-Path $updaterDir) { Remove-Item -Recurse -Force $updaterDir }
+        Invoke-CheckedCommand -FilePath "dotnet" -Arguments @(
+            "publish", $UpdaterProject, "--configuration", $Configuration, "--runtime", "win-x64",
+            "--self-contained", "true", "-p:Version=$CleanVersion", "--output", $updaterDir
+        )
+        [IO.File]::WriteAllText((Join-Path $updaterDir "machine-update-public.pem"), $pem + "`n")
+        if (-not (Test-Path (Join-Path $updaterDir "Filer.MachineUpdater.exe"))) {
+            throw "Machine update service executable missing."
+        }
+        $innoArgs += "/DMachineUpdaterDir=$updaterDir"
+    } elseif ($RequireMachineUpdater) {
+        throw "Set FILER_MACHINE_PUBLIC_KEY_PEM to the release public key before packaging a 1.4.0+ installer."
+    }
+    Invoke-CheckedCommand -FilePath $iscc -Arguments ($innoArgs + @($InnoScript))
 
     if (-not (Test-Path $installerExePath)) {
         throw "Expected installer was not produced: $installerExePath"

@@ -200,7 +200,8 @@ public sealed partial class AppUpdateService
         UpdateInstallationInfo installation,
         bool includeSkipped,
         CancellationToken channel,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? machineCandidate = null)
     {
         var preview = preferences.PreviewEnabled;
         var probes = await Task.WhenAll(_latestReleaseUrls.Select(async stable =>
@@ -214,7 +215,8 @@ public sealed partial class AppUpdateService
 
         // Check both feeds: a stale mirror must not hide a newer publication.
         var candidates = probes.Where(x => x.probe.Release is { PublishedAtUtc: not null,
-            InstallerAsset: not null, ChecksumsAsset: not null });
+            InstallerAsset: not null, ChecksumsAsset: not null } &&
+            (machineCandidate is null || x.probe.Release.Version == machineCandidate));
         var selected = preview
             ? candidates.OrderByDescending(x => x.probe.Release!.PublishedAtUtc)
                 .ThenByDescending(x => x.probe.Release!.ReleaseId).FirstOrDefault()

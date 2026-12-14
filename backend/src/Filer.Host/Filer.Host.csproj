@@ -16,6 +16,7 @@
   <ItemGroup>
     <None Update="Notices/*.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <InternalsVisibleTo Include="Filer.Host.Tests" />
+    <InternalsVisibleTo Include="Filer.MachineUpdater" />
   </ItemGroup>
 
 </Project>

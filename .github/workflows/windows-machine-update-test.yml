@@ -1,0 +1,74 @@
+name: Test Windows machine-update bootstrap
+
+on:
+  pull_request:
+    paths:
+      - 'backend/src/Filer.MachineUpdater/**'
+      - 'backend/src/Filer.Host/Updates/**'
+      - 'packaging/windows/**'
+      - 'scripts/build-release.ps1'
+      - '.github/workflows/windows-machine-update-test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  system-install:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { throw "Inno Setup installation failed." }
+          }
+      - name: Build a local installer with a throwaway public key
+        shell: pwsh
+        run: |
+          $key = [Security.Cryptography.RSA]::Create(3072)
+          try {
+            $env:FILER_MACHINE_PUBLIC_KEY_PEM = $key.ExportSubjectPublicKeyInfoPem()
+          } finally {
+            $key.Dispose()
+          }
+          & scripts/build-release.ps1 -Version '1.4.0-release.g000000000001' -RequireMachineUpdater
+      - name: Install for all users, check service IPC, uninstall
+        shell: pwsh
+        run: |
+          $setup = Join-Path $PWD 'artifacts/release/Filer-1.4.0-release.g000000000001-win-x64-setup.exe'
+          $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Filer'
+          $log = Join-Path $env:RUNNER_TEMP 'filer-inno-test.log'
+          $uninstaller = Join-Path $root 'unins000.exe'
+          $service = 'FilerMachineUpdate'
+          try {
+            $process = Start-Process -FilePath $setup -ArgumentList @(
+              '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS', ('/LOG="' + $log + '"')
+            ) -Wait -PassThru
+            if ($process.ExitCode) { throw "Setup failed with exit code $($process.ExitCode)" }
+            if ((Get-Content -Raw (Join-Path $root 'install-scope.txt')) -ne 'machine') {
+              throw "Expected machine installation."
+            }
+            if ((Get-Service $service).Status -ne 'Running') { throw "Update service is not running." }
+            & (Join-Path $root 'machine-updater/Filer.MachineUpdater.exe') --ping
+            if ($LASTEXITCODE) { throw "Could not reach the protected update pipe." }
+          } finally {
+            if (Test-Path $log) { Get-Content $log -Tail 120 }
+            if (Test-Path $uninstaller) {
+              $uninstall = Start-Process $uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+              if ($uninstall.ExitCode) { throw "Uninstallation failed with exit code $($uninstall.ExitCode)" }
+            }
+            if (Get-Service $service -ErrorAction SilentlyContinue) { throw "Update service was not removed." }
+          }

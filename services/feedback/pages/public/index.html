@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="登录 Filer 反馈收件箱，查看用户反馈、附件与诊断摘要。">
+  <title>反馈收件箱 | Filer</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <svg width="0" height="0" class="symbols" aria-hidden="true">
+    <symbol id="folder" viewBox="0 0 64 56">
+      <path fill="var(--deep)" d="M3 12Q3 6 9 6h15l7 7h23q6 0 6 6v27H3z"/>
+      <g transform="rotate(-9 31 26)">
+        <rect x="12" y="6" width="40" height="29" rx="4" fill="var(--white)" stroke="var(--deep)" stroke-width="2"/>
+        <path d="m13 9 16 13q3 2 6 0L51 9" fill="none" stroke="var(--green)" stroke-width="2"/>
+      </g>
+      <path fill="var(--green)" d="M3 23h24q3 0 5 3l2 3h27l-2 18q0 5-6 5H11q-6 0-6-6z"/>
+      <path fill="var(--mint)" d="M4 27h23l5 6h29l-2 14q0 5-6 5H11q-6 0-6-6z"/>
+      <path d="M13 41h12" stroke="var(--deep)" stroke-width="3" stroke-linecap="round"/>
+    </symbol>
+  </svg>
+  <main id="gate">
+    <form id="login" method="post" action="./api/login">
+      <div class="tab">Filer</div>
+      <svg class="mark" aria-hidden="true" viewBox="0 0 64 56"><use href="#folder"/></svg>
+      <h1>反馈收件箱</h1>
+      <p>请使用管理员账号登录</p>
+      <label for="username">用户名</label>
+      <input id="username" name="username" value="admin" autocomplete="username" required spellcheck="false" autocapitalize="none">
+      <label for="password">密码</label>
+      <div class="field">
+        <input id="password" name="password" type="password" autocomplete="current-password" aria-describedby="error" required>
+        <button type="button" id="reveal" aria-label="显示密码" aria-pressed="false">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M3 3l18 18"/></svg>
+        </button>
+      </div>
+      <div id="error" role="alert"></div>
+      <button type="submit" id="submit" disabled>登录</button>
+      <noscript>请启用 JavaScript 后重新加载。</noscript>
+    </form>
+  </main>
+  <main id="inbox" hidden>
+    <header>
+      <svg class="mark" aria-hidden="true" viewBox="0 0 64 56"><use href="#folder"/></svg>
+      <strong>Filer</strong><h1>反馈收件箱</h1>
+      <button id="refresh" type="button" aria-label="刷新" title="刷新">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 4v6h-6M4 20v-6h6M20 10a8.2 8.2 0 0 0-15-3M4 14a8.2 8.2 0 0 0 15 3"/></svg><span>刷新</span>
+      </button>
+      <button id="account" type="button" aria-haspopup="dialog" aria-label="账户与安全" title="账户与安全">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 6 0 0 1 16 0v2"/></svg><span>账户与安全</span>
+      </button>
+      <button id="logout" type="button">退出</button>
+    </header>
+    <div id="notice" role="alert"></div>
+    <div class="panes">
+      <section id="queue" aria-label="反馈列表">
+        <div class="filters">
+          <div class="field">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+            <input id="search" name="search" type="search" placeholder="搜索反馈内容或回执编号" aria-label="搜索反馈内容或回执编号" autocomplete="off" spellcheck="false">
+          </div>
+          <div id="categories" role="group" aria-label="反馈分类"></div>
+          <div id="statuses" role="group" aria-label="处理状态"></div>
+          <div id="count" role="status"></div>
+        </div>
+        <div id="list"></div>
+      </section>
+      <section id="reader" aria-label="反馈详情">
+        <button id="back" type="button">返回列表</button>
+        <article id="detail" tabindex="-1" aria-live="polite"></article>
+      </section>
+    </div>
+  </main>
+  <dialog id="security" aria-labelledby="securityTitle">
+    <div class="security-bar">
+      <h2 id="securityTitle">账户与安全</h2>
+      <button id="closeSecurity" type="button" aria-label="关闭账户与安全" autofocus>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>
+      </button>
+    </div>
+    <section id="overview">
+      <div class="setting-row"><strong>管理员 admin</strong><button id="changePassword" type="button">修改密码</button></div>
+      <div class="setting-row"><h3>只读 API 凭据</h3><button id="createKey" class="primary" type="button">创建凭据</button></div>
+      <p>每个 Agent 可使用独立令牌读取反馈正文和诊断摘要。联系方式字段、内部备注和附件内容不对 API 开放。</p>
+      <p class="api-base">API 基址 <code id="apiBase"></code></p>
+      <div id="keyList" aria-live="polite"></div>
+    </section>
+    <form id="securityForm" method="post" hidden>
+      <p id="operationHint"></p>
+      <div id="nameField">
+        <label for="keyName">凭据名称</label>
+        <input id="keyName" maxlength="40" autocomplete="off" placeholder="例如，反馈整理助手" required>
+      </div>
+      <label for="currentPassword">当前密码</label>
+      <input type="password" id="currentPassword" autocomplete="current-password" required>
+      <div id="newFields">
+        <label for="newPassword">新密码（12 至 128 个字符）</label>
+        <input type="password" id="newPassword" autocomplete="new-password" minlength="12" maxlength="128" required>
+        <label for="repeatPassword">确认新密码</label>
+        <input type="password" id="repeatPassword" autocomplete="new-password" maxlength="128" required>
+      </div>
+      <p id="securityError" role="alert"></p>
+      <div class="setting-actions">
+        <button id="cancelOperation" type="button">取消</button>
+        <button id="confirmOperation" class="primary" type="submit">确认</button>
+      </div>
+    </form>
+    <section id="issued" hidden>
+      <p>完整令牌仅显示这一次。请立即保存到凭据管理器，关闭后无法再次查看。</p>
+      <code id="token" tabindex="0"></code>
+      <p>在请求头中使用 <code>Authorization: Bearer &lt;令牌&gt;</code></p>
+      <div class="setting-actions">
+        <button type="button" id="savedToken">已保存，返回</button>
+        <button type="button" class="primary" id="copyToken" aria-live="polite">复制令牌</button>
+      </div>
+    </section>
+  </dialog>
+  <template id="empty">
+    <div class="empty">
+      <svg class="mark" aria-hidden="true" viewBox="0 0 64 56"><use href="#folder"/></svg>
+      <h2></h2><p></p>
+    </div>
+  </template>
+</body>
+</html>

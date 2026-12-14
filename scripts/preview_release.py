@@ -1,7 +1,6 @@
 """Publish a commit-bound GitHub prerelease or receive it in an isolated static mirror."""
 
 import datetime as dt
-import fcntl
 import hashlib
 import io
 import json
@@ -167,6 +166,8 @@ def order(meta):
 
 
 def receive(source, root, public_url):
+    import fcntl
+
     require(root.name == "preview" and re.fullmatch(r"https://[^?#]+/preview", public_url),
             "A distinct HTTPS preview root is required")
     releases = root / "releases"

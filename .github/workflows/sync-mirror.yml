@@ -4,12 +4,46 @@ on:
   release:
     types:
       - published
-      - edited
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Published release tag to sync (e.g. v1.0.1)"
+      channel:
+        description: Release channel
+        type: choice
+        options: [stable, preview]
+        default: stable
         required: true
+      tag:
+        description: "Published tag, e.g. v1.3.1 or v1.2.0-release.g0585cbabc87c"
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      channel:
+        required: true
+        type: string
+      tag:
+        required: true
+        type: string
+      commit:
+        required: true
+        type: string
+    secrets:
+      TENCENT_MIRROR_SSH_KEY:
+        required: false
+      R2_STABLE_ACCESS_KEY_ID:
+        required: false
+      R2_STABLE_SECRET_ACCESS_KEY:
+        required: false
+      R2_STABLE_NOTIFY_KEY:
+        required: false
+      TENCENT_PREVIEW_SSH_KEY:
+        required: false
+      R2_PREVIEW_ACCESS_KEY_ID:
+        required: false
+      R2_PREVIEW_SECRET_ACCESS_KEY:
+        required: false
+      R2_PREVIEW_NOTIFY_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -19,15 +53,93 @@ jobs:
     name: Sync release to Tencent Cloud mirror
     runs-on: ubuntu-latest
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.release != null && github.event.release.draft == false &&
+      (github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && inputs.channel == 'preview' && inputs.commit != ''))) ||
+      (github.event_name == 'release' && github.event.release.draft == false &&
        github.event.release.prerelease == false)
+    concurrency:
+      group: filer-sync-${{ inputs.channel || 'stable' }}-${{ inputs.tag || github.event.release.tag_name }}
+      cancel-in-progress: false
+    env:
+      CHANNEL: ${{ inputs.channel || 'stable' }}
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      PREVIEW_COMMIT: ${{ inputs.commit }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          # A published tag may predate the R2 uploader.
+          ref: refs/heads/main
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Validate channel and tag before using mirror credentials
+        shell: bash
+        run: |
+          case "$CHANNEL" in
+            stable) [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ;;
+            preview) [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-release\.g[a-f0-9]{12}$ ]] ;;
+            *) exit 1 ;;
+          esac
+      - name: Install R2 client
+        if: vars.FILER_R2_ENABLED == 'true'
+        run: python3 -m pip install boto3==1.40.76
+      - name: Stage the published stable bundle in R2 and notify Tencent
+        if: vars.FILER_R2_ENABLED == 'true' && env.CHANNEL == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          MIRROR_CA_PEM: ${{ vars.MIRROR_CA_PEM }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_STABLE_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_STABLE_SECRET_ACCESS_KEY }}
+          R2_NOTIFY_KEY: ${{ secrets.R2_STABLE_NOTIFY_KEY }}
+        shell: bash
+        run: python3 scripts/r2_publish.py stable "$RELEASE_TAG"
+
+      - name: Stage the published preview bundle in R2 and notify Tencent
+        if: vars.FILER_R2_ENABLED == 'true' && env.CHANNEL == 'preview'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          MIRROR_CA_PEM: ${{ vars.MIRROR_CA_PEM }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_PREVIEW_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_PREVIEW_SECRET_ACCESS_KEY }}
+          R2_NOTIFY_KEY: ${{ secrets.R2_PREVIEW_NOTIFY_KEY }}
+        shell: bash
+        run: python3 scripts/r2_publish.py preview "$RELEASE_TAG" ${PREVIEW_COMMIT:+"$PREVIEW_COMMIT"}
+
+      - name: SSH fallback for published previews
+        if: vars.FILER_R2_ENABLED != 'true' && env.CHANNEL == 'preview'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_SSH_KEY: ${{ secrets.TENCENT_PREVIEW_SSH_KEY }}
+          PREVIEW_SSH_HOST: ${{ vars.TENCENT_PREVIEW_SSH_HOST }}
+          PREVIEW_KNOWN_HOSTS: ${{ vars.TENCENT_PREVIEW_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PREVIEW_SSH_KEY" ]]; then
+            echo "::warning::Preview receiver not configured; the stable mirror was not contacted."
+            exit 0
+          fi
+          [[ -n "$PREVIEW_KNOWN_HOSTS" && "$PREVIEW_SSH_HOST" =~ ^[a-z_][a-z0-9_-]*@[a-zA-Z0-9.-]+$ ]]
+          umask 077
+          key=$(mktemp)
+          hosts=$(mktemp)
+          trap 'rm -f "$key" "$hosts"' EXIT
+          printf '%s\n' "$PREVIEW_SSH_KEY" > "$key"
+          printf '%s\n' "$PREVIEW_KNOWN_HOSTS" > "$hosts"
+          unset PREVIEW_SSH_KEY
+          if [[ -z "$PREVIEW_COMMIT" ]]; then
+            PREVIEW_COMMIT=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq .object.sha)
+          fi
+          python3 scripts/preview_release.py bundle "$RELEASE_TAG" "$PREVIEW_COMMIT" |
+            ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$hosts" -i "$key" "$PREVIEW_SSH_HOST" receive-preview
 
       - name: Sync release via scripts/sync-tencent-mirror.ps1
+        if: vars.FILER_R2_ENABLED != 'true' && env.CHANNEL == 'stable'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MIRROR_SSH_KEY: ${{ secrets.TENCENT_MIRROR_SSH_KEY }}
@@ -36,7 +148,6 @@ jobs:
           MIRROR_USER: ${{ vars.TENCENT_MIRROR_USER || 'ubuntu' }}
           MIRROR_BASE_URL: ${{ vars.TENCENT_MIRROR_BASE_URL || 'https://124.222.25.118:8443/filer/updates' }}
           MIRROR_SPKI_SHA256: ${{ vars.TENCENT_MIRROR_SPKI_SHA256 || 'a199d804f898f405e6eeb61177cccb61b39f345bb81997fcdd9107aeb98b09c3' }}
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
         shell: pwsh
         run: |
           if ([string]::IsNullOrWhiteSpace($env:MIRROR_SSH_KEY)) {

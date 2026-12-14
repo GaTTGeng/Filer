@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace Filer.Host.Updates;
@@ -9,9 +10,35 @@ internal sealed record SignedMachineRelease(string Version, string Channel, long
     DateTimeOffset ExpiresAtUtc, string Installer, long Size, string Sha256)
 {
     internal const string Format = "filer-machine-update-v1";
+    internal const int MaxEnvelopeBytes = 32 * 1024;
     internal const int MaxMetadataBytes = 16 * 1024;
     internal const long MaxPackageBytes = 1024L * 1024 * 1024;
     private static readonly TimeSpan MaxLifetime = TimeSpan.FromDays(30);
+
+    // The mirror publishes a single atomic envelope; only the manifest contains
+    // release identity. URL and trust anchor are never supplied by this envelope.
+    internal static SignedMachineRelease VerifyEnvelope(ReadOnlySpan<byte> envelope, string trustedPublicKeyPem,
+        string authorizedChannel, long priorSequence, DateTimeOffset now)
+    {
+        if (envelope.Length is 0 or > MaxEnvelopeBytes)
+            throw new InvalidDataException("Invalid machine authorization envelope size.");
+        try
+        {
+            using var doc = JsonDocument.Parse(envelope.ToArray(), new JsonDocumentOptions { MaxDepth = 2 });
+            var root = doc.RootElement;
+            var manifest = root.GetProperty("manifest").GetBytesFromBase64();
+            var signature = root.GetProperty("signature").GetBytesFromBase64();
+            var canonical = "{\"manifest\":\"" + Convert.ToBase64String(manifest) +
+                "\",\"signature\":\"" + Convert.ToBase64String(signature) + "\"}\n";
+            if (!envelope.SequenceEqual(Encoding.ASCII.GetBytes(canonical)))
+                throw new InvalidDataException("Noncanonical machine authorization envelope.");
+            return Verify(manifest, signature, trustedPublicKeyPem, authorizedChannel, priorSequence, now);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
+        {
+            throw new InvalidDataException("Invalid machine authorization envelope.", ex);
+        }
+    }
 
     // In production the public key and the prior sequence must come from administrator-protected
     // configuration/state, never from the downloaded release or the initiating desktop process.
@@ -50,7 +77,8 @@ internal sealed record SignedMachineRelease(string Version, string Channel, long
 
             var version = fields["version"].GetString();
             if (!RestartLayout.ValidVersion(version) || !SemanticVersion.TryParse(version, out var semver) ||
-                semver.ToString() != version || (authorizedChannel == "preview") != semver.IsPrerelease)
+                semver.ToString() != version || (authorizedChannel == "preview") != semver.IsPrerelease ||
+                new SemanticVersion(semver.Major, semver.Minor, semver.Patch) < new SemanticVersion(1, 4, 0))
                 throw new InvalidDataException("Invalid signed update version.");
 
             var sequence = fields["sequence"].GetInt64();

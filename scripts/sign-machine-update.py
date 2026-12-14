@@ -20,6 +20,7 @@ MAX_PACKAGE = 1024 * 1024 * 1024
 def create_signed_metadata(installer, version, sequence, days, private_key, output):
     match = VERSION.fullmatch(version)
     if (not match or len(version) > 80 or any(int(n) > 2147483647 for n in match.groups()[:3])
+            or tuple(map(int, match.groups()[:3])) < (1, 4, 0)
             or not 0 < sequence <= 2**63 - 1 or not 1 <= days <= 30):
         raise ValueError('Invalid version, sequence, or validity period.')
     name = f'Filer-{version}-win-x64-setup.exe'

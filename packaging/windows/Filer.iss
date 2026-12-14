@@ -63,6 +63,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#ifdef MachineUpdaterDir
+Source: "{#MachineUpdaterDir}\*"; DestDir: "{app}\machine-updater"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: IsManagedMachineInstall
+#endif
 
 [Icons]
 Check: not IsRestartSlot; Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
@@ -78,30 +81,99 @@ Type: filesandordirs; Name: "{app}\.filer-versions"
 Type: files; Name: "{app}\restart-layout.txt"
 Type: filesandordirs; Name: "{app}\dist"
 Type: files; Name: "{app}\install-scope.txt"
+#ifdef MachineUpdaterDir
+Type: filesandordirs; Name: "{app}\machine-updater"; Check: IsDefaultMachineRoot
+#endif
 
 [Code]
 const
   WebView2ClientGuid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WebView2DownloadUrl = 'https://developer.microsoft.com/microsoft-edge/webview2/';
 
+function IsMachineSlot(): Boolean;
+begin
+  Result := ExpandConstant('{param:FILER_MACHINE_SLOT|}') <> '';
+end;
+
 function IsRestartSlot(): Boolean;
 begin
-  Result := ExpandConstant('{param:FILER_SLOT|}') <> '';
+  Result := IsMachineSlot or (ExpandConstant('{param:FILER_SLOT|}') <> '');
+end;
+
+function IsDefaultMachineRoot(): Boolean;
+begin
+  Result := CompareText(ExpandConstant('{app}'), ExpandConstant('{commonpf64}\Filer')) = 0;
+end;
+
+function IsManagedMachineInstall(): Boolean;
+begin
+#ifdef MachineUpdaterDir
+  Result := IsAdminInstallMode and IsDefaultMachineRoot and (not IsRestartSlot);
+#else
+  Result := False;
+#endif
+end;
+
+function TrustedMachineDirectories(var ExitCode: Integer): Boolean;
+var
+  Script: String;
+begin
+  { Validate ACLs before launching any installed service executable. Do not use user profiles,
+    environment-supplied commands or user-selected paths in an elevated PowerShell invocation. }
+  Script :=
+    '$ErrorActionPreference=''Stop''; ' +
+    '$admins=@(''S-1-5-18'',''S-1-5-32-544'',''S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464''); ' +
+    '$pf=[Environment]::GetFolderPath(''ProgramFiles''); $root=Join-Path $pf ''Filer''; ' +
+    'function TestProtected($p) { ' +
+      '$i=Get-Item -LiteralPath $p -Force; if($i.Attributes -band [IO.FileAttributes]::ReparsePoint){throw ''reparse''}; ' +
+      '$a=Get-Acl -LiteralPath $p; $sid=[Security.Principal.SecurityIdentifier]; ' +
+      'if($a.GetOwner($sid).Value -notin $admins){throw ''owner''}; ' +
+      'foreach($r in $a.GetAccessRules($true,$true,$sid)){ ' +
+        'if($r.AccessControlType -eq ''Allow'' -and -not ($r.PropagationFlags -band 2) -and ' +
+          '($r.FileSystemRights -band 0x400d0156) -and $r.IdentityReference.Value -notin $admins){throw ''write''} ' +
+      '} ' +
+    '}; TestProtected $pf; if(Test-Path -LiteralPath $root){ TestProtected $root }; ' +
+    '$up=Join-Path $root ''machine-updater''; if(Test-Path -LiteralPath $up){ ' +
+      '$dirs=[System.Collections.Generic.Stack[string]]::new(); $dirs.Push($up); ' +
+      'while($dirs.Count){$d=$dirs.Pop(); TestProtected $d; ' +
+        'foreach($f in Get-ChildItem -LiteralPath $d -Force){ TestProtected $f.FullName; if($f.PSIsContainer){$dirs.Push($f.FullName)} } ' +
+      '} ' +
+    '}; exit 0';
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoLogo -NoProfile -NonInteractive -Command "' + Script + '"', '',
+    SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Slot, Target, Root, Registered: String;
-  I: Integer;
+  Slot, Target, Root, Registered, Worker: String;
+  I, ExitCode: Integer;
 begin
   Result := '';
   if not IsRestartSlot then
+  begin
+    if IsManagedMachineInstall then
+    begin
+      if not TrustedMachineDirectories(ExitCode) then
+      begin
+        Result := 'The system update directory is not protected. Installation has stopped.';
+        Exit;
+      end;
+      Worker := ExpandConstant('{app}\machine-updater\Filer.MachineUpdater.exe');
+      if FileExists(Worker) and
+        ((not Exec(Worker, '--stop', '', SW_HIDE, ewWaitUntilTerminated, ExitCode)) or (ExitCode <> 0)) then
+        Result := 'Could not stop the Filer system update service.';
+    end;
     Exit;
+  end;
 
-  { A slot is a new payload directory, never an in-place or elevated install. }
+  { A slot is a new isolated payload directory, never an in-place install. }
   Result := 'Filer restart target is invalid.';
-  Slot := ExpandConstant('{param:FILER_SLOT|}');
-  if (Length(Slot) <> 32) or IsAdminInstallMode or (not WizardSilent) then
+  if IsMachineSlot then
+    Slot := ExpandConstant('{param:FILER_MACHINE_SLOT|}')
+  else
+    Slot := ExpandConstant('{param:FILER_SLOT|}');
+  if (Length(Slot) <> 32) or (not WizardSilent) or (IsMachineSlot <> IsAdminInstallMode) then
     Exit;
   for I := 1 to Length(Slot) do
     if Pos(Copy(Slot, I, 1), '0123456789abcdef') = 0 then
@@ -109,9 +181,18 @@ begin
 
   Target := ExpandConstant('{app}');
   Root := ExtractFileDir(ExtractFileDir(Target));
-  if not RegQueryStringValue(HKCU,
-      'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E9A7B2C-4D5F-4E1A-9B3C-6F2A1D8E5C70}_is1',
-      'InstallLocation', Registered) then
+  if IsMachineSlot then
+  begin
+    if (CompareText(Root, ExpandConstant('{commonpf64}\Filer')) <> 0) or
+       (not FileExists(Root + '\machine-updater\machine-update-public.pem')) or
+       (not RegQueryStringValue(HKLM64,
+        'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E9A7B2C-4D5F-4E1A-9B3C-6F2A1D8E5C70}_is1',
+        'InstallLocation', Registered)) then
+      Exit;
+  end
+  else if not RegQueryStringValue(HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E9A7B2C-4D5F-4E1A-9B3C-6F2A1D8E5C70}_is1',
+    'InstallLocation', Registered) then
     Exit;
   if (CompareText(Root, RemoveBackslashUnlessRoot(Registered)) <> 0) or
       (CompareText(Target, Root + '\.filer-versions\' + Slot) <> 0) or
@@ -127,7 +208,6 @@ begin
   Result := False;
   if (not WizardSilent) or IsRestartSlot then
     Exit;
-
   for I := 1 to ParamCount do
   begin
     if CompareText(ParamStr(I), '/FILER_AUTOSTART') = 0 then
@@ -172,6 +252,12 @@ begin
       ScopeValue := 'user';
     SaveStringToFile(ExpandConstant('{app}\install-scope.txt'), ScopeValue, False);
 
+    if IsManagedMachineInstall and
+      ((not Exec(ExpandConstant('{app}\machine-updater\Filer.MachineUpdater.exe'),
+        '--register', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode)) or (ErrorCode <> 0)) then
+      RaiseException('Could not register the Filer system update service.');
+
+
     if (not WizardSilent) and (not IsWebView2RuntimeInstalled()) then
     begin
       if MsgBox(
@@ -181,6 +267,25 @@ begin
       begin
         ShellExec('open', WebView2DownloadUrl, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
       end;
+    end;
+  end;
+end;
+
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Worker: String;
+  ExitCode: Integer;
+begin
+  if (CurUninstallStep = usUninstall) and IsDefaultMachineRoot then
+  begin
+    Worker := ExpandConstant('{app}\machine-updater\Filer.MachineUpdater.exe');
+    if FileExists(Worker) then
+    begin
+      if (not TrustedMachineDirectories(ExitCode)) or
+         (not Exec(Worker, '--remove', '', SW_HIDE, ewWaitUntilTerminated, ExitCode)) or
+         (ExitCode <> 0) then
+        RaiseException('Could not safely remove the Filer system update service.');
     end;
   end;
 end;

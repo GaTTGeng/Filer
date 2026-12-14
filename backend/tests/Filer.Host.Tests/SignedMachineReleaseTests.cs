@@ -10,7 +10,7 @@ public sealed class SignedMachineReleaseTests
     private static readonly DateTimeOffset Now = new(2026, 12, 14, 0, 0, 0, TimeSpan.Zero);
     private static readonly byte[] Installer = "Filer installer fixture"u8.ToArray();
 
-    private static Dictionary<string, object> Metadata(string version = "1.3.2", string channel = "stable") => new()
+    private static Dictionary<string, object> Metadata(string version = "1.4.0", string channel = "stable") => new()
     {
         ["format"] = SignedMachineRelease.Format,
         ["channel"] = channel,
@@ -50,7 +50,7 @@ public sealed class SignedMachineReleaseTests
         var data = JsonSerializer.SerializeToUtf8Bytes(Metadata());
         var key = signer.ExportSubjectPublicKeyInfoPem();
         var signature = Sign(signer, data);
-        var altered = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(data).Replace("1.3.2", "1.3.3"));
+        var altered = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(data).Replace("1.4.0", "1.4.1"));
         Assert.Throws<InvalidDataException>(() => SignedMachineRelease.Verify(altered, signature, key, "stable", 0, Now));
         Assert.Throws<InvalidDataException>(() => SignedMachineRelease.Verify(data, Sign(other, data), key, "stable", 0, Now));
 
@@ -61,9 +61,36 @@ public sealed class SignedMachineReleaseTests
         Assert.Throws<InvalidDataException>(() => SignedMachineRelease.Verify(data, signature, key, "stable", 0, Now.AddDays(15)));
     }
 
+    [Fact]
+    public void AtomicEnvelopeBindsPreviewAndRejectsAmbiguousOrStaleData()
+    {
+        using var signer = RSA.Create(3072);
+        var key = signer.ExportSubjectPublicKeyInfoPem();
+        var manifest = Encoding.ASCII.GetBytes(JsonSerializer.Serialize(Metadata("1.4.0-release.g0123456789ab", "preview")) + "\n");
+        var signature = Sign(signer, manifest);
+        var envelope = "{\"manifest\":\"" + Convert.ToBase64String(manifest) +
+            "\",\"signature\":\"" + Convert.ToBase64String(signature) + "\"}\n";
+        SignedMachineRelease Read(string json, string channel = "preview", long sequence = 41) =>
+            SignedMachineRelease.VerifyEnvelope(Encoding.ASCII.GetBytes(json), key, channel, sequence, Now);
+
+        var release = Read(envelope);
+        Assert.Equal("1.4.0-release.g0123456789ab", release.Version);
+        Assert.True(release.AllowsUpgradeFrom(new SemanticVersion(1, 4, 0, "release.gffffffffffff")));
+        Assert.False(release.AllowsUpgradeFrom(new SemanticVersion(1, 4, 0)));
+        Assert.False(release.AllowsUpgradeFrom(new SemanticVersion(1, 4, 0, "release.g0123456789ab")));
+        Assert.Throws<InvalidDataException>(() => Read(envelope, "stable"));
+        Assert.Throws<InvalidDataException>(() => Read(envelope, sequence: 42));
+        Assert.Throws<InvalidDataException>(() => Read(envelope.Insert(1, "\"manifest\":\"\", ")));
+        Assert.Throws<InvalidDataException>(() => Read(envelope.Insert(1, "\"url\":\"untrusted\",")));
+        Assert.Throws<InvalidDataException>(() => Read(envelope.Insert(13, " ")));
+        Assert.Throws<InvalidDataException>(() => Read("{\"manifest\":\"bad!\",\"signature\":\"\"}\n"));
+        Assert.Throws<InvalidDataException>(() => Read(new string(' ', SignedMachineRelease.MaxEnvelopeBytes + 1)));
+    }
+
     [Theory]
-    [InlineData("installer", "../Filer-1.3.2-win-x64-setup.exe")]
+    [InlineData("installer", "../Filer-1.4.0-win-x64-setup.exe")]
     [InlineData("version", "1.03.2")]
+    [InlineData("version", "1.3.2")]
     [InlineData("issued_at", "2026-12-14T03:00:00Z")]
     [InlineData("expires_at", "2027-02-14T00:00:00Z")]
     [InlineData("sha256", "not-a-hash")]

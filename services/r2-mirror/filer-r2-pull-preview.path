@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch queued Filer preview R2 mirror events
+
+[Path]
+PathChanged=/var/lib/filer-r2-queue/preview
+Unit=filer-r2-pull-preview.service
+
+[Install]
+WantedBy=multi-user.target
