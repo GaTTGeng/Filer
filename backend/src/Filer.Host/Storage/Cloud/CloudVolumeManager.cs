@@ -13,7 +13,7 @@ namespace Filer.Host.Storage.Cloud;
 /// (automatically encrypting captured cookies/tokens via DPAPI in <see cref="AppConfigStore"/>),
 /// connection testing, mount/unmount/reconnect lifecycle, and quota refresh.
 /// </summary>
-public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
+public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
 {
     private const string ManagedVolumePrefix = "cloud-managed-";
     private static readonly JsonSerializerOptions CredentialJsonOptions = new()
@@ -81,7 +81,13 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
             .ThenBy(p => p.Id, StringComparer.Ordinal)
             .ToArray();
 
-    public IReadOnlyList<WebDavPresetDto> GetPresets() => WebDavPresetCatalog.All;
+    private GoogleDriveAuthorization? GoogleClient =>
+        _gatewayService is not null && _webLoginBroker.IsSupported ? GoogleDriveDeployment.Load(_configStore) : null;
+
+    public IReadOnlyList<WebDavPresetDto> GetPresets() => GoogleClient is null
+        ? WebDavPresetCatalog.All
+        : WebDavPresetCatalog.All.Select(p => p.Id == GoogleDriveAuthorization.PresetId
+            ? p with { UnavailableReason = null } : p).ToArray();
 
     public async Task<StorageVolumeDto?> SignInAndMountAsync(string presetId, CancellationToken cancellationToken)
     {
@@ -97,18 +103,37 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
             throw new StorageException(StorageErrorCode.InvalidOperation, "请选择要登录的云盘。");
         }
 
-        var authorization = ManagedCloudAuthorization.ForPreset(preset.Id);
-        string? refreshToken;
+        string driver;
+        string? fingerprint = null;
+        Dictionary<string, object>? addition;
         try
         {
-            refreshToken = await authorization.SignInAsync(_webLoginBroker, preset.Name, cancellationToken).ConfigureAwait(false);
+            if (preset.Id == GoogleDriveAuthorization.PresetId)
+            {
+                var google = GoogleClient ?? throw new StorageException(
+                    StorageErrorCode.UnsupportedOperation, GoogleDriveAuthorization.Unavailable);
+                driver = GoogleDriveAuthorization.Driver;
+                await _gatewayService.EnsureRunningAsync(autoInstall: true, cancellationToken).ConfigureAwait(false);
+                GoogleDriveDeployment.CheckStorage(_gatewayService.DataDirectory);
+                var grant = await google.SignInAsync(cancellationToken).ConfigureAwait(false);
+                addition = grant?.Addition;
+                fingerprint = grant?.Fingerprint;
+            }
+            else
+            {
+                var authorization = ManagedCloudAuthorization.ForPreset(preset.Id);
+                driver = authorization.Driver;
+                var refreshToken = await authorization.SignInAsync(_webLoginBroker, preset.Name, cancellationToken)
+                    .ConfigureAwait(false);
+                addition = refreshToken is null ? null : CloudWebDavGatewayService.RelayAddition(authorization, refreshToken);
+            }
         }
         catch (Exception ex) when (ex is HttpRequestException or JsonException ||
                                    (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
             throw new StorageException(StorageErrorCode.NetworkUnreachable, "无法完成云盘授权，请检查网络后重试。");
         }
-        if (refreshToken is null)
+        if (addition is null)
         {
             return null;
         }
@@ -117,9 +142,13 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         long id = 0;
         try
         {
-            var added = await _gatewayService.AddCloudDriveAsync(authorization, root, refreshToken, cancellationToken)
+            var added = await _gatewayService.AddCloudDriveAsync(driver, root, addition, cancellationToken)
                 .ConfigureAwait(false);
             id = added.StorageId;
+            if (fingerprint is not null)
+            {
+                _configStore.SetCredential(SubjectKey(id, root), fingerprint);
+            }
             cancellationToken.ThrowIfCancellationRequested();
             return await MountAsync(new CloudMountRequest
             {
@@ -139,6 +168,7 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
             if (id > 0)
             {
                 await _gatewayService.TryRemoveCloudDriveAsync(id, root).ConfigureAwait(false);
+                if (fingerprint is not null) _configStore.DeleteCredential(SubjectKey(id, root));
             }
             if (cancellationToken.IsCancellationRequested)
             {
@@ -162,6 +192,11 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         ArgumentNullException.ThrowIfNull(request);
 
         var preset = WebDavPresetCatalog.FindById(request.PresetId);
+        if (preset?.Id == GoogleDriveAuthorization.PresetId)
+        {
+            throw new StorageException(StorageErrorCode.InvalidOperation, "请通过内置网关连接 Google Drive。");
+        }
+
         var effectiveTargetEndpoint = !string.IsNullOrWhiteSpace(request.TargetEndpoint)
             ? request.TargetEndpoint.Trim()
             : preset?.DefaultEndpoint ?? string.Empty;
@@ -481,6 +516,8 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
             {
                 await _gatewayService.RemoveCloudDriveAsync(storageId, saved.Config.BucketOrRoot, cancellationToken)
                     .ConfigureAwait(false);
+                var subject = SubjectKey(storageId, saved.Config.BucketOrRoot);
+                if (_configStore.HasCredential(subject)) _configStore.DeleteCredential(subject);
             }
 
             ICloudStorageProvider? removedProvider = null;
@@ -523,9 +560,13 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
         }
     }
 
-    public async Task<StorageVolumeDto> ReconnectAsync(
+    public Task<StorageVolumeDto> ReconnectAsync(
         string volumeId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ReconnectCoreAsync(volumeId, preserveAutoMount: false, cancellationToken);
+
+    private async Task<StorageVolumeDto> ReconnectCoreAsync(
+        string volumeId, bool preserveAutoMount, CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
         var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
@@ -572,7 +613,7 @@ public sealed class CloudVolumeManager : IAsyncDisposable, IDisposable
             DisplayName = saved.DisplayName,
             Config = saved.Config,
             CredentialKey = saved.CredentialKey,
-            AutoMount = true,
+            AutoMount = !preserveAutoMount || saved.AutoMount,
         }, cancellationToken).ConfigureAwait(false);
     }
 

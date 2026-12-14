@@ -640,6 +640,10 @@ export class HostBridgeClient {
       this.call<CloudWebLoginResult>('cloud.webLogin.start', request, 5 * 60 * 1000),
     signInAndMount: (presetId: string): Promise<{ volume?: StorageVolume | null }> =>
       this.call('cloud.signInAndMount', { presetId }, LONG_RUNNING_RPC_TIMEOUT_MS),
+    googleDriveStatus: (volumeId: string, probe: boolean): Promise<{ status?: 'NeedsSignIn' | 'Retry' | 'Connected' | null }> =>
+      this.call('cloud.googleDriveStatus', { volumeId, probe }),
+    signInAgain: (volumeId: string): Promise<{ updated: boolean }> =>
+      this.call('cloud.signInAgain', { volumeId }, LONG_RUNNING_RPC_TIMEOUT_MS),
     testConnection: (request: CloudTestConnectionRequest): Promise<CloudTestConnectionResult> =>
       this.call<CloudTestConnectionResult>(
         'cloud.testConnection',

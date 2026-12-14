@@ -746,6 +746,21 @@ public sealed class BridgeDispatcher : IDisposable
             return new { volume };
         });
 
+        Register("cloud.googleDriveStatus", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<GoogleDriveStatusParams>(parameters, "cloud.googleDriveStatus");
+            var status = await _cloudVolumeManager.GoogleDriveStatusAsync(request.VolumeId, request.Probe, ct)
+                .ConfigureAwait(false);
+            return new { status };
+        });
+
+        Register("cloud.signInAgain", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "cloud.signInAgain");
+            var updated = await _cloudVolumeManager.SignInAgainAsync(request.VolumeId, ct).ConfigureAwait(false);
+            return new { updated };
+        });
+
         Register("cloud.testConnection", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<CloudTestConnectionRequest>(parameters, "cloud.testConnection");
@@ -1005,6 +1020,8 @@ public sealed class BridgeDispatcher : IDisposable
                     "Both 'key' and 'secret' are required for RPC method 'config.setCredential'.");
             }
 
+            if (request.Key.Trim().StartsWith(CloudVolumeManager.GoogleSubjectPrefix, StringComparison.Ordinal))
+                throw new BridgeException(RpcErrorCodes.InvalidParams, "此凭据由云盘连接管理。");
             return Task.FromResult<object?>(_appConfigStore.SetCredential(request.Key, request.Secret, request.Label));
         });
 
@@ -1019,6 +1036,8 @@ public sealed class BridgeDispatcher : IDisposable
         {
             var request = DeserializeRequiredParams<CredentialKeyParams>(parameters, "config.deleteCredential");
             var key = request.Key?.Trim() ?? string.Empty;
+            if (key.StartsWith(CloudVolumeManager.GoogleSubjectPrefix, StringComparison.Ordinal))
+                throw new BridgeException(RpcErrorCodes.InvalidParams, "此凭据由云盘连接管理。");
             var deleted = _appConfigStore.DeleteCredential(key);
             return Task.FromResult<object?>(new { key, deleted });
         });
@@ -1313,6 +1332,7 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record VolumeIdParams(string VolumeId);
     private sealed record NfsDriveParams(string VolumeId, string DriveLetter);
     private sealed record CloudSignInParams(string PresetId);
+    private sealed record GoogleDriveStatusParams(string VolumeId, bool Probe);
     private sealed record CloudUnmountParams(string VolumeId, bool? RemoveSaved);
     private sealed record OptionalVolumeIdParams(string? VolumeId);
     private sealed record StorageAddressParams(string VolumeId, string? Path);

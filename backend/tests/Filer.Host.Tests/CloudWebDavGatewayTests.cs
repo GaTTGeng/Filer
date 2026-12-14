@@ -43,9 +43,43 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         Assert.Contains(presets, p => p.Id == "baidu" && p.UsesBuiltInGateway && p.SupportsWebLogin && !p.RequiresEndpointConfiguration);
         Assert.Contains(presets, p => p.Id == "aliyun" && p.UsesBuiltInGateway && p.SupportsWebLogin && !p.RequiresEndpointConfiguration);
         Assert.Contains(presets, p => p.Id == "onedrive" && p.UsesBuiltInGateway && p.SupportsWebLogin && !p.RequiresEndpointConfiguration);
-        Assert.Contains(presets, p => p.Id == "jianguoyun" && !p.UsesBuiltInGateway && !p.RequiresEndpointConfiguration);
+        Assert.DoesNotContain(presets, p => p.Id == "jianguoyun");
         Assert.Contains(presets, p => p.Id == "nextcloud" && !p.UsesBuiltInGateway && p.RequiresEndpointConfiguration);
         Assert.Contains(presets, p => p.Id == "webdav" && !p.UsesBuiltInGateway && p.RequiresEndpointConfiguration);
+    }
+
+    [Fact]
+    public void PresetCatalog_GoogleDriveTakesFirstSlotWithoutChangingLegacyJianguoyun()
+    {
+        var google = WebDavPresetCatalog.All[0];
+        Assert.Equal("googledrive", google.Id);
+        Assert.Equal("Google Drive", google.DefaultDisplayName);
+        Assert.True(google.UsesBuiltInGateway);
+        Assert.False(google.RequiresEndpointConfiguration);
+        Assert.Empty(google.DefaultEndpoint);
+        Assert.Empty(google.DefaultLoginUrl);
+        Assert.Empty(google.CaptureCookieNames);
+        Assert.Empty(google.CaptureTokenKeys);
+
+        var legacy = WebDavPresetCatalog.FindById(" Jianguoyun ");
+        Assert.NotNull(legacy);
+        Assert.False(legacy.UsesBuiltInGateway);
+        Assert.Equal("https://dav.jianguoyun.com/dav", legacy.DefaultEndpoint);
+        Assert.Contains("nutstore_session", legacy.CaptureCookieNames);
+        Assert.Equal(CloudProviderIds.WebDAV, CloudProviderIds.Normalize(legacy.Id));
+    }
+
+    [Fact]
+    public async Task GoogleDrive_CannotUseGenericWebLogin()
+    {
+        using var manager = new CloudVolumeManager(new StorageRegistry(), AppConfigStore.CreateInMemory());
+        var error = await Assert.ThrowsAsync<StorageException>(() =>
+            manager.StartWebLoginAsync(new CloudWebLoginRequest
+            {
+                PresetId = " GoogleDrive ",
+                LoginUrl = "https://example.invalid/login",
+            }));
+        Assert.Equal(StorageErrorCode.InvalidOperation, error.ErrorCode);
     }
 
     [Fact]
@@ -198,6 +232,13 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         var adminSetCmd = Assert.Single(env.ExecutedCommands, c => c.Arguments.Count >= 3 && c.Arguments[0] == "admin" && c.Arguments[1] == "set");
         var configuredPassword = adminSetCmd.Arguments[2];
         Assert.False(string.IsNullOrWhiteSpace(configuredPassword));
+
+        Assert.All(env.ExecutedCommands, command =>
+        {
+            Assert.Contains("--debug=false", command.Arguments);
+            Assert.Contains("--dev=false", command.Arguments);
+            Assert.Contains("--log-std=false", command.Arguments);
+        });
 
         // Verify config.json has NO UTF-8 BOM, binds 127.0.0.1, and preserves jwt_secret
         var configBytes = await File.ReadAllBytesAsync(Path.Combine(service.DataDirectory, "config.json"));

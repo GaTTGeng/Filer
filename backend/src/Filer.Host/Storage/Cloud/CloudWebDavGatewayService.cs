@@ -18,7 +18,7 @@ namespace Filer.Host.Storage.Cloud;
 /// Baidu Netdisk, AliyunDrive, OneDrive, and other cloud drives directly inside Filer
 /// without deploying an external WebDAV server.
 /// </summary>
-public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
+public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
 {
     public const string EngineName = "OpenList";
     public const string ManagedCredentialKey = "cloud:gateway:admin";
@@ -42,7 +42,6 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
     private readonly ILogger<CloudWebDavGatewayService> _logger;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly object _stateGate = new();
-    private readonly Queue<string> _recentErrorLines = new();
 
     private IManagedGatewayProcess? _process;
     private CloudGatewayState _state = CloudGatewayState.NotInstalled;
@@ -323,7 +322,7 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
             // databases initialized by the previous version's setup wizard.
             var setPwdResult = await _environment.RunCommandAsync(
                 binaryPath,
-                ["admin", "set", credential.Password!, "--data", DataDirectory],
+                ["admin", "set", credential.Password!, "--data", DataDirectory, "--debug=false", "--dev=false", "--log-std=false"],
                 DataDirectory,
                 credential.Password!,
                 cancellationToken).ConfigureAwait(false);
@@ -342,29 +341,18 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
 
             lock (_stateGate)
             {
-                _recentErrorLines.Clear();
                 _activePort = port;
                 _activeBinaryPath = binaryPath;
             }
 
             var process = _environment.StartServerProcess(
                 binaryPath,
-                ["server", "--data", DataDirectory],
+                ["server", "--data", DataDirectory, "--debug=false", "--dev=false", "--log-std=false"],
                 DataDirectory,
-                line => _logger.LogDebug("[OpenList] {Line}", line),
-                line =>
-                {
-                    _logger.LogWarning("[OpenList stderr] {Line}", line);
-                    lock (_stateGate)
-                    {
-                        if (_recentErrorLines.Count >= 16)
-                        {
-                            _recentErrorLines.Dequeue();
-                        }
-
-                        _recentErrorLines.Enqueue(line);
-                    }
-                });
+                // Child diagnostics can contain provider responses. Do not copy them into
+                // Filer logs or the gateway status exposed to the renderer.
+                _ => { },
+                _ => _logger.LogDebug("Built-in gateway reported a diagnostic."));
 
             process.Exited += OnGatewayProcessExited;
             lock (_stateGate)
@@ -375,16 +363,8 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
             var ready = await WaitForHealthAsync(port, process, cancellationToken).ConfigureAwait(false);
             if (!ready)
             {
-                string? stderrTail;
-                lock (_stateGate)
-                {
-                    stderrTail = _recentErrorLines.Count > 0 ? string.Join(" | ", _recentErrorLines.TakeLast(3)) : null;
-                }
-
                 await StopProcessInternalAsync().ConfigureAwait(false);
-                var message = string.IsNullOrWhiteSpace(stderrTail)
-                    ? "内置 WebDAV 服务启动超时，请稍后重试。"
-                    : $"内置 WebDAV 服务启动失败: {stderrTail}";
+                const string message = "内置 WebDAV 服务启动超时，请稍后重试。";
                 SetStateAndNotify(CloudGatewayState.Error, message);
                 throw new StorageException(StorageErrorCode.NetworkTimeout, message);
             }
@@ -485,15 +465,8 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
         }
     }
 
-    internal async Task<(CloudGatewayStatusDto Status, long StorageId)> AddCloudDriveAsync(
-        ManagedCloudAuthorization authorization,
-        string root,
-        string refreshToken,
-        CancellationToken cancellationToken)
+    internal static Dictionary<string, object> RelayAddition(ManagedCloudAuthorization authorization, string refreshToken)
     {
-        var status = await EnsureRunningAsync(autoInstall: true, cancellationToken).ConfigureAwait(false);
-        using var client = CreateLocalAdminClient(status);
-        var token = await SignInAdminAsync(client, cancellationToken).ConfigureAwait(false);
         var addition = new Dictionary<string, object>
         {
             ["refresh_token"] = refreshToken,
@@ -524,16 +497,34 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
                 break;
         }
 
-        // Once creation is sent, read its ID so the caller can roll it back even if cancelled.
-        cancellationToken.ThrowIfCancellationRequested();
-        var result = await SendAdminAsync(client, HttpMethod.Post, "api/admin/storage/create", token, new
+        return addition;
+    }
+
+    internal static object CreateStorageRequest(string driver, string root, Dictionary<string, object> addition) =>
+        new
         {
             mount_path = root,
-            driver = authorization.Driver,
+            driver,
             cache_expiration = 30,
             webdav_policy = "native_proxy",
             addition = JsonSerializer.Serialize(addition),
-        }, CancellationToken.None).ConfigureAwait(false);
+        };
+
+    internal async Task<(CloudGatewayStatusDto Status, long StorageId)> AddCloudDriveAsync(
+        string driver, string root, Dictionary<string, object> addition, CancellationToken cancellationToken)
+    {
+        var status = await EnsureRunningAsync(autoInstall: true, cancellationToken).ConfigureAwait(false);
+        if (driver == GoogleDriveAuthorization.Driver)
+        {
+            // The gateway may have restarted while the browser was open.
+            GoogleDriveDeployment.CheckStorage(DataDirectory);
+        }
+        using var client = CreateLocalAdminClient(status);
+        var token = await SignInAdminAsync(client, cancellationToken).ConfigureAwait(false);
+        // Once creation is sent, read its ID so the caller can roll it back even if cancelled.
+        cancellationToken.ThrowIfCancellationRequested();
+        var result = await SendAdminAsync(client, HttpMethod.Post, "api/admin/storage/create", token,
+            CreateStorageRequest(driver, root, addition), CancellationToken.None).ConfigureAwait(false);
 
         var id = result.Data.ValueKind == JsonValueKind.Object &&
             result.Data.TryGetProperty("id", out var value) && value.TryGetInt64(out var parsed) ? parsed : 0;
@@ -622,10 +613,18 @@ public sealed class CloudWebDavGatewayService : IAsyncDisposable, IDisposable
         {
             request.Content = JsonContent.Create(data);
         }
-        using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<AdminResponse>(cancellationToken).ConfigureAwait(false)
-            ?? throw new StorageException(StorageErrorCode.IoError, "云盘连接返回了无效响应。");
+        try
+        {
+            using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadFromJsonAsync<AdminResponse>(cancellationToken).ConfigureAwait(false)
+                ?? throw new JsonException();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception)
+        {
+            throw new StorageException(StorageErrorCode.IoError, "无法读取本机网关响应，请重试。");
+        }
     }
 
     private sealed record AdminResponse(int Code, string? Message, JsonElement Data);

@@ -149,6 +149,7 @@ export interface WebDavPreset {
   endpointPlaceholder?: string;
   requiresEndpointConfiguration?: boolean;
   usesBuiltInGateway?: boolean;
+  unavailableReason?: string | null;
   defaultRoot: string;
   defaultLoginUrl: string;
   supportsWebLogin: boolean;

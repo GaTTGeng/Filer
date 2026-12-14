@@ -7,6 +7,7 @@ import {
   StorageVolumesChangedEvent,
   WindowStateSnapshot,
 } from '../bridge/hostBridge';
+import { createCloudPresets } from '../data/cloudPresets';
 import { INITIAL_FILES, INITIAL_VOLUMES, PREVIEW_IMAGES } from '../data/initialFileSystem';
 import {
   AppConfigSnapshot,
@@ -1463,11 +1464,16 @@ export class FilerApiService {
   };
 
   readonly cloud = {
+    googleDriveStatus: (volumeId: string, probe: boolean) =>
+      this.isDemoMode ? Promise.resolve({ status: null }) : hostBridge.cloud.googleDriveStatus(volumeId, probe),
+    signInAgain: (volumeId: string) =>
+      this.isDemoMode ? Promise.resolve({ updated: false }) : hostBridge.cloud.signInAgain(volumeId),
     signInAndMount: async (presetId: string): Promise<{ volume?: StorageVolume | null }> => {
       if (this.isDemoMode) {
         const { presets } = await this.cloud.getPresets();
         const preset = presets.find((item) => item.id === presetId && item.usesBuiltInGateway);
         if (!preset) throw new Error('请选择要登录的云盘');
+        if (preset.unavailableReason) throw new Error(preset.unavailableReason);
         return {
           volume: await this.cloud.mount({
             displayName: preset.defaultDisplayName,
@@ -1490,110 +1496,7 @@ export class FilerApiService {
       if (this.isDemoMode) {
         return {
           webLoginSupported: true,
-          presets: [
-            {
-              id: 'jianguoyun',
-              name: '坚果云',
-              badge: '官方直连',
-              description: '登录坚果云账号后直接连接云盘',
-              defaultDisplayName: '坚果云',
-              defaultEndpoint: 'https://dav.jianguoyun.com/dav',
-              endpointPlaceholder: 'https://dav.jianguoyun.com/dav',
-              requiresEndpointConfiguration: false,
-              usesBuiltInGateway: false,
-              defaultRoot: '/',
-              defaultLoginUrl: 'https://www.jianguoyun.com/d/login',
-              supportsWebLogin: true,
-              preferredAuthMode: 'web_login',
-              captureCookieNames: ['session'],
-              captureTokenKeys: ['token'],
-            },
-            {
-              id: 'baidu',
-              name: '百度网盘',
-              badge: '账号登录',
-              description: '登录百度网盘账号后自动挂载',
-              defaultDisplayName: '百度网盘',
-              defaultEndpoint: '',
-              endpointPlaceholder: '',
-              requiresEndpointConfiguration: false,
-              usesBuiltInGateway: true,
-              defaultRoot: '/',
-              defaultLoginUrl: '',
-              supportsWebLogin: true,
-              preferredAuthMode: 'builtin_gateway',
-              captureCookieNames: [],
-              captureTokenKeys: [],
-            },
-            {
-              id: 'aliyun',
-              name: '阿里云盘',
-              badge: '账号登录',
-              description: '登录阿里云盘账号后自动挂载',
-              defaultDisplayName: '阿里云盘',
-              defaultEndpoint: '',
-              endpointPlaceholder: '',
-              requiresEndpointConfiguration: false,
-              usesBuiltInGateway: true,
-              defaultRoot: '/',
-              defaultLoginUrl: '',
-              supportsWebLogin: true,
-              preferredAuthMode: 'builtin_gateway',
-              captureCookieNames: [],
-              captureTokenKeys: [],
-            },
-            {
-              id: 'onedrive',
-              name: 'OneDrive',
-              badge: '账号登录',
-              description: '登录OneDrive账号后自动挂载',
-              defaultDisplayName: 'OneDrive',
-              defaultEndpoint: '',
-              endpointPlaceholder: '',
-              requiresEndpointConfiguration: false,
-              usesBuiltInGateway: true,
-              defaultRoot: '/',
-              defaultLoginUrl: '',
-              supportsWebLogin: true,
-              preferredAuthMode: 'builtin_gateway',
-              captureCookieNames: [],
-              captureTokenKeys: [],
-            },
-            {
-              id: 'nextcloud',
-              name: 'Nextcloud',
-              badge: '私有云',
-              description: '填写 Nextcloud WebDAV 地址后，登录账号并连接',
-              defaultDisplayName: 'Nextcloud',
-              defaultEndpoint: '',
-              endpointPlaceholder: 'https://cloud.example.com/remote.php/dav/files/username',
-              requiresEndpointConfiguration: true,
-              usesBuiltInGateway: false,
-              defaultRoot: '/',
-              defaultLoginUrl: '',
-              supportsWebLogin: true,
-              preferredAuthMode: 'web_login',
-              captureCookieNames: ['nc_token'],
-              captureTokenKeys: ['token'],
-            },
-            {
-              id: 'webdav',
-              name: 'WebDAV',
-              badge: '自定义',
-              description: '连接任意 WebDAV 网盘或 NAS',
-              defaultDisplayName: 'WebDAV 云盘',
-              defaultEndpoint: '',
-              endpointPlaceholder: 'https://dav.example.com/dav',
-              requiresEndpointConfiguration: true,
-              usesBuiltInGateway: false,
-              defaultRoot: '/',
-              defaultLoginUrl: '',
-              supportsWebLogin: true,
-              preferredAuthMode: 'web_login',
-              captureCookieNames: [],
-              captureTokenKeys: ['token'],
-            },
-          ],
+          presets: createCloudPresets(),
         };
       }
       return hostBridge.cloud.getPresets();
