@@ -1,7 +1,7 @@
 import type { UpdateCheckResult, UpdateDownloadResult } from '../types';
 
 export function canRestartUpdate(check: UpdateCheckResult | null): boolean {
-  return check?.installKind === 'installed' && check.installScope === 'user' && !check.manualUpdateReason;
+  return check?.installKind === 'installed' && (check.installScope === 'user' || check.installScope === 'machine') && !check.manualUpdateReason;
 }
 
 export function withVerifiedDownload(check: UpdateCheckResult, download: UpdateDownloadResult): UpdateCheckResult {
@@ -11,6 +11,7 @@ export function withVerifiedDownload(check: UpdateCheckResult, download: UpdateD
   return {
     ...check,
     downloadedFilePath: download.filePath,
+    applyOnExitSupported: download.applyOnExitSupported,
     manualUpdateReason: download.manualUpdateReason || check.manualUpdateReason,
   };
 }

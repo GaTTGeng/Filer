@@ -10,6 +10,8 @@ public interface IRestartUpdateHost
 /// <summary>Owns the package read lock from verification until the staging process exits.</summary>
 public sealed class RestartTransaction : IDisposable
 {
+    public const string BackgroundTrialArgument = "--background-update-trial";
+    private const string BackgroundTrialMarker = "filer-background-update-v1.txt";
     private readonly RestartLayout _layout;
     private readonly RestartLayout.Slot _slot;
     private readonly FileStream? _lease;
@@ -39,22 +41,22 @@ public sealed class RestartTransaction : IDisposable
 
     // Called from desktop OnExit only after closing WebView, saving bounds, stopping
     // transfers and releasing the ordinary application mutex. No process is killed.
-    public void CompleteShutdown()
+    public void CompleteShutdown(bool reopen = true)
     {
-        if (_machineVersion is { } version) RunMachine(version);
-        else Run(Stage, Launch);
+        if (_machineVersion is { } version) RunMachine(version, reopen);
+        else Run(Stage, Launch, reopen);
     }
 
-    private void RunMachine(string version) => RunMachine(version,
+    private void RunMachine(string version, bool reopen) => RunMachine(version,
         () => new MachineUpdateClient().CallAsync(new("prepare", version), _package).GetAwaiter().GetResult(),
         LaunchMachineTrial, start =>
         {
             using var recovery = Start(start);
             return recovery is not null;
-        });
+        }, reopen);
 
     internal void RunMachine(string version, Func<MachineUpdateReply> prepare,
-        Func<ProcessStartInfo, RestartLayout.Slot, bool> launch, Func<ProcessStartInfo, bool> recover)
+        Func<ProcessStartInfo, RestartLayout.Slot, bool> launch, Func<ProcessStartInfo, bool> recover, bool reopen = true)
     {
         try
         {
@@ -64,18 +66,14 @@ public sealed class RestartTransaction : IDisposable
                 response.Version != version || slot.Version != version || _layout.Resolve(slot) is not { } executable)
                 throw new InvalidDataException("系统级更新未获授权或未能完成准备。");
             // The desktop starts its trial as the current user. The broker never launches a desktop.
-            var start = StartInfo(executable);
-            start.Environment.Remove("FILER_UI_MODE");
-            start.Environment.Remove("FILER_DEV_SERVER_URL");
-            start.Environment.Remove("FILER_DIST_DIR");
-            start.Environment[RestartLayout.TrialVariable] = slot.Id;
-            start.ArgumentList.Add("--prod");
+            var start = TrialStartInfo(executable, slot, reopen);
             if (!launch(start, slot)) throw new IOException("新版本未确认就绪，保留原版本。");
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException or OperationCanceledException or TimeoutException or
             UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
         {
             // Active never changes until a healthy candidate confirms this exact slot.
+            if (!reopen) throw;
             if (!recover(StartInfo(_layout.Bootstrap)))
                 throw new InvalidOperationException("更新未完成，请从原快捷方式打开 Filer。", ex);
         }
@@ -92,7 +90,7 @@ public sealed class RestartTransaction : IDisposable
 
     // A false step result is only returned after its process has exited or was never started.
     // An exception while its lifetime is uncertain must not permit payload removal.
-    internal void Run(Func<ProcessStartInfo, Action, bool> stage, Func<ProcessStartInfo, bool> launch)
+    internal void Run(Func<ProcessStartInfo, Action, bool> stage, Func<ProcessStartInfo, bool> launch, bool reopen = true)
     {
         var settled = false;
         var recoveryAttempted = false;
@@ -100,7 +98,7 @@ public sealed class RestartTransaction : IDisposable
 
         void RestoreOnce()
         {
-            if (recoveryAttempted) return;
+            if (!reopen || recoveryAttempted) return;
             recoveryAttempted = true;
             recoveryStarted = launch(StartInfo(_layout.Bootstrap));
         }
@@ -119,12 +117,7 @@ public sealed class RestartTransaction : IDisposable
             if (!staged) throw new InvalidOperationException("安装未完成，原版本未被替换。");
 
             var entry = _layout.Resolve(_slot) ?? throw new InvalidDataException("新版本校验失败。");
-            var candidate = StartInfo(entry);
-            candidate.Environment.Remove("FILER_UI_MODE");
-            candidate.Environment.Remove("FILER_DEV_SERVER_URL");
-            candidate.Environment.Remove("FILER_DIST_DIR");
-            candidate.ArgumentList.Add("--prod");
-            candidate.Environment[RestartLayout.TrialVariable] = _slot.Id;
+            var candidate = TrialStartInfo(entry, _slot, reopen);
             settled = false;
             if (!launch(candidate) && _layout.IsPending(_slot))
             {
@@ -135,10 +128,30 @@ public sealed class RestartTransaction : IDisposable
         catch (Exception error)
         {
             if (settled) _layout.DiscardFailedPayload(_slot);
+            if (!reopen) throw;
             RestoreOnce();
             if (!recoveryStarted)
                 throw new InvalidOperationException("更新未完成，请从原快捷方式打开 Filer。", error);
         }
+    }
+
+    private static ProcessStartInfo TrialStartInfo(string executable, RestartLayout.Slot slot, bool reopen)
+    {
+        var start = StartInfo(executable);
+        start.Environment.Remove("FILER_UI_MODE");
+        start.Environment.Remove("FILER_DEV_SERVER_URL");
+        start.Environment.Remove("FILER_DIST_DIR");
+        start.Environment[RestartLayout.TrialVariable] = slot.Id;
+        start.ArgumentList.Add("--prod");
+        if (!reopen)
+        {
+            // Older packages do not recognize this switch and would show a window.
+            var marker = Path.Combine(start.WorkingDirectory, "dist", BackgroundTrialMarker);
+            if (!File.Exists(marker))
+                throw new InvalidDataException("此版本不支持退出后后台更新。");
+            start.ArgumentList.Add(BackgroundTrialArgument);
+        }
+        return start;
     }
 
     internal static ProcessStartInfo StartInfo(string executable)

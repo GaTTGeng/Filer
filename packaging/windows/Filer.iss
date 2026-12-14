@@ -25,6 +25,7 @@ AppId={{8E9A7B2C-4D5F-4E1A-9B3C-6F2A1D8E5C70}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 VersionInfoDescription=Filer Setup (restart-v1)
+VersionInfoOriginalFileName=Filer-setup-background-update-v1.exe
 VersionInfoProductTextVersion={#MyAppVersion}
 Uninstallable=not IsRestartSlot
 CreateUninstallRegKey=not IsRestartSlot

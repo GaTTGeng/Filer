@@ -691,6 +691,7 @@ export interface UpdateReleaseInfo {
 
 export interface UpdateCheckResult {
   manualUpdateReason?: string | null;
+  applyOnExitSupported?: boolean;
   restartInterrupted?: boolean;
   currentVersion: string;
   installKind: UpdateInstallKind;
@@ -716,6 +717,7 @@ export interface UpdateDownloadProgressEvent {
 
 export interface UpdateDownloadResult {
   manualUpdateReason?: string | null;
+  applyOnExitSupported?: boolean;
   version: string;
   filePath: string;
   sizeBytes: number;

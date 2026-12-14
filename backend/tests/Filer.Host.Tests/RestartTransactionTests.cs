@@ -107,6 +107,53 @@ public sealed class RestartTransactionTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BackgroundUpdateNeverReopensFallbackAndCommitsOnlyAfterAHiddenTrial(bool healthy)
+    {
+        var previous = Activate("1.4.0");
+        using var transaction = new RestartTransaction(_layout, _package, Preview, machine: true);
+        var attemptedLaunch = false;
+        void Run() => transaction.RunMachine(Preview,
+            () =>
+            {
+                using var lease = _layout.Begin(Preview, out var slot);
+                var target = _layout.SlotDirectory(slot);
+                StageFiles(target, Preview);
+                File.WriteAllText(Path.Combine(target, "dist", "filer-background-update-v1.txt"), "v1");
+                return new MachineUpdateReply("staged", slot.Id, slot.Version);
+            },
+            (start, slot) =>
+            {
+                attemptedLaunch = true;
+                Assert.Contains(RestartTransaction.BackgroundTrialArgument, start.ArgumentList);
+                Assert.Equal(previous, _layout.ActiveExecutable());
+                if (!healthy) return false;
+                return _layout.Confirm(Path.GetDirectoryName(start.FileName)!, Preview,
+                    start.Environment[RestartLayout.TrialVariable]);
+            }, _ => throw new Exception("The old window must not reopen"), reopen: false);
+
+        if (healthy) Run();
+        else Assert.Throws<IOException>(Run);
+        Assert.True(attemptedLaunch);
+        Assert.Equal(healthy ? Preview : "1.4.0", _layout.ActiveVersion);
+    }
+
+    [Fact]
+    public void LegacyCandidateIsNotLaunchedOnNormalExit()
+    {
+        var previous = Activate("1.4.0");
+        using var transaction = new RestartTransaction(_layout, _package, Preview);
+        Assert.Throws<InvalidDataException>(() => transaction.Run((setup, _) =>
+        {
+            var target = setup.ArgumentList.Single(arg => arg.StartsWith("/DIR="))[5..];
+            StageFiles(target, Preview);
+            return true;
+        }, _ => throw new Exception("No visible launch is allowed"), reopen: false));
+        Assert.Equal(previous, _layout.ActiveExecutable());
+    }
+
+    [Theory]
     [InlineData("not-authorized")]
     [InlineData("failed")]
     [InlineData("staged-without-slot")]

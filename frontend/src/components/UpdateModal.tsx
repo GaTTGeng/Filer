@@ -85,7 +85,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   // A progress event can arrive before the host reports whether the package supports restart.
   const isPackageReady = hasUpdate && isInstalled && !waiting && !isDownloading &&
     Boolean(checkResult?.downloadedFilePath);
-  const manualReason = installScope === 'machine'
+  const manualReason = installScope === 'machine' && !canRestart
     ? '系统级安装需要管理员确认。请在校验通过后运行安装包，选择“所有用户”覆盖原目录。'
     : checkResult?.manualUpdateReason;
   const errorText =
@@ -185,7 +185,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       ? '已开启：优先接收最新预览版更新，关闭后将在下一次正式版发布时自动切换回正式版。'
                       : pendingStableReturn
                         ? '已关闭预览版更新，将在下一次正式版发布时切回正式通道。'
-                        : '当前仅接收正式版。开启后将立即检查新预览版，支持重启更新的安装将自动重启。'}
+                        : '当前仅接收正式版。开启后将检查并下载新预览版，不会自动重启。'}
                   </div>
                 </div>
               </div>
@@ -301,7 +301,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
               {isInstalled && (manualReason || checkResult?.restartInterrupted) && (
                 <div role="status" className="rounded-[9px] bg-amber-50/80 dark:bg-amber-500/10 px-3.5 py-2.5 text-[12px] text-amber-800 dark:text-amber-200">
-                  {manualReason || '上次更新未完成，已保留原版本。本次不会自动重启，请手动重试。'}
+                  {manualReason || '上次更新未完成，已保留原版本。本次不会在退出时应用，请手动重试。'}
                 </div>
               )}
 
@@ -339,6 +339,12 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     />
                   </div>
                 </div>
+              )}
+
+              {isPackageReady && canRestart && !isInstalling && !waiting && checkResult?.applyOnExitSupported && !checkResult.restartInterrupted && (
+                <p className="text-[12px] text-neutral-500 dark:text-neutral-400">
+                  可立即重启更新，也可继续使用。正常退出后会在后台更新，不会重新打开 Filer。
+                </p>
               )}
 
               {/* Inline error during download/install */}
