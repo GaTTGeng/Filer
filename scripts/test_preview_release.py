@@ -23,11 +23,11 @@ class PreviewTests(unittest.TestCase):
         self.assets.mkdir()
         self.url = "https://mirror.invalid/filer/updates/preview"
         self.sha = "a" * 40
-        self.tag = "v1.2.0-release.g" + self.sha[:12]
+        self.tag = "v1.2.0-pre.g" + self.sha[:6]
 
-    def release(self, sha=None, release_id=7, **patches):
+    def release(self, sha=None, release_id=7, *, legacy=False, **patches):
         sha = sha or self.sha
-        tag = "v1.2.0-release.g" + sha[:12]
+        tag = "v1.2.0-" + ("release.g" + sha[:12] if legacy else "pre.g" + sha[:6])
         result = {
             "id": release_id, "tag_name": tag, "target_commitish": sha,
             "body": f"Windows preview\n\nCommit: {sha}",
@@ -44,7 +44,7 @@ class PreviewTests(unittest.TestCase):
             f"{hashlib.sha256(name.encode()).hexdigest()}  {name}\n" for name in files))
 
     def make_bundle(self, sha, published):
-        tag = "v1.2.0-release.g" + sha[:12]
+        tag = "v1.2.0-pre.g" + sha[:6]
         self.build(tag, sha)
         meta = {"tag_name": tag, "target_commitish": sha, "id": 3, "published_at": published}
 
@@ -76,9 +76,18 @@ class PreviewTests(unittest.TestCase):
 
     def test_existing_tag_collision_fails_closed(self):
         with (patch.object(preview, "published_previews", return_value=[]),
-              patch.object(preview, "gh", return_value=json.dumps({"object": {"sha": "b" * 40}}))):
+              patch.object(preview, "gh", return_value=json.dumps({"object": {"sha": self.sha[:6] + "b" * 34}}))):
             with self.assertRaises(ValueError):
                 preview.publish(self.tag, self.sha, self.assets)
+
+    def test_only_an_exact_version_tag_can_collide(self):
+        other_base = self.tag.replace("v1.2.0", "v1.3.0")
+        with patch.object(preview, "gh", return_value=None) as gh:
+            self.assertIsNone(preview.lookup(other_base, self.sha))
+            self.assertEqual(gh.call_args_list[0].args, ("api", f"repos/owner/repo/git/ref/tags/{other_base}"))
+        for tag in (self.tag + "0", self.tag[:-1], self.tag.replace("-pre.", "-release.")):
+            with self.assertRaises(ValueError):
+                preview.names(tag, self.sha)
 
     def test_missing_sha_or_corrupt_installers_do_not_publish(self):
         self.build(self.tag, self.sha)
@@ -104,7 +113,7 @@ class PreviewTests(unittest.TestCase):
             gh.assert_called_once_with("api", "--paginate", "--slurp", "repos/owner/repo/releases?per_page=100")
 
     def test_new_release_is_confirmed_before_deleting_only_older_releases(self):
-        old = self.release("b" * 40, 8)
+        old = self.release("b" * 40, 8, legacy=True)
         divergent = self.release("c" * 40, 9)
         self.build(self.tag, self.sha)
         events = []
@@ -141,7 +150,7 @@ class PreviewTests(unittest.TestCase):
             gh.assert_not_called()
 
     def test_unconfirmed_new_publication_does_not_delete_previous(self):
-        old = self.release("b" * 40, 8)
+        old = self.release("b" * 40, 8, legacy=True)
         self.build(self.tag, self.sha)
         with (patch.object(preview, "published_previews", return_value=[old]),
               patch.object(preview, "is_ancestor", return_value=False),
@@ -152,8 +161,8 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(gh.call_args.args[:3], ("release", "create", self.tag))
 
     def test_concurrent_manual_edit_never_deletes_replaced_identity(self):
-        old = self.release("b" * 40, 8)
-        changed = self.release("b" * 40, 90)
+        old = self.release("b" * 40, 8, legacy=True)
+        changed = self.release("b" * 40, 90, legacy=True)
         with (patch.object(preview, "published_previews", return_value=[old]),
               patch.object(preview, "is_ancestor", side_effect=lambda a, b: b == self.sha),
               patch.object(preview, "lookup", side_effect=[self.release(), changed]),
@@ -162,7 +171,7 @@ class PreviewTests(unittest.TestCase):
             gh.assert_not_called()
 
     def test_cleanup_failure_does_not_block_mirroring_new_preview(self):
-        old = self.release("b" * 40, 8)
+        old = self.release("b" * 40, 8, legacy=True)
         with (patch.object(preview, "published_previews", return_value=[old]),
               patch.object(preview, "is_ancestor", side_effect=lambda a, b: b == self.sha),
               patch.object(preview, "lookup", side_effect=[self.release(), old]),

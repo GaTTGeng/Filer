@@ -52,7 +52,7 @@ jobs:
             $props = [xml](Get-Content backend/Directory.Build.props -Raw)
             $base = $props.Project.PropertyGroup.Version
             if ($base -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version in Directory.Build.props" }
-            $ver = "${base}-release.g$($env:PREVIEW_COMMIT.Substring(0, 12))"
+            $ver = "${base}-pre.g$($env:PREVIEW_COMMIT.Substring(0, 6))"
             $tag = "v$ver"
           } elseif ($env:GITHUB_REF.StartsWith("refs/tags/")) {
             $tag = $env:GITHUB_REF_NAME

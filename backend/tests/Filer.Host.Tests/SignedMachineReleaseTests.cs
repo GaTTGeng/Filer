@@ -61,12 +61,14 @@ public sealed class SignedMachineReleaseTests
         Assert.Throws<InvalidDataException>(() => SignedMachineRelease.Verify(data, signature, key, "stable", 0, Now.AddDays(15)));
     }
 
-    [Fact]
-    public void AtomicEnvelopeBindsPreviewAndRejectsAmbiguousOrStaleData()
+    [Theory]
+    [InlineData("1.4.0-pre.g012345")]
+    [InlineData("1.4.0-release.g0123456789ab")]
+    public void AtomicEnvelopeBindsPreviewAndRejectsAmbiguousOrStaleData(string version)
     {
         using var signer = RSA.Create(3072);
         var key = signer.ExportSubjectPublicKeyInfoPem();
-        var manifest = Encoding.ASCII.GetBytes(JsonSerializer.Serialize(Metadata("1.4.0-release.g0123456789ab", "preview")) + "\n");
+        var manifest = Encoding.ASCII.GetBytes(JsonSerializer.Serialize(Metadata(version, "preview")) + "\n");
         var signature = Sign(signer, manifest);
         var envelope = "{\"manifest\":\"" + Convert.ToBase64String(manifest) +
             "\",\"signature\":\"" + Convert.ToBase64String(signature) + "\"}\n";
@@ -74,10 +76,10 @@ public sealed class SignedMachineReleaseTests
             SignedMachineRelease.VerifyEnvelope(Encoding.ASCII.GetBytes(json), key, channel, sequence, Now);
 
         var release = Read(envelope);
-        Assert.Equal("1.4.0-release.g0123456789ab", release.Version);
+        Assert.Equal(version, release.Version);
         Assert.True(release.AllowsUpgradeFrom(new SemanticVersion(1, 4, 0, "release.gffffffffffff")));
         Assert.False(release.AllowsUpgradeFrom(new SemanticVersion(1, 4, 0)));
-        Assert.False(release.AllowsUpgradeFrom(new SemanticVersion(1, 4, 0, "release.g0123456789ab")));
+        Assert.False(release.AllowsUpgradeFrom(new SemanticVersion(1, 4, 0, version.Split('-', 2)[1])));
         Assert.Throws<InvalidDataException>(() => Read(envelope, "stable"));
         Assert.Throws<InvalidDataException>(() => Read(envelope, sequence: 42));
         Assert.Throws<InvalidDataException>(() => Read(envelope.Insert(1, "\"manifest\":\"\", ")));

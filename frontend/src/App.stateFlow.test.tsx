@@ -2519,7 +2519,7 @@ describe('App core state flows', () => {
   });
 
   describe('preview update channel', () => {
-    const version = '1.2.0-release.g0123456789ab';
+    const version = '1.2.0-pre.g012345';
     const release = {
       version, tagName: `v${version}`, name: 'Preview', releaseNotes: 'Preview changes',
       htmlUrl: 'https://github.com/GaTTGeng/Filer/releases',

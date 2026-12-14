@@ -813,10 +813,11 @@ public sealed class AppUpdateServiceTests : IDisposable
     private static readonly byte[] PreviewBytes = "verified preview"u8.ToArray();
 
     private static JsonObject PreviewJson(string sha = PreviewSha, int days = -1, bool github = false,
-        string versionBase = "1.2.0")
+        string versionBase = "1.2.0", bool shortTag = false)
     {
         var root = github ? "https://github.com/GaTTGeng/Filer" : Mirror + "/preview";
-        var dto = JsonNode.Parse(BuildReleaseJson($"v{versionBase}-release.g{sha[..12]}", root, PreviewBytes.Length, 90))!.AsObject();
+        var suffix = shortTag ? $"pre.g{sha[..6]}" : $"release.g{sha[..12]}";
+        var dto = JsonNode.Parse(BuildReleaseJson($"v{versionBase}-{suffix}", root, PreviewBytes.Length, 90))!.AsObject();
         dto["id"] = 123L;
         dto["prerelease"] = true;
         dto["target_commitish"] = sha;
@@ -898,7 +899,7 @@ public sealed class AppUpdateServiceTests : IDisposable
     {
         var env = new FakeUpdateEnvironment("1.3.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
         var old = PreviewJson(new string('a', 40), 0, github: true, versionBase: "1.2.0");
-        var next = PreviewJson(github: true, versionBase: "1.3.2");
+        var next = PreviewJson(github: true, versionBase: "1.3.2", shortTag: true);
         using var client = new HttpClient(new StubHttpMessageHandler(_ =>
             JsonReply(new JsonArray(old.DeepClone(), next.DeepClone()))));
         using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env, client,
@@ -908,7 +909,7 @@ public sealed class AppUpdateServiceTests : IDisposable
         var result = await service.CheckForUpdatesAsync();
 
         Assert.True(result.UpdateAvailable);
-        Assert.Equal("1.3.2-release.g0123456789ab", result.Release!.Version);
+        Assert.Equal("1.3.2-pre.g012345", result.Release!.Version);
     }
 
     [Fact]

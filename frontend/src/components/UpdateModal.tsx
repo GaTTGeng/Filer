@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { UpdateCheckResult, UpdateDownloadProgressEvent } from '../types';
 import { formatBytes, formatDateTime } from '../utils/format';
-import { canRestartUpdate } from '../utils/updates';
+import { canRestartUpdate, isPreviewUpdateVersion } from '../utils/updates';
 
 const ReleaseNotes = React.lazy(() => import('./ReleaseNotes'));
 
@@ -92,7 +92,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     actionError || checkResult?.error || (phase === 'error' ? activeProgress?.message : null);
   const isGitHubRelease = Boolean(release?.htmlUrl && /^https:\/\/github\.com\//i.test(release.htmlUrl));
   const isPreviewRelease = Boolean(
-    release && (/-release(?:\.g[0-9a-f]{12})?$/i.test(release.version) || /-release(?:\.g[0-9a-f]{12})?$/i.test(release.tagName))
+    release && (isPreviewUpdateVersion(release.version) || isPreviewUpdateVersion(release.tagName))
   );
 
   const installBadgeLabel = isInstalled

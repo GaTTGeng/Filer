@@ -20,8 +20,10 @@ def require(condition, message):
 
 
 def names(tag, sha):
+    version, _, suffix = tag.partition("-")
     require(re.fullmatch(r"[a-f0-9]{40}", sha) and
-            re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-release\.g" + sha[:12], tag),
+            re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version) and
+            suffix in ("pre.g" + sha[:6], "release.g" + sha[:12]),
             "Preview tag is not bound to the specified commit")
     return [f"Filer-{tag[1:]}-win-x64-{suffix}" for suffix in ("setup.exe", "portable.zip")]
 

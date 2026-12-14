@@ -15,3 +15,7 @@ export function withVerifiedDownload(check: UpdateCheckResult, download: UpdateD
     manualUpdateReason: download.manualUpdateReason || check.manualUpdateReason,
   };
 }
+
+export function isPreviewUpdateVersion(value: string): boolean {
+  return /^v?\d+\.\d+\.\d+(?:-pre\.g[0-9a-f]{6}|-release\.g[0-9a-f]{12})$/.test(value);
+}

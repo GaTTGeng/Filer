@@ -81,7 +81,7 @@ def verify(raw, channel, public_key, *, previous=False, now=None):
     v = m['version']
     version = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
     require(type(v) is str and len(v) < 64 and
-            re.fullmatch(version + (r'-release\.g[a-f0-9]{12}' if channel == 'preview' else ''), v)
+            re.fullmatch(version + (r'(?:-pre\.g[a-f0-9]{6}|-release\.g[a-f0-9]{12})' if channel == 'preview' else ''), v)
             and max(version_base(v)) <= 2147483647 and version_base(v) >= (1, 4, 0),
             'Invalid machine release version')
     require(type(m['sequence']) is int and 0 < m['sequence'] < 2**63

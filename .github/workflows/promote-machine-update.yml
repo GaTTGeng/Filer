@@ -52,7 +52,10 @@ jobs:
           set -euo pipefail
           [[ "$R2_ENABLED" == 'true' && -n "$FILER_MACHINE_PUBLIC_KEY_PEM" ]]
           [[ "$CHANNEL" == stable || "$CHANNEL" == preview ]]
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-release\.g[a-f0-9]{12})?$ ]]
+          case "$CHANNEL" in
+            stable) [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ;;
+            preview) [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-pre\.g[a-f0-9]{6}|-release\.g[a-f0-9]{12})$ ]] ;;
+          esac
           python3 -m pip install boto3==1.40.76
       - name: Verify and send public authorization to the selected R2 channel
         env:

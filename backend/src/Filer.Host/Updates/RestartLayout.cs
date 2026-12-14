@@ -73,7 +73,7 @@ internal sealed class RestartLayout(string root, Func<string, string?>? readProd
     }
 
     internal static bool ValidVersion(string? value) =>
-        value is { Length: <= 80 } && Regex.IsMatch(value, @"\A\d+\.\d+\.\d+(-release\.g[0-9a-f]{12})?\z");
+        value is { Length: <= 80 } && Regex.IsMatch(value, @"\A\d+\.\d+\.\d+(-pre\.g[0-9a-f]{6}|-release\.g[0-9a-f]{12})?\z");
 
     public string SlotDirectory(Slot slot) => ValidId(slot.Id) ? Path.Combine(Versions, slot.Id)
         : throw new InvalidDataException("更新目录无效。");

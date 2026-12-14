@@ -13,7 +13,7 @@ import stat
 import subprocess
 import tempfile
 
-VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-release\.g[0-9a-f]{12})?')
+VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-pre\.g[0-9a-f]{6}|-release\.g[0-9a-f]{12})?')
 MAX_PACKAGE = 1024 * 1024 * 1024
 
 

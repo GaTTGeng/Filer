@@ -48,6 +48,7 @@ import {
   TransferTask,
   ViewMode,
 } from '../types';
+import { isPreviewUpdateVersion } from '../utils/updates';
 import { Tooltip } from './Tooltip';
 import { AddressInput } from './AddressInput';
 
@@ -1187,12 +1188,12 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                           {updateAvailableVersion && (
                             <span
                               className={`px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold whitespace-nowrap shrink-0 ${
-                                /-release(?:\.g[0-9a-f]{12})?$/i.test(updateAvailableVersion)
+                                isPreviewUpdateVersion(updateAvailableVersion)
                                   ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                                   : 'bg-[#007AFF]/15 text-[#007AFF] dark:text-[#409CFF]'
                               }`}
                             >
-                              {/-release(?:\.g[0-9a-f]{12})?$/i.test(updateAvailableVersion)
+                              {isPreviewUpdateVersion(updateAvailableVersion)
                                 ? 'PREVIEW'
                                 : 'NEW'}
                             </span>
