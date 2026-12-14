@@ -2549,6 +2549,9 @@ describe('App core state flows', () => {
 
     it('persists the channel before checking and hands off only a verified preview', async () => {
       await enable();
+      const restart = await screen.findByRole('button', { name: '重启更新' });
+      expect(updateInstallMock).not.toHaveBeenCalled();
+      fireEvent.click(restart);
       await waitFor(() => expect(updateInstallMock).toHaveBeenCalledWith(version));
       expect(updateUpdatesConfigMock).toHaveBeenCalledWith({ previewEnabled: true });
       expect(updateUpdatesConfigMock.mock.invocationCallOrder[0]).toBeLessThan(updateCheckMock.mock.invocationCallOrder[0]);
@@ -2601,12 +2604,16 @@ describe('App core state flows', () => {
       vi.mocked(filerApi.config.get).mockResolvedValueOnce({
         ...defaultConfig, updates: { autoCheckOnStartup: true, previewEnabled: false },
       });
-      updateCheckMock.mockResolvedValueOnce({
-        ...result, release: { ...release, version: '1.3.0', tagName: 'v1.3.0' },
-      });
+      const stableResult = { ...result, release: { ...release, version: '1.3.0', tagName: 'v1.3.0' } };
+      updateCheckMock.mockResolvedValueOnce(stableResult);
+      updateCheckMock.mockResolvedValueOnce({ ...stableResult, downloadedFilePath: downloaded.filePath });
       updateDownloadMock.mockResolvedValueOnce({ ...downloaded, version: '1.3.0' });
       render(<App />);
-      const restart = await screen.findByRole('button', { name: '重启更新' }, { timeout: 4000 });
+      await waitFor(() => expect(updateDownloadMock).toHaveBeenCalledWith('1.3.0'), { timeout: 4000 });
+      expect(screen.queryByRole('button', { name: '重启更新' })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+      fireEvent.click(await screen.findByText('查看新版本 v1.3.0'));
+      const restart = await screen.findByRole('button', { name: '重启更新' });
       expect(filerApi.updates.confirmStartup).toHaveBeenCalled();
       expect(updateDownloadMock).toHaveBeenCalledWith('1.3.0');
       expect(updateInstallMock).not.toHaveBeenCalled();
@@ -2618,8 +2625,10 @@ describe('App core state flows', () => {
     });
 
     it('leaves the window open if saving the latest tabs fails', async () => {
-      vi.mocked(filerApi.config.updateSession).mockRejectedValueOnce(new Error('无法保存标签页'));
       await enable();
+      const restart = await screen.findByRole('button', { name: '重启更新' });
+      vi.mocked(filerApi.config.updateSession).mockRejectedValueOnce(new Error('无法保存标签页'));
+      fireEvent.click(restart);
       await screen.findByText(/无法保存标签页/);
       expect(updateInstallMock).not.toHaveBeenCalled();
     });
@@ -2628,13 +2637,12 @@ describe('App core state flows', () => {
       updateCheckMock.mockResolvedValueOnce({ ...result, installScope: 'machine' });
       await enable();
       await screen.findByText('SHA256 校验通过，已准备就绪');
-      expect(screen.getByText(/系统级安装需要管理员确认/)).toBeTruthy();
+      expect(screen.queryByText(/系统级安装需要管理员确认/)).toBeNull();
       expect(updateDownloadMock).toHaveBeenCalledWith(version);
-      expect(screen.queryByRole('button', { name: '重启更新' })).toBeNull();
       expect(filerApi.updates.reveal).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByRole('button', { name: '在资源管理器中显示安装包' }));
-      expect(filerApi.updates.reveal).toHaveBeenCalledWith(version);
       expect(updateInstallMock).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: '重启更新' }));
+      await waitFor(() => expect(updateInstallMock).toHaveBeenCalledWith(version));
     });
 
     it('offers an in-app stable download for machine installs and retries after a failed recheck', async () => {
@@ -2702,6 +2710,7 @@ describe('App core state flows', () => {
       await screen.findByText(/更新源返回了不属于当前通道的版本/);
       expect(updateDownloadMock).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole('button', { name: '重新检查' }));
+      fireEvent.click(await screen.findByRole('button', { name: '重启更新' }));
       await waitFor(() => expect(updateInstallMock).toHaveBeenCalledWith(version));
     });
 
@@ -2718,7 +2727,9 @@ describe('App core state flows', () => {
       });
       updateDownloadMock.mockResolvedValueOnce({ ...downloaded, version: '1.3.0' });
       render(<App />);
-      await waitFor(() => expect(updateInstallMock).toHaveBeenCalledWith('1.3.0'), { timeout: 4000 });
+      await waitFor(() => expect(updateDownloadMock).toHaveBeenCalledWith('1.3.0'), { timeout: 4000 });
+      expect(updateInstallMock).not.toHaveBeenCalled();
+      expect(screen.queryByRole('button', { name: '重启更新' })).toBeNull();
       expect(updateUpdatesConfigMock).not.toHaveBeenCalled();
     });
   });

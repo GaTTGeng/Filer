@@ -1136,7 +1136,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                                 ? '优先获取最新预览版，关闭后将于下个正式版恢复稳定通道'
                                 : pendingStableReturn
                                   ? '已切回正式版通道，将在下一次正式版发布时检查更新'
-                                  : '开启后立即检查预览版，支持重启更新的安装将自动重启'}
+                                  : '开启后检查并下载预览版，不会自动重启'}
                             </div>
                           </div>
                           <span

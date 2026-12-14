@@ -196,6 +196,41 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.False(env.ShutdownRequested);
     }
 
+    [Theory]
+    [InlineData("ready")]
+    [InlineData("unsupported")]
+    [InlineData("skipped")]
+    [InlineData("tampered")]
+    public async Task DownloadDoesNotCloseAndOnlyVerifiedSupportedUpdatesArePreparedOnExit(string state)
+    {
+        var store = AppConfigStore.CreateInMemory();
+        var env = new FakeUpdateEnvironment("1.0.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User)
+        {
+            BackgroundUpdateSupported = state != "unsupported",
+        };
+        using var httpClient = new HttpClient(CreateMockReleaseHandler("v1.2.0", "verified bytes"u8.ToArray()));
+        using var service = new AppUpdateService(store, env, httpClient);
+
+        await service.CheckForUpdatesAsync();
+        Assert.Null(service.ReadyVersionOnExit);
+        var download = await service.DownloadUpdateAsync("1.2.0");
+        Assert.Null(env.LaunchedInstallerPath);
+        Assert.False(env.ShutdownRequested);
+
+        if (state == "skipped")
+            store.UpdateUpdatePreferences(new() { SkippedVersion = "1.2.0" });
+        if (state == "tampered")
+            await File.WriteAllTextAsync(download.FilePath!, "changed after download");
+
+        if (state is "skipped" or "tampered")
+            await Assert.ThrowsAsync<InvalidOperationException>(() => service.PrepareUpdateOnExitAsync("1.2.0"));
+        else
+            Assert.Equal(state == "ready", await service.PrepareUpdateOnExitAsync("1.2.0"));
+
+        Assert.Equal(state == "ready" ? download.FilePath : null, env.LaunchedInstallerPath);
+        Assert.False(env.ShutdownRequested);
+    }
+
     [Fact]
     public async Task DownloadUpdate_AbortsAndDeletesFileWhenSha256Mismatches()
     {
@@ -1398,6 +1433,8 @@ public sealed class AppUpdateServiceTests : IDisposable
         public void ConfirmStartup() => IsTrial = false;
         public string? ManualUpdateReason(string version, string? installerPath = null) =>
             _installScope == UpdateInstallScopes.User ? null : "手动更新";
+        public bool BackgroundUpdateSupported { get; set; }
+        public bool SupportsBackgroundUpdate(string installerPath) => BackgroundUpdateSupported;
         public bool RestartInterrupted(string version) => Interrupted;
         public void PrepareRestart(string installerPath, string version)
         {

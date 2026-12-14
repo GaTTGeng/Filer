@@ -15,6 +15,7 @@ public interface IUpdateEnvironment
     UpdateInstallationInfo DetectInstallation();
     string? ManualUpdateReason(string version, string? installerPath = null);
     bool RestartInterrupted(string version);
+    bool SupportsBackgroundUpdate(string installerPath) => false;
     void PrepareRestart(string installerPath, string version);
     bool IsTrial { get; }
     void ConfirmStartup();
@@ -181,6 +182,19 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
     internal static bool HasInstallerIdentity(string? description, string? productVersion, string expectedVersion) =>
         description?.TrimEnd(' ') == RestartLayout.Protocol && productVersion?.TrimEnd(' ') == expectedVersion;
 
+    public bool SupportsBackgroundUpdate(string installerPath)
+    {
+        try
+        {
+            return FileVersionInfo.GetVersionInfo(installerPath).OriginalFilename?.TrimEnd(' ') ==
+                "Filer-setup-background-update-v1.exe";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
+    }
+
     public bool RestartInterrupted(string version) => new RestartLayout(_installDirectory).InterruptedVersion == version;
 
     public void PrepareRestart(string installerPath, string version)
@@ -225,14 +239,16 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
         Environment.SetEnvironmentVariable(RestartLayout.TrialVariable, null);
     }
 
-    public bool TryStartActive(string[] args)
+    public bool TryStartActive(string[] args, bool allowRedirectFromSlot = false)
     {
-        if (IsRecovery(args) || !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(_runningDirectory)),
-                _installDirectory, StringComparison.OrdinalIgnoreCase)) return false;
+        var running = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_runningDirectory));
+        if (IsTrial || IsRecovery(args) || (!allowRedirectFromSlot &&
+                !string.Equals(running, _installDirectory, StringComparison.OrdinalIgnoreCase))) return false;
         try
         {
             var layout = HasMachineUpdater ? new RestartLayout(_installDirectory) : SupportedLayout();
-            if (layout?.ActiveExecutable() is not { } entry) return false;
+            if (layout?.ActiveExecutable() is not { } entry ||
+                string.Equals(Path.GetDirectoryName(entry), running, StringComparison.OrdinalIgnoreCase)) return false;
             var start = RestartTransaction.StartInfo(entry);
             foreach (var arg in args) start.ArgumentList.Add(arg);
             using var child = Process.Start(start);

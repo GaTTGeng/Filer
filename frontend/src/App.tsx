@@ -1065,10 +1065,11 @@ export const App: React.FC = () => {
   ]);
 
   // Keep the latest hydrated session available even while a download is in flight.
+  const backgroundUpdateTrial = window.__FILER_HOST__?.backgroundUpdateTrial === true;
   const waitingToRestart = updateProgress?.phase === 'waiting';
   const flushUpdateSession = useRef<(() => Promise<unknown>) | null>(null);
   useEffect(() => {
-    if (!configHydrated || !hasInitializedTabRef.current || autoMountInProgress) return;
+    if (backgroundUpdateTrial || !configHydrated || !hasInitializedTabRef.current || autoMountInProgress) return;
     const save = () => filerApi.config.updateSession({
       tabs: tabs.map((t) => toPersistedTab(t.location)),
       activeTabIndex: Math.max(0, tabs.findIndex((t) => t.id === activeTabId)),
@@ -1080,7 +1081,7 @@ export const App: React.FC = () => {
       window.clearTimeout(timer);
       flushUpdateSession.current = null;
     };
-  }, [configHydrated, autoMountInProgress, tabs, activeTabId, waitingToRestart]);
+  }, [backgroundUpdateTrial, configHydrated, autoMountInProgress, tabs, activeTabId, waitingToRestart]);
 
   // Bootstrap host bridge / demo API and subscribe to push events.
   useEffect(() => {
@@ -3859,26 +3860,20 @@ export const App: React.FC = () => {
       const version = result.release?.version;
       setUpdateProgress(prev => prev?.version === version ? prev : null);
       if (result.error || !result.updateAvailable || !version) return;
-      const automaticRestart = preview || returning;
-      if (!automaticRestart && !silent) return; // Manual checks keep the download button.
+      const automaticDownload = preview || returning;
+      if (!automaticDownload && !silent) return; // Manual checks keep the download button.
 
       if (preview !== /^\d+\.\d+\.\d+-release\.g[0-9a-f]{12}$/.test(version) ||
           (returning && !/^\d+\.\d+\.\d+$/.test(version))) {
         setUpdateCheckResult(null);
         throw new Error('更新源返回了不属于当前通道的版本，已停止安装。');
       }
-      if (automaticRestart || result.restartInterrupted) setUpdateModalOpen(true);
       if (result.installKind !== 'installed' || result.restartInterrupted) return;
 
       const downloaded = await filerApi.updates.download(version);
       if (generation !== updateGeneration.current) return;
       const prepared = withVerifiedDownload(result, downloaded);
       setUpdateCheckResult(prepared);
-      if (!automaticRestart || !canRestartUpdate(prepared)) {
-        setUpdateModalOpen(true);
-        return;
-      }
-      await restartForUpdate(version, generation);
     } catch (err: unknown) {
       if (generation === updateGeneration.current && !isAbortError(err)) {
         setUpdateActionError(err instanceof Error ? err.message : '更新失败，请重试。');
@@ -3889,10 +3884,10 @@ export const App: React.FC = () => {
         setCheckingForUpdates(false);
       }
     }
-  }, [restartForUpdate]);
+  }, []);
 
   useEffect(() => {
-    if (!configHydrated || isDemoMode || (!autoCheckUpdates && !pendingStableReturn) ||
+    if (backgroundUpdateTrial || !configHydrated || isDemoMode || (!autoCheckUpdates && !pendingStableReturn) ||
         hasRunStartupUpdateCheckRef.current) return;
     const generation = updateGeneration.current;
     const timer = window.setTimeout(() => {
@@ -3901,15 +3896,15 @@ export const App: React.FC = () => {
       void checkUpdates(generation, previewUpdatesEnabled, pendingStableReturn, true);
     }, 1500);
     return () => window.clearTimeout(timer);
-  }, [configHydrated, autoCheckUpdates, isDemoMode, pendingStableReturn, previewUpdatesEnabled, checkUpdates]);
+  }, [backgroundUpdateTrial, configHydrated, autoCheckUpdates, isDemoMode, pendingStableReturn, previewUpdatesEnabled, checkUpdates]);
 
   useEffect(() => {
-    if (!pendingStableReturn || isDemoMode || !configHydrated) return;
+    if (backgroundUpdateTrial || !pendingStableReturn || isDemoMode || !configHydrated) return;
     const id = window.setInterval(() => {
       if (!updateModalOpen) void checkUpdates(updateGeneration.current, false, true, true);
     }, 30 * 60 * 1000);
     return () => window.clearInterval(id);
-  }, [configHydrated, isDemoMode, pendingStableReturn, updateModalOpen, checkUpdates]);
+  }, [backgroundUpdateTrial, configHydrated, isDemoMode, pendingStableReturn, updateModalOpen, checkUpdates]);
 
   const handleToggleAutoCheckUpdates = useCallback(() => {
     setAutoCheckUpdates((prev) => {
@@ -3980,7 +3975,8 @@ export const App: React.FC = () => {
       const prepared = withVerifiedDownload(updateCheckResult, downloaded);
       setUpdateCheckResult(prev => prev?.release?.version === version
         ? { ...prev, downloadedFilePath: prepared.downloadedFilePath,
-            manualUpdateReason: prepared.manualUpdateReason || prev.manualUpdateReason } : prev);
+            manualUpdateReason: prepared.manualUpdateReason || prev.manualUpdateReason,
+            applyOnExitSupported: prepared.applyOnExitSupported } : prev);
     } catch (err: unknown) {
       if (generation === updateGeneration.current && !isAbortError(err)) {
         setUpdateActionError(err instanceof Error ? err.message : '下载或校验更新安装包失败。');

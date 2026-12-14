@@ -65,6 +65,7 @@ export interface StorageVolumesChangedEvent {
 
 export interface HostBootstrapConfig {
   transport: 'webview2' | 'loopback';
+  backgroundUpdateTrial?: boolean;
   platform: string;
   mode: 'development' | 'production';
   loopbackBaseUrl: string;

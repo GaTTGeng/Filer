@@ -4,6 +4,7 @@ using System.Net;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Filer.Desktop.Interop;
 using Filer.Host.Bridge;
 using Filer.Host.Config;
@@ -39,10 +40,25 @@ public partial class MainWindow : Window
     private bool _restoreMaximizedOnInit;
     private bool _isDarkMode;
     private bool _nativeBorderColorApplied;
+    private readonly bool _backgroundUpdateTrial;
+    private readonly DispatcherTimer? _trialDeadline;
+    private bool _preparingUpdateOnExit;
+    private bool _allowClose;
 
     public MainWindow(string[]? launchArgs = null, FilerLogHost? logHost = null)
     {
         InitializeComponent();
+
+        _backgroundUpdateTrial = (Application.Current as App)?.BackgroundUpdateTrial == true;
+        if (_backgroundUpdateTrial)
+        {
+            Opacity = 0;
+            ShowActivated = false;
+            ShowInTaskbar = false;
+            _trialDeadline = new DispatcherTimer { Interval = TimeSpan.FromMinutes(2) };
+            _trialDeadline.Tick += OnTrialDeadline;
+            _trialDeadline.Start();
+        }
 
         _launchArgs = launchArgs ?? [];
         _ownsLogHost = logHost is null;
@@ -91,6 +107,8 @@ public partial class MainWindow : Window
             logger: _logHost.CreateLogger<LoopbackBridgeServer>());
 
         _dispatcher.EventPublished += OnBridgeEventPublished;
+        if (_backgroundUpdateTrial)
+            _dispatcher.UpdateService.StartupTrialConfirmed += OnStartupTrialConfirmed;
         _appConfigStore.UiPreferencesUpdated += OnUiPreferencesUpdated;
 
         StateChanged += OnWindowStateChanged;
@@ -115,7 +133,9 @@ public partial class MainWindow : Window
 
         ApplyWindowThemeBrushes(snapshot.Ui.DarkMode);
 
-        if (!snapshot.Ui.RememberWindowBounds || snapshot.WindowBounds is not { } bounds)
+        // A hidden trial must not schedule maximization after App places it off-screen.
+        if (_backgroundUpdateTrial || !snapshot.Ui.RememberWindowBounds ||
+            snapshot.WindowBounds is not { } bounds)
         {
             return;
         }
@@ -217,6 +237,24 @@ public partial class MainWindow : Window
 
     private void OnClosing(object? sender, CancelEventArgs e)
     {
+        if (_backgroundUpdateTrial) return;
+        if (Application.Current is App { ExitingWindows: false } app && !_allowClose && !e.Cancel)
+        {
+            if (_preparingUpdateOnExit)
+            {
+                e.Cancel = true;
+                return;
+            }
+            if (_dispatcher.UpdateService.ReadyVersionOnExit is { } version)
+            {
+                e.Cancel = true;
+                _preparingUpdateOnExit = true;
+                // Defer until the current Closing event has returned (even if staging fails immediately).
+                Dispatcher.BeginInvoke(new Action(() => PrepareUpdateAndCloseAsync(app, version)));
+                return;
+            }
+        }
+
         try
         {
             var snapshot = _appConfigStore.GetSnapshot();
@@ -249,6 +287,30 @@ public partial class MainWindow : Window
             _logger.LogWarning(ex, "Failed to persist window bounds on shutdown.");
         }
     }
+
+    private async void PrepareUpdateAndCloseAsync(App app, string version)
+    {
+        try
+        {
+            if (await _dispatcher.UpdateService.PrepareUpdateOnExitAsync(version))
+                app.BeginBackgroundUpdate();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not prepare the downloaded update on exit.");
+        }
+        finally
+        {
+            _preparingUpdateOnExit = false;
+            _allowClose = true;
+            Close();
+        }
+    }
+
+    private void OnTrialDeadline(object? sender, EventArgs e) => Close();
+
+    private void OnStartupTrialConfirmed(object? sender, EventArgs e) =>
+        Dispatcher.BeginInvoke(new Action(Close));
 
     private async void OnLoadedAsync(object sender, RoutedEventArgs e)
     {
@@ -290,6 +352,7 @@ public partial class MainWindow : Window
             var bootstrapPayload = JsonSerializer.Serialize(new
             {
                 transport = "webview2",
+                backgroundUpdateTrial = _backgroundUpdateTrial,
                 platform = "win32",
                 mode = _frontendTarget.ResolvedMode.ToString().ToLowerInvariant(),
                 loopbackBaseUrl = _loopbackServer.BaseUri.ToString().TrimEnd('/'),
@@ -326,13 +389,18 @@ public partial class MainWindow : Window
         {
             _logger.LogCritical(ex, "Microsoft Edge WebView2 Runtime is not installed.");
             _logHost.Flush();
-            App.PromptInstallWebView2Runtime(ex.Message, _logger);
+            if (!_backgroundUpdateTrial) App.PromptInstallWebView2Runtime(ex.Message, _logger);
             Close();
         }
         catch (Exception ex)
         {
             _logger.LogCritical(ex, "Failed to initialize Filer desktop host / WebView2.");
             _logHost.Flush();
+            if (_backgroundUpdateTrial)
+            {
+                Close();
+                return;
+            }
             MessageBox.Show(
                 this,
                 $"初始化 Filer 桌面宿主失败：\n{ex.Message}\n\n诊断日志目录：{_logHost.LogDirectory}",
@@ -342,11 +410,11 @@ public partial class MainWindow : Window
         }
     }
 
-    private static void ConfigureWebViewSettings(CoreWebView2 core, bool isDebugBuild)
+    private void ConfigureWebViewSettings(CoreWebView2 core, bool isDebugBuild)
     {
         var settings = core.Settings;
         settings.IsWebMessageEnabled = true;
-        settings.AreDefaultScriptDialogsEnabled = true;
+        settings.AreDefaultScriptDialogsEnabled = !_backgroundUpdateTrial;
         settings.AreDevToolsEnabled = isDebugBuild;
         settings.IsStatusBarEnabled = false;
         settings.AreDefaultContextMenusEnabled = isDebugBuild;
@@ -454,6 +522,11 @@ public partial class MainWindow : Window
 
     private void RenderStartupError(string title, string detailHtml)
     {
+        if (_backgroundUpdateTrial)
+        {
+            Close();
+            return;
+        }
         var retryUrl = _frontendTarget?.EntryUri.ToString() ?? FrontendTargetResolver.DefaultDevServerUrl;
         var safeRetryUrl = JsonSerializer.Serialize(retryUrl);
         var html = $$"""
@@ -491,6 +564,12 @@ public partial class MainWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        if (_trialDeadline is not null)
+        {
+            _trialDeadline.Stop();
+            _trialDeadline.Tick -= OnTrialDeadline;
+            _dispatcher.UpdateService.StartupTrialConfirmed -= OnStartupTrialConfirmed;
+        }
         _logger.LogInformation("MainWindow closed; disposing desktop host services.");
         StateChanged -= OnWindowStateChanged;
         _appConfigStore.UiPreferencesUpdated -= OnUiPreferencesUpdated;

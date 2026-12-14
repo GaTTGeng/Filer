@@ -63,6 +63,7 @@ public sealed partial class AppUpdateService : IDisposable
     private bool _disposed;
 
     public event EventHandler<UpdateDownloadProgressEvent>? ProgressChanged;
+    public event EventHandler? StartupTrialConfirmed;
 
     public AppUpdateService(
         AppConfigStore configStore,
@@ -93,8 +94,10 @@ public sealed partial class AppUpdateService : IDisposable
 
     public UpdatePreferencesDto ConfirmStartup()
     {
+        var wasTrial = _environment.IsTrial;
         _environment.ConfirmStartup();
         ConfirmStableInstall();
+        if (wasTrial) StartupTrialConfirmed?.Invoke(this, EventArgs.Empty);
         return _configStore.GetSnapshot().Updates;
     }
 
@@ -475,9 +478,34 @@ public sealed partial class AppUpdateService : IDisposable
         }
     }
 
-    public async Task<UpdateInstallResult> InstallUpdateAsync(
-        string? expectedVersion = null,
-        CancellationToken cancellationToken = default)
+    public Task<UpdateInstallResult> InstallUpdateAsync(
+        string? expectedVersion = null, CancellationToken cancellationToken = default) =>
+        InstallUpdateAsync(expectedVersion, reopen: true, cancellationToken);
+
+    public string? ReadyVersionOnExit
+    {
+        get
+        {
+            lock (_stateGate)
+                return !_installing && !_environment.IsTrial &&
+                    _lastCheck is { UpdateAvailable: true, IsSkipped: false, RestartInterrupted: false,
+                        ManualUpdateReason: null, Release: { } release } &&
+                    release.Version == _verifiedInstallerVersion && _verifiedInstallerPath is { } installerPath &&
+                    File.Exists(installerPath) && _environment.SupportsBackgroundUpdate(installerPath)
+                    ? release.Version : null;
+        }
+    }
+
+    public async Task<bool> PrepareUpdateOnExitAsync(string version)
+    {
+        if (ReadyVersionOnExit != version) return false;
+        var result = await InstallUpdateAsync(version, reopen: false, CancellationToken.None)
+            .ConfigureAwait(false);
+        return result.Launched;
+    }
+
+    private async Task<UpdateInstallResult> InstallUpdateAsync(
+        string? expectedVersion, bool reopen, CancellationToken cancellationToken)
     {
         using var operation = BeginOperation(cancellationToken, out var channel);
         await _downloadLock.WaitAsync(operation.Token).ConfigureAwait(false);
@@ -493,7 +521,7 @@ public sealed partial class AppUpdateService : IDisposable
                 _activeDownloadCts = operation;
             }
 
-            return await InstallWhenIdleAsync(expectedVersion, channel, operation.Token).ConfigureAwait(false);
+            return await InstallWhenIdleAsync(expectedVersion, channel, operation.Token, reopen).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -529,7 +557,7 @@ public sealed partial class AppUpdateService : IDisposable
     }
 
     private async Task<UpdateInstallResult> InstallWhenIdleAsync(
-        string? expectedVersion, CancellationToken channel, CancellationToken cancellationToken)
+        string? expectedVersion, CancellationToken channel, CancellationToken cancellationToken, bool reopen)
     {
         var installation = _environment.DetectInstallation();
         if (!string.Equals(installation.InstallKind, UpdateInstallKinds.Installed, StringComparison.Ordinal))
@@ -572,7 +600,8 @@ public sealed partial class AppUpdateService : IDisposable
                 Phase = UpdateProgressPhases.Waiting,
                 Percent = 100,
                 Sha256Verified = true,
-                Message = "正在等待文件传输完成，随后将自动安装并重启。",
+                Message = reopen ? "正在等待文件传输完成，随后将安装并重启。"
+                    : "正在等待文件传输完成，随后将退出并更新。",
             });
             do
             {
@@ -597,6 +626,8 @@ public sealed partial class AppUpdateService : IDisposable
                 throw new InvalidOperationException(tamperedMessage);
             }
 
+            if (!reopen && !_environment.SupportsBackgroundUpdate(installerPath))
+                throw new InvalidOperationException("此安装包不支持退出后后台更新。");
             if (_environment.ManualUpdateReason(version, installerPath) is { } manual)
                 throw new InvalidOperationException(manual);
             lock (_stateGate)
@@ -606,6 +637,8 @@ public sealed partial class AppUpdateService : IDisposable
                 var prefs = _configStore.GetSnapshot().Updates;
                 var release = _lastCheck?.Release;
                 if (_lastCheck?.UpdateAvailable != true || release is null || release.Version != version ||
+                    (!reopen && (_lastCheck.IsSkipped || _lastCheck.RestartInterrupted ||
+                        prefs.SkippedVersion == version)) ||
                     prefs.PreviewEnabled != (release.CommitSha is not null) ||
                     (prefs.StableReturnAfterUtc is { } cutoff &&
                         (release.PublishedAtUtc is null || release.PublishedAtUtc <= cutoff)))
@@ -636,17 +669,17 @@ public sealed partial class AppUpdateService : IDisposable
             Percent = 100,
             DownloadedFilePath = installerPath,
             Sha256Verified = true,
-            Message = "正在保存状态并重启 Filer…",
+            Message = reopen ? "正在保存状态并重启 Filer…" : "正在退出并应用更新…",
         });
 
-        _environment.RequestAppShutdown();
+        if (reopen) _environment.RequestAppShutdown();
 
         return new UpdateInstallResult
         {
             Launched = true,
             InstallerPath = installerPath,
             InstallScope = installation.InstallScope,
-            Message = "Filer 将在更新后自动重新打开。",
+            Message = reopen ? "Filer 将在更新后自动重新打开。" : "Filer 将在退出后更新。",
         };
     }
 
@@ -1003,6 +1036,7 @@ public sealed partial class AppUpdateService : IDisposable
                         SizeBytes = existingSize,
                         Sha256 = existingHash,
                         ManualUpdateReason = _environment.ManualUpdateReason(release.Version, finalPath),
+                        ApplyOnExitSupported = _environment.SupportsBackgroundUpdate(finalPath),
                         Verified = true,
                     };
                 }
@@ -1117,6 +1151,7 @@ public sealed partial class AppUpdateService : IDisposable
                 SizeBytes = bytesReceived,
                 Sha256 = actualSha256,
                 ManualUpdateReason = _environment.ManualUpdateReason(release.Version, finalPath),
+                ApplyOnExitSupported = _environment.SupportsBackgroundUpdate(finalPath),
                 Verified = true,
             };
         }
@@ -1303,6 +1338,8 @@ public sealed partial class AppUpdateService : IDisposable
                 {
                     ManualUpdateReason = _environment.ManualUpdateReason(target.Version, result.DownloadedFilePath),
                     RestartInterrupted = _environment.RestartInterrupted(target.Version),
+                    ApplyOnExitSupported = result.DownloadedFilePath is { } installerPath &&
+                        _environment.SupportsBackgroundUpdate(installerPath),
                 };
             }
             _lastCheck = result;
@@ -1342,6 +1379,7 @@ public sealed partial class AppUpdateService : IDisposable
                 {
                     DownloadedFilePath = filePath,
                     ManualUpdateReason = _environment.ManualUpdateReason(version, filePath),
+                    ApplyOnExitSupported = _environment.SupportsBackgroundUpdate(filePath),
                 };
             }
         }

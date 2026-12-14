@@ -18,7 +18,48 @@ public partial class App : Application
     /// </summary>
     public const string RunningInstanceMutexName = "Filer.Desktop.Running";
 
+    private const string BackgroundUpdateMutexName = "Filer.Desktop.BackgroundUpdate";
     private RestartTransaction? _restart;
+    private Mutex? _backgroundUpdateMutex;
+    internal bool BackgroundUpdateTrial { get; private set; }
+    internal bool ExitingWindows { get; private set; }
+    internal bool ApplyUpdateWithoutReopening { get; private set; }
+
+    internal void BeginBackgroundUpdate()
+    {
+        ApplyUpdateWithoutReopening = true;
+        // Keep the named object open until OnExit completes. A new start waits
+        // for the commit without letting the hidden trial wait on itself.
+        _backgroundUpdateMutex = new Mutex(initiallyOwned: true, name: BackgroundUpdateMutexName, out var created);
+        if (!created)
+        {
+            _backgroundUpdateMutex.Dispose();
+            _backgroundUpdateMutex = null;
+            _logger?.LogInformation("A background update is already in progress.");
+            Interlocked.Exchange(ref _restart, null)?.Dispose();
+        }
+    }
+
+    private static bool WaitForBackgroundUpdate()
+    {
+        if (!Mutex.TryOpenExisting(BackgroundUpdateMutexName, out var mutex)) return false;
+        using (mutex)
+        {
+            try
+            {
+                if (mutex.WaitOne(TimeSpan.FromMinutes(8))) mutex.ReleaseMutex();
+            }
+            catch (AbandonedMutexException) { mutex.ReleaseMutex(); }
+        }
+        return true;
+    }
+
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        ExitingWindows = true;
+        base.OnSessionEnding(e);
+        if (e.Cancel) ExitingWindows = false;
+    }
 
     internal void SetRestart(RestartTransaction transaction)
     {
@@ -33,7 +74,12 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
-        if (new DefaultUpdateEnvironment().TryStartActive(e.Args))
+        var updates = new DefaultUpdateEnvironment();
+        BackgroundUpdateTrial = updates.IsTrial &&
+            e.Args.Contains(RestartTransaction.BackgroundTrialArgument, StringComparer.Ordinal);
+        var waitedForUpdate = !updates.IsTrial &&
+            !e.Args.Contains("--recovery", StringComparer.OrdinalIgnoreCase) && WaitForBackgroundUpdate();
+        if (updates.TryStartActive(e.Args, allowRedirectFromSlot: waitedForUpdate))
         {
             Shutdown();
             return;
@@ -67,13 +113,22 @@ public partial class App : Application
         {
             var mainWindow = new MainWindow(e.Args, _logHost);
             MainWindow = mainWindow;
+            if (BackgroundUpdateTrial)
+            {
+                // WebView2 owns a child HWND. Keep it off-screen even if it
+                // does not honor WPF opacity.
+                mainWindow.WindowState = WindowState.Normal;
+                mainWindow.WindowStartupLocation = WindowStartupLocation.Manual;
+                mainWindow.Left = SystemParameters.VirtualScreenLeft - 8192;
+                mainWindow.Top = SystemParameters.VirtualScreenTop - 8192;
+            }
             mainWindow.Show();
         }
         catch (Exception ex)
         {
             _logger.LogCritical(ex, "Fatal exception during MainWindow startup.");
             _logHost.Flush();
-            ShowRecoveryDialog(
+            if (!BackgroundUpdateTrial) ShowRecoveryDialog(
                 "Filer 启动失败",
                 $"初始化主窗口时遇到未处理异常：{ex.Message}\n\n详细诊断信息已记录到本地日志目录：\n{_logHost.LogDirectory}\n\n是否立即打开日志目录以协助排查？");
             Shutdown(-1);
@@ -85,8 +140,6 @@ public partial class App : Application
         _logger?.LogInformation("Filer desktop exiting with code {ExitCode}.", e.ApplicationExitCode);
         UnregisterGlobalExceptionHandlers();
         _logHost?.Flush();
-        _logHost?.Dispose();
-        _logHost = null;
         _runningInstanceMutex?.Dispose();
         _runningInstanceMutex = null;
         base.OnExit(e);
@@ -96,13 +149,20 @@ public partial class App : Application
         {
             try
             {
-                restart.CompleteShutdown();
+                if (!ExitingWindows) restart.CompleteShutdown(reopen: !ApplyUpdateWithoutReopening);
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.Message, "Filer 更新未完成", MessageBoxButton.OK, MessageBoxImage.Warning);
+                _logger?.LogWarning(ex, "Update did not complete; the previous version remains available.");
+                if (!ApplyUpdateWithoutReopening)
+                    MessageBox.Show(ex.Message, "Filer 更新未完成", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
+        _backgroundUpdateMutex?.ReleaseMutex();
+        _backgroundUpdateMutex?.Dispose();
+        _backgroundUpdateMutex = null;
+        _logHost?.Dispose();
+        _logHost = null;
     }
 
     private bool EnsureWebView2RuntimeAvailable()
@@ -121,7 +181,7 @@ public partial class App : Application
             status.ErrorMessage ?? "<none>");
         _logHost?.Flush();
 
-        PromptInstallWebView2Runtime(status.ErrorMessage);
+        if (!BackgroundUpdateTrial) PromptInstallWebView2Runtime(status.ErrorMessage);
         return false;
     }
 
@@ -213,7 +273,7 @@ public partial class App : Application
 
     private void ShowRecoveryDialog(string title, string message)
     {
-        if (Interlocked.Exchange(ref _isShowingFatalDialog, 1) != 0)
+        if (BackgroundUpdateTrial || Interlocked.Exchange(ref _isShowingFatalDialog, 1) != 0)
         {
             return;
         }
