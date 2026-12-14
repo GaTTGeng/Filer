@@ -5,6 +5,7 @@ import {
   Download,
   ExternalLink,
   FlaskConical,
+  FolderOpen,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import { UpdateCheckResult, UpdateDownloadProgressEvent } from '../types';
 import { formatBytes, formatDateTime } from '../utils/format';
+import { canRestartUpdate } from '../utils/updates';
 
 const ReleaseNotes = React.lazy(() => import('./ReleaseNotes'));
 
@@ -31,6 +33,7 @@ interface UpdateModalProps {
   onDownload: () => void;
   onCancelDownload: () => void;
   onInstall: () => void;
+  onReveal: () => void;
   onOpenReleasePage: (url?: string) => void;
   onSkipVersion: (version: string) => void;
 }
@@ -50,6 +53,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   onDownload,
   onCancelDownload,
   onInstall,
+  onReveal,
   onOpenReleasePage,
   onSkipVersion,
 }) => {
@@ -71,20 +75,19 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const installKind = checkResult?.installKind ?? 'portable';
   const installScope = checkResult?.installScope ?? 'portable';
   const isInstalled = installKind === 'installed';
-  const manualReason = checkResult?.manualUpdateReason || (installScope === 'machine'
-    ? '系统级安装需要管理员确认，请按原安装范围手动更新。' : null);
-  const canRestart = isInstalled && !manualReason;
+  const canRestart = canRestartUpdate(checkResult);
   const activeProgress =
     release && progress?.version && progress.version === release.version ? progress : null;
   const phase = activeProgress?.phase ?? 'idle';
   const isDownloading = phase === 'downloading' || phase === 'verifying';
   const isInstalling = phase === 'installing';
   const waiting = phase === 'waiting';
-  const isReadyToInstall =
-    hasUpdate &&
-    canRestart &&
-    !waiting &&
-    (phase === 'ready' || Boolean(checkResult?.downloadedFilePath));
+  // A progress event can arrive before the host reports whether the package supports restart.
+  const isPackageReady = hasUpdate && isInstalled && !waiting && !isDownloading &&
+    Boolean(checkResult?.downloadedFilePath);
+  const manualReason = installScope === 'machine'
+    ? '系统级安装需要管理员确认。请在校验通过后运行安装包，选择“所有用户”覆盖原目录。'
+    : checkResult?.manualUpdateReason;
   const errorText =
     actionError || checkResult?.error || (phase === 'error' ? activeProgress?.message : null);
   const isGitHubRelease = Boolean(release?.htmlUrl && /^https:\/\/github\.com\//i.test(release.htmlUrl));
@@ -181,8 +184,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     {previewUpdatesEnabled
                       ? '已开启：优先接收最新预览版更新，关闭后将在下一次正式版发布时自动切换回正式版。'
                       : pendingStableReturn
-                        ? '已关闭预览版更新，将在下一次正式版发布时为您自动安装回正式版本。'
-                        : '当前仅接收稳定正式版；开启后将立即获取并安装最新预览版，抢先体验新功能。'}
+                        ? '已关闭预览版更新，将在下一次正式版发布时切回正式通道。'
+                        : '当前仅接收正式版。开启后将立即检查新预览版，支持重启更新的安装将自动重启。'}
                   </div>
                 </div>
               </div>
@@ -303,11 +306,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               )}
 
               {/* Download / Verify progress */}
-              {(isDownloading || isInstalling || waiting || isReadyToInstall) && (
+              {(isDownloading || isInstalling || waiting || isPackageReady) && (
                 <div className="rounded-[9px] bg-neutral-50 dark:bg-[#191B1F] border border-neutral-200/80 dark:border-white/[0.08] p-3 space-y-2">
                   <div className="flex items-center justify-between text-[12px]">
                     <span className="flex items-center gap-1.5 font-medium">
-                      {isReadyToInstall && !isInstalling ? (
+                      {isPackageReady && !isInstalling ? (
                         <>
                           <ShieldCheck className="w-4 h-4 text-emerald-500" />
                           <span>SHA256 校验通过，已准备就绪</span>
@@ -322,16 +325,16 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     <span className="font-mono tabular-nums text-neutral-500 dark:text-neutral-400">
                       {activeProgress?.totalBytes
                         ? `${formatBytes(activeProgress.bytesReceived)} / ${formatBytes(activeProgress.totalBytes)} (${Math.round(activeProgress.percent)}%)`
-                        : `${Math.round(activeProgress?.percent ?? (isReadyToInstall ? 100 : 0))}%`}
+                        : `${Math.round(activeProgress?.percent ?? (isPackageReady ? 100 : 0))}%`}
                     </span>
                   </div>
                   <div className="h-1.5 w-full rounded-full bg-neutral-200 dark:bg-white/[0.1] overflow-hidden">
                     <div
                       className={`h-full transition-all duration-150 rounded-full ${
-                        isReadyToInstall ? 'bg-emerald-500' : 'bg-[#007AFF]'
+                        isPackageReady ? 'bg-emerald-500' : 'bg-[#007AFF]'
                       }`}
                       style={{
-                        width: `${Math.min(100, Math.max(0, isReadyToInstall ? 100 : (activeProgress?.percent ?? 0)))}%`,
+                        width: `${Math.min(100, Math.max(0, isPackageReady ? 100 : (activeProgress?.percent ?? 0)))}%`,
                       }}
                     />
                   </div>
@@ -354,7 +357,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 {previewUpdatesEnabled
                   ? `Filer v${currentVersion} 已与远程最新预览版保持同步。`
                   : pendingStableReturn
-                    ? '已切回正式版通道，将在下一次正式版发布时为您安装回正式版本。'
+                    ? '已关闭预览版更新，下一次正式版发布时将自动检查更新。'
                     : `Filer v${currentVersion} 已与远程最新正式版保持同步。`}
               </div>
             </div>
@@ -405,20 +408,22 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             )}
 
             {hasUpdate && release && !checking && !waiting && (
-              canRestart ? (
-                isReadyToInstall ? (
+              isInstalled ? (
+                isPackageReady ? (
                   <button
                     type="button"
                     disabled={isInstalling}
-                    onClick={onInstall}
+                    onClick={canRestart ? onInstall : onReveal}
                     className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white transition-colors cursor-pointer"
                   >
                     {isInstalling ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
+                    ) : canRestart ? (
                       <ShieldCheck className="w-3.5 h-3.5" />
+                    ) : (
+                      <FolderOpen className="w-3.5 h-3.5" />
                     )}
-                    <span>{isInstalling ? '正在重启…' : '重启更新'}</span>
+                    <span>{isInstalling ? '正在重启…' : canRestart ? '重启更新' : '在资源管理器中显示安装包'}</span>
                   </button>
                 ) : (
                   <button

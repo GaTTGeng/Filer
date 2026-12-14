@@ -777,10 +777,11 @@ public sealed class AppUpdateServiceTests : IDisposable
     private const string Mirror = "https://mirror.test/filer/updates";
     private static readonly byte[] PreviewBytes = "verified preview"u8.ToArray();
 
-    private static JsonObject PreviewJson(string sha = PreviewSha, int days = -1, bool github = false)
+    private static JsonObject PreviewJson(string sha = PreviewSha, int days = -1, bool github = false,
+        string versionBase = "1.2.0")
     {
         var root = github ? "https://github.com/GaTTGeng/Filer" : Mirror + "/preview";
-        var dto = JsonNode.Parse(BuildReleaseJson($"v1.2.0-release.g{sha[..12]}", root, PreviewBytes.Length, 90))!.AsObject();
+        var dto = JsonNode.Parse(BuildReleaseJson($"v{versionBase}-release.g{sha[..12]}", root, PreviewBytes.Length, 90))!.AsObject();
         dto["id"] = 123L;
         dto["prerelease"] = true;
         dto["target_commitish"] = sha;
@@ -810,7 +811,7 @@ public sealed class AppUpdateServiceTests : IDisposable
     [Fact]
     public async Task PreviewUsesPublicationOrder_NotHashOrSemver_AndRejectsWrongChannelOrSha()
     {
-        var env = new FakeUpdateEnvironment("3.5.0", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var env = new FakeUpdateEnvironment("1.1.0", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
         var old = PreviewJson(new string('f', 40), -2);
         var draft = PreviewJson(new string('9', 40), 0, github: true);
         draft["draft"] = true;
@@ -834,6 +835,74 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.True(result.UpdateAvailable);
         Assert.Equal(PreviewSha, result.Release!.CommitSha);
         Assert.Equal(PreviewVersion, result.Release.Version);
+    }
+
+    [Theory]
+    [InlineData("1.3.1", "1.2.0")]
+    [InlineData("1.3.1", "1.3.1")]
+    [InlineData("1.3.2-release.gaaaaaaaaaaaa", "1.3.1")]
+    public async Task PreviewRejectsDowngradeEvenIfPublishedLater(string current, string olderBase)
+    {
+        var env = new FakeUpdateEnvironment(current, _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var older = PreviewJson(new string('c', 40), 0, github: true, versionBase: olderBase);
+        using var client = new HttpClient(new StubHttpMessageHandler(_ => JsonReply(new JsonArray(older.DeepClone()))));
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env, client,
+            AppUpdateService.DefaultGitHubLatestReleaseUrl);
+        service.UpdatePreferences(new() { PreviewEnabled = true });
+
+        var result = await service.CheckForUpdatesAsync();
+
+        Assert.False(result.UpdateAvailable);
+        Assert.Null(result.Release);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.DownloadUpdateAsync($"v{olderBase}-release.gcccccccccccc"));
+    }
+
+    [Fact]
+    public async Task OlderPreviewCannotHideTheNextReleaseLine()
+    {
+        var env = new FakeUpdateEnvironment("1.3.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var old = PreviewJson(new string('a', 40), 0, github: true, versionBase: "1.2.0");
+        var next = PreviewJson(github: true, versionBase: "1.3.2");
+        using var client = new HttpClient(new StubHttpMessageHandler(_ =>
+            JsonReply(new JsonArray(old.DeepClone(), next.DeepClone()))));
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env, client,
+            AppUpdateService.DefaultGitHubLatestReleaseUrl);
+        service.UpdatePreferences(new() { PreviewEnabled = true });
+
+        var result = await service.CheckForUpdatesAsync();
+
+        Assert.True(result.UpdateAvailable);
+        Assert.Equal("1.3.2-release.g0123456789ab", result.Release!.Version);
+    }
+
+    [Fact]
+    public async Task MachineCanRevealOnlyTheVerifiedCurrentPackageWithoutInstalling()
+    {
+        var env = new FakeUpdateEnvironment("1.1.0", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.Machine);
+        using var client = new HttpClient(new StubHttpMessageHandler(PreviewReply));
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env, client, Mirror + "/releases/latest");
+        service.UpdatePreferences(new() { PreviewEnabled = true });
+        await service.CheckForUpdatesAsync();
+        var revealed = new List<string>();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RevealDownloadedUpdateAsync(PreviewVersion, revealed.Add, default));
+
+        var download = await service.DownloadUpdateAsync(PreviewVersion);
+        Assert.True(download.Verified);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RevealDownloadedUpdateAsync("1.2.1", revealed.Add, default));
+        await service.RevealDownloadedUpdateAsync(PreviewVersion, revealed.Add, default);
+        Assert.Equal(download.FilePath, Assert.Single(revealed));
+        Assert.Null(env.LaunchedInstallerPath);
+
+        await File.WriteAllTextAsync(download.FilePath, "changed after download");
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RevealDownloadedUpdateAsync(PreviewVersion, revealed.Add, default));
+        service.UpdatePreferences(new() { PreviewEnabled = false });
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RevealDownloadedUpdateAsync(PreviewVersion, revealed.Add, default));
+        Assert.Single(revealed);
     }
 
     [Fact]

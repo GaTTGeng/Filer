@@ -40,7 +40,7 @@ jobs:
           FILER_NFS_UID: "0"
           FILER_NFS_GID: "0"
         run: |
-          (cd frontend && npm ci && npm run lint && npm test && npm run build)
+          (cd frontend && npm --prefix . ci && npm --prefix . run lint && npm --prefix . test && npm --prefix . run build)
           dotnet build Filer.sln -c Release
           test -f backend/src/Filer.Desktop/bin/Release/net8.0-windows/dist/index.html
           dotnet test Filer.sln -c Release --no-build --filter "Category!=Integration"

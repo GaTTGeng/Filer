@@ -15,6 +15,15 @@ describe('filerApi error and helper utilities', () => {
     vi.restoreAllMocks();
   });
 
+  it('requests the verified installer by version only and does not reveal packages in demo mode', async () => {
+    vi.spyOn(hostBridge, 'isDesktopHost', 'get').mockReturnValue(true);
+    const call = vi.spyOn(hostBridge, 'call').mockResolvedValue({ revealed: true });
+    await expect(new FilerApiService('host').updates.reveal('1.3.0')).resolves.toEqual({ revealed: true });
+    expect(call).toHaveBeenCalledWith('app.revealDownloadedUpdate', { version: '1.3.0' }, expect.any(Number));
+    await expect(new FilerApiService('demo').updates.reveal('1.3.0')).rejects.toThrow('演示模式');
+    expect(call).toHaveBeenCalledOnce();
+  });
+
   it('keeps Explorer directory opens distinct from reveal and never sends a caller-supplied native path', async () => {
     const client = new FilerApiService('host');
     const address = { volumeId: 'vol-nfs-lab', path: '/docs', nativePath: 'ignored' };

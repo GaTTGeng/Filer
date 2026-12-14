@@ -125,7 +125,7 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
         try
         {
             if (DetectInstallation().InstallScope == UpdateInstallScopes.Machine)
-                return "系统级安装需要管理员确认，请下载安装包并选择“所有用户”覆盖原目录。";
+                return "系统级安装需要管理员确认。下载并校验后，请从资源管理器打开安装包，选择“所有用户”覆盖原目录。";
             if (_windowController is not IRestartUpdateHost || SupportedLayout() is null)
                 return "仅非管理员运行的新版当前用户安装支持重启更新；请下载安装包，按原安装范围手动更新。";
             if (!RestartLayout.ValidVersion(version) ||

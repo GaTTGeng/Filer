@@ -23,11 +23,11 @@ echo "=== Filer Release Build (Version=${VERSION}, Configuration=${CONFIGURATION
 # 1. Build frontend
 pushd "${FRONTEND_DIR}" >/dev/null
 if [[ -f package-lock.json ]]; then
-  npm ci
+  npm --prefix . ci
 else
-  npm install
+  npm --prefix . install
 fi
-npm run build
+npm --prefix . run build
 popd >/dev/null
 
 test -f "${FRONTEND_DIR}/dist/index.html"

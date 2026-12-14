@@ -1180,6 +1180,21 @@ public sealed class BridgeDispatcher : IDisposable
             }
         });
 
+        Register("app.revealDownloadedUpdate", async (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<UpdateVersionParams>(parameters, "app.revealDownloadedUpdate");
+            try
+            {
+                await _updateService.RevealDownloadedUpdateAsync(
+                    request.Version, _shellFileOperations.RevealInExplorer, ct).ConfigureAwait(false);
+                return new { revealed = true };
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException)
+            {
+                throw new BridgeException(RpcErrorCodes.InternalError, ex.Message);
+            }
+        });
+
         Register("app.openReleasePage", (parameters, _) =>
         {
             var request = DeserializeOptionalParams<OpenReleasePageParams>(parameters);
