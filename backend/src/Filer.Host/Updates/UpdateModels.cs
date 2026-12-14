@@ -21,6 +21,7 @@ public static class UpdateProgressPhases
     public const string Downloading = "downloading";
     public const string Verifying = "verifying";
     public const string Ready = "ready";
+    public const string Waiting = "waiting";
     public const string Installing = "installing";
     public const string Cancelled = "cancelled";
     public const string Error = "error";
@@ -47,6 +48,8 @@ public sealed record UpdateReleaseInfo
     public string ReleaseNotes { get; init; } = string.Empty;
     public string HtmlUrl { get; init; } = string.Empty;
     public DateTimeOffset? PublishedAtUtc { get; init; }
+    public long ReleaseId { get; init; }
+    public string? CommitSha { get; init; }
     public UpdateAssetInfo? InstallerAsset { get; init; }
     public UpdateAssetInfo? PortableAsset { get; init; }
     public UpdateAssetInfo? ChecksumsAsset { get; init; }

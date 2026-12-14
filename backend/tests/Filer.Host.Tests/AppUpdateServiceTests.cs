@@ -4,9 +4,12 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Filer.Host.Bridge;
 using Filer.Host.Config;
 using Filer.Host.Host;
+using Filer.Host.Storage;
+using Filer.Host.Transfer;
 using Filer.Host.Updates;
 using Xunit;
 
@@ -773,6 +776,245 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.Null(configResp.Error);
         Assert.False(store.GetSnapshot().Updates.AutoCheckOnStartup);
         Assert.Equal("1.3.0", store.GetSnapshot().Updates.SkippedVersion);
+    }
+
+    private const string PreviewVersion = "1.2.0-release.g0123456789ab";
+    private const string PreviewSha = "0123456789abcdef0123456789abcdef01234567";
+    private const string Mirror = "https://mirror.test/filer/updates";
+    private static readonly byte[] PreviewBytes = "verified preview"u8.ToArray();
+
+    private static JsonObject PreviewJson(string sha = PreviewSha, int days = -1, bool github = false)
+    {
+        var root = github ? "https://github.com/GaTTGeng/Filer" : Mirror + "/preview";
+        var dto = JsonNode.Parse(BuildReleaseJson($"v1.2.0-release.g{sha[..12]}", root, PreviewBytes.Length, 90))!.AsObject();
+        dto["id"] = 123L;
+        dto["prerelease"] = true;
+        dto["target_commitish"] = sha;
+        dto["published_at"] = DateTimeOffset.UtcNow.AddDays(days);
+        return dto;
+    }
+
+    private static HttpResponseMessage JsonReply(JsonNode node) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(node.ToJsonString(), Encoding.UTF8, "application/json") };
+
+    private static HttpResponseMessage PreviewReply(HttpRequestMessage request)
+    {
+        var url = request.RequestUri!.AbsoluteUri;
+        var installer = $"Filer-{PreviewVersion}-win-x64-setup.exe";
+        var sha = Convert.ToHexString(SHA256.HashData(PreviewBytes)).ToLowerInvariant();
+        return url switch
+        {
+            Mirror + "/preview/releases/latest" => JsonReply(PreviewJson()),
+            _ when url.EndsWith("/SHA256SUMS.txt") => new(HttpStatusCode.OK)
+                { Content = new StringContent($"{sha}  {installer}\n") },
+            _ when url.EndsWith("/" + installer) => new(HttpStatusCode.OK)
+                { Content = new ByteArrayContent(PreviewBytes) },
+            _ => new(HttpStatusCode.NotFound),
+        };
+    }
+
+    [Fact]
+    public async Task PreviewUsesPublicationOrder_NotHashOrSemver_AndRejectsWrongChannelOrSha()
+    {
+        var env = new FakeUpdateEnvironment("3.5.0", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var old = PreviewJson(new string('f', 40), -2);
+        var draft = PreviewJson(new string('9', 40), 0, github: true);
+        draft["draft"] = true;
+        var wrong = PreviewJson(new string('5', 40), 0, github: true);
+        wrong["target_commitish"] = PreviewSha;
+        var misplacedAsset = PreviewJson(new string('4', 40), 0, github: true);
+        misplacedAsset["assets"]![0]!["browser_download_url"] = "https://mirror.test/releases/latest/setup.exe";
+        var stable = JsonNode.Parse(BuildReleaseJson("v9.9.9", Mirror, 1, 1));
+        var github = new JsonArray(draft, wrong, misplacedAsset, stable, PreviewJson(github: true));
+        using var client = new HttpClient(new StubHttpMessageHandler(req =>
+            req.RequestUri!.AbsoluteUri switch
+            {
+                Mirror + "/preview/releases/latest" => JsonReply(old),
+                "https://api.github.com/repos/GaTTGeng/Filer/releases?per_page=100" => JsonReply(github),
+                _ => new(HttpStatusCode.NotFound),
+            }));
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env, client,
+            latestReleaseUrls: [Mirror + "/releases/latest", AppUpdateService.DefaultGitHubLatestReleaseUrl]);
+        service.UpdatePreferences(new() { PreviewEnabled = true });
+        var result = await service.CheckForUpdatesAsync();
+        Assert.True(result.UpdateAvailable);
+        Assert.Equal(PreviewSha, result.Release!.CommitSha);
+        Assert.Equal(PreviewVersion, result.Release.Version);
+    }
+
+    [Fact]
+    public async Task PreviewRpcPersistsSelectionAndNeverReinstallsCurrentBuild()
+    {
+        var path = Path.Combine(_tempDir, "config.json");
+        var store = new AppConfigStore(path);
+        var env = new FakeUpdateEnvironment(PreviewVersion, _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        using var client = new HttpClient(new StubHttpMessageHandler(PreviewReply));
+        using var service = new AppUpdateService(store, env, client, Mirror + "/releases/latest");
+        using var dispatcher = new BridgeDispatcher(appConfigStore: store, updateService: service);
+        var response = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("1"),
+            Method = "config.updateUpdates",
+            Params = JsonSerializer.SerializeToElement(new { previewEnabled = true }),
+        });
+        Assert.Null(response.Error);
+        Assert.True(new AppConfigStore(path).GetSnapshot().Updates.PreviewEnabled);
+        var check = await service.CheckForUpdatesAsync(includeSkipped: true);
+        Assert.Equal(PreviewVersion, check.Release!.Version);
+        Assert.False(check.UpdateAvailable);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.DownloadUpdateAsync(PreviewVersion));
+        Assert.Null(env.LaunchedInstallerPath);
+    }
+
+    [Fact]
+    public async Task SwitchingOffInvalidatesInFlightDownloadAndRejectsPreviouslyVerifiedInstaller()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var block = true;
+        using var client = new HttpClient(new AsyncStubHttpMessageHandler(async (req, ct) =>
+        {
+            if (block && req.RequestUri!.AbsolutePath.EndsWith("setup.exe"))
+            {
+                entered.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            }
+            return PreviewReply(req);
+        }));
+        var env = new FakeUpdateEnvironment("1.0.0", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env, client, Mirror + "/releases/latest");
+        service.UpdatePreferences(new() { PreviewEnabled = true });
+        await service.CheckForUpdatesAsync();
+        var download = service.DownloadUpdateAsync(PreviewVersion);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        service.UpdatePreferences(new() { PreviewEnabled = false });
+        service.UpdatePreferences(new() { PreviewEnabled = true });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => download);
+        Assert.Null(service.GetStatus().LastCheck);
+        Assert.Equal(UpdateProgressPhases.Idle, service.GetStatus().Progress.Phase);
+        block = false;
+        await service.CheckForUpdatesAsync();
+        Assert.True((await service.DownloadUpdateAsync(PreviewVersion)).Verified);
+        service.UpdatePreferences(new() { PreviewEnabled = false });
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.InstallUpdateAsync(PreviewVersion));
+        Assert.Null(env.LaunchedInstallerPath);
+    }
+
+    [Fact]
+    public async Task StableReturnIgnoresOlderPublicationsAndClearsOnlyAfterRestartOnSelectedStableBuild()
+    {
+        var path = Path.Combine(_tempDir, "config.json");
+        var env = new FakeUpdateEnvironment("9.9.9-release.gffffffffffff", _tempDir,
+            UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var stable = JsonNode.Parse(BuildReleaseJson("v1.3.1", Mirror, PreviewBytes.Length, 100))!;
+        var assets = CreateMockReleaseHandler("v1.3.1", PreviewBytes);
+        using var assetsClient = new HttpClient(assets);
+        using var client = new HttpClient(new AsyncStubHttpMessageHandler((req, ct) =>
+            req.RequestUri!.AbsolutePath.EndsWith("/releases/latest")
+                ? Task.FromResult(JsonReply(stable))
+                : assetsClient.GetAsync(req.RequestUri, ct)));
+        using var service = new AppUpdateService(new AppConfigStore(path), env, client, Mirror + "/releases/latest");
+        service.UpdatePreferences(new() { PreviewEnabled = true });
+        var off = service.UpdatePreferences(new() { PreviewEnabled = false });
+        Assert.NotNull(off.StableReturnAfterUtc);
+        stable["published_at"] = off.StableReturnAfterUtc.Value.AddMinutes(-1);
+        Assert.False((await service.CheckForUpdatesAsync(includeSkipped: true)).UpdateAvailable);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.DownloadUpdateAsync("1.3.1"));
+        stable["published_at"] = off.StableReturnAfterUtc.Value.AddSeconds(1);
+        using var restarted = new AppUpdateService(new AppConfigStore(path), env, client, Mirror + "/releases/latest");
+        Assert.True((await restarted.CheckForUpdatesAsync()).UpdateAvailable);
+        await restarted.DownloadUpdateAsync("1.3.1");
+        Assert.True((await restarted.InstallUpdateAsync("1.3.1")).Launched);
+        Assert.NotNull(new AppConfigStore(path).GetSnapshot().Updates.StableReturnAfterUtc);
+        var installed = new FakeUpdateEnvironment("1.3.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        using var confirmed = new AppUpdateService(new AppConfigStore(path), installed, client);
+        Assert.Null(confirmed.GetStatus().Preferences.StableReturnAfterUtc);
+        Assert.Null(confirmed.GetStatus().Preferences.StableInstallTarget);
+    }
+
+    [Fact]
+    public async Task StableReturnAfterOfflinePeriodFindsFirstApplicableReleaseOnOlderPages()
+    {
+        var env = new FakeUpdateEnvironment("3.0.0-release.gaaaaaaaaaaaa", _tempDir,
+            UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var store = AppConfigStore.CreateInMemory();
+        store.UpdateUpdatePreferences(new() { PreviewEnabled = true });
+        var cutoff = store.UpdateUpdatePreferences(new() { PreviewEnabled = false }).StableReturnAfterUtc!.Value;
+        JsonObject Stable(string tag, int day)
+        {
+            var dto = JsonNode.Parse(BuildReleaseJson(tag, "https://github.com/GaTTGeng/Filer", 400, 100))!.AsObject();
+            dto["published_at"] = cutoff.AddDays(day);
+            return dto;
+        }
+
+        var draft = Stable("v1.1.0", 1);
+        draft["draft"] = true;
+        var incomplete = Stable("v1.1.1", 1);
+        incomplete["assets"] = new JsonArray();
+        var pages = new List<string>();
+        using var client = new HttpClient(new StubHttpMessageHandler(request =>
+        {
+            var url = request.RequestUri!;
+            pages.Add(url.AbsoluteUri);
+            if (url.Query.EndsWith("page=1"))
+            {
+                var response = JsonReply(new JsonArray(Stable("v1.3.0", 3), PreviewJson()));
+                response.Headers.TryAddWithoutValidation("Link", "<https://example.invalid/ignore>; rel=\"next\"");
+                return response;
+            }
+            if (url.Query.EndsWith("page=2"))
+            {
+                return JsonReply(new JsonArray(draft, incomplete, Stable("v1.2.0", 2), Stable("v1.0.0", -1)));
+            }
+            return JsonReply(Stable("v1.3.0", 3));
+        }));
+        using var service = new AppUpdateService(store, env, client, AppUpdateService.DefaultGitHubLatestReleaseUrl);
+        var check = await service.CheckForUpdatesAsync();
+        Assert.True(check.UpdateAvailable);
+        Assert.Equal("1.2.0", check.Release!.Version);
+        Assert.Equal(2, pages.Count);
+        Assert.All(pages, url => Assert.StartsWith("https://api.github.com/repos/GaTTGeng/Filer/releases?", url));
+    }
+
+    [Fact]
+    public async Task BusyTransferGateCanBeCancelledAndRetriedBeforeVerifiedHandoff()
+    {
+        var env = new FakeUpdateEnvironment("1.0.0", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        using var manager = new TransferManager(new StorageRegistry());
+        using var client = new HttpClient(new StubHttpMessageHandler(PreviewReply));
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env, client,
+            Mirror + "/releases/latest", transfers: manager);
+        service.UpdatePreferences(new() { PreviewEnabled = true });
+        await service.CheckForUpdatesAsync();
+        await service.DownloadUpdateAsync(PreviewVersion);
+        Assert.True(manager.TryBeginUpdate());
+        var pending = service.InstallUpdateAsync(PreviewVersion);
+        Assert.Equal(UpdateProgressPhases.Waiting, service.GetStatus().Progress.Phase);
+        Assert.False(env.ShutdownRequested);
+        Assert.True(service.CancelDownload());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.Null(env.LaunchedInstallerPath);
+        manager.AbortUpdate();
+        Assert.True((await service.InstallUpdateAsync(PreviewVersion)).Launched);
+        Assert.True(env.ShutdownRequested);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingOrOfflinePreviewDoesNotUseStable(bool offline)
+    {
+        var env = new FakeUpdateEnvironment("1.0.0", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        using var client = new HttpClient(new StubHttpMessageHandler(req =>
+            offline ? throw new HttpRequestException("offline")
+                : JsonReply(JsonNode.Parse(BuildReleaseJson("v2.4.0", Mirror, 1, 1))!)));
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env, client, Mirror + "/releases/latest");
+        service.UpdatePreferences(new() { PreviewEnabled = true });
+        var check = await service.CheckForUpdatesAsync();
+        Assert.False(check.UpdateAvailable);
+        Assert.Null(check.Release);
+        Assert.NotNull(check.Error);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.DownloadUpdateAsync());
+        Assert.Null(env.LaunchedInstallerPath);
     }
 
     private static string BuildReleaseJson(

@@ -76,15 +76,17 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const phase = activeProgress?.phase ?? 'idle';
   const isDownloading = phase === 'downloading' || phase === 'verifying';
   const isInstalling = phase === 'installing';
+  const waiting = phase === 'waiting';
   const isReadyToInstall =
     hasUpdate &&
     isInstalled &&
+    !waiting &&
     (phase === 'ready' || Boolean(checkResult?.downloadedFilePath));
   const errorText =
     actionError || checkResult?.error || (phase === 'error' ? activeProgress?.message : null);
   const isGitHubRelease = Boolean(release?.htmlUrl && /^https:\/\/github\.com\//i.test(release.htmlUrl));
   const isPreviewRelease = Boolean(
-    release && (/-release$/i.test(release.version) || /-release$/i.test(release.tagName))
+    release && (/-release(?:\.g[0-9a-f]{12})?$/i.test(release.version) || /-release(?:\.g[0-9a-f]{12})?$/i.test(release.tagName))
   );
 
   const installBadgeLabel = isInstalled
@@ -187,6 +189,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 aria-label="切换预览版更新通道"
                 aria-checked={previewUpdatesEnabled}
                 onClick={onTogglePreviewUpdates}
+                disabled={isInstalling}
                 className={`w-8 h-[18px] rounded-full p-0.5 transition-colors flex items-center shrink-0 cursor-pointer ${
                   previewUpdatesEnabled
                     ? 'bg-amber-500 justify-end'
@@ -291,7 +294,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               )}
 
               {/* Download / Verify progress */}
-              {(isDownloading || isInstalling || isReadyToInstall) && (
+              {(isDownloading || isInstalling || waiting || isReadyToInstall) && (
                 <div className="rounded-[9px] bg-neutral-50 dark:bg-[#191B1F] border border-neutral-200/80 dark:border-white/[0.08] p-3 space-y-2">
                   <div className="flex items-center justify-between text-[12px]">
                     <span className="flex items-center gap-1.5 font-medium">
@@ -337,7 +340,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           ) : (
             <div className="py-6 flex flex-col items-center justify-center gap-2 text-center">
               <CheckCircle2 className="w-8 h-8 text-emerald-500" />
-              <div className="text-[14px] font-medium">当前已是最新版本</div>
+              <div className="text-[14px] font-medium">{pendingStableReturn ? '正在等待下一次正式版发布' : '当前已是最新版本'}</div>
               <div className="text-[12px] text-neutral-500 dark:text-neutral-400">
                 {previewUpdatesEnabled
                   ? `Filer v${currentVersion} 已与远程最新预览版保持同步。`
@@ -352,7 +355,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         {/* Footer */}
         <div className="px-5 py-3 bg-neutral-50/80 dark:bg-[#1C1E22] border-t border-neutral-200/80 dark:border-white/[0.08] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            {hasUpdate && release && !isDownloading && !isInstalling && (
+            {hasUpdate && release && !isDownloading && !isInstalling && !waiting && !pendingStableReturn && (
               <button
                 type="button"
                 onClick={() => onSkipVersion(release.version)}
@@ -374,13 +377,13 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            {isDownloading ? (
+            {isDownloading || waiting ? (
               <button
                 type="button"
                 onClick={onCancelDownload}
                 className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium border border-neutral-200 dark:border-white/[0.12] bg-white dark:bg-white/[0.06] hover:bg-neutral-100 dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
               >
-                取消下载
+                {waiting ? '取消本次安装' : '取消下载'}
               </button>
             ) : (
               <button
@@ -392,7 +395,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               </button>
             )}
 
-            {hasUpdate && release && !checking && (
+            {hasUpdate && release && !checking && !waiting && (
               isInstalled ? (
                 isReadyToInstall ? (
                   <button

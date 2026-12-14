@@ -640,12 +640,15 @@ export interface CredentialSummary {
 }
 
 export interface UpdatePreferences {
+  previewEnabled?: boolean;
+  stableReturnAfterUtc?: string | null;
   autoCheckOnStartup: boolean;
   lastCheckedAtUtc?: string | null;
   skippedVersion?: string | null;
 }
 
 export interface UpdatePreferencesPatch {
+  previewEnabled?: boolean;
   autoCheckOnStartup?: boolean;
   lastCheckedAtUtc?: string | null;
   skippedVersion?: string | null;
@@ -659,6 +662,7 @@ export type UpdateProgressPhase =
   | 'downloading'
   | 'verifying'
   | 'ready'
+  | 'waiting'
   | 'installing'
   | 'cancelled'
   | 'error';

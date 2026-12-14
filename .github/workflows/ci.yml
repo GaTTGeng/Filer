@@ -27,6 +27,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Verify isolated preview publication with local fixtures
+        working-directory: scripts
+        run: python3 -m unittest test_preview_release
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
@@ -152,3 +156,44 @@ jobs:
       - name: Stop NFS test server
         if: always()
         run: docker compose -f compose.integration.yml down --volumes --remove-orphans
+
+  preview-commits:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
+    needs: [frontend, backend, nfs-v3-integration]
+    runs-on: ubuntu-latest
+    outputs:
+      commits: ${{ steps.range.outputs.commits }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: range
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Include intermediate commits in a fast-forward push, not the private
+          # work-in-progress history behind a merge's second parent.
+          if [[ "$BEFORE" =~ ^0+$ ]] || ! git merge-base --is-ancestor "$BEFORE" "$GITHUB_SHA"; then
+            commits=$(jq -cn --arg head "$GITHUB_SHA" '[$head]')
+          else
+            commits=$(git rev-list --first-parent --reverse "$BEFORE..$GITHUB_SHA" | jq -R . | jq -cs .)
+          fi
+          echo "commits=$commits" >> "$GITHUB_OUTPUT"
+
+  preview:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: preview-commits
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        commit: ${{ fromJSON(needs.preview-commits.outputs.commits) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/preview-release.yml
+    with:
+      commit: ${{ matrix.commit }}
+    secrets:
+      TENCENT_PREVIEW_SSH_KEY: ${{ secrets.TENCENT_PREVIEW_SSH_KEY }}

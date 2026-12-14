@@ -125,6 +125,11 @@ public sealed record CredentialSummaryDto
 public sealed record UpdatePreferencesDto
 {
     public bool AutoCheckOnStartup { get; init; } = true;
+    public bool PreviewEnabled { get; init; }
+    public DateTimeOffset? StableReturnAfterUtc { get; init; }
+    public string? StableInstallTarget { get; init; }
+    public DateTimeOffset? PreviewPublishedAtUtc { get; init; }
+    public long PreviewReleaseId { get; init; }
     public DateTimeOffset? LastCheckedAtUtc { get; init; }
     public string? SkippedVersion { get; init; }
 }
@@ -132,6 +137,7 @@ public sealed record UpdatePreferencesDto
 public sealed record UpdatePreferencesPatchDto
 {
     public bool? AutoCheckOnStartup { get; init; }
+    public bool? PreviewEnabled { get; init; }
     public DateTimeOffset? LastCheckedAtUtc { get; init; }
     public string? SkippedVersion { get; init; }
     public bool? ClearSkippedVersion { get; init; }

@@ -1,0 +1,121 @@
+name: Publish Windows preview
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        type: string
+        required: true
+    secrets:
+      TENCENT_PREVIEW_SSH_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-intermediate:
+    # The push head already passed these checks in the calling CI workflow.
+    if: inputs.commit != github.sha
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+      - name: Check the exact intermediate commit
+        env:
+          FILER_RUN_NFSV3_INTEGRATION: "1"
+          FILER_RUN_NFSV41_INTEGRATION: "1"
+          FILER_NFS_SERVER: 127.0.0.1
+          FILER_NFS_PORTMAP_PORT: "111"
+          FILER_NFS_EXPORT: /export
+          FILER_NFS_EXPORT_SECONDARY: /export2
+          FILER_NFS_UID: "0"
+          FILER_NFS_GID: "0"
+        run: |
+          (cd frontend && npm ci && npm run lint && npm test && npm run build)
+          dotnet build Filer.sln -c Release
+          test -f backend/src/Filer.Desktop/bin/Release/net8.0-windows/dist/index.html
+          dotnet test Filer.sln -c Release --no-build --filter "Category!=Integration"
+          docker compose -f compose.integration.yml up --build --detach --wait --wait-timeout 90
+          dotnet test backend/tests/Filer.Host.Tests/Filer.Host.Tests.csproj -c Release --no-build --filter "Category=Integration"
+      - if: always()
+        run: docker compose -f compose.integration.yml down --volumes --remove-orphans
+
+  preview-build:
+    needs: verify-intermediate
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      (inputs.commit == github.sha || needs.verify-intermediate.result == 'success')
+    uses: ./.github/workflows/windows-package.yml
+    with:
+      preview-commit: ${{ inputs.commit }}
+
+  preview-publish:
+    if: >-
+      !cancelled() && needs.preview-build.result == 'success' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: preview-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-preview-${{ inputs.commit }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: filer-windows-release-${{ needs.preview-build.outputs.version }}
+          path: release-assets
+      - name: Publish commit-bound prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preview-build.outputs.tag }}
+          PREVIEW_COMMIT: ${{ inputs.commit }}
+        run: python3 scripts/preview_release.py publish "$TAG" "$PREVIEW_COMMIT" release-assets
+
+  preview-mirror:
+    if: >-
+      !cancelled() && needs.preview-publish.result == 'success' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [preview-build, preview-publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Sync only published bytes to the dedicated preview receiver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preview-build.outputs.tag }}
+          PREVIEW_COMMIT: ${{ inputs.commit }}
+          PREVIEW_SSH_KEY: ${{ secrets.TENCENT_PREVIEW_SSH_KEY }}
+          PREVIEW_SSH_HOST: ${{ vars.TENCENT_PREVIEW_SSH_HOST }}
+          PREVIEW_KNOWN_HOSTS: ${{ vars.TENCENT_PREVIEW_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PREVIEW_SSH_KEY" ]]; then
+            echo "::warning::Preview receiver not configured; the stable mirror was not contacted."
+            exit 0
+          fi
+          [[ -n "$PREVIEW_KNOWN_HOSTS" && "$PREVIEW_SSH_HOST" =~ ^[a-z_][a-z0-9_-]*@[a-zA-Z0-9.-]+$ ]]
+          umask 077
+          key=$(mktemp)
+          hosts=$(mktemp)
+          trap 'rm -f "$key" "$hosts"' EXIT
+          printf '%s\n' "$PREVIEW_SSH_KEY" > "$key"
+          printf '%s\n' "$PREVIEW_KNOWN_HOSTS" > "$hosts"
+          unset PREVIEW_SSH_KEY
+          python3 scripts/preview_release.py bundle "$TAG" "$PREVIEW_COMMIT" |
+            ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$hosts" -i "$key" "$PREVIEW_SSH_HOST" receive-preview

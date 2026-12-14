@@ -49,6 +49,10 @@ $NormalizedTag = if ($Tag.StartsWith("v", [System.StringComparison]::OrdinalIgno
     "v$Tag"
 }
 
+if ($Prerelease -or $NormalizedTag -match '-release(\.|$)') {
+    throw "Preview builds cannot be sent to the stable mirror."
+}
+
 $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("filer-mirror-sync-" + [Guid]::NewGuid().ToString("N"))
 $StageAssetsDir = Join-Path $TempRoot "assets"
 New-Item -ItemType Directory -Path $StageAssetsDir -Force | Out-Null
@@ -81,7 +85,7 @@ try {
         if ([string]::IsNullOrWhiteSpace($metaPublishedAt) -and $ghRelease.publishedAt) {
             $metaPublishedAt = ([DateTimeOffset]$ghRelease.publishedAt).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         }
-        if ($ghRelease.isPrerelease) { $metaPrerelease = $true }
+        if ($ghRelease.isPrerelease) { throw "Prereleases cannot be sent to the stable mirror." }
 
         & gh release download $NormalizedTag @repoArgs --dir $StageAssetsDir --clobber
         if ($LASTEXITCODE -ne 0) {

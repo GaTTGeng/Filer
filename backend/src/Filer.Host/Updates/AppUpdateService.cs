@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Filer.Host.Config;
 using Filer.Host.Host;
+using Filer.Host.Transfer;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -18,7 +19,7 @@ namespace Filer.Host.Updates;
 /// SHA256SUMS.txt, and launches silent Inno Setup upgrades while preserving
 /// installation scope.
 /// </summary>
-public sealed class AppUpdateService : IDisposable
+public sealed partial class AppUpdateService : IDisposable
 {
     public const string DefaultRepositoryOwner = "GaTTGeng";
     public const string DefaultRepositoryName = "Filer";
@@ -70,7 +71,8 @@ public sealed class AppUpdateService : IDisposable
         HttpClient? httpClient = null,
         string? latestReleaseUrl = null,
         ILogger<AppUpdateService>? logger = null,
-        IReadOnlyList<string>? latestReleaseUrls = null)
+        IReadOnlyList<string>? latestReleaseUrls = null,
+        TransferManager? transfers = null)
     {
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _environment = environment ?? new DefaultUpdateEnvironment();
@@ -79,6 +81,12 @@ public sealed class AppUpdateService : IDisposable
         _latestReleaseUrls = ResolveEndpointUrls(latestReleaseUrl, latestReleaseUrls);
         _trustedReleasePagePrefixes = BuildTrustedReleasePagePrefixes(_latestReleaseUrls);
         _logger = logger ?? NullLogger<AppUpdateService>.Instance;
+        _transfers = transfers;
+        if (SemanticVersion.TryParse(_environment.CurrentVersion, out var running) && !running.IsPrerelease &&
+            _configStore.GetSnapshot().Updates.StableInstallTarget == running.ToString())
+        {
+            _configStore.ConfirmStableInstall(running.ToString());
+        }
     }
 
     public UpdateStatusSnapshot GetStatus()
@@ -105,12 +113,21 @@ public sealed class AppUpdateService : IDisposable
         CancellationToken cancellationToken = default)
     {
         var installation = _environment.DetectInstallation();
+        using var operation = BeginOperation(cancellationToken, out var channel);
+        cancellationToken = operation.Token;
         var currentVersionRaw = _environment.CurrentVersion;
         var checkedAt = DateTimeOffset.UtcNow;
 
         if (!SemanticVersion.TryParse(currentVersionRaw, out var currentVersion))
         {
             currentVersion = new SemanticVersion(0, 0, 0);
+        }
+
+        var preferences = _configStore.GetSnapshot().Updates;
+        if (preferences.PreviewEnabled || preferences.StableReturnAfterUtc is not null)
+        {
+            return await CheckChannelAsync(preferences, currentVersion, installation, includeSkipped,
+                channel, cancellationToken).ConfigureAwait(false);
         }
 
         string? lastError = null;
@@ -158,7 +175,7 @@ public sealed class AppUpdateService : IDisposable
                 }
             }
 
-            return StoreCheckResult(
+            return StoreCheckResult(channel,
                 new UpdateCheckResult
                 {
                     CurrentVersion = currentVersion.ToString(),
@@ -176,7 +193,7 @@ public sealed class AppUpdateService : IDisposable
         if (sawDraftOrPrerelease)
         {
             RecordLastChecked(checkedAt);
-            return StoreCheckResult(new UpdateCheckResult
+            return StoreCheckResult(channel, new UpdateCheckResult
             {
                 CurrentVersion = currentVersion.ToString(),
                 InstallKind = installation.InstallKind,
@@ -190,7 +207,7 @@ public sealed class AppUpdateService : IDisposable
             ? $"无法连接到更新服务器（已尝试国内端点与 GitHub Releases）：{lastError ?? "请检查网络连接后重试。"}"
             : (lastError ?? "无法连接到更新服务器，请检查网络连接后重试。");
 
-        return StoreCheckResult(new UpdateCheckResult
+        return StoreCheckResult(channel, new UpdateCheckResult
         {
             CurrentVersion = currentVersion.ToString(),
             InstallKind = installation.InstallKind,
@@ -205,6 +222,8 @@ public sealed class AppUpdateService : IDisposable
         string? expectedVersion = null,
         CancellationToken cancellationToken = default)
     {
+        using var operation = BeginOperation(cancellationToken, out var channel);
+        cancellationToken = operation.Token;
         await _downloadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -218,10 +237,13 @@ public sealed class AppUpdateService : IDisposable
             var release = checkResult.Release
                 ?? throw new InvalidOperationException(checkResult.Error ?? "未找到可用的更新版本信息。");
 
+            if (!checkResult.UpdateAvailable)
+            {
+                throw new InvalidOperationException("当前通道没有可用更新。");
+            }
+
             if (!string.IsNullOrWhiteSpace(expectedVersion) &&
-                SemanticVersion.TryParse(expectedVersion, out var reqVer) &&
-                SemanticVersion.TryParse(release.Version, out var relVer) &&
-                reqVer != relVer)
+                (!SemanticVersion.TryParse(expectedVersion, out var reqVer) || reqVer.ToString() != release.Version))
             {
                 throw new InvalidOperationException(
                     $"请求下载的版本（{expectedVersion}）与最新检测到的版本（{release.Version}）不一致，请先重新检查更新。");
@@ -235,6 +257,7 @@ public sealed class AppUpdateService : IDisposable
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             lock (_stateGate)
             {
+                RequireCurrentChannel(channel);
                 _activeDownloadCts = linkedCts;
             }
 
@@ -246,7 +269,7 @@ public sealed class AppUpdateService : IDisposable
             {
                 try
                 {
-                    return await DownloadAndVerifyReleaseAsync(release, cacheDir, ct).ConfigureAwait(false);
+                    return await DownloadAndVerifyReleaseAsync(release, cacheDir, channel, ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -280,7 +303,7 @@ public sealed class AppUpdateService : IDisposable
                             continue;
                         }
 
-                        EmitProgress(new UpdateDownloadProgressEvent
+                        EmitProgress(channel, new UpdateDownloadProgressEvent
                         {
                             Version = release.Version,
                             Phase = UpdateProgressPhases.Downloading,
@@ -297,14 +320,14 @@ public sealed class AppUpdateService : IDisposable
                                 currentVer,
                                 ct)
                             .ConfigureAwait(false);
-                        if (fallbackRelease is null)
+                        if (fallbackRelease is null || fallbackRelease.CommitSha != release.CommitSha)
                         {
                             continue;
                         }
 
                         try
                         {
-                            var downloadResult = await DownloadAndVerifyReleaseAsync(fallbackRelease, cacheDir, ct)
+                            var downloadResult = await DownloadAndVerifyReleaseAsync(fallbackRelease, cacheDir, channel, ct)
                                 .ConfigureAwait(false);
 
                             lock (_stateGate)
@@ -341,7 +364,7 @@ public sealed class AppUpdateService : IDisposable
             }
             catch (OperationCanceledException)
             {
-                EmitProgress(new UpdateDownloadProgressEvent
+                EmitProgress(channel, new UpdateDownloadProgressEvent
                 {
                     Version = release.Version,
                     Phase = UpdateProgressPhases.Cancelled,
@@ -356,7 +379,7 @@ public sealed class AppUpdateService : IDisposable
             {
                 if (_progress.Phase != UpdateProgressPhases.Error)
                 {
-                    EmitProgress(new UpdateDownloadProgressEvent
+                    EmitProgress(channel, new UpdateDownloadProgressEvent
                     {
                         Version = release.Version,
                         Phase = UpdateProgressPhases.Error,
@@ -413,6 +436,58 @@ public sealed class AppUpdateService : IDisposable
         string? expectedVersion = null,
         CancellationToken cancellationToken = default)
     {
+        using var operation = BeginOperation(cancellationToken, out var channel);
+        await _downloadLock.WaitAsync(operation.Token).ConfigureAwait(false);
+        try
+        {
+            lock (_stateGate)
+            {
+                RequireCurrentChannel(channel);
+                if (_installing)
+                {
+                    throw new InvalidOperationException("安装程序已启动。");
+                }
+                _activeDownloadCts = operation;
+            }
+
+            return await InstallWhenIdleAsync(expectedVersion, channel, operation.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            EmitProgress(channel, new UpdateDownloadProgressEvent
+            {
+                Version = expectedVersion ?? string.Empty,
+                Phase = UpdateProgressPhases.Cancelled,
+                Message = "已取消本次安装。",
+            });
+            throw;
+        }
+        catch (Exception ex)
+        {
+            if (GetStatus().Progress.Phase == UpdateProgressPhases.Waiting)
+            {
+                EmitProgress(channel, new UpdateDownloadProgressEvent
+                {
+                    Version = expectedVersion ?? string.Empty,
+                    Phase = UpdateProgressPhases.Error,
+                    Message = ex.Message,
+                });
+            }
+            throw;
+        }
+        finally
+        {
+            lock (_stateGate)
+            {
+                _activeDownloadCts = null;
+            }
+            _downloadLock.Release();
+        }
+    }
+
+    private async Task<UpdateInstallResult> InstallWhenIdleAsync(
+        string? expectedVersion, CancellationToken channel, CancellationToken cancellationToken)
+    {
         var installation = _environment.DetectInstallation();
         if (!string.Equals(installation.InstallKind, UpdateInstallKinds.Installed, StringComparison.Ordinal))
         {
@@ -435,42 +510,78 @@ public sealed class AppUpdateService : IDisposable
             !File.Exists(installerPath))
         {
             const string missingMessage = "尚未下载并校验安装包，请先下载更新。";
-            InvalidateCachedInstallerState(version ?? expectedVersion, missingMessage);
+            InvalidateCachedInstallerState(channel, version ?? expectedVersion, missingMessage);
             throw new InvalidOperationException(missingMessage);
         }
 
-        if (!string.IsNullOrWhiteSpace(expectedVersion) &&
-            !string.IsNullOrWhiteSpace(version) &&
-            SemanticVersion.TryParse(expectedVersion, out var reqVer) &&
-            SemanticVersion.TryParse(version, out var cachedVer) &&
-            reqVer != cachedVer)
+        if (version is null || (!string.IsNullOrWhiteSpace(expectedVersion) &&
+            (!SemanticVersion.TryParse(expectedVersion, out var reqVer) || reqVer.ToString() != version)))
         {
             throw new InvalidOperationException(
                 $"已下载的安装包版本（v{version}）与请求安装的版本（v{expectedVersion}）不一致。");
         }
 
-        // Defense-in-depth: re-verify SHA256 right before executing the installer.
-        var currentSha256 = await Sha256SumsParser.ComputeFileSha256Async(installerPath, cancellationToken).ConfigureAwait(false);
-        if (!string.Equals(currentSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+        if (_transfers is not null && !_transfers.TryBeginUpdate())
         {
-            TryDeleteFile(installerPath);
-            const string tamperedMessage = "安装前二次 SHA256 校验失败，安装包可能已被篡改，已中止安装。";
-            InvalidateCachedInstallerState(version ?? expectedVersion, tamperedMessage);
-            throw new InvalidOperationException(tamperedMessage);
+            EmitProgress(channel, new UpdateDownloadProgressEvent
+            {
+                Version = version,
+                Phase = UpdateProgressPhases.Waiting,
+                Percent = 100,
+                Sha256Verified = true,
+                Message = "正在等待文件传输完成，随后将自动安装并重启。",
+            });
+            do
+            {
+                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+            }
+            while (!_transfers.TryBeginUpdate());
         }
 
-        var isMachineScope = string.Equals(installation.InstallScope, UpdateInstallScopes.Machine, StringComparison.Ordinal);
-        var arguments = BuildInnoSetupSilentArguments(installation.InstallDirectory, isMachineScope);
+        try
+        {
+            // Re-check the bytes *after* any wait and keep channel changes atomic with handoff.
+            var currentSha256 = await Sha256SumsParser.ComputeFileSha256Async(installerPath, cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.Equals(currentSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDeleteFile(installerPath);
+                const string tamperedMessage = "安装前二次 SHA256 校验失败，安装包可能已被篡改，已中止安装。";
+                InvalidateCachedInstallerState(channel, version, tamperedMessage);
+                throw new InvalidOperationException(tamperedMessage);
+            }
 
-        _logger.LogInformation(
-            "Launching silent installer {InstallerPath} for version v{Version} (Scope={Scope}).",
-            installerPath,
-            version ?? "unknown",
-            installation.InstallScope);
+            var isMachineScope = installation.InstallScope == UpdateInstallScopes.Machine;
+            var arguments = BuildInnoSetupSilentArguments(installation.InstallDirectory, isMachineScope);
+            lock (_stateGate)
+            {
+                RequireCurrentChannel(channel);
+                cancellationToken.ThrowIfCancellationRequested();
+                var prefs = _configStore.GetSnapshot().Updates;
+                var release = _lastCheck?.Release;
+                if (_lastCheck?.UpdateAvailable != true || release is null || release.Version != version ||
+                    prefs.PreviewEnabled != (release.CommitSha is not null) ||
+                    (prefs.StableReturnAfterUtc is { } cutoff &&
+                        (release.PublishedAtUtc is null || release.PublishedAtUtc <= cutoff)))
+                {
+                    throw new InvalidOperationException("更新已失效，请重新检查当前通道。");
+                }
 
-        _environment.LaunchInstaller(installerPath, arguments, requireElevation: isMachineScope);
+                if (prefs.PreviewEnabled || prefs.StableReturnAfterUtc is not null)
+                {
+                    _configStore.RecordChannelInstall(version, release.PublishedAtUtc, release.ReleaseId);
+                }
+                _environment.LaunchInstaller(installerPath, arguments, requireElevation: isMachineScope);
+                _installing = true;
+            }
+        }
+        catch
+        {
+            _transfers?.AbortUpdate();
+            throw;
+        }
 
-        EmitProgress(new UpdateDownloadProgressEvent
+        EmitProgress(channel, new UpdateDownloadProgressEvent
         {
             Version = version ?? string.Empty,
             Phase = UpdateProgressPhases.Installing,
@@ -522,11 +633,21 @@ public sealed class AppUpdateService : IDisposable
         SemanticVersion currentVersion,
         CancellationToken cancellationToken)
     {
+        var isPreview = targetVersion.IsPrerelease;
+        if (isPreview && fallbackEndpointUrl != DefaultGitHubLatestReleaseUrl)
+        {
+            fallbackEndpointUrl = PreviewEndpoint(fallbackEndpointUrl);
+        }
+
         foreach (var candidateUrl in BuildTagReleaseCandidateUrls(fallbackEndpointUrl, targetTagName, targetVersion))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var probe = await ProbeEndpointReleaseAsync(candidateUrl, currentVersion, cancellationToken)
+            if (isPreview && candidateUrl == DefaultGitHubLatestReleaseUrl)
+            {
+                continue; // Never consult the stable latest endpoint for a preview fallback.
+            }
+            var probe = await ProbeEndpointReleaseAsync(candidateUrl, currentVersion, cancellationToken, isPreview)
                 .ConfigureAwait(false);
             if (probe.Release is not null &&
                 probe.ParsedVersion == targetVersion &&
@@ -594,7 +715,9 @@ public sealed class AppUpdateService : IDisposable
     private async Task<EndpointProbeResult> ProbeEndpointReleaseAsync(
         string endpointUrl,
         SemanticVersion currentVersion,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool preview = false,
+        DateTimeOffset? stableCutoff = null)
     {
         if (!IsHttpsUri(endpointUrl, out var reqUri))
         {
@@ -638,6 +761,27 @@ public sealed class AppUpdateService : IDisposable
             }
 
             await using var stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
+            if (preview || stableCutoff.HasValue)
+            {
+                if (response.RequestMessage?.RequestUri is { } final && final != reqUri)
+                {
+                    return EndpointProbeResult.Failed("已拒绝通道元数据重定向。");
+                }
+
+                using var json = await JsonDocument.ParseAsync(stream, cancellationToken: timeoutCts.Token)
+                    .ConfigureAwait(false);
+                if (stableCutoff is { } cutoff)
+                {
+                    var first = SelectFirstStable(json.RootElement, cutoff, currentVersion);
+                    return first with
+                    {
+                        HasNextPage = response.Headers.TryGetValues("Link", out var links) &&
+                            links.Any(value => value.Contains("rel=\"next\"", StringComparison.Ordinal)),
+                    };
+                }
+                return SelectPreview(json.RootElement, reqUri);
+            }
+
             var releaseDto = await JsonSerializer
                 .DeserializeAsync<GitHubReleaseDto>(stream, GitHubJsonOptions, timeoutCts.Token)
                 .ConfigureAwait(false);
@@ -656,6 +800,11 @@ public sealed class AppUpdateService : IDisposable
             if (!SemanticVersion.TryParse(releaseDto.TagName, out var latestVersion))
             {
                 return EndpointProbeResult.Failed($"最新 Release 标签「{releaseDto.TagName}」不是有效的语义化版本号。");
+            }
+
+            if (latestVersion.IsPrerelease)
+            {
+                return EndpointProbeResult.DraftOrPrerelease();
             }
 
             var releaseInfo = BuildReleaseInfo(releaseDto, latestVersion);
@@ -679,6 +828,7 @@ public sealed class AppUpdateService : IDisposable
     private async Task<UpdateDownloadResult> DownloadAndVerifyReleaseAsync(
         UpdateReleaseInfo release,
         string cacheDir,
+        CancellationToken channel,
         CancellationToken ct)
     {
         var asset = release.InstallerAsset
@@ -696,7 +846,7 @@ public sealed class AppUpdateService : IDisposable
         try
         {
             // 1. Download and parse SHA256SUMS.txt first so we never execute unverified binaries.
-            EmitProgress(new UpdateDownloadProgressEvent
+            EmitProgress(channel, new UpdateDownloadProgressEvent
             {
                 Version = release.Version,
                 Phase = UpdateProgressPhases.Downloading,
@@ -717,7 +867,7 @@ public sealed class AppUpdateService : IDisposable
             // 2. If already cached locally and matches expected SHA256, reuse it directly.
             if (File.Exists(finalPath))
             {
-                EmitProgress(new UpdateDownloadProgressEvent
+                EmitProgress(channel, new UpdateDownloadProgressEvent
                 {
                     Version = release.Version,
                     Phase = UpdateProgressPhases.Verifying,
@@ -731,7 +881,7 @@ public sealed class AppUpdateService : IDisposable
                 if (string.Equals(existingHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
                 {
                     var existingSize = new FileInfo(finalPath).Length;
-                    MarkVerified(release.Version, finalPath, expectedSha256, existingSize);
+                    MarkVerified(channel, ct, release.Version, finalPath, expectedSha256, existingSize);
                     return new UpdateDownloadResult
                     {
                         Version = release.Version,
@@ -790,7 +940,7 @@ public sealed class AppUpdateService : IDisposable
                             ? Math.Min(100, Math.Round((double)bytesReceived / totalBytes.Value * 100, 1))
                             : 0;
 
-                        EmitProgress(new UpdateDownloadProgressEvent
+                        EmitProgress(channel, new UpdateDownloadProgressEvent
                         {
                             Version = release.Version,
                             Phase = UpdateProgressPhases.Downloading,
@@ -806,7 +956,7 @@ public sealed class AppUpdateService : IDisposable
             }
 
             // 4. Verify SHA256 digest before promoting .part file.
-            EmitProgress(new UpdateDownloadProgressEvent
+            EmitProgress(channel, new UpdateDownloadProgressEvent
             {
                 Version = release.Version,
                 Phase = UpdateProgressPhases.Verifying,
@@ -828,7 +978,7 @@ public sealed class AppUpdateService : IDisposable
                     expectedSha256,
                     actualSha256);
 
-                EmitProgress(new UpdateDownloadProgressEvent
+                EmitProgress(channel, new UpdateDownloadProgressEvent
                 {
                     Version = release.Version,
                     Phase = UpdateProgressPhases.Error,
@@ -843,7 +993,7 @@ public sealed class AppUpdateService : IDisposable
             }
 
             File.Move(partPath, finalPath, overwrite: true);
-            MarkVerified(release.Version, finalPath, actualSha256, bytesReceived);
+            MarkVerified(channel, ct, release.Version, finalPath, actualSha256, bytesReceived);
 
             return new UpdateDownloadResult
             {
@@ -1009,10 +1159,11 @@ public sealed class AppUpdateService : IDisposable
         }
     }
 
-    private UpdateCheckResult StoreCheckResult(UpdateCheckResult result, string? endpointUrl = null)
+    private UpdateCheckResult StoreCheckResult(CancellationToken channel, UpdateCheckResult result, string? endpointUrl = null)
     {
         lock (_stateGate)
         {
+            RequireCurrentChannel(channel);
             _lastCheck = result;
             _lastCheckEndpointUrl = endpointUrl;
         }
@@ -1035,10 +1186,12 @@ public sealed class AppUpdateService : IDisposable
         }
     }
 
-    private void MarkVerified(string version, string filePath, string sha256, long sizeBytes)
+    private void MarkVerified(CancellationToken channel, CancellationToken ct, string version, string filePath, string sha256, long sizeBytes)
     {
         lock (_stateGate)
         {
+            RequireCurrentChannel(channel);
+            ct.ThrowIfCancellationRequested();
             _verifiedInstallerVersion = version;
             _verifiedInstallerPath = filePath;
             _verifiedInstallerSha256 = sha256;
@@ -1048,7 +1201,7 @@ public sealed class AppUpdateService : IDisposable
             }
         }
 
-        EmitProgress(new UpdateDownloadProgressEvent
+        EmitProgress(channel, new UpdateDownloadProgressEvent
         {
             Version = version,
             Phase = UpdateProgressPhases.Ready,
@@ -1061,10 +1214,11 @@ public sealed class AppUpdateService : IDisposable
         });
     }
 
-    private void InvalidateCachedInstallerState(string? version, string errorMessage)
+    private void InvalidateCachedInstallerState(CancellationToken channel, string? version, string errorMessage)
     {
         lock (_stateGate)
         {
+            RequireCurrentChannel(channel);
             _verifiedInstallerPath = null;
             _verifiedInstallerSha256 = null;
             _verifiedInstallerVersion = null;
@@ -1074,7 +1228,7 @@ public sealed class AppUpdateService : IDisposable
             }
         }
 
-        EmitProgress(new UpdateDownloadProgressEvent
+        EmitProgress(channel, new UpdateDownloadProgressEvent
         {
             Version = version ?? string.Empty,
             Phase = UpdateProgressPhases.Error,
@@ -1087,10 +1241,14 @@ public sealed class AppUpdateService : IDisposable
         });
     }
 
-    private void EmitProgress(UpdateDownloadProgressEvent progress)
+    private void EmitProgress(CancellationToken channel, UpdateDownloadProgressEvent progress)
     {
         lock (_stateGate)
         {
+            if (_disposed || channel != _channelLifetime.Token)
+            {
+                return;
+            }
             _progress = progress;
         }
 
@@ -1135,6 +1293,8 @@ public sealed class AppUpdateService : IDisposable
             ReleaseNotes = dto.Body ?? string.Empty,
             HtmlUrl = string.IsNullOrWhiteSpace(dto.HtmlUrl) ? DefaultReleasesPageUrl : dto.HtmlUrl.Trim(),
             PublishedAtUtc = dto.PublishedAt,
+            ReleaseId = dto.Id,
+            CommitSha = dto.Prerelease ? dto.TargetCommitish : null,
             InstallerAsset = installerAsset,
             PortableAsset = portableAsset,
             ChecksumsAsset = checksumsAsset,
@@ -1223,8 +1383,9 @@ public sealed class AppUpdateService : IDisposable
         }
 
         _disposed = true;
-        CancelDownload();
-        _downloadLock.Dispose();
+        _channelLifetime.Cancel();
+        _channelLifetime.Dispose();
+        // Active operations release the semaphore in their finally blocks.
         if (_ownsHttpClient)
         {
             _httpClient.Dispose();
@@ -1237,6 +1398,8 @@ public sealed class AppUpdateService : IDisposable
         bool IsDraftOrPrerelease,
         string? Error)
     {
+        public bool HasNextPage { get; init; }
+
         public static EndpointProbeResult Succeeded(UpdateReleaseInfo release, SemanticVersion version) =>
             new(release, version, false, null);
 
@@ -1251,6 +1414,12 @@ public sealed class AppUpdateService : IDisposable
 
     private sealed class GitHubReleaseDto
     {
+        [JsonPropertyName("id")]
+        public long Id { get; set; }
+
+        [JsonPropertyName("target_commitish")]
+        public string? TargetCommitish { get; set; }
+
         [JsonPropertyName("tag_name")]
         public string? TagName { get; set; }
 

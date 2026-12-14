@@ -1,0 +1,176 @@
+name: Package Windows
+
+on:
+  workflow_call:
+    inputs:
+      preview-commit:
+        type: string
+        default: ""
+      version:
+        type: string
+        default: "1.0.0"
+    outputs:
+      version:
+        value: ${{ jobs.build-windows.outputs.version }}
+      tag:
+        value: ${{ jobs.build-windows.outputs.tag }}
+
+permissions:
+  contents: read
+
+env:
+  CONFIGURATION: Release
+
+jobs:
+  build-windows:
+    name: Build Windows installer and portable package (win-x64)
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.preview-commit || github.sha }}
+          persist-credentials: false
+
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        env:
+          DRY_RUN_VERSION: ${{ inputs.version }}
+          PREVIEW_COMMIT: ${{ inputs.preview-commit }}
+        run: |
+          if ($env:PREVIEW_COMMIT) {
+            if ($env:GITHUB_EVENT_NAME -ne "push" -or $env:GITHUB_REF -ne "refs/heads/main" -or
+                $env:PREVIEW_COMMIT -notmatch '^[0-9a-f]{40}$' -or (git rev-parse HEAD) -ne $env:PREVIEW_COMMIT) {
+              throw "Invalid preview commit"
+            }
+            $props = [xml](Get-Content backend/Directory.Build.props -Raw)
+            $base = $props.Project.PropertyGroup.Version
+            if ($base -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version in Directory.Build.props" }
+            $ver = "${base}-release.g$($env:PREVIEW_COMMIT.Substring(0, 12))"
+            $tag = "v$ver"
+          } elseif ($env:GITHUB_REF.StartsWith("refs/tags/")) {
+            $tag = $env:GITHUB_REF_NAME
+            $ver = $tag.TrimStart("v", "V")
+          } else {
+            $ver = $env:DRY_RUN_VERSION.TrimStart("v", "V")
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.0" }
+            $tag = "v$ver"
+          }
+          if ($ver -notmatch '^[a-zA-Z0-9.][a-zA-Z0-9.+-]*$') { throw "Invalid release version" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved Tag=$tag Version=$ver"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Stage built-in OpenList WebDAV gateway (win-x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{ "User-Agent" = "Filer-Release-Builder"; "Accept" = "application/vnd.github+json" }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/OpenListTeam/OpenList/releases/latest" -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -eq "openlist-windows-amd64.zip" } | Select-Object -First 1
+          if (-not $asset) {
+            throw "openlist-windows-amd64.zip not found in OpenList latest release."
+          }
+
+          $gatewayDir = Join-Path $PWD "artifacts\gateway"
+          New-Item -ItemType Directory -Path $gatewayDir -Force | Out-Null
+          $zipPath = Join-Path $gatewayDir "openlist-windows-amd64.zip"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers $headers
+
+          if ($asset.digest -and $asset.digest.StartsWith("sha256:")) {
+            $expected = $asset.digest.Substring(7).ToLowerInvariant()
+            $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              throw "OpenList SHA256 mismatch: expected $expected, got $actual"
+            }
+            Write-Host "Verified OpenList $($release.tag_name) SHA256 OK."
+          }
+
+          Expand-Archive -Path $zipPath -DestinationPath $gatewayDir -Force
+          Remove-Item -Path $zipPath -Force
+          if (-not (Test-Path (Join-Path $gatewayDir "openlist.exe"))) {
+            throw "openlist.exe not found after extracting OpenList archive."
+          }
+
+      - name: Build Windows release artifacts
+        shell: pwsh
+        run: |
+          pwsh -File scripts/build-release.ps1 `
+            -Version "${{ steps.version.outputs.version }}" `
+            -Configuration "${{ env.CONFIGURATION }}" `
+            -Runtime "win-x64"
+
+      - name: Verify release artifacts and checksums
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          $releaseDir = "artifacts/release"
+          $setupExe = Join-Path $releaseDir "Filer-$ver-win-x64-setup.exe"
+          $portableZip = Join-Path $releaseDir "Filer-$ver-win-x64-portable.zip"
+          $sumsFile = Join-Path $releaseDir "SHA256SUMS.txt"
+
+          foreach ($path in @($setupExe, $portableZip, $sumsFile)) {
+            if (-not (Test-Path $path)) {
+              throw "Missing release artifact: $path"
+            }
+          }
+
+          # Verify SHA256SUMS.txt matches produced files
+          foreach ($line in (Get-Content $sumsFile)) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line -split "\s+", 2
+            $expected = $parts[0].ToLowerInvariant()
+            $fileName = $parts[1].Trim()
+            $actual = (Get-FileHash -Path (Join-Path $releaseDir $fileName) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              throw "SHA256 mismatch for ${fileName}: expected $expected, got $actual"
+            }
+            Write-Host "Verified SHA256 OK: $fileName"
+          }
+
+          # Verify portable zip contains Filer.Desktop.exe and dist/index.html
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $portableZip))
+          try {
+            $entries = $zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
+            if (-not ($entries | Where-Object { $_ -like "*/Filer.Desktop.exe" })) {
+              throw "Portable ZIP is missing Filer.Desktop.exe"
+            }
+            if (-not ($entries | Where-Object { $_ -like "*/dist/index.html" })) {
+              throw "Portable ZIP is missing dist/index.html"
+            }
+            Write-Host "Verified portable ZIP contents ($($entries.Count) files)."
+          } finally {
+            $zip.Dispose()
+          }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: filer-windows-release-${{ steps.version.outputs.version }}
+          path: artifacts/release/*
+          if-no-files-found: error
+          overwrite: true
