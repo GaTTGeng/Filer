@@ -120,12 +120,43 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
         return layout.IsSupportedBase() ? layout : null;
     }
 
+    internal bool HasMachineUpdater
+    {
+        get
+        {
+            try
+            {
+                return !IsRecovery(Environment.GetCommandLineArgs()) &&
+                    MachineUpdateProtocol.IsManagedRoot(_installDirectory) &&
+                    TryDetectScopeFromRegistry(_installDirectory) == UpdateInstallScopes.Machine &&
+                    new RestartLayout(_installDirectory).IsSupportedBase();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {
+                return false;
+            }
+        }
+    }
+
+    internal async Task<MachineUpdateReply> MachineStatusAsync(bool preview, CancellationToken ct)
+    {
+        try { return await new MachineUpdateClient().CallAsync(new("status", Channel: preview ? "preview" : "stable"), ct: ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception) { return new("unavailable"); }
+    }
+
     public string? ManualUpdateReason(string version, string? installerPath = null)
     {
         try
         {
             if (DetectInstallation().InstallScope == UpdateInstallScopes.Machine)
-                return "系统级安装需要管理员确认。下载并校验后，请从资源管理器打开安装包，选择“所有用户”覆盖原目录。";
+            {
+                if (HasMachineUpdater && _windowController is IRestartUpdateHost &&
+                    RestartLayout.ValidVersion(version) &&
+                    (installerPath is null || SupportsPackage(installerPath, version)))
+                    return null;
+                return "当前系统安装未启用签名更新服务。请使用可信的安装包，按原范围手动更新。";
+            }
             if (_windowController is not IRestartUpdateHost || SupportedLayout() is null)
                 return "仅非管理员运行的新版当前用户安装支持重启更新；请下载安装包，按原安装范围手动更新。";
             if (!RestartLayout.ValidVersion(version) ||
@@ -156,7 +187,7 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
     {
         if (ManualUpdateReason(version, installerPath) is { } reason)
             throw new InvalidOperationException(reason);
-        var transaction = new RestartTransaction(new RestartLayout(_installDirectory), installerPath, version);
+        var transaction = new RestartTransaction(new RestartLayout(_installDirectory), installerPath, version, machine: HasMachineUpdater);
         try
         {
             ((IRestartUpdateHost)_windowController!).PrepareRestart(transaction);
@@ -173,9 +204,23 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
     public void ConfirmStartup()
     {
         if (!IsTrial) return;
-        var layout = SupportedLayout();
-        if (layout is null || !layout.Confirm(_runningDirectory, _currentVersion, _trial))
-            throw new InvalidOperationException("更新未能确认，原安装仍可使用。");
+        if (HasMachineUpdater)
+        {
+            var machineLayout = new RestartLayout(_installDirectory);
+            var slot = machineLayout.PendingSlot;
+            if (slot is null || slot.Id != _trial || slot.Version != _currentVersion ||
+                !string.Equals(machineLayout.SlotDirectory(slot),
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(_runningDirectory)), StringComparison.OrdinalIgnoreCase) ||
+                new MachineUpdateClient().CallAsync(new("confirm", _currentVersion, slot.Id))
+                    .GetAwaiter().GetResult().Result != "confirmed")
+                throw new InvalidOperationException("系统级更新未能确认，原安装仍可使用。");
+        }
+        else
+        {
+            var layout = SupportedLayout();
+            if (layout is null || !layout.Confirm(_runningDirectory, _currentVersion, _trial))
+                throw new InvalidOperationException("更新未能确认，原安装仍可使用。");
+        }
         _trial = null;
         Environment.SetEnvironmentVariable(RestartLayout.TrialVariable, null);
     }
@@ -186,7 +231,8 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
                 _installDirectory, StringComparison.OrdinalIgnoreCase)) return false;
         try
         {
-            if (SupportedLayout()?.ActiveExecutable() is not { } entry) return false;
+            var layout = HasMachineUpdater ? new RestartLayout(_installDirectory) : SupportedLayout();
+            if (layout?.ActiveExecutable() is not { } entry) return false;
             var start = RestartTransaction.StartInfo(entry);
             foreach (var arg in args) start.ArgumentList.Add(arg);
             using var child = Process.Start(start);

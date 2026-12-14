@@ -5,6 +5,7 @@ import argparse
 from contextlib import closing
 from datetime import datetime
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,8 @@ RECEIVERS = {'stable': '/usr/local/bin/filer-mirror-receive.py', 'preview': '/op
 BASE = 'https://124.222.25.118:8443/filer/updates'
 VERSION = r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
 SUMS = 'SHA256SUMS.txt'
+MACHINE_KEY = Path('/opt/filer-r2/machine-update-public.pem')
+MAX_MACHINE_BYTES = 32 * 1024
 
 
 def require(ok, message):
@@ -54,13 +57,14 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def download(client, channel, tag, sha256, size, part, stream_errors=()):
+def download(client, channel, tag, sha256, size, part, stream_errors=(), *, signed=False):
     """Botocore retries requests. Resume interrupted response bodies from the last written byte."""
     for attempt in range(5):
         start = part.stat().st_size if part.exists() else 0
         if start >= size:
             break
-        reply = client.get_object(Bucket='filer-' + channel, Key=f'bundles/{tag}/{sha256}.tar',
+        key = f'machine/{tag}/{sha256}.json' if signed else f'bundles/{tag}/{sha256}.tar'
+        reply = client.get_object(Bucket='filer-' + channel, Key=key,
                                   Range=f'bytes={start}-')
         with closing(reply['Body']) as body:
             require(reply['ContentRange'] == f'bytes {start}-{size-1}/{size}' and
@@ -194,6 +198,78 @@ def publish(channel, bundle, meta, assets):
     return 'published'
 
 
+def promote_machine(channel, tag, raw):
+    # The systemd entry point runs under Python -I. Load only this root-installed
+    # sibling, never a module supplied by the working directory or the download.
+    spec = importlib.util.spec_from_file_location('r2_machine', Path(__file__).with_name('r2_machine.py'))
+    machine = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(machine)
+    require(not MACHINE_KEY.is_symlink() and MACHINE_KEY.stat().st_size <= 4096, 'Invalid provisioned key')
+    public_key = MACHINE_KEY.read_bytes()
+    m = machine.verify(raw, channel, public_key)
+    require('v' + m['version'] == tag, 'Wrong machine release tag')
+    root = ROOTS[channel]
+    destination = root / 'machine'
+    latest = destination / 'latest.json'
+    require(not destination.is_symlink() and not latest.is_symlink(), 'Unexpected machine feed symlink')
+    if latest.exists():
+        require(latest.is_file() and latest.stat().st_size <= MAX_MACHINE_BYTES, 'Invalid machine feed')
+        old = latest.read_bytes()
+        previous = machine.verify(old, channel, public_key, previous=True)
+        if old == raw:
+            return 'already published'
+        if m['sequence'] < previous['sequence']:
+            return 'superseded'
+        require(m['sequence'] > previous['sequence'], 'Conflicting machine sequence')
+        require(machine.version_base(m['version']) >= machine.version_base(previous['version']),
+                'Machine version rollback')
+        if m['version'] == previous['version']:
+            require(m['sha256'] == previous['sha256'] and m['size'] == previous['size'],
+                    'Conflicting immutable machine installer')
+
+    # An ordinary release event can still be in flight. Missing indexes/bytes are
+    # retryable (FileNotFoundError); a newer published release wins over a late event.
+    releases = root / 'releases'
+    stable = channel == 'stable'
+    tag_file = releases / 'tags' / (tag + '.json' if stable else tag)
+    current_file = releases / ('latest.json' if stable else 'latest')
+    record = json.loads(tag_file.read_bytes())
+    current = json.loads(current_file.read_bytes())
+    require(record['tag_name'] == tag, 'Incorrect mirrored tag')
+    if current['tag_name'] != tag:
+        if order(channel, current) > order(channel, record):
+            return 'superseded'
+        raise FileNotFoundError('Ordinary mirror publication is not yet current')
+    require(order(channel, current) == order(channel, record), 'Inconsistent mirror release order')
+    directory = releases / 'download' / tag
+    installer = directory / m['installer']
+    require(not directory.is_symlink() and not installer.is_symlink(), 'Unexpected installer symlink')
+    require(installer.stat().st_size == m['size'] and installer.is_file() and digest(installer) == m['sha256'],
+            'Mirrored installer does not match authorization')
+    # Do not expose partial or detached halves. The per-channel flock in main
+    # serializes index changes for both kinds of R2 event.
+    if not destination.exists():
+        destination.mkdir()
+        destination.chmod(0o755)
+    fd, tmp = tempfile.mkstemp(prefix='.authorization-', dir=destination)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(raw)
+            out.flush()
+            os.fchmod(out.fileno(), 0o644)
+            os.fsync(out.fileno())
+        require(json.loads(current_file.read_bytes())['tag_name'] == tag, 'Mirror advanced during publication')
+        os.replace(tmp, latest)
+        dir_fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return 'published'
+
+
 def load_r2_credentials():
     creds = {k: os.environ.get(k, '') for k in ('R2_ACCOUNT_ID', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY')}
     if not all(creds.values()) and (cred_dir := os.environ.get('CREDENTIALS_DIRECTORY')):
@@ -227,16 +303,20 @@ def stream_error_types():
     return (IncompleteReadError, ReadTimeoutError, ResponseStreamingError)
 
 
-def pull_one(client, state, channel, tag, sha256, size, stream_errors=()):
+def pull_one(client, state, channel, tag, sha256, size, stream_errors=(), *, signed=False):
     check_tag(channel, tag)
     require(re.fullmatch('[a-f0-9]{64}', sha256) and 0 < size <= 3 * 1024**3, 'Invalid digest or size')
-    part = state / f'{channel}-{sha256}.part'
+    if signed:
+        require(size <= MAX_MACHINE_BYTES, 'Oversized machine envelope')
+    part = state / f'{channel}-{"machine-" if signed else ""}{sha256}.part'
     try:
-        download(client, channel, tag, sha256, size, part, stream_errors)
+        download(client, channel, tag, sha256, size, part, stream_errors, signed=signed)
     except ValueError:
         part.unlink(missing_ok=True)
         raise
     try:
+        if signed:
+            return promote_machine(channel, tag, part.read_bytes())
         meta, assets = verify_bundle(part, channel, tag)
         return publish(channel, part, meta, assets)
     finally:
@@ -273,39 +353,46 @@ def drain(channel, queue_dir, state, client_factory=make_client, errors_factory=
             if (not isinstance(event, dict) or event.get('channel') != channel or
                     type(event.get('size')) is not int or type(event.get('timestamp')) is not int):
                 continue
+            signed = event.get('kind') == 'machine'
+            fields = {'channel', 'tag', 'timestamp', 'size', 'sha256'}
+            if event.keys() != (fields | {'kind'} if signed else fields):
+                continue
             tag, sha256, size = event['tag'], event['sha256'], event['size']
+            if signed and size > MAX_MACHINE_BYTES:
+                continue
             check_tag(channel, tag)
             require(re.fullmatch('[a-f0-9]{64}', sha256) and 0 < size <= 3 * 1024**3, 'Invalid event')
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        key = f'{tag}:{sha256}'
+        key = ('machine:' if signed else '') + f'{tag}:{sha256}'
         prev = handled.get(key)
         if prev and (prev.get('status') in ('published', 'already published', 'superseded', 'rejected')
                      or prev.get('attempts', 0) >= 8):
             continue
-        pending.append((event['timestamp'], entry.name, key, tag, sha256, size))
+        pending.append((event['timestamp'], entry.name, key, tag, sha256, size, signed))
     if not pending:
         return 0
     pending.sort()
     client = client_factory()
     stream_errors = errors_factory()
     failed = False
-    for _, _, key, tag, sha256, size in pending:
+    for _, _, key, tag, sha256, size, signed in pending:
+        label = f'{channel} {"machine " if signed else ""}{tag}'
         attempts = handled.get(key, {}).get('attempts', 0) + 1
         try:
-            result = pull_one(client, state, channel, tag, sha256, size, stream_errors)
+            result = pull_one(client, state, channel, tag, sha256, size, stream_errors, signed=signed)
             handled[key] = {'status': result, 'attempts': attempts, 'updated': int(time.time())}
             save_handled(handled_path, handled)
-            print(f'{channel} {tag}: {result}')
+            print(f'{label}: {result}')
         except ValueError as err:
             handled[key] = {'status': 'rejected', 'attempts': attempts, 'updated': int(time.time())}
             save_handled(handled_path, handled)
-            print(f'{channel} {tag}: rejected ({err})')
+            print(f'{label}: rejected ({err})')
             failed = True
         except Exception as err:
             handled[key] = {'status': 'retry', 'attempts': attempts, 'updated': int(time.time())}
             save_handled(handled_path, handled)
-            print(f'{channel} {tag}: transient failure #{attempts} ({type(err).__name__}: {err})')
+            print(f'{label}: transient failure #{attempts} ({type(err).__name__}: {err})')
             failed = True
     return 1 if failed else 0
 

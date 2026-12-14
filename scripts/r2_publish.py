@@ -15,6 +15,7 @@ import tempfile
 import time
 
 import preview_release as preview
+import r2_machine as machine
 from preview_release import require
 
 
@@ -100,6 +101,21 @@ def build(channel, tag, commit, path):
                 require(asset['digest'] == 'sha256:' + digest, 'GitHub asset digest mismatch')
 
 
+def build_machine(channel, tag, path):
+    raw = machine.canonical(dict(manifest=os.environ['FILER_MACHINE_MANIFEST'],
+                                 signature=os.environ['FILER_MACHINE_SIGNATURE']))
+    m = machine.verify(raw, channel, os.environ['FILER_MACHINE_PUBLIC_KEY_PEM'].encode('ascii'))
+    require(tag == 'v' + m['version'], 'Authorization does not match release tag')
+    release, _ = published(channel, tag, None)
+    if channel == 'preview':
+        ref = json.loads(preview.gh('api', f"repos/{os.environ['GITHUB_REPOSITORY']}/git/ref/tags/{tag}"))
+        require(ref['object']['sha'] == release['target_commitish'], 'Wrong preview tag commit')
+    installer = next(a for a in release['assets'] if a['name'] == m['installer'])
+    require(installer['size'] == m['size'] and installer.get('digest') == 'sha256:' + m['sha256'],
+            'Signed installer does not match the published GitHub asset')
+    path.write_bytes(raw)
+
+
 def client():
     import boto3
     from botocore.config import Config
@@ -114,15 +130,18 @@ def client():
                                       retries={'mode': 'standard', 'total_max_attempts': 5}))
 
 
-def upload(s3, channel, tag, path):
+def upload(s3, channel, tag, path, *, signed=False):
     with path.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     size = path.stat().st_size
     bucket = 'filer-' + channel
-    key = f'bundles/{tag}/{digest}.tar'
+    key = f'machine/{tag}/{digest}.json' if signed else f'bundles/{tag}/{digest}.tar'
     s3.upload_file(str(path), bucket, key)
     require(s3.head_object(Bucket=bucket, Key=key)['ContentLength'] == size, 'R2 size mismatch')
-    return dict(channel=channel, tag=tag, sha256=digest, size=size)
+    event = dict(channel=channel, tag=tag, sha256=digest, size=size)
+    if signed:
+        event['kind'] = 'machine'
+    return event
 
 
 def notify(event, context, secret):
@@ -151,7 +170,10 @@ def main():
     parser.add_argument('tag')
     parser.add_argument('commit', nargs='?')
     parser.add_argument('--upload-only', action='store_true', help='Stage without notifying Tencent')
+    parser.add_argument('--machine', action='store_true', help='Promote public signed metadata only')
     args = parser.parse_args()
+    if args.machine and args.commit:
+        parser.error('Machine promotion uses the exact signed version, not a commit argument')
     if not args.upload_only:
         secret = os.environ['R2_NOTIFY_KEY'].encode()
         require(secret, 'Missing notification secret')
@@ -159,8 +181,11 @@ def main():
         context.load_verify_locations(cadata=os.environ['MIRROR_CA_PEM'])
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'bundle.tar'
-        build(args.channel, args.tag, args.commit, path)
-        event = upload(client(), args.channel, args.tag, path)
+        if args.machine:
+            build_machine(args.channel, args.tag, path)
+        else:
+            build(args.channel, args.tag, args.commit, path)
+        event = upload(client(), args.channel, args.tag, path, signed=args.machine)
     if not args.upload_only:
         notify(event, context, secret)
     print(json.dumps(dict(event, timestamp=int(time.time())), separators=(',', ':')))

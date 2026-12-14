@@ -1,0 +1,66 @@
+name: Promote Signed Machine Update
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Signed release channel
+        type: choice
+        options: [preview, stable]
+        required: true
+      tag:
+        description: Exact published tag (including the leading v)
+        type: string
+        required: true
+      manifest:
+        description: Base64 of machine-update.json (public, unmodified)
+        type: string
+        required: true
+      signature:
+        description: Base64 of machine-update.sig (public detached signature)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    concurrency:
+      group: filer-machine-${{ inputs.channel }}
+      cancel-in-progress: false
+    env:
+      CHANNEL: ${{ inputs.channel }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      FILER_MACHINE_MANIFEST: ${{ inputs.manifest }}
+      FILER_MACHINE_SIGNATURE: ${{ inputs.signature }}
+      FILER_MACHINE_PUBLIC_KEY_PEM: ${{ vars.FILER_MACHINE_PUBLIC_KEY_PEM }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require the signed R2 lane (no SSH fallback)
+        env:
+          R2_ENABLED: ${{ vars.FILER_R2_ENABLED }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$R2_ENABLED" == 'true' && -n "$FILER_MACHINE_PUBLIC_KEY_PEM" ]]
+          [[ "$CHANNEL" == stable || "$CHANNEL" == preview ]]
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-release\.g[a-f0-9]{12})?$ ]]
+          python3 -m pip install boto3==1.40.76
+      - name: Verify and send public authorization to the selected R2 channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          MIRROR_CA_PEM: ${{ vars.MIRROR_CA_PEM }}
+          R2_ACCESS_KEY_ID: ${{ secrets[format('R2_{0}_ACCESS_KEY_ID', inputs.channel == 'stable' && 'STABLE' || 'PREVIEW')] }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets[format('R2_{0}_SECRET_ACCESS_KEY', inputs.channel == 'stable' && 'STABLE' || 'PREVIEW')] }}
+          R2_NOTIFY_KEY: ${{ secrets[format('R2_{0}_NOTIFY_KEY', inputs.channel == 'stable' && 'STABLE' || 'PREVIEW')] }}
+        shell: bash
+        run: python3 scripts/r2_publish.py "$CHANNEL" "$RELEASE_TAG" --machine

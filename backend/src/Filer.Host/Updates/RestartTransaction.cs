@@ -12,13 +12,20 @@ public sealed class RestartTransaction : IDisposable
 {
     private readonly RestartLayout _layout;
     private readonly RestartLayout.Slot _slot;
-    private readonly FileStream _lease;
+    private readonly FileStream? _lease;
+    private readonly string? _machineVersion;
     private readonly FileStream _package;
 
-    internal RestartTransaction(RestartLayout layout, string package, string version)
+    internal RestartTransaction(RestartLayout layout, string package, string version, bool machine = false)
     {
         _layout = layout;
         _package = File.Open(package, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (machine)
+        {
+            _machineVersion = version;
+            _slot = null!;
+            return;
+        }
         try
         {
             _lease = layout.Begin(version, out _slot);
@@ -34,7 +41,53 @@ public sealed class RestartTransaction : IDisposable
     // transfers and releasing the ordinary application mutex. No process is killed.
     public void CompleteShutdown()
     {
-        Run(Stage, Launch);
+        if (_machineVersion is { } version) RunMachine(version);
+        else Run(Stage, Launch);
+    }
+
+    private void RunMachine(string version) => RunMachine(version,
+        () => new MachineUpdateClient().CallAsync(new("prepare", version), _package).GetAwaiter().GetResult(),
+        LaunchMachineTrial, start =>
+        {
+            using var recovery = Start(start);
+            return recovery is not null;
+        });
+
+    internal void RunMachine(string version, Func<MachineUpdateReply> prepare,
+        Func<ProcessStartInfo, RestartLayout.Slot, bool> launch, Func<ProcessStartInfo, bool> recover)
+    {
+        try
+        {
+            var response = prepare();
+            var slot = _layout.PendingSlot;
+            if (response.Result != "staged" || slot is null || response.Slot != slot.Id ||
+                response.Version != version || slot.Version != version || _layout.Resolve(slot) is not { } executable)
+                throw new InvalidDataException("系统级更新未获授权或未能完成准备。");
+            // The desktop starts its trial as the current user. The broker never launches a desktop.
+            var start = StartInfo(executable);
+            start.Environment.Remove("FILER_UI_MODE");
+            start.Environment.Remove("FILER_DEV_SERVER_URL");
+            start.Environment.Remove("FILER_DIST_DIR");
+            start.Environment[RestartLayout.TrialVariable] = slot.Id;
+            start.ArgumentList.Add("--prod");
+            if (!launch(start, slot)) throw new IOException("新版本未确认就绪，保留原版本。");
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or OperationCanceledException or TimeoutException or
+            UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
+        {
+            // Active never changes until a healthy candidate confirms this exact slot.
+            if (!recover(StartInfo(_layout.Bootstrap)))
+                throw new InvalidOperationException("更新未完成，请从原快捷方式打开 Filer。", ex);
+        }
+    }
+
+    private bool LaunchMachineTrial(ProcessStartInfo start, RestartLayout.Slot slot)
+    {
+        using var trial = Start(start);
+        if (trial is null) return false;
+        while (_layout.IsPending(slot))
+            if (trial.WaitForExit(200)) return !_layout.IsPending(slot);
+        return true;
     }
 
     // A false step result is only returned after its process has exited or was never started.
@@ -134,6 +187,6 @@ public sealed class RestartTransaction : IDisposable
     public void Dispose()
     {
         _package.Dispose();
-        _lease.Dispose();
+        _lease?.Dispose();
     }
 }

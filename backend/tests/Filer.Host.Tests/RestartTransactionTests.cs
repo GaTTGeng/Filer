@@ -107,6 +107,27 @@ public sealed class RestartTransactionTests : IDisposable
     }
 
     [Theory]
+    [InlineData("not-authorized")]
+    [InlineData("failed")]
+    [InlineData("staged-without-slot")]
+    [InlineData("invalid-frame")]
+    public void RejectedMachineStageReopensBootstrapAndPreservesTheActiveVersion(string rejection)
+    {
+        var previous = Activate("1.4.0");
+        using var transaction = new RestartTransaction(_layout, _package, "1.4.1", machine: true);
+        var recovered = new List<string>();
+        var launchAttempts = 0;
+        transaction.RunMachine("1.4.1",
+            () => rejection == "invalid-frame" ? throw new InvalidDataException("Bad stage reply.") :
+                new MachineUpdateReply(rejection == "staged-without-slot" ? "staged" : rejection),
+            (_, _) => { launchAttempts++; return false; },
+            start => { recovered.Add(start.FileName); return true; });
+        Assert.Equal(new[] { _layout.Bootstrap }, recovered);
+        Assert.Equal(0, launchAttempts);
+        Assert.Equal(previous, _layout.ActiveExecutable());
+    }
+
+    [Theory]
     [InlineData("setup")]
     [InlineData("missing")]
     [InlineData("wrong-version")]

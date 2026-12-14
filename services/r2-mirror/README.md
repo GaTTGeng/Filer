@@ -23,3 +23,9 @@ GitHub Actions 将已发布的正式版与预览版校验并打包为确定性 U
 ## 回滚
 
 将仓库变量 `FILER_R2_ENABLED` 设为 `false` 即可切回原 SSH 直传；如需停用腾讯云端接收，移除 Nginx `filer-r2-notify.conf` 引用并 reload，再停用 `filer-r2-notify.service` 与两组 `filer-r2-pull-*` 单元，不影响现有下载和反馈服务。
+
+## 1.4.0 起的独立 Windows 签名通道
+
+普通镜像保持三件套不变，不需要签名密钥。仅在维护者离线签名后，手动触发 `promote-machine-update.yml` 才能发送单独的 `kind=machine` 事件。事件经同一通道的 HMAC 认证；接收端还须用独立预置的公钥验签并重新核对本地安装包。通知成功不等于签名索引已发布。
+
+部署时同时更新 `r2_notify.py`、`r2_pull.py` 和 `r2_machine.py`，启用两个只读 Nginx 路由；私钥始终离线。完整步骤、预览验收和回滚见 [签名发布手册](../../docs/windows-machine-update-trust.md)。

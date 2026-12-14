@@ -81,6 +81,13 @@ public sealed partial class AppUpdateService : IDisposable
         _trustedReleasePagePrefixes = BuildTrustedReleasePagePrefixes(_latestReleaseUrls);
         _logger = logger ?? NullLogger<AppUpdateService>.Instance;
         _transfers = transfers;
+        if (_environment is DefaultUpdateEnvironment { HasMachineUpdater: true } &&
+            SemanticVersion.TryParse(_environment.CurrentVersion, out var installed))
+        {
+            var pendingStable = _configStore.GetSnapshot().Updates.StableReturnAfterUtc is not null;
+            if (!pendingStable && _configStore.GetSnapshot().Updates.PreviewEnabled != installed.IsPrerelease)
+                _configStore.UpdateUpdatePreferences(new() { PreviewEnabled = installed.IsPrerelease });
+        }
         if (!_environment.IsTrial) ConfirmStableInstall();
     }
 
@@ -135,10 +142,33 @@ public sealed partial class AppUpdateService : IDisposable
         }
 
         var preferences = _configStore.GetSnapshot().Updates;
+        string? machineCandidate = null;
+        if (_environment is DefaultUpdateEnvironment { HasMachineUpdater: true } machine)
+        {
+            var signed = await machine.MachineStatusAsync(preferences.PreviewEnabled, cancellationToken).ConfigureAwait(false);
+            if (signed.Result != "ready" || signed.Version is null)
+            {
+                return StoreCheckResult(channel, new UpdateCheckResult
+                {
+                    CurrentVersion = currentVersion.ToString(),
+                    InstallKind = installation.InstallKind,
+                    InstallScope = installation.InstallScope,
+                    CheckedAtUtc = checkedAt,
+                    Error = signed.Result switch
+                    {
+                        "unenrolled" => "首装版本尚未从签名源完成登记，请先同步当前版本的签名清单。",
+                        "ready" => null,
+                        _ => "暂时无法连接系统级签名更新服务。",
+                    },
+                });
+            }
+            machineCandidate = signed.Version;
+        }
         if (preferences.PreviewEnabled || preferences.StableReturnAfterUtc is not null)
         {
-            return await CheckChannelAsync(preferences, currentVersion, installation, includeSkipped,
-                channel, cancellationToken).ConfigureAwait(false);
+            var result = await CheckChannelAsync(preferences, currentVersion, installation, includeSkipped,
+                channel, cancellationToken, machineCandidate).ConfigureAwait(false);
+            return result;
         }
 
         string? lastError = null;
@@ -148,8 +178,10 @@ public sealed partial class AppUpdateService : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var probe = await ProbeEndpointReleaseAsync(endpointUrl, currentVersion, cancellationToken)
-                .ConfigureAwait(false);
+            var probe = machineCandidate is null
+                ? await ProbeEndpointReleaseAsync(endpointUrl, currentVersion, cancellationToken).ConfigureAwait(false)
+                : await ProbeMachineReleaseAsync(endpointUrl, machineCandidate, currentVersion, cancellationToken)
+                    .ConfigureAwait(false);
 
             if (probe.IsDraftOrPrerelease)
             {
@@ -685,6 +717,23 @@ public sealed partial class AppUpdateService : IDisposable
         return target;
     }
 
+    internal async Task<EndpointProbeResult> ProbeMachineReleaseAsync(
+        string latestEndpointUrl, string authorizedVersion, SemanticVersion currentVersion,
+        CancellationToken cancellationToken)
+    {
+        if (!RestartLayout.ValidVersion(authorizedVersion) ||
+            !SemanticVersion.TryParse(authorizedVersion, out var version) || version.ToString() != authorizedVersion)
+            return EndpointProbeResult.Failed("签名更新版本不正确。");
+
+        // The ordinary latest release can already be newer than the independently signed feed.
+        var tag = $"v{authorizedVersion}";
+        var release = await ResolveFallbackReleaseAsync(latestEndpointUrl, tag, version, currentVersion,
+            cancellationToken).ConfigureAwait(false);
+        return release is not null && release.TagName == tag
+            ? EndpointProbeResult.Succeeded(release, version)
+            : EndpointProbeResult.Failed("暂时找不到已签名版本的发布资产。");
+    }
+
     private async Task<UpdateReleaseInfo?> ResolveFallbackReleaseAsync(
         string fallbackEndpointUrl,
         string targetTagName,
@@ -776,7 +825,8 @@ public sealed partial class AppUpdateService : IDisposable
         SemanticVersion currentVersion,
         CancellationToken cancellationToken,
         bool preview = false,
-        DateTimeOffset? stableCutoff = null)
+        DateTimeOffset? stableCutoff = null,
+        string? authorizedVersion = null)
     {
         if (!IsHttpsUri(endpointUrl, out var reqUri))
         {
@@ -831,7 +881,7 @@ public sealed partial class AppUpdateService : IDisposable
                     .ConfigureAwait(false);
                 if (stableCutoff is { } cutoff)
                 {
-                    var first = SelectFirstStable(json.RootElement, cutoff, currentVersion);
+                    var first = SelectFirstStable(json.RootElement, cutoff, currentVersion, authorizedVersion);
                     return first with
                     {
                         HasNextPage = response.Headers.TryGetValues("Link", out var links) &&
@@ -1487,7 +1537,7 @@ public sealed partial class AppUpdateService : IDisposable
         }
     }
 
-    private readonly record struct EndpointProbeResult(
+    internal readonly record struct EndpointProbeResult(
         UpdateReleaseInfo? Release,
         SemanticVersion ParsedVersion,
         bool IsDraftOrPrerelease,

@@ -119,10 +119,12 @@ def create_server(host, port, secrets, queue_root, clock=time.time, per_minute=3
                 body = json.loads(raw.decode('utf-8'))
             except (UnicodeDecodeError, ValueError):
                 return self.finish_json(400)
-            if not isinstance(body, dict) or body.keys() != REQUIRED_KEYS:
+            signed = isinstance(body, dict) and body.get('kind') == 'machine'
+            fields = REQUIRED_KEYS | {'kind'} if signed else REQUIRED_KEYS
+            if not isinstance(body, dict) or body.keys() != fields:
                 return self.finish_json(400)
             channel = body.get('channel')
-            if channel not in secrets:
+            if not isinstance(channel, str) or channel not in secrets:
                 return self.finish_json(400)
             expected = hmac.new(secrets[channel], raw, hashlib.sha256).hexdigest()
             if not hmac.compare_digest(sig, expected):
@@ -131,11 +133,14 @@ def create_server(host, port, secrets, queue_root, clock=time.time, per_minute=3
             if type(timestamp) is not int or abs(int(clock()) - timestamp) > MAX_SKEW:
                 return self.finish_json(401)
             tag, sha256, size = body['tag'], body['sha256'], body['size']
+            limit = 32 * 1024 if signed else MAX_BUNDLE_BYTES
             if (not isinstance(tag, str) or len(tag) > 64 or not TAG_RE[channel].fullmatch(tag) or
                     not isinstance(sha256, str) or not HEX64.fullmatch(sha256) or
-                    type(size) is not int or not (0 < size <= MAX_BUNDLE_BYTES)):
+                    type(size) is not int or not (0 < size <= limit)):
                 return self.finish_json(400)
             event = {'channel': channel, 'tag': tag, 'sha256': sha256, 'size': size, 'timestamp': timestamp}
+            if signed:
+                event['kind'] = 'machine'
             try:
                 with lock:
                     enqueue(queue_root, event)

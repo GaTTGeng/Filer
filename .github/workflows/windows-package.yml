@@ -117,11 +117,18 @@ jobs:
 
       - name: Build Windows release artifacts
         shell: pwsh
+        env:
+          FILER_MACHINE_PUBLIC_KEY_PEM: ${{ vars.FILER_MACHINE_PUBLIC_KEY_PEM }}
+          FILER_PACKAGE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          pwsh -File scripts/build-release.ps1 `
-            -Version "${{ steps.version.outputs.version }}" `
-            -Configuration "${{ env.CONFIGURATION }}" `
-            -Runtime "win-x64"
+          $baseVersion = [version](($env:FILER_PACKAGE_VERSION -split '[-+]', 2)[0])
+          $parameters = @{
+            Version = $env:FILER_PACKAGE_VERSION
+            Configuration = $env:CONFIGURATION
+            Runtime = "win-x64"
+            RequireMachineUpdater = $baseVersion -ge [version]"1.4.0"
+          }
+          & scripts/build-release.ps1 @parameters
 
       - name: Verify release artifacts and checksums
         shell: pwsh
