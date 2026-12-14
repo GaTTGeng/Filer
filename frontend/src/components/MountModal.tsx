@@ -19,112 +19,10 @@ import {
   WebDavPreset,
 } from '../types';
 import { DriveLetterSelect } from './DriveControls';
+import { createCloudPresets } from '../data/cloudPresets';
 import { filerApi } from '../services/filerApi';
 
-const FALLBACK_PRESETS: WebDavPreset[] = [
-  {
-    id: 'jianguoyun',
-    name: '坚果云',
-    badge: '官方直连',
-    description: '登录坚果云账号后直接连接云盘',
-    defaultDisplayName: '坚果云',
-    defaultEndpoint: 'https://dav.jianguoyun.com/dav',
-    endpointPlaceholder: 'https://dav.jianguoyun.com/dav',
-    requiresEndpointConfiguration: false,
-    usesBuiltInGateway: false,
-    defaultRoot: '/',
-    defaultLoginUrl: 'https://www.jianguoyun.com/d/login',
-    supportsWebLogin: true,
-    preferredAuthMode: 'web_login',
-    captureCookieNames: ['session'],
-    captureTokenKeys: ['token'],
-  },
-  {
-    id: 'baidu',
-    name: '百度网盘',
-    badge: '账号登录',
-    description: '登录百度网盘账号后自动挂载',
-    defaultDisplayName: '百度网盘',
-    defaultEndpoint: '',
-    endpointPlaceholder: '',
-    requiresEndpointConfiguration: false,
-    usesBuiltInGateway: true,
-    defaultRoot: '/',
-    defaultLoginUrl: '',
-    supportsWebLogin: true,
-    preferredAuthMode: 'builtin_gateway',
-    captureCookieNames: [],
-    captureTokenKeys: [],
-  },
-  {
-    id: 'aliyun',
-    name: '阿里云盘',
-    badge: '账号登录',
-    description: '登录阿里云盘账号后自动挂载',
-    defaultDisplayName: '阿里云盘',
-    defaultEndpoint: '',
-    endpointPlaceholder: '',
-    requiresEndpointConfiguration: false,
-    usesBuiltInGateway: true,
-    defaultRoot: '/',
-    defaultLoginUrl: '',
-    supportsWebLogin: true,
-    preferredAuthMode: 'builtin_gateway',
-    captureCookieNames: [],
-    captureTokenKeys: [],
-  },
-  {
-    id: 'onedrive',
-    name: 'OneDrive',
-    badge: '账号登录',
-    description: '登录OneDrive账号后自动挂载',
-    defaultDisplayName: 'OneDrive',
-    defaultEndpoint: '',
-    endpointPlaceholder: '',
-    requiresEndpointConfiguration: false,
-    usesBuiltInGateway: true,
-    defaultRoot: '/',
-    defaultLoginUrl: '',
-    supportsWebLogin: true,
-    preferredAuthMode: 'builtin_gateway',
-    captureCookieNames: [],
-    captureTokenKeys: [],
-  },
-  {
-    id: 'nextcloud',
-    name: 'Nextcloud',
-    badge: '私有云',
-    description: '填写 Nextcloud WebDAV 地址后，登录账号并连接',
-    defaultDisplayName: 'Nextcloud',
-    defaultEndpoint: '',
-    endpointPlaceholder: 'https://cloud.example.com/remote.php/dav/files/username',
-    requiresEndpointConfiguration: true,
-    usesBuiltInGateway: false,
-    defaultRoot: '/',
-    defaultLoginUrl: '',
-    supportsWebLogin: true,
-    preferredAuthMode: 'web_login',
-    captureCookieNames: ['nc_token'],
-    captureTokenKeys: ['token'],
-  },
-  {
-    id: 'webdav',
-    name: 'WebDAV',
-    badge: '自定义',
-    description: '连接任意 WebDAV 网盘或 NAS',
-    defaultDisplayName: 'WebDAV 云盘',
-    defaultEndpoint: '',
-    endpointPlaceholder: 'https://dav.example.com/dav',
-    requiresEndpointConfiguration: true,
-    usesBuiltInGateway: false,
-    defaultRoot: '/',
-    defaultLoginUrl: '',
-    supportsWebLogin: true,
-    preferredAuthMode: 'web_login',
-    captureCookieNames: [],
-    captureTokenKeys: ['token'],
-  },
-];
+const FALLBACK_PRESETS = createCloudPresets();
 
 interface MountModalProps {
   open: boolean;
@@ -340,7 +238,7 @@ const MountForm: React.FC<MountModalProps> = ({
   };
 
   const handleManagedSignIn = async () => {
-    if (!onSignInCloud) return;
+    if (!onSignInCloud || selectedPreset.unavailableReason) return;
     setWebLoggingIn(true);
     setCloudError(null);
     setCloudStatusMessage(null);
@@ -616,6 +514,11 @@ const MountForm: React.FC<MountModalProps> = ({
                     <p className="text-[12px] text-neutral-500 dark:text-neutral-400 mt-0.5">
                       {selectedPreset.description}
                     </p>
+                    {selectedPreset.unavailableReason && (
+                      <p role="status" className="text-[12px] text-amber-700 dark:text-amber-400 mt-1">
+                        {selectedPreset.unavailableReason}
+                      </p>
+                    )}
                   </div>
                   {capturedCredentialKey && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 shrink-0">
@@ -628,7 +531,7 @@ const MountForm: React.FC<MountModalProps> = ({
                 {usesBuiltInGateway ? (
                   <button
                     type="submit"
-                    disabled={isBusy || !onSignInCloud}
+                    disabled={isBusy || !onSignInCloud || Boolean(selectedPreset.unavailableReason)}
                     className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-[8px] text-[13px] font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {webLoggingIn ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}

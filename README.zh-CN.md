@@ -37,6 +37,14 @@
 - 拖到「桌面」「文稿」「下载」可移动项目，按住 `Ctrl` 拖动则复制。「废纸篓」只接收支持回收的本地项目，不会改为永久删除。
 - 右键项目可收藏或取消收藏，右键空白处可刷新。在「最近使用」中右键移除单条记录，或在顶部清空记录，均不删除文件。
 
+### 通过内置网关挂载 Google Drive
+
+Google Drive 位于云盘选择器的第一格。已保存的坚果云挂载和凭据不变，新连接仍可使用自定义 WebDAV。在已配置的 Windows 桌面端选择 **Google Drive**，在系统浏览器中授权读写云端硬盘中的全部文件。额外的 `openid` 权限仅用于确认重新登录的是原账号，不请求邮箱或个人资料权限。Filer 使用 PKCE 和临时本机回调向 Google 交换一次性授权码。只有本机 OpenList 的 [GoogleDrive 驱动](https://github.com/OpenListTeam/OpenList/tree/v4.2.10/drivers/google_drive)调用 Drive API v3，并在本机刷新访问令牌，不经过 OpenList 公共授权中转服务。
+
+- **部署前提：** 该入口默认禁用。发行方需在 Google Cloud 正式项目中启用 Drive API、配置[桌面 OAuth 客户端](https://developers.google.com/identity/protocols/oauth2/native-app)，并满足 Google 的 [Drive 受限权限要求](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)。通过审核后，由发行方在受保护的 `%LOCALAPPDATA%\Filer\google-drive.production.json` 部署包含 `installed.client_id` 和 `installed.client_secret` 的桌面客户端 JSON，并将顶层布尔字段 `verifiedProduction` 设为 true。这是部署方的声明，不能替代 Google 审核。切勿提交或分享此文件。
+- **本机存储：** OpenList 将包括刷新令牌在内的驱动配置保存在 `%LOCALAPPDATA%\Filer\gateway\data\data.db`。Filer 在添加授权前检查 Windows 私有访问权限和本机 SQLite 配置。**Filer 不加密这个数据库**，当前 Windows 用户、管理员和 SYSTEM 仍可读取，请保护个人目录及备份。Windows DPAPI 保护 Filer 中的网关管理员凭据和账号指纹，不保护 OpenList 数据库。
+- **重新连接：** 重启后，已保存的挂载通过网关自动重连。启动或读取目录失败时，若网关明确返回 `invalid_grant`，Filer 会提示**重新登录**；其他错误可重试。仅在点击后才打开浏览器，请使用原 Google 账号。若要使用其他账号，请新建挂载。原位更新凭据保留存储 ID 和根目录，Filer 会复核配置并尝试读取目录。OpenList 的更新不是原子操作，验证失败时会尝试恢复原凭据；若无法确认恢复结果，请先检查连接。移除本机挂载不会撤销 Google 授权。
+
 ### v1.0 之后的后续规划
 
 - Windows 盘符的完整读写支持（[#19](https://github.com/GaTTGeng/Filer/issues/19)）。[只读映射实验版](docs/nfs-drive.md)需另装 Dokany 2.x。在只读 NFSv3 挂载弹窗或侧边栏选择盘符，仅当前会话有效。

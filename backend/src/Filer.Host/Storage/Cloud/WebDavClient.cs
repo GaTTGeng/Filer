@@ -90,9 +90,12 @@ internal sealed class WebDavClient : IDisposable
         }
         else
         {
+            // Managed files stay behind the loopback gateway, including downloads.
+            var managed = credentials.PresetId == "builtin-gateway";
             var handler = new SocketsHttpHandler
             {
-                AllowAutoRedirect = true,
+                AllowAutoRedirect = !managed,
+                UseProxy = !managed,
                 UseCookies = false,
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
                 ConnectTimeout = DefaultConnectTimeout,

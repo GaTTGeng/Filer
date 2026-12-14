@@ -38,25 +38,39 @@ public sealed class NoOpWebLoginBroker : IWebLoginBroker
 /// </summary>
 public static class WebDavPresetCatalog
 {
+    // Older clients can still resolve Jianguoyun without adding a seventh picker entry.
+    private static readonly WebDavPresetDto Jianguoyun = new()
+    {
+        Id = "jianguoyun",
+        Name = "坚果云",
+        Badge = "官方直连",
+        Description = "登录坚果云账号后直接连接云盘",
+        DefaultDisplayName = "坚果云",
+        DefaultEndpoint = "https://dav.jianguoyun.com/dav",
+        EndpointPlaceholder = "https://dav.jianguoyun.com/dav",
+        RequiresEndpointConfiguration = false,
+        UsesBuiltInGateway = false,
+        DefaultRoot = StoragePath.Root,
+        DefaultLoginUrl = "https://www.jianguoyun.com/d/login",
+        SupportsWebLogin = true,
+        PreferredAuthMode = "web_login",
+        CaptureCookieNames = ["session", "nutstore_session"],
+        CaptureTokenKeys = ["token", "access_token"],
+    };
+
     public static IReadOnlyList<WebDavPresetDto> All { get; } =
     [
         new()
         {
-            Id = "jianguoyun",
-            Name = "坚果云",
-            Badge = "官方直连",
-            Description = "登录坚果云账号后直接连接云盘",
-            DefaultDisplayName = "坚果云",
-            DefaultEndpoint = "https://dav.jianguoyun.com/dav",
-            EndpointPlaceholder = "https://dav.jianguoyun.com/dav",
-            RequiresEndpointConfiguration = false,
-            UsesBuiltInGateway = false,
-            DefaultRoot = StoragePath.Root,
-            DefaultLoginUrl = "https://www.jianguoyun.com/d/login",
-            SupportsWebLogin = true,
-            PreferredAuthMode = "web_login",
-            CaptureCookieNames = ["session", "nutstore_session"],
-            CaptureTokenKeys = ["token", "access_token"],
+            Id = GoogleDriveAuthorization.PresetId,
+            UnavailableReason = GoogleDriveAuthorization.Unavailable,
+            Name = "Google Drive",
+            Badge = "内置网关",
+            Description = "在系统浏览器中授权访问所有云端硬盘文件。内置 OpenList 网关会在本机保存授权并自动续期。",
+            DefaultDisplayName = "Google Drive",
+            EndpointPlaceholder = string.Empty,
+            UsesBuiltInGateway = true,
+            PreferredAuthMode = "builtin_gateway",
         },
         new()
         {
@@ -157,6 +171,9 @@ public static class WebDavPresetCatalog
             return null;
         }
 
-        return All.FirstOrDefault(p => string.Equals(p.Id, id.Trim(), StringComparison.OrdinalIgnoreCase));
+        var key = id.Trim();
+        return string.Equals(key, Jianguoyun.Id, StringComparison.OrdinalIgnoreCase)
+            ? Jianguoyun
+            : All.FirstOrDefault(p => string.Equals(p.Id, key, StringComparison.OrdinalIgnoreCase));
     }
 }

@@ -44,8 +44,7 @@ public sealed record CloudProviderDescriptorDto
 
 /// <summary>
 /// Curated WebDAV preset shown in the Cloud mount picker so users can select a service
-/// (e.g., AList/OpenList for Baidu/Aliyun/OneDrive, Jianguoyun, Nextcloud, NAS, Custom)
-/// and launch one-click in-app web login to capture cookies/tokens automatically.
+/// and use either managed gateway authorization or direct WebDAV login.
 /// </summary>
 public sealed record WebDavPresetDto
 {
@@ -60,6 +59,7 @@ public sealed record WebDavPresetDto
     public string DefaultRoot { get; init; } = StoragePath.Root;
     public string DefaultLoginUrl { get; init; } = string.Empty;
     public bool UsesBuiltInGateway { get; init; }
+    public string? UnavailableReason { get; init; }
     public bool SupportsWebLogin { get; init; } = true;
     public string PreferredAuthMode { get; init; } = "web_login";
     public IReadOnlyList<string> CaptureCookieNames { get; init; } = Array.Empty<string>();

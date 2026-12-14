@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Added an opt-in Google Drive mount through the local OpenList gateway, with system-browser consent, local token refresh, and in-place sign-in for an invalid grant. The first preset replaces Jianguoyun in the picker without changing existing Jianguoyun mounts or credentials.
+
 ## [1.2.0] - 2026-12-11
 
 ### Added

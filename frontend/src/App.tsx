@@ -39,6 +39,7 @@ import { compareFiles } from './utils/fileSort';
 import { InspectorPanel } from './components/InspectorPanel';
 import { QuickLookModal } from './components/QuickLookModal';
 import { MountModal } from './components/MountModal';
+import { GoogleDriveRecovery, useGoogleDriveRecovery } from './components/GoogleDriveRecovery';
 import { ContextMenu } from './components/ContextMenu';
 import { TransferPopover } from './components/TransferPopover';
 import { PathStatusBar } from './components/PathStatusBar';
@@ -312,6 +313,7 @@ export const App: React.FC = () => {
   const recentsRevisionRef = useRef<number>(0);
   const savedNfsMountsRef = useRef<SavedNfsMount[]>([]);
   const savedCloudMountsRef = useRef<SavedCloudMount[]>([]);
+  const { driveIssue, checkDrive, clearDrive } = useGoogleDriveRecovery();
   const pendingAutoMountIdsRef = useRef<Set<string>>(new Set());
   const reconnectingVolumeIdsRef = useRef<Set<string>>(new Set());
   const nfsConnectionStatesRef = useRef<Map<string, VolumeConnectionState>>(new Map());
@@ -981,6 +983,7 @@ export const App: React.FC = () => {
                     await filerApi.cloud.reconnect(saved.volumeId);
                   } catch {
                     failedCount++;
+                    checkDrive(saved.volumeId, false);
                   } finally {
                     pendingAutoMountIdsRef.current.delete(saved.volumeId);
                   }
@@ -992,7 +995,7 @@ export const App: React.FC = () => {
 
               await syncAllVolumes(false);
               if (failedCount > 0) {
-                showToast(`${failedCount} 个已保存的 NFS 共享暂不可达，可在侧边栏手动重新挂载`);
+                showToast(`${failedCount} 个已保存的挂载暂不可达，可在侧边栏手动重新挂载`);
               }
             })();
           }
@@ -1009,7 +1012,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [resolvePersistedIndexes, showToast]
+    [resolvePersistedIndexes, showToast, checkDrive]
   );
 
   // Persist UI preferences whenever they change after initial hydration.
@@ -1511,6 +1514,7 @@ export const App: React.FC = () => {
 
           if (folderRequestGenerationRef.current.get(folderKey) === folderRequestGen) {
             mergeDirectoryListing(currentTarget.address, listing.entries, includeHidden);
+            clearDrive(currentTarget.address.volumeId);
             setDirectoryError(null);
           }
           setDirectoryLoading(false);
@@ -1523,6 +1527,7 @@ export const App: React.FC = () => {
             const dirErr = extractDirectoryError(err, '无法读取目录内容');
             if (!currentTarget.silentError) {
               setDirectoryError(dirErr);
+              checkDrive(currentTarget.address.volumeId, dirErr.code === 'IO_ERROR');
               showToast(dirErr.message);
             }
           }
@@ -1544,7 +1549,7 @@ export const App: React.FC = () => {
         currentTarget = nextPending;
       }
     },
-    [mergeDirectoryListing, showToast]
+    [mergeDirectoryListing, showToast, checkDrive, clearDrive]
   );
 
   const handleExpandFolder = useCallback(
@@ -3624,12 +3629,13 @@ export const App: React.FC = () => {
               showToast(`已断开「${target.name}」`);
             }
           } catch (err: unknown) {
+            if (!target.mounted) checkDrive(volumeId, false);
             showToast(err instanceof Error ? err.message : '切换云盘连接状态失败');
           }
         })();
       }
     },
-    [volumes, syncAllVolumes, navigateTo, showToast]
+    [volumes, syncAllVolumes, navigateTo, showToast, checkDrive]
   );
 
   const handleReconnectNfs = useCallback(
@@ -4682,6 +4688,24 @@ export const App: React.FC = () => {
           void handleOpenExternal(node);
         }}
       />
+
+      {driveIssue && !quickLookNode && !mountModalOpen && volumes.some(v => v.id === driveIssue.volumeId) && (
+        <GoogleDriveRecovery
+          key={driveIssue.volumeId}
+          issue={driveIssue}
+          name={volumes.find(v => v.id === driveIssue.volumeId)?.name ?? 'Google Drive'}
+          onDismiss={() => clearDrive(driveIssue.volumeId)}
+          onRetryFailed={() => checkDrive(driveIssue.volumeId, false)}
+          onConnected={async () => {
+            clearDrive(driveIssue.volumeId);
+            await syncAllVolumes(false);
+            const active = activeFolderRef.current?.address;
+            if (active?.volumeId === driveIssue.volumeId) {
+              await refreshDirectory(active, { silentError: false, forceLoading: true });
+            }
+          }}
+        />
+      )}
 
       <MountModal
         open={mountModalOpen}
