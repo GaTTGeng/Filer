@@ -44,8 +44,9 @@ jobs:
           PREVIEW_COMMIT: ${{ inputs.preview-commit }}
         run: |
           if ($env:PREVIEW_COMMIT) {
-            if ($env:GITHUB_EVENT_NAME -ne "push" -or $env:GITHUB_REF -ne "refs/heads/main" -or
-                $env:PREVIEW_COMMIT -notmatch '^[0-9a-f]{40}$' -or (git rev-parse HEAD) -ne $env:PREVIEW_COMMIT) {
+            if ($env:GITHUB_EVENT_NAME -ne "workflow_dispatch" -or $env:GITHUB_REF -ne "refs/heads/main" -or
+                $env:PREVIEW_COMMIT -cnotmatch '^[0-9a-f]{40}$' -or
+                $env:PREVIEW_COMMIT -cne $env:GITHUB_SHA -or (git rev-parse HEAD) -cne $env:PREVIEW_COMMIT) {
               throw "Invalid preview commit"
             }
             $props = [xml](Get-Content backend/Directory.Build.props -Raw)
