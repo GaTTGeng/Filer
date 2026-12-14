@@ -1,10 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   File as FileIcon,
-  FileText,
   Image as ImageIcon,
   Loader2,
   MessageSquareText,
@@ -13,9 +10,14 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import {
+  checkAttachments,
+  MAX_ATTACHMENTS,
+  submitFeedback,
+  type FeedbackCategory,
+  type FeedbackReceipt,
+} from '../services/feedback';
 import { formatBytes } from '../utils/format';
-
-export type FeedbackCategory = 'bug' | 'feature' | 'performance' | 'other';
 
 interface FeedbackAttachment {
   id: string;
@@ -28,16 +30,10 @@ interface FeedbackModalProps {
   appVersion: string;
   logDirectoryPath?: string;
   onClose: () => void;
-  onSubmitted?: (summary: {
-    category: FeedbackCategory;
-    attachmentCount: number;
-    logDays: number;
-  }) => void;
+  onSubmitted?: (receipt: FeedbackReceipt) => void;
 }
 
 const MAX_BODY_LENGTH = 2000;
-const MAX_ATTACHMENTS = 5;
-const AUTO_LOG_DAYS = 3;
 
 const CATEGORY_OPTIONS: Array<{ id: FeedbackCategory; label: string }> = [
   { id: 'bug', label: '问题反馈' },
@@ -45,23 +41,6 @@ const CATEGORY_OPTIONS: Array<{ id: FeedbackCategory; label: string }> = [
   { id: 'performance', label: '性能卡顿' },
   { id: 'other', label: '其他' },
 ];
-
-function getRecentLogFileNames(days: number): Array<{ name: string; label: string }> {
-  const today = new Date();
-  const labels = ['今天', '昨天', '前天'];
-  const items: Array<{ name: string; label: string }> = [];
-  for (let i = 0; i < days; i++) {
-    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
-    items.push({
-      name: `filer-${yyyy}-${mm}-${dd}.log`,
-      label: labels[i] ?? `${mm}/${dd}`,
-    });
-  }
-  return items;
-}
 
 export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   open,
@@ -76,17 +55,16 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   const [attachments, setAttachments] = useState<FeedbackAttachment[]>([]);
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
-  const [logsExpanded, setLogsExpanded] = useState(false);
+  const [includeLogs, setIncludeLogs] = useState(false);
+  const [reviewed, setReviewed] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [submitted, setSubmitted] = useState(false);
+  const [receipt, setReceipt] = useState<FeedbackReceipt | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const submitTimerRef = useRef<number | null>(null);
   const attachmentsRef = useRef<FeedbackAttachment[]>([]);
   attachmentsRef.current = attachments;
-
-  const recentLogs = useMemo(() => getRecentLogFileNames(AUTO_LOG_DAYS), []);
 
   const clearAttachments = () => {
     for (const item of attachmentsRef.current) {
@@ -96,19 +74,17 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   };
 
   const resetForm = () => {
-    if (submitTimerRef.current !== null) {
-      window.clearTimeout(submitTimerRef.current);
-      submitTimerRef.current = null;
-    }
     clearAttachments();
     setCategory('bug');
     setContent('');
     setContact('');
     setAttachmentNotice(null);
     setDragActive(false);
-    setLogsExpanded(false);
+    setIncludeLogs(false);
+    setReviewed(false);
+    setSubmitError(null);
     setSubmitting(false);
-    setSubmitted(false);
+    setReceipt(null);
   };
 
   const handleClose = () => {
@@ -136,9 +112,6 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
 
   useEffect(() => {
     return () => {
-      if (submitTimerRef.current !== null) {
-        window.clearTimeout(submitTimerRef.current);
-      }
       for (const item of attachmentsRef.current) {
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       }
@@ -151,23 +124,21 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     const list = Array.from(incoming);
     if (list.length === 0) return;
 
-    const remaining = MAX_ATTACHMENTS - attachments.length;
-    if (remaining <= 0) {
-      setAttachmentNotice(`最多支持添加 ${MAX_ATTACHMENTS} 个附件`);
+    if (submitting) return;
+    const issue = checkAttachments([...attachments.map(item => item.file), ...list]);
+    if (issue) {
+      setAttachmentNotice(issue);
       return;
     }
-
-    const accepted = list.slice(0, remaining);
-    const nextItems: FeedbackAttachment[] = accepted.map((file, idx) => ({
+    setReviewed(false);
+    const nextItems: FeedbackAttachment[] = list.map((file, idx) => ({
       id: `${Date.now()}-${idx}-${file.name}`,
       file,
-      previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
+      previewUrl: ['image/png', 'image/jpeg'].includes(file.type) ? URL.createObjectURL(file) : undefined,
     }));
 
     setAttachments((prev) => [...prev, ...nextItems]);
-    setAttachmentNotice(
-      list.length > remaining ? `已达到附件上限，仅保留前 ${MAX_ATTACHMENTS} 个文件` : null
-    );
+    setAttachmentNotice(null);
   };
 
   const handleRemoveAttachment = (id: string) => {
@@ -179,24 +150,25 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     setAttachmentNotice(null);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const canSubmit = content.trim().length > 0 && !submitting && (!attachments.length || reviewed);
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!content.trim() || submitting) return;
-
+    if (!canSubmit) return;
     setSubmitting(true);
-    submitTimerRef.current = window.setTimeout(() => {
-      submitTimerRef.current = null;
-      setSubmitting(false);
-      setSubmitted(true);
-      onSubmitted?.({
-        category,
-        attachmentCount: attachments.length,
-        logDays: AUTO_LOG_DAYS,
+    setSubmitError(null);
+    try {
+      const result = await submitFeedback({
+        category, body: content, contact, files: attachments.map(item => item.file), includeLogs,
       });
-    }, 450);
+      setReceipt(result);
+      onSubmitted?.(result);
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : '未确认反馈送达，请稍后重试。');
+    } finally {
+      setSubmitting(false);
+    }
   };
-
-  const canSubmit = content.trim().length > 0 && !submitting;
 
   return (
     <div
@@ -223,7 +195,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
               <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 mt-0.5">
                 <span className="font-mono">Filer v{appVersion}</span>
                 <span className="mx-1.5">·</span>
-                <span>提交时将自动附带最近 {AUTO_LOG_DAYS} 天运行日志</span>
+                <span>发送至国内反馈服务，默认不附带日志</span>
               </div>
             </div>
           </div>
@@ -238,7 +210,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
           </button>
         </div>
 
-        {submitted ? (
+        {receipt ? (
           /* Submitted Confirmation View */
           <div className="px-6 py-8 flex flex-col items-center text-center">
             <div className="w-12 h-12 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mb-3.5">
@@ -248,9 +220,8 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
               感谢您的反馈
             </h3>
             <p className="mt-1.5 text-[12.5px] text-neutral-500 dark:text-neutral-400 max-w-[360px] leading-relaxed">
-              您的反馈正文
-              {attachments.length > 0 ? `、${attachments.length} 个附件` : ''}
-              以及最近 {AUTO_LOG_DAYS} 天的诊断日志已整理完毕，感谢帮助我们持续打磨 Filer。
+              反馈已收到，编号：<code className="break-all">{receipt.id}</code>
+              {includeLogs && !receipt.diagnosticsIncluded && '（没有符合条件的诊断记录）'}
             </p>
             <button
               type="button"
@@ -263,7 +234,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
         ) : (
           <form onSubmit={handleSubmit} className="flex flex-col min-h-0">
             {/* Scrollable Body */}
-            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+            <fieldset disabled={submitting} className="min-w-0 min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4">
               {/* Feedback Category */}
               <div className="space-y-1.5">
                 <label className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
@@ -336,7 +307,8 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  accept="image/*,.txt,.log,.md,.json,.zip,.pdf"
+                  accept="image/png,image/jpeg,.txt,.md"
+                  aria-label="选择反馈附件"
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files) addFiles(e.target.files);
@@ -361,7 +333,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                       addFiles(e.dataTransfer.files);
                     }
                   }}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => !submitting && fileInputRef.current?.click()}
                   role="button"
                   tabIndex={0}
                   onKeyDown={(e) => {
@@ -383,7 +355,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                     </span>
                     <span className="mx-1">或拖拽文件至此</span>
                     <span className="text-neutral-400 dark:text-neutral-500">
-                      （支持截图、文档、压缩包）
+                      （PNG/JPEG、TXT/MD）
                     </span>
                   </div>
                 </div>
@@ -441,55 +413,25 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                 )}
               </div>
 
-              {/* Automatic 3-Day Logs Notice Card */}
-              <div className="rounded-[10px] border border-[#007AFF]/20 dark:border-[#409CFF]/20 bg-[#007AFF]/[0.045] dark:bg-[#0A84FF]/[0.08] px-3.5 py-2.5">
-                <div className="flex items-start gap-2.5">
-                  <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#007AFF] dark:text-[#409CFF]" />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12px] font-semibold text-neutral-800 dark:text-neutral-100">
-                        自动附带最近 {AUTO_LOG_DAYS} 天的诊断日志
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setLogsExpanded((v) => !v)}
-                        className="flex items-center gap-0.5 text-[11px] font-medium text-[#007AFF] dark:text-[#409CFF] hover:underline cursor-pointer shrink-0"
-                      >
-                        <span>{logsExpanded ? '收起明细' : '查看范围'}</span>
-                        {logsExpanded ? (
-                          <ChevronUp className="w-3 h-3" />
-                        ) : (
-                          <ChevronDown className="w-3 h-3" />
-                        )}
-                      </button>
-                    </div>
-                    <p className="text-[11.5px] text-neutral-600 dark:text-neutral-300 mt-0.5 leading-relaxed">
-                      提交时将自动收集并随反馈一并发送近 {AUTO_LOG_DAYS} 天的应用运行日志，用于快速排查异常（不会包含您的密码或网盘凭据）。
-                    </p>
-
-                    {logsExpanded && (
-                      <div className="mt-2 pt-2 border-t border-[#007AFF]/15 dark:border-white/[0.08] space-y-1">
-                        {recentLogs.map((log) => (
-                          <div
-                            key={log.name}
-                            className="flex items-center justify-between text-[11px] text-neutral-600 dark:text-neutral-300"
-                          >
-                            <span className="flex items-center gap-1.5 font-mono truncate">
-                              <FileText className="w-3 h-3 shrink-0 opacity-70" />
-                              <span className="truncate">{log.name}</span>
-                            </span>
-                            <span className="text-neutral-400 dark:text-neutral-500 shrink-0 ml-2">
-                              {log.label}
-                            </span>
-                          </div>
-                        ))}
-                        <div className="pt-1 text-[10.5px] font-mono text-neutral-400 dark:text-neutral-500 truncate">
-                          目录：{logDirectoryPath || '%LOCALAPPDATA%\\Filer\\logs'}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
+              <p className="text-[11.5px] text-neutral-500 dark:text-neutral-400">
+                单张截图最多 1 MiB，单个 UTF-8 文本最多 64 KiB，合计最多 2 MiB。请勿提交密码、令牌、云盘凭据或隐私信息。
+              </p>
+              {attachments.length > 0 && (
+                <label className="flex gap-2 items-start text-[12px]">
+                  <input type="checkbox" checked={reviewed} onChange={e => setReviewed(e.target.checked)} />
+                  我已检查并遮盖附件中的敏感信息（截图中的文字不会自动打码）
+                </label>
+              )}
+              <div className="rounded-[10px] bg-[#007AFF]/[0.045] px-3.5 py-2.5 text-[12px]">
+                <label className="flex items-center gap-2 font-medium">
+                  <input type="checkbox" checked={includeLogs} onChange={e => setIncludeLogs(e.target.checked)} />
+                  附带最近 3 天的诊断日志摘要（选填）
+                  <ShieldCheck className="w-4 h-4 text-[#007AFF]" />
+                </label>
+                <p className="mt-1 text-neutral-500 dark:text-neutral-400">
+                  仅统计今天、昨天和前天的警告及错误次数，按日期、模块和级别汇总。每天最多读取最近 1 MiB，不发送原始日志、文件名或路径。
+                </p>
+                {logDirectoryPath && <p className="mt-1 truncate">本地日志目录：{logDirectoryPath}</p>}
               </div>
 
               {/* Optional Contact */}
@@ -502,6 +444,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                 </label>
                 <input
                   id="feedback-contact"
+                  maxLength={254}
                   type="text"
                   value={contact}
                   onChange={(e) => setContact(e.target.value)}
@@ -509,12 +452,15 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                   className="w-full px-3 py-2 rounded-[9px] text-[12.5px] bg-neutral-50/70 dark:bg-[#1A1C20] border border-neutral-200/90 dark:border-white/[0.1] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:bg-white dark:focus:bg-[#17191D] focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 transition-colors"
                 />
               </div>
-            </div>
+            </fieldset>
+            {submitError && (
+              <p role="alert" className="px-5 pb-2 text-[12px] text-rose-600 dark:text-rose-400">{submitError}</p>
+            )}
 
             {/* Footer */}
             <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-neutral-50/80 dark:bg-[#1D1F24] border-t border-neutral-200/80 dark:border-white/[0.08]">
               <span className="text-[11.5px] text-neutral-500 dark:text-neutral-400 truncate">
-                提交将包含近 {AUTO_LOG_DAYS} 天日志
+                {includeLogs ? '附带近 3 天日志摘要' : '不附带日志'}
                 {attachments.length > 0 ? ` · ${attachments.length} 个附件` : ''}
               </span>
               <div className="flex items-center gap-2 shrink-0">

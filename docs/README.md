@@ -14,6 +14,7 @@ Filer is a Windows desktop file manager split cleanly into two top-level stacks:
 
 ## User & Release Guides
 
+- [Feedback service and privacy boundaries (简体中文)](../services/feedback/README.md) — Private feedback collection, configuration, deployment and tests.
 - [NFSv3 Connection & Troubleshooting Guide (简体中文)](nfs-troubleshooting.md) — Linux `/etc/exports` (`insecure`, UID/GID mapping), `rpcbind` / `mountd` ports, Windows & Linux firewall rules, and common error diagnostics.
 - [v1.0.0 Release Notes & Pre-Release Checklist (简体中文)](release-checklist.md) — Pre-release verification items, tag release flow, and v1.0.0 Release Notes template.
 

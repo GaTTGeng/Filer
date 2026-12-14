@@ -5149,13 +5149,7 @@ export const App: React.FC = () => {
         appVersion={appVersion}
         logDirectoryPath={logDirectoryPath}
         onClose={() => setFeedbackModalOpen(false)}
-        onSubmitted={({ attachmentCount, logDays }) => {
-          showToast(
-            attachmentCount > 0
-              ? `反馈已提交（已附带 ${attachmentCount} 个附件及近 ${logDays} 天日志）`
-              : `反馈已提交（已自动附带近 ${logDays} 天日志）`
-          );
-        }}
+        onSubmitted={() => showToast('反馈已收到')}
       />
 
       {/* Subtle Floating Action Toast */}
