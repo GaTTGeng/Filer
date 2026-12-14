@@ -46,7 +46,7 @@ import { PathStatusBar } from './components/PathStatusBar';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ConflictDialog } from './components/ConflictDialog';
 import { UpdateModal } from './components/UpdateModal';
-import { canRestartUpdate, withVerifiedDownload } from './utils/updates';
+import { canRestartUpdate, formatUpdateVersionForDisplay, withVerifiedDownload } from './utils/updates';
 import { FeedbackModal } from './components/FeedbackModal';
 import {
   BridgeRpcError,
@@ -4040,7 +4040,7 @@ export const App: React.FC = () => {
             prev ? { ...prev, updateAvailable: false, isSkipped: true } : prev
           );
           setUpdateModalOpen(false);
-          showToast(`已跳过版本 v${version}`);
+          showToast(`已跳过版本 v${formatUpdateVersionForDisplay(version)}`);
         })
         .catch(() => {
           showToast('保存跳过版本设置失败');

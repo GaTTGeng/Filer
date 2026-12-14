@@ -49,6 +49,7 @@ import {
   ViewMode,
 } from '../types';
 import { Tooltip } from './Tooltip';
+import { formatUpdateVersionForDisplay, getUpdateVersionDisplay } from '../utils/updates';
 import { AddressInput } from './AddressInput';
 
 interface WindowHeaderProps {
@@ -956,7 +957,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               <Tooltip
                 label={
                   updateAvailableVersion
-                    ? `偏好设置与更新（有新版本 v${updateAvailableVersion}）`
+                    ? `偏好设置与更新（有新版本 v${formatUpdateVersionForDisplay(updateAvailableVersion)}）`
                     : '偏好设置与诊断'
                 }
                 disabled={settingsMenuOpen}
@@ -978,7 +979,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                   <Settings className="w-4 h-4" />
                   {updateAvailableVersion && (
                     <span
-                      aria-label={`有新版本 v${updateAvailableVersion}`}
+                      aria-label={`有新版本 v${formatUpdateVersionForDisplay(updateAvailableVersion)}`}
                       className="absolute top-1 right-1 w-2 h-2 rounded-full bg-[#007AFF] ring-2 ring-white dark:ring-[#1E2024]"
                     />
                   )}
@@ -1091,7 +1092,12 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                             title={`v${appVersion}`}
                             className="text-[10.5px] font-mono tabular-nums text-neutral-400 dark:text-neutral-500 truncate"
                           >
-                            当前版本 v{appVersion}
+                            当前版本 v{formatUpdateVersionForDisplay(appVersion)}
+                          </div>
+                        )}
+                        {appVersion && getUpdateVersionDisplay(appVersion).shortCommit && (
+                          <div className="text-[10.5px] font-mono text-neutral-400 dark:text-neutral-500">
+                            提交 {getUpdateVersionDisplay(appVersion).shortCommit}
                           </div>
                         )}
                       </div>
@@ -1175,12 +1181,12 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                               className="truncate"
                               title={
                                 updateAvailableVersion
-                                  ? `查看新版本 v${updateAvailableVersion}`
+                                  ? `查看新版本 v${formatUpdateVersionForDisplay(updateAvailableVersion)}`
                                   : undefined
                               }
                             >
                               {updateAvailableVersion
-                                ? `查看新版本 v${updateAvailableVersion}`
+                                ? `查看新版本 v${formatUpdateVersionForDisplay(updateAvailableVersion)}`
                                 : '检查更新'}
                             </span>
                           </span>
