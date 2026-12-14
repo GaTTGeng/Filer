@@ -3,6 +3,7 @@ using DokanNet;
 using Filer.Host.Bridge;
 using Filer.Host.Storage;
 using Filer.Host.Storage.Nfs;
+using NfsSharp.Protocol;
 using Access = DokanNet.FileAccess;
 using static DokanNet.DokanResult;
 
@@ -250,12 +251,19 @@ public sealed partial class NfsDriveTests
         Assert.Equal(Success, Open(drive, editor, Shared, Edit, temp));
         Assert.Equal(SharingViolation, drive.MoveFile(temp, path, true, editor));
         drive.CloseFile(path, reader);
-        session.MutationException = new IOException("rename failure");
-        Assert.NotEqual(Success, drive.MoveFile(temp, path, true, editor));
+        var attempts = new List<(string Source, string Target)>();
+        session.MoveInterceptor = (source, target) =>
+        {
+            attempts.Add((source, target));
+            throw new NfsException("RENAME failed", NfsV3Status.Io);
+        };
+        Assert.Equal(Error, drive.MoveFile(temp, path, true, editor));
+        Assert.Equal(("save.tmp", "report.txt"), Assert.Single(attempts));
+        Assert.Empty(session.MoveCalls);
         Assert.Equal(new byte[] { 5 }, session.GetFileBytes("report.txt"));
         Assert.Equal(new byte[] { 9 }, session.GetFileBytes("save.tmp"));
         Assert.Empty(session.DeletedFiles);
-        session.MutationException = null;
+        session.MoveInterceptor = null;
         Assert.Equal(Success, drive.MoveFile(temp, @"\SAVE.tmp", false, editor));
         Assert.True(session.HasEntry("SAVE.tmp"));
         Assert.Equal(Success, drive.MoveFile(@"\SAVE.tmp", @"\new.txt", false, editor));

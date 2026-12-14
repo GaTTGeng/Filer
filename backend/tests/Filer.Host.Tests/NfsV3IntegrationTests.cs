@@ -349,7 +349,18 @@ public sealed class NfsV3IntegrationTests : IDisposable
             var provider = Assert.Single(manager.GetMountedProviders());
             var drive = new WritableNfsDrive(provider, CancellationToken.None, () => { });
             var original = $"{fixture}/Document.bin";
-            await provider.CreateFileAsync(original);
+            // Ganesha 4.3 MEM retains a global descriptor after stateless NFSv3 CREATE.
+            // Releasing an extra link closes that descriptor without removing the real
+            // destination. RENAME must still replace an existing, nonempty file in one RPC.
+            using var seed = new MemoryStream(new byte[] { 1, 2, 3 });
+            await provider.WriteFromStreamAsync(original, seed, new WriteFileOptions { ExpectedLength = seed.Length });
+            var client = Assert.IsType<NfsSharpClientSession>(provider.Session).InnerClient;
+            var alias = $"{fixture}/seed-link";
+            await client.CreateHardLinkAsync(original.TrimStart('/'), alias.TrimStart('/'));
+            await provider.DeleteAsync(alias);
+            var before = await provider.GetNodeAsync(original);
+            Assert.Equal(3, before.SizeBytes);
+            Assert.NotNull(before.Inode);
             var temp = fixture.Replace('/', '\\') + @"\save.tmp";
             var target = fixture.Replace('/', '\\') + @"\document.bin";
             var edit = new NfsDriveTests.FileInfoStub();
@@ -363,10 +374,14 @@ public sealed class NfsV3IntegrationTests : IDisposable
                 Assert.Equal(payload.Length, count);
                 Assert.Equal(ok, drive.SetEndOfFile(temp, payload.Length - 21, edit));
                 Assert.Equal(ok, drive.FlushFileBuffers(temp, edit));
+                Assert.Equal(before.Inode, (await provider.GetNodeAsync(original)).Inode);
                 Assert.Equal(ok, drive.MoveFile(temp, target, true, edit));
             }
             finally { drive.CloseFile(target, edit); }
 
+            var after = await provider.GetNodeAsync(original);
+            Assert.NotNull(after.Inode);
+            Assert.NotEqual(before.Inode, after.Inode);
             await using (var stream = await provider.OpenReadAsync(original))
             using (var actual = new MemoryStream())
             {
