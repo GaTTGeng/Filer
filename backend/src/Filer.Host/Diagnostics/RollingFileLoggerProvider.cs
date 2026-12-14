@@ -34,6 +34,7 @@ public sealed class RollingFileLoggerProvider : ILoggerProvider, ISupportExterna
     private readonly Func<DateTimeOffset> _clock;
     private readonly ConcurrentDictionary<string, RollingFileLogger> _loggers = new(StringComparer.Ordinal);
     private readonly object _writeGate = new();
+    internal FeedbackExceptionContext FeedbackContext { get; } = new();
     private IExternalScopeProvider _scopeProvider = new LoggerExternalScopeProvider();
 
     private StreamWriter? _writer;
@@ -115,6 +116,8 @@ public sealed class RollingFileLoggerProvider : ILoggerProvider, ISupportExterna
         }
     }
 
+    internal IReadOnlyList<FeedbackExceptionContext.Entry> GetFeedbackContext() => FeedbackContext.Snapshot(_clock());
+
     public void Flush()
     {
         lock (_writeGate)
@@ -162,6 +165,7 @@ public sealed class RollingFileLoggerProvider : ILoggerProvider, ISupportExterna
         }
 
         var now = _clock();
+        FeedbackContext.Observe(now, categoryName, logLevel, state, exception);
         var line = FormatEntry(now, logLevel, categoryName, eventId, state, message, exception);
         var byteCount = Encoding.UTF8.GetByteCount(line);
 

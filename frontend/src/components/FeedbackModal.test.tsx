@@ -10,25 +10,28 @@ function open() {
   const body = screen.getByLabelText(/反馈正文/) as HTMLTextAreaElement;
   fireEvent.change(body, { target: { value: '  示例正文  ' } });
   const submit = screen.getByRole('button', { name: '提交反馈' }) as HTMLButtonElement;
-  const logs = screen.getByRole('checkbox', { name: /附带最近/ }) as HTMLInputElement;
-  return { body, submit, logs, onSubmitted };
+  return { body, submit, onSubmitted };
 }
 
 describe('FeedbackModal', () => {
   afterEach(cleanup);
 
-  it('submits only after user action and defaults to no contact or logs', async () => {
-    const rpc = vi.spyOn(hostBridge, 'call').mockResolvedValue(receipt);
-    const { logs, submit, onSubmitted } = open();
-    expect(logs.checked).toBe(false);
+  it('discloses the automatically attached diagnostics and submits only on user action', async () => {
+    const maskedReceipt = { ...receipt, contentRedacted: true };
+    const rpc = vi.spyOn(hostBridge, 'call').mockResolvedValue(maskedReceipt);
+    const { submit, onSubmitted } = open();
+    expect(screen.getByText('提交时附带的诊断信息')).toBeTruthy();
+    expect(screen.queryByRole('checkbox', { name: /诊断|日志/ })).toBeNull();
+    fireEvent.change(screen.getByLabelText('错误提示或错误码（选填）'), { target: { value: ' GATEWAY-403 ' } });
     expect(rpc).not.toHaveBeenCalled();
     fireEvent.click(submit);
     expect(screen.queryByText('感谢您的反馈')).toBeNull();
     expect(await screen.findByText(receipt.id)).toBeTruthy();
     expect(rpc.mock.calls[0].slice(0, 2)).toEqual([
-      'diagnostics.submitFeedback', { category: 'bug', body: '示例正文', attachments: [], includeLogs: false },
+      'diagnostics.submitFeedback', { category: 'bug', body: '示例正文', errorMessage: 'GATEWAY-403', attachments: [], includeEnvironment: true, includeExceptionContext: true },
     ]);
-    expect(onSubmitted).toHaveBeenCalledExactlyOnceWith(receipt);
+    expect(screen.getByText(/已在发送副本中遮盖/)).toBeTruthy();
+    expect(onSubmitted).toHaveBeenCalledExactlyOnceWith(maskedReceipt);
   });
 
   it('keeps input on rejection and timeout, requires a receipt, then permits retry', async () => {
@@ -37,21 +40,19 @@ describe('FeedbackModal', () => {
       .mockRejectedValueOnce(new Error('simulated timeout'))
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({ ...receipt, diagnosticsIncluded: true });
-    const { logs, submit, body, onSubmitted } = open();
+    const { submit, body, onSubmitted } = open();
     fireEvent.click(screen.getByRole('radio', { name: '功能建议' }));
     fireEvent.change(screen.getByLabelText(/联系方式/), { target: { value: 'test@example.invalid' } });
-    fireEvent.click(logs);
     for (let i = 0; i < 3; i++) {
       fireEvent.click(submit);
       expect(await screen.findByRole('alert')).toBeTruthy();
       expect(onSubmitted).not.toHaveBeenCalled();
       expect(body.value).toBe('  示例正文  ');
-      expect(logs.checked).toBe(true);
     }
     fireEvent.click(submit);
     expect(await screen.findByText(receipt.id)).toBeTruthy();
     expect(rpc.mock.calls[3][1]).toEqual({
-      category: 'feature', body: '示例正文', contact: 'test@example.invalid', attachments: [], includeLogs: true,
+      category: 'feature', body: '示例正文', contact: 'test@example.invalid', attachments: [], includeEnvironment: true, includeExceptionContext: true,
     });
   });
 

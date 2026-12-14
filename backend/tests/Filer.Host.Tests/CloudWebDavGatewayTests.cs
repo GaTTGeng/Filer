@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Filer.Host.Bridge;
 using Filer.Host.Config;
+using Filer.Host.Diagnostics;
 using Filer.Host.Storage;
 using Filer.Host.Storage.Cloud;
 using Xunit;
@@ -331,6 +332,37 @@ public sealed class CloudWebDavGatewayTests : IDisposable
     }
 
     [Fact]
+    public async Task GoogleDriveAuthorizationFailureRecordsOriginalStorageError()
+    {
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        var bundledDir = Path.Combine(env.AppBaseDirectory, "gateway");
+        Directory.CreateDirectory(bundledDir);
+        await File.WriteAllTextAsync(Path.Combine(bundledDir, env.BinaryFileName), "bundled-openlist");
+
+        var configStore = AppConfigStore.CreateInMemory();
+        using var gatewayHttp = new HttpClient(new StubHttpHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("pong") }));
+        using var gateway = new CloudWebDavGatewayService(configStore, env, gatewayHttp);
+        using var host = FilerLogHost.CreateRollingFile(new RollingFileLoggerOptions
+        {
+            LogDirectory = Path.Combine(_tempRoot, "logs"),
+        });
+        using var manager = new CloudVolumeManager(new StorageRegistry(), configStore,
+            gatewayService: gateway, webLoginBroker: new UnusedLoginBroker(), loggerFactory: host.LoggerFactory);
+
+        // The fake gateway deliberately uses a temporary data directory. Google Drive
+        // rejects it before starting OAuth, exercising the same StorageException boundary.
+        var error = await Assert.ThrowsAsync<StorageException>(() =>
+            manager.SignInAndMountAsync(GoogleDriveAuthorization.PresetId, CancellationToken.None));
+
+        Assert.Equal(StorageErrorCode.PermissionDenied, error.ErrorCode);
+        Assert.Contains("私有本地数据库", error.Message);
+        var recorded = Assert.Single(host.GetFeedbackContext(), entry => entry.Event == "google_auth_failed");
+        Assert.Equal(nameof(StorageErrorCode.PermissionDenied), recorded.Error);
+        Assert.True(recorded.Anchor);
+    }
+
+    [Fact]
     public async Task CloudVolumeManager_RebindsActiveManagedMount_WhenGatewayRestartsOnDifferentPort()
     {
         var env = new FakeGatewayEnvironment(_tempRoot) { NextPort = 15244 };
@@ -523,6 +555,15 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         }
 
         return ms.ToArray();
+    }
+
+    private sealed class UnusedLoginBroker : IWebLoginBroker
+    {
+        public bool IsSupported => true;
+
+        public Task<WebLoginCaptureOutput> CaptureAsync(
+            CloudWebLoginRequest request, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("OAuth should never open for the test gateway directory.");
     }
 
     private sealed class StubHttpHandler : HttpMessageHandler

@@ -46,7 +46,7 @@ function isValidPng(bytes) {
 
 export function validateFeedbackForm(form) {
   if (
-    !shape(form, ['category', 'body', 'contact', 'attachments', 'diagnostics']) ||
+    !shape(form, ['category', 'body', 'contact', 'attachments', 'diagnostics', 'errorMessage', 'environment', 'exceptionContext']) ||
     !CATEGORIES.includes(form.category) ||
     typeof form.body !== 'string' ||
     !form.body.trim() ||
@@ -64,6 +64,54 @@ export function validateFeedbackForm(form) {
       return null;
     }
     contact = form.contact;
+  }
+
+  let errorMessage;
+  if (form.errorMessage != null) {
+    if (typeof form.errorMessage !== 'string' || form.errorMessage.length > 500 ||
+        !form.errorMessage.trim() || form.errorMessage.includes('\0')) return null;
+    const normalized = form.errorMessage.normalize('NFKC');
+    if (/(?:[a-z]+:\/\/|[a-z]:[\\/]|\\\\|\/(?:home|users)\/)|[\w.+-]+@[\w.-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b|1[3-9]\d{9}|[a-z0-9_+/=-]{40,}/i.test(normalized) ||
+        /(?:password|passwd|pwd|token|secret|authorization|api[-_ ]?key|access[-_ ]?key|cookie|credential|密码|令牌|密钥|凭据)["'\s]*[:=：]|\b(?:bearer|basic)\s+\S+|(?:gh[pousr]_|github_pat_|ya29\.|akia|asia|akid|ltai|aiza|eyj|sk-)[\w.-]{8,}|-----BEGIN\s+.*PRIVATE\s+KEY/i.test(normalized)) return null;
+    errorMessage = form.errorMessage.trim();
+  }
+
+  let environment;
+  if (form.environment != null) {
+    const info = form.environment;
+    const optionalMatch = (value, pattern) => value === undefined ||
+      (typeof value === 'string' && value.trim() === value && pattern.test(value));
+    if (!shape(info, ['appVersion', 'installScope', 'windowsVersion', 'architecture']) ||
+        !['machine', 'user', 'portable', 'unknown'].includes(info.installScope) ||
+        !optionalMatch(info.appVersion, /^\d{1,10}\.\d{1,10}\.\d{1,10}(?:-release\.g[a-f0-9]{12})?$/) ||
+        !optionalMatch(info.windowsVersion, /^\d{1,10}\.\d{1,10}(?:\.\d{1,10})?$/) ||
+        (info.architecture !== undefined && !['x86', 'x64', 'arm', 'arm64'].includes(info.architecture))) return null;
+    environment = info;
+  }
+
+  let exceptionContext;
+  if (form.exceptionContext != null) {
+    const entries = form.exceptionContext;
+    if (!Array.isArray(entries) || !entries.length || entries.length > 21) return null;
+    const events = ['google_authorized', 'google_registered', 'google_auth_failed', 'google_registration_failed',
+      'google_mount_failed', 'rpc_failed', 'storage_failed', 'rpc_unhandled'];
+    const errors = ['BridgeException', 'StorageException', 'HttpRequestException', 'TimeoutException',
+      'TaskCanceledException', 'OperationCanceledException', 'JsonException', 'UnauthorizedAccessException',
+      'IOException', 'InvalidOperationException', 'Unknown', 'InvalidPath', 'VolumeNotFound',
+      'VolumeAlreadyRegistered', 'VolumeNotMounted', 'PathNotFound', 'PermissionDenied', 'ReadOnlyVolume',
+      'AlreadyExists', 'NotADirectory', 'IsADirectory', 'DirectoryNotEmpty', 'InvalidOperation',
+      'UnsupportedOperation', 'InsufficientSpace', 'NetworkTimeout', 'NetworkUnreachable', 'Cancelled', 'IoError'];
+    if (entries.some(item => !shape(item, ['time', 'area', 'level', 'event', 'error', 'anchor']) ||
+        typeof item.time !== 'string' || item.time.length !== 20 ||
+        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(item.time) ||
+        !Number.isFinite(Date.parse(item.time)) || !AREAS.includes(item.area) ||
+        !['INF', 'WRN', 'ERR', 'CRT'].includes(item.level) || typeof item.anchor !== 'boolean' ||
+        (item.event !== undefined && !events.includes(item.event)) ||
+        (item.error !== undefined && !errors.includes(item.error)))) return null;
+    const anchors = entries.map((item, index) => item.anchor ? index : -1).filter(index => index !== -1);
+    if (anchors.length !== 1 || anchors[0] > 10 || entries.length - 1 - anchors[0] > 10 ||
+        entries[anchors[0]].level === 'INF') return null;
+    exceptionContext = entries;
   }
 
   let diagnostics;
@@ -119,6 +167,9 @@ export function validateFeedbackForm(form) {
     category: form.category,
     body: form.body,
     contact,
+    errorMessage,
+    environment,
+    exceptionContext,
     diagnostics,
     attachments: decodedAttachments,
   };

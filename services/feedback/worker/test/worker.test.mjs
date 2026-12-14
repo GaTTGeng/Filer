@@ -21,6 +21,11 @@ const SCHEMA =
   '\n' +
   (await readFile(new URL('../migrations/0002_domain_renewals.sql', import.meta.url), 'utf8'));
 const ORIGIN = 'https://filer-feedback-admin.pages.dev';
+const ENVIRONMENT = { appVersion: '1.4.0-release.g0123456789ab', installScope: 'user', windowsVersion: '10.0.26100', architecture: 'x64' };
+const CONTEXT = [
+  { time: '2026-12-14T16:10:15Z', area: 'Storage', level: 'INF', event: 'google_authorized', anchor: false },
+  { time: '2026-12-14T16:10:18Z', area: 'Storage', level: 'WRN', event: 'google_registration_failed', error: 'HttpRequestException', anchor: true },
+];
 
 // Minimal valid 1x1 PNG (67 bytes)
 const VALID_PNG = new Uint8Array([
@@ -163,6 +168,7 @@ test('POST /filer/feedback encrypts payload in D1 and attachments in R2', async 
     category: 'bug',
     body: 'synthetic report body',
     contact: 'test@example.invalid',
+    errorMessage: 'GATEWAY-403', environment: ENVIRONMENT, exceptionContext: CONTEXT,
     attachments: [
       { type: 'image/png', data: bytesToBase64(VALID_PNG) },
       { type: 'text/plain', data: Buffer.from('sample log note').toString('base64') },
@@ -187,6 +193,9 @@ test('POST /filer/feedback encrypts payload in D1 and attachments in R2', async 
   assert.equal(decrypted.body, form.body);
   assert.equal(decrypted.contact, form.contact);
   assert.deepEqual(decrypted.diagnostics, form.diagnostics);
+  assert.equal(decrypted.errorMessage, 'GATEWAY-403');
+  assert.deepEqual(decrypted.environment, ENVIRONMENT);
+  assert.deepEqual(decrypted.exceptionContext, CONTEXT);
   await assert.rejects(() => decryptJson(aesKey, 'wrong-id', row.payload_enc));
 
   assert.equal(bucket.objects.size, 2);
@@ -212,6 +221,13 @@ test('validation rejects malformed inputs and rolls back R2 objects on D1 failur
     { contact: 'bad@@domain' },
     { diagnostics: [{ day: '2026-12-14', message: 'raw' }] },
     { extraField: 1 },
+    { errorMessage: 'x'.repeat(501) },
+    { errorMessage: 'Authorization: Bearer synthetic' },
+    { environment: { ...ENVIRONMENT, deviceName: 'private-device' } },
+    { environment: { ...ENVIRONMENT, appVersion: '1.4.0\n' } },
+    { exceptionContext: [...CONTEXT, { ...CONTEXT[1], message: 'private log' }] },
+    { exceptionContext: [...CONTEXT, CONTEXT[1]] },
+    { exceptionContext: Array(12).fill(CONTEXT[0]).concat(CONTEXT[1]) },
     { attachments: [{ type: 'image/png', data: 'YQ==' }] },
     { attachments: [{ type: 'text/plain', data: '??' }] },
     { attachments: Array(6).fill({ type: 'text/plain', data: 'YQ==' }) },
@@ -260,6 +276,7 @@ test('admin login, status/notes, attachment decrypt, API keys isolation, passwor
       body: {
         category: 'performance',
         body: 'scrolling slows down',
+        errorMessage: 'GATEWAY-403', environment: ENVIRONMENT, exceptionContext: CONTEXT,
         contact: 'user@example.invalid',
         attachments: [{ type: 'image/png', data: bytesToBase64(VALID_PNG) }],
       },
@@ -352,6 +369,10 @@ test('admin login, status/notes, attachment decrypt, API keys isolation, passwor
   assert.equal(agentList.items.length, 1);
   assert.equal(agentList.items[0].status, 'in_progress');
   assert.equal('contact' in agentList.items[0], false);
+  assert.deepEqual(agentList.items[0].environment, ENVIRONMENT);
+  assert.equal(agentList.items[0].exceptionContextCount, 2);
+  assert.equal('exceptionContext' in agentList.items[0], false);
+  assert.equal('errorMessage' in agentList.items[0], false);
 
   const agentDetail = await (
     await worker.fetch(
@@ -360,6 +381,8 @@ test('admin login, status/notes, attachment decrypt, API keys isolation, passwor
     )
   ).json();
   assert.equal('contact' in agentDetail, false);
+  assert.equal(agentDetail.errorMessage, 'GATEWAY-403');
+  assert.deepEqual(agentDetail.exceptionContext, CONTEXT);
   assert.equal('notes' in agentDetail, false);
   assert.equal('attachments' in agentDetail, false);
 

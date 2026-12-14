@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Filer.Host.Bridge;
 using Filer.Host.Diagnostics;
+using Microsoft.Extensions.Logging;
 
 namespace Filer.Host.Tests;
 
@@ -29,10 +30,10 @@ public sealed class FeedbackSubmissionTests : IDisposable
         }
     }
 
-    private async Task<JsonElement> Submit(Transport transport, object form, string url = FeedbackSubmission.DefaultUrl)
+    private async Task<JsonElement> Submit(Transport transport, object form, string url = FeedbackSubmission.DefaultUrl, FilerLogHost? suppliedHost = null)
     {
         using var client = new HttpClient(transport, disposeHandler: false);
-        using var host = FilerLogHost.CreateNull(_directory);
+        using var host = suppliedHost ?? FilerLogHost.CreateNull(_directory);
         using var dispatcher = new BridgeDispatcher(logHost: host);
         FeedbackSubmission.Register(dispatcher, client, url);
         var request = JsonSerializer.Serialize(new { id = 1, method = "diagnostics.submitFeedback", @params = form });
@@ -65,6 +66,59 @@ public sealed class FeedbackSubmissionTests : IDisposable
         Assert.Equal("aGVsbG8=", payload.GetProperty("attachments")[0].GetProperty("data").GetString());
         Assert.DoesNotContain("secret.txt", transport.Payload);
         Assert.False(payload.TryGetProperty("diagnostics", out _));
+    }
+
+    [Fact]
+    public async Task SubmitsBoundedExceptionContextWithOnlyKnownEventsAndEnvironment()
+    {
+        var now = new DateTimeOffset(2026, 12, 14, 15, 0, 0, TimeSpan.Zero);
+        using var host = FilerLogHost.CreateRollingFile(new RollingFileLoggerOptions { LogDirectory = _directory }, () => now);
+        var log = host.CreateLogger("Filer.Host.Storage.Cloud");
+        log.LogWarning("Old exception with private data: {Value}", "secret-old");
+        now = now.AddMinutes(40);
+        for (var i = 0; i < 16; i++) log.LogInformation("Private metadata {Name}", "secret-before");
+        log.LogInformation("Google Drive authorization completed.");
+        log.LogWarning("Google Drive storage registration failed ({ErrorType}).", "HttpRequestException");
+        for (var i = 0; i < 15; i++) log.LogInformation("Private metadata {Name}", "secret-after");
+
+        var transport = new Transport();
+        var result = await Submit(transport, new
+        {
+            category = "bug", body = "synthetic example", attachments = Array.Empty<object>(),
+            errorMessage = "GATEWAY-403", includeEnvironment = true, includeExceptionContext = true,
+            environment = new { machine = "secret-injected" },
+            exceptionContext = new[] { "secret-injected" },
+        }, suppliedHost: host);
+        Assert.True(result.GetProperty("result").GetProperty("diagnosticsIncluded").GetBoolean());
+        using var doc = JsonDocument.Parse(transport.Payload!);
+        var payload = doc.RootElement;
+        Assert.Equal("GATEWAY-403", payload.GetProperty("errorMessage").GetString());
+        Assert.Contains(payload.GetProperty("environment").GetProperty("installScope").GetString(),
+            new[] { "machine", "user", "portable", "unknown" });
+        var events = payload.GetProperty("exceptionContext");
+        Assert.Equal(21, events.GetArrayLength());
+        Assert.Equal("google_authorized", events[9].GetProperty("event").GetString());
+        Assert.True(events[10].GetProperty("anchor").GetBoolean());
+        Assert.Single(events.EnumerateArray(), x => x.GetProperty("anchor").GetBoolean());
+        Assert.Equal("google_registration_failed", events[10].GetProperty("event").GetString());
+        Assert.Equal("HttpRequestException", events[10].GetProperty("error").GetString());
+        Assert.False(payload.TryGetProperty("diagnostics", out _));
+        Assert.DoesNotContain("secret", transport.Payload);
+    }
+
+    [Fact]
+    public async Task RedactsUrlsInErrorTextWithoutLosingNearbyErrorCode()
+    {
+        var transport = new Transport();
+        var result = await Submit(transport, new
+        {
+            category = "bug", body = "example", attachments = Array.Empty<object>(),
+            errorMessage = "Request failed for https://private.invalid/ with GATEWAY-403",
+        });
+        Assert.True(result.GetProperty("result").GetProperty("contentRedacted").GetBoolean());
+        using var doc = JsonDocument.Parse(transport.Payload!);
+        Assert.Equal("Request failed for *** with GATEWAY-403",
+            doc.RootElement.GetProperty("errorMessage").GetString());
     }
 
     [Fact]
@@ -115,15 +169,42 @@ public sealed class FeedbackSubmissionTests : IDisposable
     [InlineData("user@example.invalid")]
     [InlineData("https://storage.invalid/secret")]
     [InlineData("AKIAEXAMPLE123456789")]
-    public async Task RejectsSensitiveBodyOrTextBeforeUpload(string field)
+    [InlineData("password:\nsecret-split")]
+    [InlineData("-----BEGIN RSA PRIVATE KEY-----\nshort-secret\n-----END RSA PRIVATE KEY-----")]
+    public async Task RedactsSensitiveBodyAndTextAttachmentsBeforeUpload(string field)
     {
         var transport = new Transport();
-        var result = await Submit(transport, new { category = "other", body = field, attachments = Array.Empty<object>() });
-        Assert.True(result.TryGetProperty("error", out _));
-        var attachment = new { type = "text/plain", data = Convert.ToBase64String(Encoding.UTF8.GetBytes(field)) };
-        result = await Submit(transport, new { category = "other", body = "issue", attachments = new[] { attachment } });
-        Assert.True(result.TryGetProperty("error", out _));
-        Assert.Null(transport.Address);
+        var content = "before\n" + field + "\nafter";
+        var attachment = new { type = "text/plain", data = Convert.ToBase64String(Encoding.UTF8.GetBytes(content)) };
+        var result = await Submit(transport, new { category = "bug", body = content, attachments = new[] { attachment } });
+        Assert.True(result.GetProperty("result").GetProperty("contentRedacted").GetBoolean());
+        using var doc = JsonDocument.Parse(transport.Payload!);
+        var sent = doc.RootElement.GetProperty("body").GetString()!;
+        Assert.StartsWith("before\n***", sent);
+        Assert.EndsWith("\nafter", sent);
+        var bytes = doc.RootElement.GetProperty("attachments")[0].GetProperty("data").GetBytesFromBase64();
+        Assert.Equal(sent, Encoding.UTF8.GetString(bytes));
+    }
+
+    [Theory]
+    [InlineData("password: |\n  value-one\n\n  value-two\nnext: GATEWAY-403", "***\n***\n\n***\nnext: GATEWAY-403")]
+    [InlineData("  token: >- # note\r\n    alpha\r\n    beta\r\n  next: GATEWAY-403", "***\r\n***\r\n***\r\n  next: GATEWAY-403")]
+    [InlineData("  api_key: |2-\n    fragment\nnext: GATEWAY-403", "***\n***\nnext: GATEWAY-403")]
+    [InlineData("password:\ntoken: |\n  secret-fragment\nnext: GATEWAY-403", "***\n***\n***\nnext: GATEWAY-403")]
+    public async Task RedactsWholeCredentialBlockInBodyErrorAndTextAttachment(string original, string expected)
+    {
+        var transport = new Transport();
+        var attachment = new { type = "text/plain", data = Convert.ToBase64String(Encoding.UTF8.GetBytes(original)) };
+        var result = await Submit(transport, new
+        {
+            category = "bug", body = original, errorMessage = "Report\n" + original, attachments = new[] { attachment },
+        });
+        Assert.True(result.GetProperty("result").GetProperty("contentRedacted").GetBoolean());
+        using var doc = JsonDocument.Parse(transport.Payload!);
+        Assert.Equal(expected, doc.RootElement.GetProperty("body").GetString());
+        Assert.Equal("Report\n" + expected, doc.RootElement.GetProperty("errorMessage").GetString());
+        Assert.Equal(expected, Encoding.UTF8.GetString(
+            doc.RootElement.GetProperty("attachments")[0].GetProperty("data").GetBytesFromBase64()));
     }
 
     [Fact]

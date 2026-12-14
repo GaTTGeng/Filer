@@ -103,13 +103,14 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             throw new StorageException(StorageErrorCode.InvalidOperation, "请选择要登录的云盘。");
         }
 
+        var googleDrive = preset.Id == GoogleDriveAuthorization.PresetId;
         string driver;
         string? fingerprint = null;
         string? googleHandleId = null;
         Dictionary<string, object>? addition;
         try
         {
-            if (preset.Id == GoogleDriveAuthorization.PresetId)
+            if (googleDrive)
             {
                 var google = GoogleClient ?? throw new StorageException(
                     StorageErrorCode.UnsupportedOperation, GoogleDriveAuthorization.Unavailable);
@@ -130,6 +131,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                         grant.RefreshToken, grant.Email));
                     addition = GoogleDriveGrant.BuildGatewayAddition(googleHandleId, broker.RenewUrl);
                     fingerprint = grant.Fingerprint;
+                    _logger.LogInformation("Google Drive authorization completed.");
                 }
             }
             else
@@ -141,9 +143,15 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 addition = refreshToken is null ? null : CloudWebDavGatewayService.RelayAddition(authorization, refreshToken);
             }
         }
+        catch (StorageException ex) when (googleDrive && !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Google Drive authorization failed ({ErrorType}).", SafeGoogleFailureType(ex));
+            throw;
+        }
         catch (Exception ex) when (ex is HttpRequestException or JsonException ||
                                    (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
+            if (googleDrive) _logger.LogWarning("Google Drive authorization failed ({ErrorType}).", SafeGoogleFailureType(ex));
             throw new StorageException(StorageErrorCode.NetworkUnreachable, "无法完成云盘授权，请检查网络后重试。");
         }
         if (addition is null)
@@ -158,6 +166,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             var added = await _gatewayService.AddCloudDriveAsync(driver, root, addition, cancellationToken)
                 .ConfigureAwait(false);
             id = added.StorageId;
+            if (googleDrive) _logger.LogInformation("Google Drive storage registration completed.");
             if (fingerprint is not null)
             {
                 _configStore.SetCredential(SubjectKey(id, root), fingerprint);
@@ -195,10 +204,21 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             {
                 throw;
             }
-            _logger.LogWarning("Could not mount authorized drive {PresetId}: {ErrorType}.", preset.Id, ex.GetType().Name);
+            if (googleDrive)
+            {
+                if (id > 0) _logger.LogWarning("Google Drive mount verification failed ({ErrorType}).", SafeGoogleFailureType(ex));
+                else _logger.LogWarning("Google Drive storage registration failed ({ErrorType}).", SafeGoogleFailureType(ex));
+            }
+            else
+            {
+                _logger.LogWarning("Could not mount authorized drive {PresetId}: {ErrorType}.", preset.Id, ex.GetType().Name);
+            }
             throw new StorageException(StorageErrorCode.IoError, $"无法挂载{preset.Name}，请检查网络和账号授权后重试。");
         }
     }
+
+    private static string SafeGoogleFailureType(Exception ex) =>
+        ex is StorageException storage ? storage.ErrorCode.ToString() : ex.GetType().Name;
 
     /// <summary>
     /// Launches an in-app browser login window (WebView2 on desktop) for the selected WebDAV preset/URL,

@@ -5,6 +5,7 @@ export type FeedbackCategory = 'bug' | 'feature' | 'performance' | 'other';
 export interface FeedbackReceipt {
   id: string;
   diagnosticsIncluded: boolean;
+  contentRedacted?: boolean;
 }
 
 export const MAX_ATTACHMENTS = 5;
@@ -54,9 +55,11 @@ async function cleanImage(file: File): Promise<Blob> {
 export async function submitFeedback(form: {
   category: FeedbackCategory;
   body: string;
+  errorMessage?: string;
+  includeEnvironment: boolean;
+  includeExceptionContext: boolean;
   contact: string;
   files: File[];
-  includeLogs: boolean;
 }): Promise<FeedbackReceipt> {
   const invalid = checkAttachments(form.files);
   if (invalid) throw new Error(invalid);
@@ -79,9 +82,11 @@ export async function submitFeedback(form: {
     const receipt = await hostBridge.call<FeedbackReceipt>('diagnostics.submitFeedback', {
       category: form.category,
       body: form.body.trim(),
+      errorMessage: form.errorMessage?.trim() || undefined,
+      includeEnvironment: form.includeEnvironment,
+      includeExceptionContext: form.includeExceptionContext,
       contact: form.contact.trim() || undefined,
       attachments,
-      includeLogs: form.includeLogs,
     }, 30_000, controller.signal);
     if (!receipt || typeof receipt.id !== 'string' ||
         !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(receipt.id)) throw new Error();
