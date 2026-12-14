@@ -18,6 +18,7 @@ import {
   type FeedbackReceipt,
 } from '../services/feedback';
 import { formatBytes } from '../utils/format';
+import { formatUpdateVersionForDisplay } from '../utils/updates';
 import { Checkbox } from './Checkbox';
 
 interface FeedbackAttachment {
@@ -194,7 +195,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                 意见反馈
               </h2>
               <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 mt-0.5">
-                <span className="font-mono">Filer v{appVersion}</span>
+                <span className="font-mono">Filer v{formatUpdateVersionForDisplay(appVersion)}</span>
                 <span className="mx-1.5">·</span>
                 <span>发送至国内反馈服务，默认不附带日志</span>
               </div>

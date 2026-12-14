@@ -65,7 +65,7 @@ class NotifyAndDrainTests(unittest.TestCase):
         self.assertEqual(json.loads(files[0].read_text(encoding='utf-8')), event)
 
     def test_reject_invalid_method_path_ct_timestamp_and_payload(self):
-        event = {'channel': 'preview', 'tag': 'v1.3.1-pre.g123456', 'sha256': DIGEST, 'size': 99, 'timestamp': self.now}
+        event = {'channel': 'preview', 'tag': 'v1.3.1-release.g1234567890ab', 'sha256': DIGEST, 'size': 99, 'timestamp': self.now}
         self.assertEqual(self.post(event, secret=PREVIEW_SECRET, method='GET')[0], 405)
         self.assertEqual(self.post(event, secret=PREVIEW_SECRET, path='/other')[0], 404)
         self.assertEqual(self.post(event, secret=PREVIEW_SECRET, headers={'Content-Type': 'text/plain'})[0], 415)

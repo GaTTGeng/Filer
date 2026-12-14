@@ -21,7 +21,7 @@ HEX64 = re.compile(r'^[a-f0-9]{64}$')
 JSON_CT = re.compile(r'^application/json(?:;\s*charset=utf-8)?$', re.IGNORECASE)
 TAG_RE = {
     'stable': re.compile(r'^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$'),
-    'preview': re.compile(r'^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-pre\.g[a-f0-9]{6}|-release\.g[a-f0-9]{12})$'),
+    'preview': re.compile(r'^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-release\.g[a-f0-9]{12}$'),
 }
 
 

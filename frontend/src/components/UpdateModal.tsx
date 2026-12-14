@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { UpdateCheckResult, UpdateDownloadProgressEvent } from '../types';
 import { formatBytes, formatDateTime } from '../utils/format';
-import { canRestartUpdate, isPreviewUpdateVersion } from '../utils/updates';
+import { canRestartUpdate, formatUpdateVersionForDisplay } from '../utils/updates';
 
 const ReleaseNotes = React.lazy(() => import('./ReleaseNotes'));
 
@@ -92,7 +92,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     actionError || checkResult?.error || (phase === 'error' ? activeProgress?.message : null);
   const isGitHubRelease = Boolean(release?.htmlUrl && /^https:\/\/github\.com\//i.test(release.htmlUrl));
   const isPreviewRelease = Boolean(
-    release && (isPreviewUpdateVersion(release.version) || isPreviewUpdateVersion(release.tagName))
+    release && (/-release(?:\.g[0-9a-f]{12})?$/i.test(release.version) || /-release(?:\.g[0-9a-f]{12})?$/i.test(release.tagName))
   );
 
   const installBadgeLabel = isInstalled
@@ -124,7 +124,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 软件更新
               </h2>
               <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 flex items-center gap-2 mt-0.5 flex-wrap">
-                <span className="font-mono">当前版本 v{currentVersion}</span>
+                <span className="font-mono">当前版本 v{formatUpdateVersionForDisplay(currentVersion)}</span>
                 <span>·</span>
                 <span>{installBadgeLabel}</span>
                 {previewUpdatesEnabled ? (
@@ -236,7 +236,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               >
                 <div>
                   <div className="text-[13.5px] font-semibold text-neutral-900 dark:text-white flex items-center gap-2">
-                    <span>发现新版本 {release.tagName}</span>
+                    <span title={release.tagName}>发现新版本 {formatUpdateVersionForDisplay(release.tagName)}</span>
                     {isPreviewRelease && (
                       <span className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold leading-none bg-amber-500/20 text-amber-800 dark:text-amber-200">
                         预览版
@@ -245,7 +245,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   </div>
                   <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 mt-0.5 flex items-center gap-2 flex-wrap">
                     <span className="font-mono">
-                      v{currentVersion} → v{release.version}
+                      v{formatUpdateVersionForDisplay(currentVersion)} → v{formatUpdateVersionForDisplay(release.version)}
                     </span>
                     {release.publishedAtUtc && (
                       <>
@@ -361,10 +361,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <div className="text-[14px] font-medium">{pendingStableReturn ? '正在等待下一次正式版发布' : '当前已是最新版本'}</div>
               <div className="text-[12px] text-neutral-500 dark:text-neutral-400">
                 {previewUpdatesEnabled
-                  ? `Filer v${currentVersion} 已与远程最新预览版保持同步。`
+                  ? `Filer v${formatUpdateVersionForDisplay(currentVersion)} 已与远程最新预览版保持同步。`
                   : pendingStableReturn
                     ? '已关闭预览版更新，下一次正式版发布时将自动检查更新。'
-                    : `Filer v${currentVersion} 已与远程最新正式版保持同步。`}
+                    : `Filer v${formatUpdateVersionForDisplay(currentVersion)} 已与远程最新正式版保持同步。`}
               </div>
             </div>
           )}

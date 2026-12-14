@@ -5,7 +5,6 @@ on:
     tags:
       - "v*"
       - "!v*-release.g*"
-      - "!v*-pre.g*"
   workflow_dispatch:
     inputs:
       version:
@@ -64,7 +63,7 @@ jobs:
     name: Create GitHub Release Draft
     runs-on: ubuntu-latest
     needs: [verify, build-windows]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-release.g') && !contains(github.ref_name, '-pre.g')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-release.g')
 
     steps:
       - name: Download Windows release artifacts

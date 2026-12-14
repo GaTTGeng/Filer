@@ -60,7 +60,7 @@ sudo systemctl is-active filer-r2-notify.service filer-r2-pull-{preview,stable}.
 ```bash
 set -euo pipefail
 channel=preview
-tag=v1.4.0-pre.g012345   # 改为实际标签
+tag=v1.4.0-release.g0123456789ab   # 改为实际标签
 version=${tag#v}
 name="Filer-$version-win-x64-setup.exe"
 gh release download "$tag" --repo GaTTGeng/Filer --pattern "$name" --dir .
@@ -76,8 +76,8 @@ printf '%s  %s\n' "${digest#sha256:}" "$name" | sha256sum -c -
 
 ```bash
 python3 scripts/sign-machine-update.py \
-  --installer Filer-1.4.0-pre.g012345-win-x64-setup.exe \
-  --version 1.4.0-pre.g012345 --sequence 1 --days 7 \
+  --installer Filer-1.4.0-release.g0123456789ab-win-x64-setup.exe \
+  --version 1.4.0-release.g0123456789ab --sequence 1 --days 7 \
   --private-key /path/to/offline/release-private.pem --output signed-preview-1
 ```
 
@@ -88,7 +88,7 @@ python3 scripts/sign-machine-update.py \
 ```bash
 set -euo pipefail
 channel=preview
-tag=v1.4.0-pre.g012345   # 改为实际标签
+tag=v1.4.0-release.g0123456789ab   # 改为实际标签
 openssl dgst -sha256 -verify /path/to/verified/machine-update-public.pem \
   -signature machine-update.sig -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:digest \
   -sigopt rsa_mgf1_md:sha256 machine-update.json

@@ -32,7 +32,7 @@ def require(ok, message):
 
 
 def check_tag(channel, tag):
-    pattern = VERSION + (r'(?:-pre\.g[a-f0-9]{6}|-release\.g[a-f0-9]{12})' if channel == 'preview' else '')
+    pattern = VERSION + (r'-release\.g[a-f0-9]{12}' if channel == 'preview' else '')
     require(channel in ROOTS and len(tag) <= 64 and re.fullmatch(pattern, tag), 'Invalid release channel or tag')
 
 
@@ -47,8 +47,7 @@ def order(channel, meta):
         return tuple(map(int, tag[1:].split('.')))
     sha = meta['target_commitish']
     require(meta.get('prerelease', True) is True and re.fullmatch('[0-9a-f]{40}', sha)
-            and tag.endswith(('-pre.g' + sha[:6], '-release.g' + sha[:12])),
-            'Wrong preview commit')
+            and tag.endswith('.g' + sha[:12]), 'Wrong preview commit')
     require(type(meta['id']) is int and meta['id'] > 0, 'Invalid release ID')
     return stamp, meta['id']
 

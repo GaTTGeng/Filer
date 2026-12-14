@@ -114,8 +114,7 @@ public sealed partial class AppUpdateService
             dto.Assets is null || dto.TargetCommitish is not { } sha ||
             !Regex.IsMatch(sha, @"\A[0-9a-f]{40}\z") ||
             !SemanticVersion.TryParse(dto.TagName, out var version) ||
-            dto.TagName != $"v{version}" ||
-            (version.Prerelease != "pre.g" + sha[..6] && version.Prerelease != "release.g" + sha[..12]))
+            dto.TagName != $"v{version}" || version.Prerelease != "release.g" + sha[..12])
         {
             return false;
         }

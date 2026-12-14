@@ -12,7 +12,7 @@ import r2_pull as pull
 
 
 SHA = '1234567890ab' * 3 + 'abcd'
-TAGS = {'stable': 'v1.4.0', 'preview': 'v1.4.0-pre.g' + SHA[:6]}
+TAGS = {'stable': 'v1.4.0', 'preview': 'v1.4.0-release.g' + SHA[:12]}
 
 
 def sha(data):

@@ -16,6 +16,7 @@ export function withVerifiedDownload(check: UpdateCheckResult, download: UpdateD
   };
 }
 
-export function isPreviewUpdateVersion(value: string): boolean {
-  return /^v?\d+\.\d+\.\d+(?:-pre\.g[0-9a-f]{6}|-release\.g[0-9a-f]{12})$/.test(value);
+// Display only: downloads, skip preferences and signatures need the original version.
+export function formatUpdateVersionForDisplay(version: string): string {
+  return version.replace(/^(v?\d+\.\d+\.\d+)-release\.g([0-9a-f]{6})[0-9a-f]{6}$/, '$1-pre.g$2');
 }

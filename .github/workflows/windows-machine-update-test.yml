@@ -44,11 +44,11 @@ jobs:
           } finally {
             $key.Dispose()
           }
-          & scripts/build-release.ps1 -Version '1.4.0-pre.g000001' -RequireMachineUpdater
+          & scripts/build-release.ps1 -Version '1.4.0-release.g000000000001' -RequireMachineUpdater
       - name: Install for all users, check service IPC, uninstall
         shell: pwsh
         run: |
-          $setup = Join-Path $PWD 'artifacts/release/Filer-1.4.0-pre.g000001-win-x64-setup.exe'
+          $setup = Join-Path $PWD 'artifacts/release/Filer-1.4.0-release.g000000000001-win-x64-setup.exe'
           $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Filer'
           $log = Join-Path $env:RUNNER_TEMP 'filer-inno-test.log'
           $uninstaller = Join-Path $root 'unins000.exe'

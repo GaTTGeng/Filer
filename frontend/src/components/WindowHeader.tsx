@@ -48,8 +48,8 @@ import {
   TransferTask,
   ViewMode,
 } from '../types';
-import { isPreviewUpdateVersion } from '../utils/updates';
 import { Tooltip } from './Tooltip';
+import { formatUpdateVersionForDisplay } from '../utils/updates';
 import { AddressInput } from './AddressInput';
 
 interface WindowHeaderProps {
@@ -957,7 +957,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               <Tooltip
                 label={
                   updateAvailableVersion
-                    ? `偏好设置与更新（有新版本 v${updateAvailableVersion}）`
+                    ? `偏好设置与更新（有新版本 v${formatUpdateVersionForDisplay(updateAvailableVersion)}）`
                     : '偏好设置与诊断'
                 }
                 disabled={settingsMenuOpen}
@@ -979,7 +979,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                   <Settings className="w-4 h-4" />
                   {updateAvailableVersion && (
                     <span
-                      aria-label={`有新版本 v${updateAvailableVersion}`}
+                      aria-label={`有新版本 v${formatUpdateVersionForDisplay(updateAvailableVersion)}`}
                       className="absolute top-1 right-1 w-2 h-2 rounded-full bg-[#007AFF] ring-2 ring-white dark:ring-[#1E2024]"
                     />
                   )}
@@ -1092,7 +1092,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                             title={`v${appVersion}`}
                             className="text-[10.5px] font-mono tabular-nums text-neutral-400 dark:text-neutral-500 truncate"
                           >
-                            当前版本 v{appVersion}
+                            当前版本 v{formatUpdateVersionForDisplay(appVersion)}
                           </div>
                         )}
                       </div>
@@ -1176,24 +1176,24 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                               className="truncate"
                               title={
                                 updateAvailableVersion
-                                  ? `查看新版本 v${updateAvailableVersion}`
+                                  ? `查看新版本 v${formatUpdateVersionForDisplay(updateAvailableVersion)}`
                                   : undefined
                               }
                             >
                               {updateAvailableVersion
-                                ? `查看新版本 v${updateAvailableVersion}`
+                                ? `查看新版本 v${formatUpdateVersionForDisplay(updateAvailableVersion)}`
                                 : '检查更新'}
                             </span>
                           </span>
                           {updateAvailableVersion && (
                             <span
                               className={`px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold whitespace-nowrap shrink-0 ${
-                                isPreviewUpdateVersion(updateAvailableVersion)
+                                /-release(?:\.g[0-9a-f]{12})?$/i.test(updateAvailableVersion)
                                   ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                                   : 'bg-[#007AFF]/15 text-[#007AFF] dark:text-[#409CFF]'
                               }`}
                             >
-                              {isPreviewUpdateVersion(updateAvailableVersion)
+                              {/-release(?:\.g[0-9a-f]{12})?$/i.test(updateAvailableVersion)
                                 ? 'PREVIEW'
                                 : 'NEW'}
                             </span>

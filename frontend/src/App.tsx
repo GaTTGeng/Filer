@@ -46,7 +46,7 @@ import { PathStatusBar } from './components/PathStatusBar';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ConflictDialog } from './components/ConflictDialog';
 import { UpdateModal } from './components/UpdateModal';
-import { canRestartUpdate, isPreviewUpdateVersion, withVerifiedDownload } from './utils/updates';
+import { canRestartUpdate, formatUpdateVersionForDisplay, withVerifiedDownload } from './utils/updates';
 import { FeedbackModal } from './components/FeedbackModal';
 import {
   BridgeRpcError,
@@ -3770,7 +3770,7 @@ export const App: React.FC = () => {
   // Subscribe to update progress events and fetch initial updater status.
   useEffect(() => {
     const unsubscribe = filerApi.events.onUpdateProgress((evt) => {
-      if (evt.version && isPreviewUpdateVersion(evt.version) !== previewUpdatesEnabled) return;
+      if (evt.version && /-release\.g[0-9a-f]{12}$/.test(evt.version) !== previewUpdatesEnabled) return;
       setUpdateProgress(evt);
       if (evt.phase === 'error') {
         if (evt.message) {
@@ -3863,7 +3863,7 @@ export const App: React.FC = () => {
       const automaticDownload = preview || returning;
       if (!automaticDownload && !silent) return; // Manual checks keep the download button.
 
-      if (preview !== isPreviewUpdateVersion(version) ||
+      if (preview !== /^\d+\.\d+\.\d+-release\.g[0-9a-f]{12}$/.test(version) ||
           (returning && !/^\d+\.\d+\.\d+$/.test(version))) {
         setUpdateCheckResult(null);
         throw new Error('更新源返回了不属于当前通道的版本，已停止安装。');
@@ -4040,7 +4040,7 @@ export const App: React.FC = () => {
             prev ? { ...prev, updateAvailable: false, isSkipped: true } : prev
           );
           setUpdateModalOpen(false);
-          showToast(`已跳过版本 v${version}`);
+          showToast(`已跳过版本 v${formatUpdateVersionForDisplay(version)}`);
         })
         .catch(() => {
           showToast('保存跳过版本设置失败');

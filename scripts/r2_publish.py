@@ -26,7 +26,7 @@ MANIFEST = "SHA256SUMS.txt"
 def published(channel, tag, commit):
     require(channel in ('stable', 'preview'), 'Invalid channel')
     is_preview = channel == 'preview'
-    pattern = VERSION + (r'(?:-pre\.g[a-f0-9]{6}|-release\.g[a-f0-9]{12})' if is_preview else '')
+    pattern = VERSION + (r'-release\.g[a-f0-9]{12}' if is_preview else '')
     require(len(tag) <= 64 and re.fullmatch(pattern, tag), 'Invalid release tag for channel')
     repo = os.environ['GITHUB_REPOSITORY']
     release = json.loads(preview.gh('api', f'repos/{repo}/releases/tags/{tag}'))

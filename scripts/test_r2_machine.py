@@ -75,7 +75,7 @@ class SignedMirrorTests(unittest.TestCase):
 
     def fixture(self, channel='preview', base='1.4.0', sequence=1):
         self.channel = channel
-        self.version = base + ('-pre.g' + self.commit[:6] if channel == 'preview' else '')
+        self.version = base + ('-release.g' + self.commit[:12] if channel == 'preview' else '')
         self.tag = 'v' + self.version
         self.name = f'Filer-{self.version}-win-x64-setup.exe'
         self.folder = receiver.ROOTS[channel]

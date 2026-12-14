@@ -28,7 +28,7 @@ class PublishTests(unittest.TestCase):
 
     def fixture(self, channel):
         is_preview = channel == 'preview'
-        self.tag = 'v1.3.1' + ('-pre.g' + self.sha[:6] if is_preview else '')
+        self.tag = 'v1.3.1' + ('-release.g' + self.sha[:12] if is_preview else '')
         names = [f'Filer-{self.tag[1:]}-win-x64-{s}' for s in ('setup.exe', 'portable.zip')]
         self.files = {name: name.encode() for name in names}
         self.files[r2.MANIFEST] = ''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\r\n'
