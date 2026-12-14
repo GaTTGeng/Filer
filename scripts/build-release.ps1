@@ -93,13 +93,13 @@ Write-Host "=== Filer Release Build (Version=$CleanVersion, Configuration=$Confi
 if (-not $SkipFrontend) {
     $lockfile = Join-Path $FrontendDir "package-lock.json"
     if (Test-Path $lockfile) {
-        Invoke-CheckedCommand -FilePath "npm" -Arguments @("ci") -WorkingDirectory $FrontendDir
+        Invoke-CheckedCommand -FilePath "npm" -Arguments @("--prefix", $FrontendDir, "ci") -WorkingDirectory $FrontendDir
     } else {
         Write-Warning "frontend/package-lock.json not found; falling back to 'npm install'."
-        Invoke-CheckedCommand -FilePath "npm" -Arguments @("install") -WorkingDirectory $FrontendDir
+        Invoke-CheckedCommand -FilePath "npm" -Arguments @("--prefix", $FrontendDir, "install") -WorkingDirectory $FrontendDir
     }
 
-    Invoke-CheckedCommand -FilePath "npm" -Arguments @("run", "build") -WorkingDirectory $FrontendDir
+    Invoke-CheckedCommand -FilePath "npm" -Arguments @("--prefix", $FrontendDir, "run", "build") -WorkingDirectory $FrontendDir
 }
 
 $frontendIndex = Join-Path $FrontendDistDir "index.html"

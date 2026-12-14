@@ -37,16 +37,16 @@ jobs:
           node-version: "22"
 
       - name: Install dependencies
-        run: npm ci
+        run: npm --prefix . ci
 
       - name: Type check
-        run: npm run lint
+        run: npm --prefix . run lint
 
       - name: Unit tests
-        run: npm test
+        run: npm --prefix . test
 
       - name: Build
-        run: npm run build
+        run: npm --prefix . run build
 
       - name: Upload frontend dist
         uses: actions/upload-artifact@v7

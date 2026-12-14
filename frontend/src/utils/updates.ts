@@ -1,0 +1,16 @@
+import type { UpdateCheckResult, UpdateDownloadResult } from '../types';
+
+export function canRestartUpdate(check: UpdateCheckResult | null): boolean {
+  return check?.installKind === 'installed' && check.installScope === 'user' && !check.manualUpdateReason;
+}
+
+export function withVerifiedDownload(check: UpdateCheckResult, download: UpdateDownloadResult): UpdateCheckResult {
+  if (!download.verified || !download.filePath || download.version !== check.release?.version) {
+    throw new Error('更新安装包校验失败，请重试。');
+  }
+  return {
+    ...check,
+    downloadedFilePath: download.filePath,
+    manualUpdateReason: download.manualUpdateReason || check.manualUpdateReason,
+  };
+}

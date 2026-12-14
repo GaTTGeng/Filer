@@ -790,6 +790,8 @@ export class HostBridgeClient {
       ),
     cancelDownload: (): Promise<{ cancelled: boolean }> =>
       this.call<{ cancelled: boolean }>('app.cancelUpdateDownload'),
+    reveal: (version: string): Promise<{ revealed: boolean }> =>
+      this.call<{ revealed: boolean }>('app.revealDownloadedUpdate', { version }, LONG_RUNNING_RPC_TIMEOUT_MS),
     install: (version?: string): Promise<UpdateInstallResult> =>
       this.call<UpdateInstallResult>(
         'app.installUpdate',

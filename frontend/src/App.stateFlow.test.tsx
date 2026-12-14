@@ -433,6 +433,7 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         check: (...args: unknown[]) => updateCheckMock(...args),
         download: (...args: unknown[]) => updateDownloadMock(...args),
         cancelDownload: vi.fn().mockResolvedValue({ cancelled: true }),
+        reveal: vi.fn().mockResolvedValue({ revealed: true }),
         install: (...args: unknown[]) => updateInstallMock(...args),
         openReleasePage: vi.fn().mockResolvedValue({ opened: true, url: 'https://github.com/GaTTGeng/Filer/releases' }),
       },
@@ -2589,7 +2590,9 @@ describe('App core state flows', () => {
       updateDownloadMock.mockResolvedValueOnce({ ...downloaded, manualUpdateReason: '需要手动安装' });
       await enable();
       await screen.findByText('需要手动安装');
-      fireEvent.click(screen.getByRole('button', { name: '前往 Release 页面下载' }));
+      fireEvent.click(screen.getByRole('button', { name: '在资源管理器中显示安装包' }));
+      expect(filerApi.updates.reveal).toHaveBeenCalledWith(version);
+      fireEvent.click(screen.getByRole('button', { name: 'GitHub' }));
       expect(filerApi.updates.openReleasePage).toHaveBeenCalledWith(release.htmlUrl);
       expect(updateInstallMock).not.toHaveBeenCalled();
     });
@@ -2621,12 +2624,75 @@ describe('App core state flows', () => {
       expect(updateInstallMock).not.toHaveBeenCalled();
     });
 
-    it('offers manual installation instead of silently changing machine scope', async () => {
+    it('prepares a machine preview without restarting, elevating or opening Explorer automatically', async () => {
       updateCheckMock.mockResolvedValueOnce({ ...result, installScope: 'machine' });
       await enable();
-      await screen.findByText(/系统级安装需要管理员确认/);
-      expect(screen.getByRole('button', { name: '前往 Release 页面下载' })).toBeTruthy();
+      await screen.findByText('SHA256 校验通过，已准备就绪');
+      expect(screen.getByText(/系统级安装需要管理员确认/)).toBeTruthy();
+      expect(updateDownloadMock).toHaveBeenCalledWith(version);
+      expect(screen.queryByRole('button', { name: '重启更新' })).toBeNull();
+      expect(filerApi.updates.reveal).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: '在资源管理器中显示安装包' }));
+      expect(filerApi.updates.reveal).toHaveBeenCalledWith(version);
+      expect(updateInstallMock).not.toHaveBeenCalled();
+    });
+
+    it('offers an in-app stable download for machine installs and retries after a failed recheck', async () => {
+      const stable = '1.3.0';
+      updateCheckMock.mockResolvedValueOnce({
+        ...result, installScope: 'machine', manualUpdateReason: '系统级安装需要管理员确认',
+        release: { ...release, version: stable, tagName: 'v1.3.0' },
+      });
+      updateDownloadMock.mockResolvedValueOnce({ ...downloaded, version: stable, filePath: 'setup.exe' });
+      vi.mocked(filerApi.updates.reveal).mockRejectedValueOnce(new Error('安装包复核失败，请重新下载。'));
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+      fireEvent.click(screen.getByText('检查更新'));
+      const download = await screen.findByRole('button', { name: '下载更新' });
       expect(updateDownloadMock).not.toHaveBeenCalled();
+      fireEvent.click(download);
+      const reveal = await screen.findByRole('button', { name: '在资源管理器中显示安装包' });
+      expect(updateDownloadMock).toHaveBeenCalledWith(stable);
+      fireEvent.click(reveal);
+      await screen.findByText(/安装包复核失败/);
+      expect(filerApi.updates.reveal).toHaveBeenCalledWith(stable);
+      expect(screen.getByRole('button', { name: '下载更新' })).toBeTruthy();
+      expect(screen.queryByText(/SHA256 校验通过/)).toBeNull();
+      expect(updateInstallMock).not.toHaveBeenCalled();
+    });
+
+    it('keeps a manual-only check even if the download response omits the reason', async () => {
+      updateCheckMock.mockResolvedValueOnce({ ...result, manualUpdateReason: '必须手动安装' });
+      await enable();
+      await screen.findByRole('button', { name: '在资源管理器中显示安装包' });
+      expect(screen.getByText('必须手动安装')).toBeTruthy();
+      expect(updateInstallMock).not.toHaveBeenCalled();
+    });
+
+    it('does not offer an unverified installer based on a progress event alone', async () => {
+      updateCheckMock.mockResolvedValueOnce({ ...result, installScope: 'machine' });
+      updateDownloadMock.mockImplementationOnce(async () => {
+        listeners.updateProgress.forEach(fn => fn({
+          version, phase: 'ready', percent: 100, downloadedFilePath: 'preview.exe', sha256Verified: true,
+        }));
+        return { ...downloaded, verified: false };
+      });
+      await enable();
+      await screen.findByText(/更新安装包校验失败/);
+      expect(screen.queryByText(/SHA256 校验通过/)).toBeNull();
+      expect(screen.queryByRole('button', { name: '在资源管理器中显示安装包' })).toBeNull();
+      expect(screen.getByRole('button', { name: '下载更新' })).toBeTruthy();
+      expect(updateInstallMock).not.toHaveBeenCalled();
+    });
+
+    it('keeps portable builds on the release page without downloading an installer', async () => {
+      updateCheckMock.mockResolvedValueOnce({ ...result, installKind: 'portable', installScope: 'portable' });
+      await enable();
+      fireEvent.click(await screen.findByRole('button', { name: '前往 Release 页面下载' }));
+      expect(filerApi.updates.openReleasePage).toHaveBeenCalledWith(release.htmlUrl);
+      expect(updateDownloadMock).not.toHaveBeenCalled();
+      expect(filerApi.updates.reveal).not.toHaveBeenCalled();
       expect(updateInstallMock).not.toHaveBeenCalled();
     });
 

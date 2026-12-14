@@ -1950,6 +1950,12 @@ export class FilerApiService {
       if (this.isDemoMode) return { cancelled: false };
       return hostBridge.updates.cancelDownload();
     },
+    reveal: async (version: string): Promise<{ revealed: boolean }> => {
+      if (this.isDemoMode) {
+        throw new Error('演示模式下不支持显示更新安装包。');
+      }
+      return hostBridge.updates.reveal(version);
+    },
     install: async (version?: string): Promise<UpdateInstallResult> => {
       if (this.isDemoMode) {
         throw new Error('演示模式下不支持安装更新。');
