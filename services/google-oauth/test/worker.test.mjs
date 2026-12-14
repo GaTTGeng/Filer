@@ -130,11 +130,13 @@ async function setup(fakeGoogleUsers) {
     .bind(hash, salt, PBKDF2_ITERATIONS, new Date().toISOString())
     .run();
 
+  const exchanges = [];
   const fakeFetch = async (url, init = {}) => {
     if (url === 'https://oauth2.googleapis.com/token') {
       const form = new URLSearchParams(init.body);
       if (form.get('grant_type') === 'authorization_code') {
         const code = form.get('code');
+        exchanges.push(code);
         const spec = fakeGoogleUsers[code];
         if (!spec) return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
         return new Response(
@@ -181,7 +183,7 @@ async function setup(fakeGoogleUsers) {
     AUTH_PER_MINUTE: '6',
   };
 
-  return { worker: createHandler(fakeFetch), env, db, adminPassword };
+  return { worker: createHandler(fakeFetch), env, db, adminPassword, exchanges };
 }
 
 function req(path, { method = 'GET', body, headers = {} } = {}) {
@@ -197,7 +199,7 @@ function req(path, { method = 'GET', body, headers = {} } = {}) {
 }
 
 test('full lifecycle: first-login access request -> admin approve -> Drive login on multiple devices -> refresh -> revoke', async () => {
-  const { worker, env, db, adminPassword } = await setup({
+  const { worker, env, db, adminPassword, exchanges } = await setup({
     code_alice_id: { sub: 'sub-alice', email: 'alice@gmail.com', name: 'Alice', scope: 'openid email profile' },
     code_alice_drive: {
       sub: 'sub-alice',
@@ -344,8 +346,21 @@ test('full lifecycle: first-login access request -> admin approve -> Drive login
   assert.equal(spoofCbB.status, 403);
 
   // Legitimate Step B callback for Alice
-  const cb2b = await worker.fetch(req(`/oauth/google/callback?state=${state2b}&code=code_alice_drive`), env);
-  assert.equal(cb2b.status, 200);
+  const driveCallback = `/oauth/google/callback?state=${state2b}&code=code_alice_drive`;
+  const exchangesBefore = exchanges.length;
+  const callbacks = await Promise.all([
+    worker.fetch(req(driveCallback), env),
+    worker.fetch(req(driveCallback), env),
+  ]);
+  assert.ok(callbacks.every(response => response.status === 200));
+  // Browser refresh and a late cancellation must leave the completed grant intact.
+  for (const query of ['code=already_used_code', 'error=access_denied']) {
+    const replay = await worker.fetch(req(`/oauth/google/callback?state=${state2b}&${query}`), env);
+    assert.equal(replay.status, 200);
+    assert.match(await replay.text(), /Google Drive 授权成功/);
+  }
+
+  assert.deepEqual(exchanges.slice(exchangesBefore), ['code_alice_drive']);
 
   // Verify D1 does NOT store plaintext refresh_token!
   const storedRow = await db.prepare('SELECT encrypted_payload FROM oauth_sessions WHERE session_id = ?1').bind(start2.sessionId).first();

@@ -247,19 +247,50 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
     return htmlResponse(400, renderStatusPage('授权会话已过期', '请返回 Filer 重新发起登录。'));
   }
 
+  function completedPage() {
+    return htmlResponse(200, renderStatusPage(
+      'Google Drive 授权成功', '已安全加密传回 Filer 桌面客户端。', '请返回 Filer，现在可以关闭此浏览器标签页。'));
+  }
+
+  const callbackInProgress = () => htmlResponse(200, renderStatusPage(
+    '正在处理授权', '请返回 Filer 等待授权结果，不需要再次提交此页面。'));
+  if (session.stage === 'ready') return completedPage();
+  if (session.stage === 'identity_processing' || session.stage === 'drive_processing') return callbackInProgress();
+  if (session.stage === 'pending_approval') {
+    const existing = await env.DB.prepare('SELECT status FROM access_requests WHERE email = ?1')
+      .bind(session.verified_email).first();
+    return htmlResponse(200, renderAccessRequestPage({
+      email: session.verified_email, sessionId: session.session_id, state: session.state,
+      existingStatus: existing?.status ?? null,
+    }));
+  }
+  if (session.stage !== 'identity' && session.stage !== 'drive')
+    return htmlResponse(400, renderStatusPage('授权会话已完成或无效', '请返回 Filer 查看状态或重新发起登录。'));
+
+  if (!code && !oauthError)
+    return htmlResponse(400, renderStatusPage('缺少授权码', '请返回 Filer 重新发起登录。'));
+
+  // Google authorization codes are single-use. Claim this callback before making a network request.
+  const processing = session.stage + '_processing';
+  const claimed = await env.DB.prepare(
+    'UPDATE oauth_sessions SET stage = ?1 WHERE session_id = ?2 AND state = ?3 AND stage = ?4 AND expires_at > ?5'
+  ).bind(processing, session.session_id, state, session.stage, nowSec).run();
+  if (!claimed.meta.changes) {
+    const current = await env.DB.prepare('SELECT stage FROM oauth_sessions WHERE state = ?1').bind(state).first();
+    return current?.stage === 'ready' ? completedPage() : callbackInProgress();
+  }
+  async function finish(stage, errorCode) {
+    await env.DB.prepare(
+      'UPDATE oauth_sessions SET stage = ?1, error_code = ?2, expires_at = ?3 WHERE session_id = ?4 AND state = ?5 AND stage = ?6'
+    ).bind(stage, errorCode, nowSec + READY_TTL_SEC, session.session_id, state, processing).run();
+  }
+
   if (oauthError) {
-    const codeName = oauthError === 'access_denied' ? 'access_denied' : 'oauth_error';
-    await env.DB.prepare('UPDATE oauth_sessions SET stage = ?1, error_code = ?2, expires_at = ?3 WHERE session_id = ?4')
-      .bind('denied', codeName, nowSec + READY_TTL_SEC, session.session_id)
-      .run();
+    await finish('denied', oauthError === 'access_denied' ? 'access_denied' : 'oauth_error');
     return htmlResponse(
       200,
       renderStatusPage('已取消授权', '您已取消 Google 授权，未对 Filer 进行任何更改。', '现在可以关闭此标签页。')
     );
-  }
-
-  if (!code) {
-    return htmlResponse(400, renderStatusPage('缺少授权码', '请返回 Filer 重新发起登录。'));
   }
 
   const exchanged = await exchangeAuthCode(
@@ -270,19 +301,15 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
       code,
     },
     fetchImpl
-  );
+  ).catch(() => ({ ok: false, error: 'oauth_error' }));
   if (!exchanged.ok) {
-    await env.DB.prepare('UPDATE oauth_sessions SET stage = ?1, error_code = ?2, expires_at = ?3 WHERE session_id = ?4')
-      .bind('error', exchanged.error, nowSec + READY_TTL_SEC, session.session_id)
-      .run();
+    await finish('error', exchanged.error);
     return htmlResponse(502, renderStatusPage('授权换取失败', '未能完成 Google 令牌校验，请返回 Filer 重试。'));
   }
 
-  const user = await fetchGoogleUserInfo(exchanged.accessToken, fetchImpl);
+  const user = await fetchGoogleUserInfo(exchanged.accessToken, fetchImpl).catch(() => null);
   if (!user) {
-    await env.DB.prepare('UPDATE oauth_sessions SET stage = ?1, error_code = ?2, expires_at = ?3 WHERE session_id = ?4')
-      .bind('error', 'unverified_email', nowSec + READY_TTL_SEC, session.session_id)
-      .run();
+    await finish('error', 'unverified_email');
     return htmlResponse(400, renderStatusPage('无法验证 Google 账号', '仅支持已验证邮箱的 Google 账号，请返回 Filer 重试。'));
   }
 
@@ -294,11 +321,7 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
       .first();
 
     if (allowed && (allowed.status !== 'approved' || (allowed.google_sub && allowed.google_sub !== user.sub))) {
-      await env.DB.prepare(
-        'UPDATE oauth_sessions SET stage = ?1, verified_email = ?2, verified_sub = ?3, error_code = ?4, expires_at = ?5 WHERE session_id = ?6'
-      )
-        .bind('denied', user.email, user.sub, 'user_revoked', nowSec + READY_TTL_SEC, session.session_id)
-        .run();
+      await finish('denied', 'user_revoked');
       return htmlResponse(403, renderStatusPage('访问权限已停用', '该 Google 账号的受邀权限已被管理员停用，请联系管理员。'));
     }
 
@@ -309,7 +332,7 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
       await env.DB.prepare(
         `UPDATE oauth_sessions
          SET stage = 'pending_approval', verified_email = ?1, verified_sub = ?2, verified_name = ?3, expires_at = ?4
-         WHERE session_id = ?5`
+         WHERE session_id = ?5 AND stage = 'identity_processing'`
       )
         .bind(user.email, user.sub, user.name, nowSec + SESSION_TTL_SEC, session.session_id)
         .run();
@@ -332,6 +355,7 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
          WHERE email = ?3 AND status = 'approved' AND (google_sub IS NULL OR google_sub = ?1)`
       ).bind(user.sub, nowIso, allowed.email).run();
       if (!bound.meta.changes) {
+        await finish('denied', 'user_revoked');
         return htmlResponse(403, renderStatusPage('授权已失效', '请返回 Filer 重新发起登录。'));
       }
     }
@@ -340,7 +364,7 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
     await env.DB.prepare(
       `UPDATE oauth_sessions
        SET stage = 'drive', state = ?1, verified_email = ?2, verified_sub = ?3, verified_name = ?4, expires_at = ?5
-       WHERE session_id = ?6`
+       WHERE session_id = ?6 AND stage = 'identity_processing'`
     )
       .bind(nextState, allowed.email, user.sub, user.name, nowSec + SESSION_TTL_SEC, session.session_id)
       .run();
@@ -356,17 +380,13 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
 
   if (session.stage === 'drive') {
     if (user.sub !== session.verified_sub) {
-      await env.DB.prepare('UPDATE oauth_sessions SET stage = ?1, error_code = ?2, expires_at = ?3 WHERE session_id = ?4')
-        .bind('denied', 'account_mismatch', nowSec + READY_TTL_SEC, session.session_id)
-        .run();
+      await finish('denied', 'account_mismatch');
       return htmlResponse(403, renderStatusPage('Google 账号不一致', '请在授权确认步骤中保持使用同一个已批准的 Google 账号，返回 Filer 重试。'));
     }
 
     const grantedScopes = exchanged.scope.split(/\s+/).filter(Boolean);
     if (!grantedScopes.includes(DRIVE_SCOPE) || !exchanged.refreshToken) {
-      await env.DB.prepare('UPDATE oauth_sessions SET stage = ?1, error_code = ?2, expires_at = ?3 WHERE session_id = ?4')
-        .bind('error', !exchanged.refreshToken ? 'missing_refresh_token' : 'partial_scope', nowSec + READY_TTL_SEC, session.session_id)
-        .run();
+      await finish('error', !exchanged.refreshToken ? 'missing_refresh_token' : 'partial_scope');
       return htmlResponse(400, renderStatusPage('授权不完整', '未获得完整的 Google Drive 离线访问权限，请返回 Filer 重新授权并勾选全部权限。'));
     }
 
@@ -388,7 +408,7 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
          SELECT s.device_id, ?1, u.email, u.google_sub, s.device_public_key_spki, s.device_label, ?2, ?2
          FROM oauth_sessions s
          JOIN allowed_users u ON u.email = s.verified_email AND u.google_sub = s.verified_sub
-         WHERE s.session_id = ?3 AND s.stage = 'drive' AND s.verified_sub = ?4 AND u.status = 'approved'
+         WHERE s.session_id = ?3 AND s.stage = 'drive_processing' AND s.verified_sub = ?4 AND u.status = 'approved'
          ON CONFLICT(device_id, refresh_token_hash) DO UPDATE SET
            last_used_at = excluded.last_used_at, revoked = 0
          WHERE device_grants.google_sub = excluded.google_sub
@@ -398,7 +418,7 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
       env.DB.prepare(
         `UPDATE oauth_sessions
          SET stage = 'ready', encrypted_payload = ?1, expires_at = ?2
-         WHERE session_id = ?3 AND stage = 'drive' AND EXISTS (
+         WHERE session_id = ?3 AND stage = 'drive_processing' AND EXISTS (
            SELECT 1 FROM device_grants g
            JOIN allowed_users u ON u.email = g.user_email AND u.google_sub = g.google_sub
            WHERE g.device_id = oauth_sessions.device_id AND g.refresh_token_hash = ?4
@@ -409,13 +429,11 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
       ).bind(JSON.stringify(sealed), nowSec + READY_TTL_SEC, session.session_id, tokenHash),
     ]);
     if (!ready.meta.changes) {
+      await finish('denied', 'user_revoked');
       return htmlResponse(403, renderStatusPage('授权已失效', '请返回 Filer 重新发起登录。'));
     }
 
-    return htmlResponse(
-      200,
-      renderStatusPage('Google Drive 授权成功', '已安全加密传回 Filer 桌面客户端。', '请返回 Filer，现在可以关闭此浏览器标签页。')
-    );
+    return completedPage();
   }
 
   return htmlResponse(400, renderStatusPage('授权会话已完成或无效', '请返回 Filer 查看状态或重新发起登录。'));
@@ -504,7 +522,7 @@ async function handleOAuthClaim(request, env) {
     return jsonResponse(404, { error: 'session_not_found' });
   }
 
-  if (session.stage === 'identity' || session.stage === 'drive') {
+  if (['identity', 'drive', 'identity_processing', 'drive_processing'].includes(session.stage)) {
     return jsonResponse(200, { status: 'pending' });
   }
 
@@ -760,7 +778,7 @@ async function handleAdminApi(request, env, path) {
     await env.DB.batch([
       env.DB.prepare("UPDATE allowed_users SET status = 'revoked', updated_at = ?1 WHERE email = ?2").bind(nowIso, email),
       env.DB.prepare('UPDATE device_grants SET revoked = 1 WHERE user_email = ?1').bind(email),
-      env.DB.prepare("DELETE FROM oauth_sessions WHERE verified_email = ?1 AND stage IN ('drive', 'ready')").bind(email),
+      env.DB.prepare("DELETE FROM oauth_sessions WHERE verified_email = ?1 AND stage IN ('drive', 'drive_processing', 'ready')").bind(email),
     ]);
     return jsonResponse(200, { email, status: 'revoked' });
   }
