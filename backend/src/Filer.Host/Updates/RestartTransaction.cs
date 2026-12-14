@@ -37,8 +37,21 @@ public sealed class RestartTransaction : IDisposable
         Run(Stage, Launch);
     }
 
-    internal void Run(Func<ProcessStartInfo, bool> stage, Func<ProcessStartInfo, bool> launch)
+    // A false step result is only returned after its process has exited or was never started.
+    // An exception while its lifetime is uncertain must not permit payload removal.
+    internal void Run(Func<ProcessStartInfo, Action, bool> stage, Func<ProcessStartInfo, bool> launch)
     {
+        var settled = false;
+        var recoveryAttempted = false;
+        var recoveryStarted = false;
+
+        void RestoreOnce()
+        {
+            if (recoveryAttempted) return;
+            recoveryAttempted = true;
+            recoveryStarted = launch(StartInfo(_layout.Bootstrap));
+        }
+
         try
         {
             var slotDir = _layout.SlotDirectory(_slot);
@@ -46,8 +59,11 @@ public sealed class RestartTransaction : IDisposable
             foreach (var arg in new[] { "/VERYSILENT", "/NORESTART", "/NOCLOSEAPPLICATIONS",
                          "/NORESTARTAPPLICATIONS", "/CURRENTUSER", "/FILER_SLOT=" + _slot.Id, "/DIR=" + slotDir })
                 setup.ArgumentList.Add(arg);
-            if (!_layout.IsSupportedBase() || Directory.Exists(slotDir) || !stage(setup))
+            if (!_layout.IsSupportedBase() || Directory.Exists(slotDir))
                 throw new InvalidOperationException("安装未完成，原版本未被替换。");
+            var staged = stage(setup, RestoreOnce);
+            settled = true;
+            if (!staged) throw new InvalidOperationException("安装未完成，原版本未被替换。");
 
             var entry = _layout.Resolve(_slot) ?? throw new InvalidDataException("新版本校验失败。");
             var candidate = StartInfo(entry);
@@ -56,14 +72,18 @@ public sealed class RestartTransaction : IDisposable
             candidate.Environment.Remove("FILER_DIST_DIR");
             candidate.ArgumentList.Add("--prod");
             candidate.Environment[RestartLayout.TrialVariable] = _slot.Id;
-            if (!launch(candidate) && _layout.InterruptedVersion == _slot.Version)
+            settled = false;
+            if (!launch(candidate) && _layout.IsPending(_slot))
+            {
+                settled = true;
                 throw new InvalidOperationException("新版本未能启动。");
+            }
         }
         catch (Exception error)
         {
-            // A single ordinary launch goes through the last confirmed pointer. Neither
-            // the bootstrap nor an interrupted slot will schedule the failed update again.
-            if (!launch(StartInfo(_layout.Bootstrap)))
+            if (settled) _layout.DiscardFailedPayload(_slot);
+            RestoreOnce();
+            if (!recoveryStarted)
                 throw new InvalidOperationException("更新未完成，请从原快捷方式打开 Filer。", error);
         }
     }
@@ -79,22 +99,35 @@ public sealed class RestartTransaction : IDisposable
         return start;
     }
 
-    private static bool Stage(ProcessStartInfo setup)
+    private static Process? Start(ProcessStartInfo start)
     {
-        using var process = Process.Start(setup);
-        return process is not null && process.WaitForExit(300_000) && process.ExitCode == 0;
+        try { return Process.Start(start); }
+        catch (System.ComponentModel.Win32Exception) { return null; }
+    }
+
+    private static bool Stage(ProcessStartInfo setup, Action onTimeout)
+    {
+        using var process = Start(setup);
+        if (process is null) return false;
+        if (process.WaitForExit(300_000)) return process.ExitCode == 0;
+
+        // Restore the usable version promptly, but keep the lease and payload intact
+        // until the installer has actually exited. Never activate a timed-out attempt.
+        try { onTimeout(); }
+        finally { process.WaitForExit(); }
+        return false;
     }
 
     private bool Launch(ProcessStartInfo start)
     {
-        using var child = Process.Start(start);
+        using var child = Start(start);
         if (child is null) return false;
         if (!start.Environment.ContainsKey(RestartLayout.TrialVariable)) return true;
-        // Do not kill a slow startup or open a duplicate window. Only a frontend
-        // acknowledgement can commit; until then the shortcut still uses the old copy.
-        var timer = Stopwatch.StartNew();
-        while (timer.Elapsed < TimeSpan.FromSeconds(45) && _layout.InterruptedVersion == _slot.Version)
-            if (child.WaitForExit(200)) return false;
+
+        // Keep observing a slow trial. Do not kill it, open a second window, or
+        // discard its files until it exits without acknowledging this exact slot.
+        while (_layout.IsPending(_slot))
+            if (child.WaitForExit(200)) return !_layout.IsPending(_slot);
         return true;
     }
 

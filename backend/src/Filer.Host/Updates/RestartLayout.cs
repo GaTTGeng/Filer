@@ -124,6 +124,37 @@ internal sealed class RestartLayout(string root, Func<string, string?>? readProd
         }
     }
 
+    internal bool IsPending(Slot slot) => Read(Pending) == slot;
+
+    // Called only by the coordinator holding the restart lease after the relevant
+    // processes have exited. Keep pending.json to suppress same-version retries.
+    internal void DiscardFailedPayload(Slot slot)
+    {
+        try
+        {
+            if (!IsPending(slot)) return;
+            var active = Read(Active);
+            if (active?.Id == slot.Id || active?.Previous == slot.Id) return;
+
+            var dir = SlotDirectory(slot);
+            if (!SafePath(dir)) return;
+            var directories = new Stack<DirectoryInfo>();
+            directories.Push(new DirectoryInfo(dir));
+            while (directories.TryPop(out var parent))
+            {
+                // Inspect each entry before descending: a reparse point must
+                // never steer failure cleanup outside the abandoned directory.
+                foreach (var entry in parent.EnumerateFileSystemInfos())
+                {
+                    if (!Regular(entry)) return;
+                    if (entry is DirectoryInfo child) directories.Push(child);
+                }
+            }
+            Directory.Delete(dir, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
     public bool Confirm(string runningDirectory, string version, string? trial)
     {
         var slot = Read(Pending);

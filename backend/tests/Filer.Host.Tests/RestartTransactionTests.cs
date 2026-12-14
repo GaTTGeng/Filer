@@ -51,7 +51,7 @@ public sealed class RestartTransactionTests : IDisposable
         Assert.Throws<IOException>(() => _layout.Begin(version, out _));
         string? target = null;
         ProcessStartInfo? candidate = null;
-        transaction.Run(start =>
+        transaction.Run((start, _) =>
         {
             Assert.False(start.UseShellExecute);
             Assert.Equal(_package, start.FileName);
@@ -93,19 +93,18 @@ public sealed class RestartTransactionTests : IDisposable
     [InlineData("setup")]
     [InlineData("missing")]
     [InlineData("wrong-version")]
-    [InlineData("launch")]
     [InlineData("exit")]
     public void FailureRestartsViaBootstrapOnlyOnce_WithoutChangingPointer(string failure)
     {
         var previous = Activate("1.3.0");
         var fallbackCount = 0;
+        string? attempted = null;
         using var transaction = new RestartTransaction(_layout, _package, Preview);
-        transaction.Run(setup =>
+        transaction.Run((setup, _) =>
         {
-            if (failure == "setup") return false;
-            var dir = setup.ArgumentList.Single(a => a.StartsWith("/DIR="))[5..];
-            if (failure != "missing") StageFiles(dir, failure == "wrong-version" ? "1.2.0" : Preview);
-            return true;
+            attempted = setup.ArgumentList.Single(a => a.StartsWith("/DIR="))[5..];
+            if (failure != "missing") StageFiles(attempted, failure == "wrong-version" ? "1.2.0" : Preview);
+            return failure != "setup";
         }, start =>
         {
             if (start.FileName == _layout.Bootstrap)
@@ -114,12 +113,85 @@ public sealed class RestartTransactionTests : IDisposable
                 Assert.False(start.Environment.ContainsKey(RestartLayout.TrialVariable));
                 return true;
             }
-            if (failure == "launch") throw new IOException("launch failed");
             return false;
         });
         Assert.Equal(1, fallbackCount);
+        Assert.NotNull(attempted);
+        Assert.False(Directory.Exists(attempted));
+        Assert.True(File.Exists(previous));
         Assert.Equal(previous, _layout.ActiveExecutable());
         Assert.Equal(Preview, _layout.InterruptedVersion);
+    }
+
+    [Fact]
+    public void TimedOutStageRestoresOnceWithoutRemovingLivePayload()
+    {
+        var previous = Activate("1.3.0");
+        using var transaction = new RestartTransaction(_layout, _package, Preview);
+        string? attempted = null;
+        var restored = 0;
+        transaction.Run((setup, onTimeout) =>
+        {
+            attempted = setup.ArgumentList.Single(arg => arg.StartsWith("/DIR="))[5..];
+            StageFiles(attempted, Preview);
+            onTimeout(); // Model a still-running installer past the UI deadline.
+            Assert.Equal(1, restored);
+            Assert.True(Directory.Exists(attempted));
+            Assert.Throws<IOException>(() => _layout.Begin(Preview, out _));
+            return false; // Installer has now exited.
+        }, child =>
+        {
+            Assert.Equal(_layout.Bootstrap, child.FileName);
+            restored++;
+            return true;
+        });
+        Assert.Equal(1, restored);
+        Assert.NotNull(attempted);
+        Assert.False(Directory.Exists(attempted));
+        Assert.Equal(previous, _layout.ActiveExecutable());
+        Assert.Equal(Preview, _layout.InterruptedVersion);
+    }
+
+    [Fact]
+    public void UncertainCandidateLifetimeDoesNotDeletePayload()
+    {
+        var previous = Activate("1.3.0");
+        using var transaction = new RestartTransaction(_layout, _package, Preview);
+        string? attempted = null;
+        transaction.Run((setup, _) =>
+        {
+            attempted = setup.ArgumentList.Single(arg => arg.StartsWith("/DIR="))[5..];
+            StageFiles(attempted, Preview);
+            return true;
+        }, child =>
+        {
+            if (child.FileName == _layout.Bootstrap) return true;
+            throw new IOException("Could not observe candidate process exit.");
+        });
+        Assert.NotNull(attempted);
+        Assert.True(Directory.Exists(attempted));
+        Assert.Equal(previous, _layout.ActiveExecutable());
+        Assert.Equal(Preview, _layout.InterruptedVersion);
+    }
+
+    [Fact]
+    public void FailureCleanupDoesNotTraverseReparseEntries()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var previous = Activate("1.3.0");
+        using var transaction = new RestartTransaction(_layout, _package, Preview);
+        string? attempted = null;
+        transaction.Run((setup, _) =>
+        {
+            attempted = setup.ArgumentList.Single(arg => arg.StartsWith("/DIR="))[5..];
+            StageFiles(attempted, Preview);
+            Directory.CreateSymbolicLink(Path.Combine(attempted, "linked"), Path.GetDirectoryName(previous)!);
+            return false;
+        }, child => child.FileName == _layout.Bootstrap);
+        Assert.NotNull(attempted);
+        Assert.True(Directory.Exists(attempted));
+        Assert.Equal(previous, _layout.ActiveExecutable());
+        Assert.True(File.Exists(previous));
     }
 
     [Fact]
