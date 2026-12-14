@@ -164,7 +164,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </p>
 
               <div className="mt-3 flex items-center gap-2">
-                {singleNode.kind !== 'folder' && (
+                {singleNode.kind !== 'folder' && !singleNode.recycleBinItem && !singleNode.trashed && (
                   <button
                     type="button"
                     onClick={() => onQuickLook(singleNode)}

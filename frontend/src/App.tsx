@@ -4337,10 +4337,10 @@ export const App: React.FC = () => {
           handleOpenNode(targetNode);
         }
       } else if (e.key === ' ') {
-        if (selectedIds.length > 0) {
-          e.preventDefault();
+        if (selectedIds.length > 0 && activeTab.location.type !== 'trash') {
           const first = allKnownNodesMap.get(selectedIds[0]);
-          if (first?.recycleBinItem) return;
+          if (first?.recycleBinItem || first?.trashed) return;
+          e.preventDefault();
           if (first) recordRecentNode(first);
           setQuickLookId(selectedIds[0]);
         }
@@ -4395,6 +4395,7 @@ export const App: React.FC = () => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    activeTab.location.type,
     selectedIds,
     allKnownNodesMap,
     quickLookNode,
@@ -4657,7 +4658,14 @@ export const App: React.FC = () => {
             isDesktopHost={isDesktopHost}
             isDemoMode={isDemoMode}
             isMaximized={isMaximized}
-            hasSelection={selectedIds.length > 0}
+            hasSelection={
+              activeTab.location.type !== 'trash' &&
+              selectedIds.length > 0 &&
+              (() => {
+                const first = allKnownNodesMap.get(selectedIds[0]);
+                return !first?.recycleBinItem && !first?.trashed;
+              })()
+            }
             canCreateFolder={canCreateFolderInActiveDir}
             refreshing={refreshing}
             explorerDisabledReason={explorerDisabledReason}
@@ -4684,9 +4692,10 @@ export const App: React.FC = () => {
             onNewFolder={handleNewFolder}
             onNewFile={handleNewFile}
             onQuickLook={() => {
+              if (activeTab.location.type === 'trash') return;
               if (selectedIds[0]) {
                 const first = allKnownNodesMap.get(selectedIds[0]);
-                if (first?.recycleBinItem) return;
+                if (first?.recycleBinItem || first?.trashed) return;
                 if (first) recordRecentNode(first);
                 setQuickLookId(selectedIds[0]);
               }
@@ -4777,6 +4786,7 @@ export const App: React.FC = () => {
               recycleBinInfo={recycleBinInfo}
               onEmptySystemRecycleBin={handleEmptyTrash}
               onQuickLook={(node) => {
+                if (activeTab.location.type === 'trash' || node.recycleBinItem || node.trashed) return;
                 recordRecentNode(node);
                 setQuickLookId(node.id);
               }}
@@ -4800,6 +4810,7 @@ export const App: React.FC = () => {
                 onToggleStar={handleToggleStar}
                 onUpdatePosixBit={handleUpdatePosixBit}
                 onQuickLook={(node) => {
+                  if (activeTab.location.type === 'trash' || node.recycleBinItem || node.trashed) return;
                   recordRecentNode(node);
                   setQuickLookId(node.id);
                 }}
@@ -4930,6 +4941,7 @@ export const App: React.FC = () => {
         onOpen={handleOpenNode}
         onOpenInNewTab={(address) => handleNewTab({ type: 'folder', address })}
         onQuickLook={(node) => {
+          if (activeTab.location.type === 'trash' || node.recycleBinItem || node.trashed) return;
           recordRecentNode(node);
           setQuickLookId(node.id);
         }}

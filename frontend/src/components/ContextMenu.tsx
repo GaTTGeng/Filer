@@ -161,7 +161,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             </button>
           )}
 
-          {targetNode.kind !== 'folder' && !targetNode.recycleBinItem && (
+          {targetNode.kind !== 'folder' && !targetNode.recycleBinItem && !targetNode.trashed && (
             <button
               type="button"
               onClick={() => {

@@ -724,7 +724,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                   onSearchOpenChange(true);
                 }
               }}
-              className={`p-1.5 rounded-[7px] transition-colors cursor-pointer ${
+              className={`flex items-center justify-center p-1.5 rounded-[7px] transition-colors cursor-pointer ${
                 searchOpen || searchQuery
                   ? 'bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]'
                   : 'text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
@@ -735,7 +735,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
           </Tooltip>
 
           {/* Compact Single-Button View Mode Switcher */}
-          <div className="relative" ref={viewMenuRef}>
+          <div className="relative flex items-center" ref={viewMenuRef}>
             <Tooltip label={`显示方式：${currentViewOption.label}`} disabled={viewMenuOpen}>
               <button
                 type="button"
@@ -755,7 +755,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
             </Tooltip>
 
             {viewMenuOpen && (
-              <div className="absolute right-0 mt-1.5 w-36 p-1 rounded-[10px] bg-white/98 dark:bg-[#2A2C30]/98 backdrop-blur-xl border border-neutral-200/90 dark:border-white/[0.12] shadow-xl z-50">
+              <div className="absolute right-0 top-full mt-1.5 w-36 p-1 rounded-[10px] bg-white/98 dark:bg-[#2A2C30]/98 backdrop-blur-xl border border-neutral-200/90 dark:border-white/[0.12] shadow-xl z-50">
                 {viewOptions.map((opt) => {
                   const selected = viewMode === opt.mode;
                   return (
@@ -781,7 +781,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
           </div>
 
           {/* Sort dropdown */}
-          <div className="relative" ref={sortRef}>
+          <div className="relative flex items-center" ref={sortRef}>
             <Tooltip label="排序方式" disabled={sortMenuOpen}>
               <button
                 type="button"
@@ -789,7 +789,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                   setViewMenuOpen(false);
                   setSortMenuOpen((o) => !o);
                 }}
-                className={`p-1.5 rounded-[7px] transition-colors cursor-pointer ${
+                className={`flex items-center justify-center p-1.5 rounded-[7px] transition-colors cursor-pointer ${
                   sortMenuOpen
                     ? 'bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]'
                     : 'text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
@@ -799,7 +799,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               </button>
             </Tooltip>
             {sortMenuOpen && (
-              <div className="absolute right-0 mt-1.5 w-44 p-1 rounded-[10px] bg-white/98 dark:bg-[#2A2C30]/98 backdrop-blur-xl border border-neutral-200/90 dark:border-white/[0.12] shadow-xl z-50">
+              <div className="absolute right-0 top-full mt-1.5 w-44 p-1 rounded-[10px] bg-white/98 dark:bg-[#2A2C30]/98 backdrop-blur-xl border border-neutral-200/90 dark:border-white/[0.12] shadow-xl z-50">
                 {sortOptions.map((opt) => {
                   const selected = sortField === opt.field;
                   return (
@@ -834,7 +834,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               aria-label="刷新"
               onClick={onRefresh}
               disabled={refreshing}
-              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
+              className="flex items-center justify-center p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
             >
               <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
             </button>
@@ -850,7 +850,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               onClick={onOpenInSystemExplorer}
               aria-description={explorerDisabledReason}
               disabled={Boolean(explorerDisabledReason)}
-              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              className="flex items-center justify-center p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
             >
               <ExternalLink className="w-4 h-4" />
             </button>
@@ -863,7 +863,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               aria-label="新建文件夹"
               onClick={onNewFolder}
               disabled={!canCreateFolder}
-              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              className="flex items-center justify-center p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
             >
               <FolderPlus className="w-4 h-4" />
             </button>
@@ -876,7 +876,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               aria-label="新建文件"
               onClick={onNewFile}
               disabled={!canCreateFolder}
-              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              className="flex items-center justify-center p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
             >
               <FilePlus className="w-4 h-4" />
             </button>
@@ -886,9 +886,10 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
           <Tooltip label="快速预览" shortcut="Space" disabled={!hasSelection}>
             <button
               type="button"
+              aria-label="快速预览"
               onClick={onQuickLook}
               disabled={!hasSelection}
-              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+              className="flex items-center justify-center p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
             >
               <Eye className="w-4 h-4" />
             </button>
@@ -922,7 +923,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
             <button
               type="button"
               onClick={onToggleInspector}
-              className={`p-1.5 rounded-[7px] transition-colors cursor-pointer ${
+              className={`flex items-center justify-center p-1.5 rounded-[7px] transition-colors cursor-pointer ${
                 inspectorOpen
                   ? 'bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]'
                   : 'text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
@@ -937,7 +938,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
             <button
               type="button"
               onClick={onToggleDarkMode}
-              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+              className="flex items-center justify-center p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
@@ -951,7 +952,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
             onToggleAutoCheckUpdates ||
             onCheckForUpdates ||
             onOpenFeedback) && (
-            <div className="relative" ref={settingsRef}>
+            <div className="relative flex items-center" ref={settingsRef}>
               <Tooltip
                 label={
                   updateAvailableVersion
@@ -968,7 +969,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                     setSortMenuOpen(false);
                     setSettingsMenuOpen((o) => !o);
                   }}
-                  className={`relative p-1.5 rounded-[7px] transition-colors cursor-pointer ${
+                  className={`relative flex items-center justify-center p-1.5 rounded-[7px] transition-colors cursor-pointer ${
                     settingsMenuOpen
                       ? 'bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]'
                       : 'text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
@@ -985,7 +986,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               </Tooltip>
 
               {settingsMenuOpen && (
-                <div className="absolute right-0 mt-1.5 w-68 max-h-[calc(100vh-110px)] overflow-y-auto p-2 rounded-[10px] bg-white/98 dark:bg-[#2A2C30]/98 backdrop-blur-xl border border-neutral-200/90 dark:border-white/[0.12] shadow-xl z-50">
+                <div className="absolute right-0 top-full mt-1.5 w-72 max-h-[calc(100vh-110px)] overflow-y-auto p-2 rounded-[10px] bg-white/98 dark:bg-[#2A2C30]/98 backdrop-blur-xl border border-neutral-200/90 dark:border-white/[0.12] shadow-xl z-50">
                   <div className="px-2 py-1 text-[11px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400">
                     浏览与会话偏好
                   </div>
@@ -1070,23 +1071,28 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                   {(onToggleAutoCheckUpdates || onTogglePreviewUpdates || onCheckForUpdates) && (
                     <>
                       <div className="my-1.5 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
-                      <div className="px-2 py-1 text-[11px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400 flex items-center justify-between gap-2">
-                        <span className="flex items-center gap-1.5 min-w-0">
-                          <span>应用更新</span>
+                      <div className="px-2 py-1 space-y-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400 whitespace-nowrap shrink-0">
+                            应用更新
+                          </span>
                           {previewUpdatesEnabled ? (
-                            <span className="px-1.5 py-0.5 rounded-[4px] text-[9.5px] font-semibold leading-none bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                            <span className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold leading-none whitespace-nowrap shrink-0 bg-amber-500/15 text-amber-700 dark:text-amber-300">
                               预览版
                             </span>
                           ) : pendingStableReturn ? (
-                            <span className="px-1.5 py-0.5 rounded-[4px] text-[9.5px] font-medium leading-none bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]">
-                              待回归正式版
+                            <span className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-medium leading-none whitespace-nowrap shrink-0 bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]">
+                              待切回正式版
                             </span>
                           ) : null}
-                        </span>
+                        </div>
                         {appVersion && (
-                          <span className="font-mono font-normal text-[10.5px] shrink-0">
-                            v{appVersion}
-                          </span>
+                          <div
+                            title={`v${appVersion}`}
+                            className="text-[10.5px] font-mono tabular-nums text-neutral-400 dark:text-neutral-500 truncate"
+                          >
+                            当前版本 v{appVersion}
+                          </div>
                         )}
                       </div>
                       {onToggleAutoCheckUpdates && (
@@ -1165,7 +1171,14 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                             ) : (
                               <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF]" />
                             )}
-                            <span className="truncate">
+                            <span
+                              className="truncate"
+                              title={
+                                updateAvailableVersion
+                                  ? `查看新版本 v${updateAvailableVersion}`
+                                  : undefined
+                              }
+                            >
                               {updateAvailableVersion
                                 ? `查看新版本 v${updateAvailableVersion}`
                                 : '检查更新'}
@@ -1173,13 +1186,15 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                           </span>
                           {updateAvailableVersion && (
                             <span
-                              className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
-                                /-release$/i.test(updateAvailableVersion)
+                              className={`px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold whitespace-nowrap shrink-0 ${
+                                /-release(?:\.g[0-9a-f]{12})?$/i.test(updateAvailableVersion)
                                   ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                                   : 'bg-[#007AFF]/15 text-[#007AFF] dark:text-[#409CFF]'
                               }`}
                             >
-                              {/-release$/i.test(updateAvailableVersion) ? 'PREVIEW' : 'NEW'}
+                              {/-release(?:\.g[0-9a-f]{12})?$/i.test(updateAvailableVersion)
+                                ? 'PREVIEW'
+                                : 'NEW'}
                             </span>
                           )}
                         </button>

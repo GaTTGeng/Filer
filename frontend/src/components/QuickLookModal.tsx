@@ -219,7 +219,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
         aria-label={`快速预览：${node.name}`}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-3xl max-h-[84vh] rounded-[14px] bg-white/96 dark:bg-[#1E1F23]/96 backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-3xl max-h-[84vh] rounded-[14px] bg-white/96 dark:bg-[#1E1F23]/96 backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden outline-none focus:outline-none focus-visible:outline-none"
       >
         {/* Top bar */}
         <div className="h-[46px] px-4 border-b border-neutral-200/80 dark:border-white/[0.08] flex items-center justify-between gap-4 shrink-0">
