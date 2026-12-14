@@ -56,6 +56,23 @@
 
 ---
 
+### 预览通道（独立于上面的正式发布）
+
+- 仅 `main` 的 push 触发，无路径过滤。CI 的前端、后端及 NFS 集成检查通过后，按第一父链处理本次进入主线的提交；批量快进中间提交各自复验。PR、手动构建不发布；正式标签保留草稿及人工审核。GitHub Actions 需要允许发布任务写入仓库内容。
+- 版本来自 `backend/Directory.Build.props`，标签为 `v<版本>-release.g<12 位 SHA>`，说明及目标提交记录完整 SHA。GitHub 发布为预发布且不设为 Latest。同一标签只复用核验过的已发布版本，碰到冲突或残留草稿须人工核查，不覆盖。重跑镜像同步取已发布的原始文件，不使用重新构建的字节。
+- **上线前**：私有仓库的匿名 GitHub Releases API 可能不可用，须先准备国内预览源。不要给客户端添加仓库令牌，也不要把预览包交给正式版接收器。使用专用低权限账户、独立目录和 SSH 强制命令，限制该密钥只能执行下述接收命令（Python 3.11+，示例路径按实际部署调整）：
+
+  ```text
+  python3 -I /opt/filer/preview_release.py receive /srv/filer/updates/preview https://124.222.25.118:8443/filer/updates/preview
+  ```
+
+  服务端脚本来自 `scripts/preview_release.py`，由管理员维护；接收账户只可写末级 `preview` 目录，不可写脚本或正式通道。只经现有固定公钥的 HTTPS 服务暴露 `preview/releases/latest`、`preview/releases/tags/<标签>`、`preview/releases/download/<标签>/<文件>`，不开放暂存目录、目录列表或重定向。元数据禁用缓存，预览包按标签不可变。配置仓库密钥 `TENCENT_PREVIEW_SSH_KEY`、变量 `TENCENT_PREVIEW_SSH_HOST`（`用户@主机`，SSH 22）及 `TENCENT_PREVIEW_KNOWN_HOSTS`（独立核验过的完整主机公钥行）。缺少专用密钥时只警告、跳过预览镜像，不借用正式发布密钥。
+- 正式回归才读取历史。国内正式源可在原有 `/filer/updates/releases/history` 提供按 GitHub Releases 列表格式返回的完整正式版 JSON 数组（不得混入预览路径）；旧接收器无此接口时退回 `/releases/latest`。GitHub 端分页查询，选取关闭后发布时间最早、具备安装包及校验清单的正式版。若 GitHub 私有且国内只提供最新版本，离线期间跨过多个正式版时只能返回当前可见的正式版，因此正式上线应补齐历史接口。
+- 本地离线验证：`cd scripts && python3 -B -m unittest test_preview_release`。接入测试环境后对比 GitHub 与国内的标签、目标提交、发布时刻、安装包及清单，核实正式 `releases/latest` 未被更改，并确认旧包重传不会回退预览指针。
+- Windows 安装版：从“偏好设置与诊断”开启预览，确认按发布时间与发布编号选版、下载、校验、传输时等待、取消和重试；快速反复切换或中途关闭不得启动旧包。关闭后不立即降级，等待关闭时刻之后的新正式版，重启或后台定期检查时自动回归；只有新版成功启动才清除等待状态。便携版仍需手动下载。实际安装沿用既有 Inno Setup 与权限提示，并非无界面替换。
+
+---
+
 ## 3. v1.0.0 Release Notes 模板
 
 ```markdown

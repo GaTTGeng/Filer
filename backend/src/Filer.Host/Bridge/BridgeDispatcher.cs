@@ -116,7 +116,8 @@ public sealed class BridgeDispatcher : IDisposable
         _updateService = updateService ?? new AppUpdateService(
             _appConfigStore,
             new DefaultUpdateEnvironment(_windowController),
-            logger: _logHost.CreateLogger<AppUpdateService>());
+            logger: _logHost.CreateLogger<AppUpdateService>(),
+            transfers: _transferManager);
         _windowController.StateChanged += OnWindowStateChanged;
         _storageRegistry.VolumesChanged += OnStorageVolumesChanged;
         _nfsVolumeManager.ConnectionStateChanged += OnNfsConnectionStateChanged;
@@ -979,7 +980,7 @@ public sealed class BridgeDispatcher : IDisposable
         Register("config.updateUpdates", (parameters, _) =>
         {
             var patch = DeserializeRequiredParams<UpdatePreferencesPatchDto>(parameters, "config.updateUpdates");
-            return Task.FromResult<object?>(_appConfigStore.UpdateUpdatePreferences(patch));
+            return Task.FromResult<object?>(_updateService.UpdatePreferences(patch));
         });
 
         Register("config.saveNfsMount", (parameters, _) =>

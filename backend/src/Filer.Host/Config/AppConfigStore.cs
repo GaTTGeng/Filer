@@ -137,14 +137,47 @@ public sealed class AppConfigStore
                     ? (string.IsNullOrWhiteSpace(patch.SkippedVersion) ? null : patch.SkippedVersion.Trim())
                     : current.SkippedVersion;
 
-            var merged = SanitizeUpdatePreferences(new UpdatePreferencesDto
+            var enabled = patch.PreviewEnabled ?? current.PreviewEnabled;
+            var changed = enabled != current.PreviewEnabled;
+            var merged = SanitizeUpdatePreferences(current with
             {
                 AutoCheckOnStartup = patch.AutoCheckOnStartup ?? current.AutoCheckOnStartup,
+                PreviewEnabled = enabled,
+                StableReturnAfterUtc = enabled ? null : changed ? DateTimeOffset.UtcNow : current.StableReturnAfterUtc,
+                StableInstallTarget = changed ? null : current.StableInstallTarget,
                 LastCheckedAtUtc = patch.LastCheckedAtUtc ?? current.LastCheckedAtUtc,
                 SkippedVersion = skippedVersion,
             });
 
             return (doc with { Updates = merged }, true, merged);
+        });
+    }
+
+    // Installed version and publication order come from the host, never from RPC parameters.
+    internal void RecordChannelInstall(string version, DateTimeOffset? previewPublishedAtUtc, long releaseId)
+    {
+        MutateAndSave(doc =>
+        {
+            var current = doc.Updates;
+            var next = current.PreviewEnabled
+                ? current with { PreviewPublishedAtUtc = previewPublishedAtUtc, PreviewReleaseId = releaseId }
+                : current with { StableInstallTarget = version };
+            return (doc with { Updates = next }, next != current, true);
+        });
+    }
+
+    internal void ConfirmStableInstall(string currentVersion)
+    {
+        MutateAndSave(doc =>
+        {
+            var current = doc.Updates;
+            if (current.StableReturnAfterUtc is null || current.StableInstallTarget != currentVersion)
+            {
+                return (doc, false, false);
+            }
+
+            var next = current with { StableReturnAfterUtc = null, StableInstallTarget = null };
+            return (doc with { Updates = next }, true, true);
         });
     }
 
@@ -791,10 +824,11 @@ public sealed class AppConfigStore
             skipped = skipped[..64];
         }
 
-        return new UpdatePreferencesDto
+        return updates with
         {
-            AutoCheckOnStartup = updates.AutoCheckOnStartup,
-            LastCheckedAtUtc = updates.LastCheckedAtUtc,
+            StableReturnAfterUtc = updates.PreviewEnabled ? null : updates.StableReturnAfterUtc,
+            StableInstallTarget = updates.PreviewEnabled || updates.StableReturnAfterUtc is null
+                ? null : updates.StableInstallTarget,
             SkippedVersion = skipped,
         };
     }

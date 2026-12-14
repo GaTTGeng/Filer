@@ -27,6 +27,8 @@ public sealed class TransferManager : IDisposable
     private readonly TimeSpan _progressInterval;
     private readonly int _streamBufferSize;
     private readonly ConcurrentDictionary<string, ManagedTransferTask> _tasks = new(StringComparer.Ordinal);
+    private readonly object _restartGate = new();
+    private bool _restarting;
     private long _sequence;
     private bool _disposed;
 
@@ -136,7 +138,15 @@ public sealed class TransferManager : IDisposable
             protocolHint: protocolHint,
             initialTotalBytes: sourceNode.Kind == FileKind.Folder ? 0 : Math.Max(0, sourceNode.SizeBytes));
 
-        _tasks[id] = managed;
+        lock (_restartGate)
+        {
+            if (_restarting)
+            {
+                managed.Dispose();
+                throw new StorageException(StorageErrorCode.InvalidOperation, "正在重启更新，暂时不能添加传输任务。");
+            }
+            _tasks[id] = managed;
+        }
         var initialDto = managed.CreateSnapshot();
         EmitTaskUpdated(initialDto);
         StartExecution(managed, attemptGeneration: 1);
@@ -200,10 +210,41 @@ public sealed class TransferManager : IDisposable
                 $"未找到传输任务 '{taskId}'。");
         }
 
-        var (snapshot, nextGeneration) = managed.PrepareRetry(overrideConflictResolution);
+        TransferTaskDto snapshot;
+        int nextGeneration;
+        lock (_restartGate)
+        {
+            if (_restarting)
+            {
+                throw new StorageException(StorageErrorCode.InvalidOperation, "正在重启更新，暂时不能重试传输。");
+            }
+            (snapshot, nextGeneration) = managed.PrepareRetry(overrideConflictResolution);
+        }
         EmitTaskUpdated(snapshot);
         StartExecution(managed, nextGeneration);
         return Task.FromResult(snapshot);
+    }
+
+    // Exclude both a new enqueue and a retry between the final idle check and shutdown.
+    internal bool TryBeginUpdate()
+    {
+        lock (_restartGate)
+        {
+            if (_restarting || _tasks.Values.Any(t => t.GetStatus() is TransferTaskStatus.Pending or TransferTaskStatus.Running))
+            {
+                return false;
+            }
+            _restarting = true;
+            return true;
+        }
+    }
+
+    internal void AbortUpdate()
+    {
+        lock (_restartGate)
+        {
+            _restarting = false;
+        }
     }
 
     public int ClearCompleted(bool includeFailedAndCancelled = false)

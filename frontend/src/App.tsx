@@ -361,20 +361,11 @@ export const App: React.FC = () => {
   const [restoreTabsOnStartup, setRestoreTabsOnStartup] = useState(true);
   const [rememberWindowBounds, setRememberWindowBounds] = useState(true);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
-  const [previewUpdatesEnabled, setPreviewUpdatesEnabled] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem('filer.updates.previewChannel.v1') === 'true';
-    } catch {
-      return false;
-    }
-  });
-  const [pendingStableReturn, setPendingStableReturn] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem('filer.updates.pendingStableReturn.v1') === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const [previewUpdatesEnabled, setPreviewUpdatesEnabled] = useState(false);
+  const [pendingStableReturn, setPendingStableReturn] = useState(false);
+  const updateGeneration = useRef(0);
+  const updateBusy = useRef(false);
+  const channelWrites = useRef<Promise<void>>(Promise.resolve());
   const [appVersion, setAppVersion] = useState('1.0.1');
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
@@ -383,7 +374,6 @@ export const App: React.FC = () => {
   const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgressEvent | null>(null);
   const [updateActionError, setUpdateActionError] = useState<string | null>(null);
   const hasRunStartupUpdateCheckRef = useRef(false);
-  const previewFlowTimersRef = useRef<number[]>([]);
   const [isMaximized, setIsMaximized] = useState(false);
 
   useEffect(() => {
@@ -672,6 +662,10 @@ export const App: React.FC = () => {
           setRememberWindowBounds(ui.rememberWindowBounds);
           if (loadedConfig.updates) {
             setAutoCheckUpdates(loadedConfig.updates.autoCheckOnStartup);
+            if (updateGeneration.current === 0) {
+              setPreviewUpdatesEnabled(Boolean(loadedConfig.updates.previewEnabled));
+              setPendingStableReturn(Boolean(loadedConfig.updates.stableReturnAfterUtc));
+            }
           }
 
           persistedFavoritesRef.current = loadedConfig.favorites ?? [];
@@ -3774,6 +3768,7 @@ export const App: React.FC = () => {
   // Subscribe to update progress events and fetch initial updater status.
   useEffect(() => {
     const unsubscribe = filerApi.events.onUpdateProgress((evt) => {
+      if (evt.version && /-release\.g[0-9a-f]{12}$/.test(evt.version) !== previewUpdatesEnabled) return;
       setUpdateProgress(evt);
       if (evt.phase === 'error') {
         if (evt.message) {
@@ -3786,6 +3781,8 @@ export const App: React.FC = () => {
               : prev
           );
         }
+      } else if (evt.phase === 'waiting') {
+        setUpdateModalOpen(true);
       } else if (evt.phase === 'cancelled') {
         setUpdateCheckResult((prev) =>
           prev && (!evt.version || prev.release?.version === evt.version)
@@ -3797,10 +3794,11 @@ export const App: React.FC = () => {
       }
     });
 
-    if (!isDemoMode) {
+    if (!isDemoMode && updateGeneration.current === 0) {
       void filerApi.updates
         .getStatus()
         .then((status) => {
+          if (updateGeneration.current !== 0) return;
           if (status.currentVersion) {
             setAppVersion(status.currentVersion);
           }
@@ -3817,136 +3815,78 @@ export const App: React.FC = () => {
     }
 
     return unsubscribe;
-  }, [isDemoMode]);
+  }, [isDemoMode, previewUpdatesEnabled]);
 
-  // Silent startup update check (gracefully degrades when offline or skipped).
-  useEffect(() => {
-    if (!configHydrated || isDemoMode || !autoCheckUpdates || hasRunStartupUpdateCheckRef.current) {
-      return;
+  // A channel switch invalidates earlier checks, queued callbacks and downloaded results.
+  const checkUpdates = useCallback(async (
+    generation: number, preview: boolean, returning: boolean, silent: boolean
+  ) => {
+    if (generation !== updateGeneration.current || updateBusy.current) return;
+    if (!silent) hasRunStartupUpdateCheckRef.current = true;
+    updateBusy.current = true;
+    if (!silent) {
+      setUpdateModalOpen(true);
+      setUpdateActionError(null);
+      setCheckingForUpdates(true);
     }
-    hasRunStartupUpdateCheckRef.current = true;
+    try {
+      const result = await filerApi.updates.check({ includeSkipped: !silent });
+      if (generation !== updateGeneration.current) return;
+      setAppVersion(result.currentVersion);
+      setCheckingForUpdates(false);
+      if (silent && result.error) return;
+      setUpdateCheckResult(result);
+      const version = result.release?.version;
+      setUpdateProgress(prev => prev?.version === version ? prev : null);
+      if (result.error || !result.updateAvailable || !version || (!preview && !returning)) return;
 
+      if (preview !== /^\d+\.\d+\.\d+-release\.g[0-9a-f]{12}$/.test(version) ||
+          (returning && !/^\d+\.\d+\.\d+$/.test(version))) {
+        setUpdateCheckResult(null);
+        throw new Error('更新源返回了不属于当前通道的版本，已停止安装。');
+      }
+      setUpdateModalOpen(true);
+      if (result.installKind !== 'installed') return;
+
+      const downloaded = await filerApi.updates.download(version);
+      if (generation !== updateGeneration.current) return;
+      if (downloaded.version !== version || !downloaded.verified) {
+        throw new Error('更新安装包校验失败，请重试。');
+      }
+      setUpdateCheckResult({ ...result, downloadedFilePath: downloaded.filePath });
+      const installed = await filerApi.updates.install(version);
+      if (generation === updateGeneration.current && installed.message) showToast(installed.message);
+    } catch (err: unknown) {
+      if (generation === updateGeneration.current && !isAbortError(err)) {
+        setUpdateActionError(err instanceof Error ? err.message : '更新失败，请重试。');
+      }
+    } finally {
+      if (generation === updateGeneration.current) {
+        updateBusy.current = false;
+        setCheckingForUpdates(false);
+      }
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (!configHydrated || isDemoMode || (!autoCheckUpdates && !pendingStableReturn) ||
+        hasRunStartupUpdateCheckRef.current) return;
+    const generation = updateGeneration.current;
     const timer = window.setTimeout(() => {
-      void filerApi.updates
-        .check({ includeSkipped: false })
-        .then((result) => {
-          if (result.currentVersion) {
-            setAppVersion(result.currentVersion);
-          }
-          if (!result.error) {
-            setUpdateCheckResult(result);
-          }
-        })
-        .catch(() => {
-          // Silent degradation when offline or GitHub API unreachable.
-        });
+      if (hasRunStartupUpdateCheckRef.current) return;
+      hasRunStartupUpdateCheckRef.current = true;
+      void checkUpdates(generation, previewUpdatesEnabled, pendingStableReturn, true);
     }, 1500);
-
     return () => window.clearTimeout(timer);
-  }, [configHydrated, isDemoMode, autoCheckUpdates]);
-
-  const clearPreviewFlowTimers = useCallback(() => {
-    for (const timerId of previewFlowTimersRef.current) {
-      window.clearTimeout(timerId);
-    }
-    previewFlowTimersRef.current = [];
-  }, []);
+  }, [configHydrated, autoCheckUpdates, isDemoMode, pendingStableReturn, previewUpdatesEnabled, checkUpdates]);
 
   useEffect(() => {
-    return () => clearPreviewFlowTimers();
-  }, [clearPreviewFlowTimers]);
-
-  const buildPreviewCheckResult = useCallback(
-    (currentVer: string): UpdateCheckResult => {
-      const base = currentVer.replace(/-release$/i, '');
-      const match = base.match(/^(\d+)\.(\d+)\.(\d+)/);
-      const nextPreviewVersion = match
-        ? `${match[1]}.${match[2]}.${Number(match[3]) + 1}-release`
-        : '1.0.2-release';
-      const totalBytes = 28 * 1024 * 1024;
-      return {
-        currentVersion: currentVer,
-        installKind: 'installed',
-        installScope: 'user',
-        updateAvailable: true,
-        isSkipped: false,
-        checkedAtUtc: new Date().toISOString(),
-        release: {
-          tagName: `v${nextPreviewVersion}`,
-          version: nextPreviewVersion,
-          name: `Filer v${nextPreviewVersion}`,
-          publishedAtUtc: new Date().toISOString(),
-          htmlUrl: `https://github.com/GaTTGeng/Filer/releases/tag/v${nextPreviewVersion}`,
-          releaseNotes: [
-            `## Filer v${nextPreviewVersion}（预览版）`,
-            '- 预览版通道会优先推送最新构建，方便抢先体验与验证最新功能改进。',
-            '- 关闭「预览版更新」后，应用会在下一次正式版发布时自动安装回稳定正式版。',
-          ].join('\n'),
-          installerAsset: {
-            name: `Filer-${nextPreviewVersion}-win-x64-setup.exe`,
-            downloadUrl: `https://github.com/GaTTGeng/Filer/releases/download/v${nextPreviewVersion}/Filer-${nextPreviewVersion}-win-x64-setup.exe`,
-            sizeBytes: totalBytes,
-          },
-        },
-      };
-    },
-    []
-  );
-
-  const runSimulatedPreviewInstall = useCallback(
-    (previewResult: UpdateCheckResult) => {
-      clearPreviewFlowTimers();
-      const previewRelease = previewResult.release;
-      if (!previewRelease) return;
-      const totalBytes = previewRelease.installerAsset?.sizeBytes ?? 28 * 1024 * 1024;
-
-      setUpdateProgress({
-        version: previewRelease.version,
-        phase: 'downloading',
-        bytesReceived: Math.round(totalBytes * 0.25),
-        totalBytes,
-        percent: 25,
-        sha256Verified: false,
-        message: `正在下载最新预览版 v${previewRelease.version}...`,
-      });
-
-      const t1 = window.setTimeout(() => {
-        setUpdateProgress({
-          version: previewRelease.version,
-          phase: 'verifying',
-          bytesReceived: totalBytes,
-          totalBytes,
-          percent: 88,
-          sha256Verified: false,
-          message: '正在校验预览版安装包 SHA256...',
-        });
-      }, 650);
-
-      const t2 = window.setTimeout(() => {
-        setUpdateCheckResult((prev) =>
-          prev && prev.release?.version === previewRelease.version
-            ? {
-                ...prev,
-                downloadedFilePath: `%LOCALAPPDATA%\\Filer\\updates\\Filer-${previewRelease.version}-win-x64-setup.exe`,
-              }
-            : prev
-        );
-        setUpdateProgress({
-          version: previewRelease.version,
-          phase: 'installing',
-          bytesReceived: totalBytes,
-          totalBytes,
-          percent: 100,
-          sha256Verified: true,
-          message: `校验通过，正在立即安装预览版 v${previewRelease.version} 并重启...`,
-        });
-        showToast(`已开启预览版更新，正在立即安装最新预览版 v${previewRelease.version}`);
-      }, 1300);
-
-      previewFlowTimersRef.current = [t1, t2];
-    },
-    [clearPreviewFlowTimers, showToast]
-  );
+    if (!pendingStableReturn || isDemoMode || !configHydrated) return;
+    const id = window.setInterval(() => {
+      if (!updateModalOpen) void checkUpdates(updateGeneration.current, false, true, true);
+    }, 30 * 60 * 1000);
+    return () => window.clearInterval(id);
+  }, [configHydrated, isDemoMode, pendingStableReturn, updateModalOpen, checkUpdates]);
 
   const handleToggleAutoCheckUpdates = useCallback(() => {
     setAutoCheckUpdates((prev) => {
@@ -3957,224 +3897,100 @@ export const App: React.FC = () => {
   }, []);
 
   const handleTogglePreviewUpdates = useCallback(() => {
-    const nextEnabled = !previewUpdatesEnabled;
-    clearPreviewFlowTimers();
-    setPreviewUpdatesEnabled(nextEnabled);
-
-    if (nextEnabled) {
-      setPendingStableReturn(false);
-      try {
-        window.localStorage.setItem('filer.updates.previewChannel.v1', 'true');
-        window.localStorage.setItem('filer.updates.pendingStableReturn.v1', 'false');
-      } catch {
-        // Ignore storage errors in restricted environments.
-      }
-
-      // OFF -> ON: immediately fetch and install the latest 1.x.x-release preview version.
-      setUpdateModalOpen(true);
-      setUpdateActionError(null);
-      setCheckingForUpdates(true);
-
-      if (isDemoMode) {
-        const previewResult = buildPreviewCheckResult(appVersion);
-        const tCheck = window.setTimeout(() => {
-          setCheckingForUpdates(false);
-          setUpdateCheckResult(previewResult);
-          runSimulatedPreviewInstall(previewResult);
-        }, 350);
-        previewFlowTimersRef.current = [tCheck];
-        return;
-      }
-
-      void (async () => {
-        try {
-          const result = await filerApi.updates.check({ includeSkipped: true });
-          if (result.currentVersion) {
-            setAppVersion(result.currentVersion);
-          }
-          setUpdateCheckResult(result);
-          setCheckingForUpdates(false);
-
-          if (result.updateAvailable && result.release?.version && result.installKind === 'installed') {
-            const downloaded = await filerApi.updates.download(result.release.version);
-            setUpdateCheckResult((prev) =>
-              prev && prev.release?.version === downloaded.version
-                ? { ...prev, downloadedFilePath: downloaded.filePath }
-                : prev
-            );
-            const installed = await filerApi.updates.install(result.release.version);
-            showToast(
-              installed.message || `已开启预览版更新，正在立即安装最新预览版 v${result.release.version}`
-            );
-          } else {
-            showToast('已开启预览版更新，将优先获取最新预览版');
-          }
-        } catch (err: unknown) {
-          setCheckingForUpdates(false);
-          if (!isAbortError(err)) {
-            setUpdateActionError(
-              err instanceof Error ? err.message : '获取最新预览版失败，请检查网络连接后重试。'
-            );
-          }
-        }
-      })();
+    if (isDemoMode) {
+      showToast('演示模式不支持切换在线更新通道。');
       return;
     }
 
-    // ON -> OFF: return to stable channel on the next stable release.
-    setPendingStableReturn(true);
-    try {
-      window.localStorage.setItem('filer.updates.previewChannel.v1', 'false');
-      window.localStorage.setItem('filer.updates.pendingStableReturn.v1', 'true');
-    } catch {
-      // Ignore storage errors in restricted environments.
-    }
+    const next = !previewUpdatesEnabled;
+    const generation = ++updateGeneration.current;
+    hasRunStartupUpdateCheckRef.current = true;
+    updateBusy.current = true;
+    setPreviewUpdatesEnabled(next);
+    setPendingStableReturn(!next);
+    setUpdateActionError(null);
+    setUpdateCheckResult(null);
+    setUpdateProgress(null);
+    setCheckingForUpdates(next);
+    if (next) setUpdateModalOpen(true);
 
-    setUpdateCheckResult((prev) =>
-      prev?.release?.version && /-release$/i.test(prev.release.version)
-        ? {
-            ...prev,
-            updateAvailable: false,
-            release: undefined,
-            downloadedFilePath: undefined,
-          }
-        : prev
-    );
-    setUpdateProgress((prev) =>
-      prev?.version && /-release$/i.test(prev.version) ? null : prev
-    );
-    showToast('已关闭预览版更新，将在下一次正式版发布时自动安装回正式版本');
-  }, [
-    appVersion,
-    buildPreviewCheckResult,
-    clearPreviewFlowTimers,
-    isDemoMode,
-    previewUpdatesEnabled,
-    runSimulatedPreviewInstall,
-    showToast,
-  ]);
+    // Only serialize the short config writes. Never queue OFF behind a long download.
+    channelWrites.current = channelWrites.current.then(async () => {
+      try {
+        const saved = await filerApi.config.updateUpdates({ previewEnabled: next });
+        if (generation !== updateGeneration.current) return;
+        if (saved.previewEnabled !== next || (!next && !saved.stableReturnAfterUtc)) {
+          throw new Error('当前宿主不支持切换更新通道。');
+        }
+        updateBusy.current = false;
+        if (next) {
+          void checkUpdates(generation, true, false, false);
+        } else {
+          showToast('已停止预览版更新，等待下一次正式版发布。');
+        }
+      } catch (error) {
+        const status = await filerApi.updates.getStatus().catch(() => null);
+        if (generation !== updateGeneration.current) return;
+        updateBusy.current = false;
+        setPreviewUpdatesEnabled(Boolean(status?.preferences.previewEnabled));
+        setPendingStableReturn(Boolean(status?.preferences.stableReturnAfterUtc));
+        setCheckingForUpdates(false);
+        setUpdateModalOpen(true);
+        setUpdateActionError(error instanceof Error ? error.message : '切换更新通道失败，请重试。');
+      }
+    });
+  }, [checkUpdates, isDemoMode, previewUpdatesEnabled, showToast]);
 
   const handleCheckForUpdates = useCallback(() => {
-    clearPreviewFlowTimers();
     setUpdateModalOpen(true);
+    void checkUpdates(updateGeneration.current, previewUpdatesEnabled, pendingStableReturn, false);
+  }, [checkUpdates, previewUpdatesEnabled, pendingStableReturn]);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    const version = updateCheckResult?.release?.version;
+    if (!version || updateBusy.current) return;
+    const generation = updateGeneration.current;
     setUpdateActionError(null);
-    setCheckingForUpdates(true);
-
-    if (isDemoMode) {
-      const tCheck = window.setTimeout(() => {
-        setCheckingForUpdates(false);
-        if (previewUpdatesEnabled) {
-          setUpdateCheckResult(buildPreviewCheckResult(appVersion));
-        } else {
-          setUpdateCheckResult({
-            currentVersion: appVersion,
-            installKind: 'installed',
-            installScope: 'user',
-            updateAvailable: false,
-            isSkipped: false,
-            checkedAtUtc: new Date().toISOString(),
-          });
-        }
-      }, 300);
-      previewFlowTimersRef.current = [tCheck];
-      return;
-    }
-
-    void (async () => {
-      try {
-        const result = await filerApi.updates.check({ includeSkipped: true });
-        if (result.currentVersion) {
-          setAppVersion(result.currentVersion);
-        }
-        setUpdateCheckResult(result);
-        setUpdateProgress((prev) => {
-          if (!prev || !result.release?.version) return prev;
-          if (
-            prev.version &&
-            prev.version !== result.release.version &&
-            prev.phase !== 'downloading' &&
-            prev.phase !== 'verifying' &&
-            prev.phase !== 'installing'
-          ) {
-            return null;
-          }
-          return prev;
-        });
-      } catch (err: unknown) {
-        setUpdateActionError(
-          err instanceof Error ? err.message : '检查更新失败，请检查网络连接后重试。'
-        );
-      } finally {
-        setCheckingForUpdates(false);
+    try {
+      const downloaded = await filerApi.updates.download(version);
+      if (generation === updateGeneration.current && downloaded.verified && downloaded.version === version) {
+        setUpdateCheckResult(prev => prev?.release?.version === version
+          ? { ...prev, downloadedFilePath: downloaded.filePath } : prev);
       }
-    })();
-  }, [appVersion, buildPreviewCheckResult, clearPreviewFlowTimers, isDemoMode, previewUpdatesEnabled]);
-
-  const handleDownloadUpdate = useCallback(() => {
-    const targetVersion = updateCheckResult?.release?.version;
-    setUpdateActionError(null);
-
-    if (isDemoMode && updateCheckResult?.release) {
-      runSimulatedPreviewInstall(updateCheckResult);
-      return;
-    }
-
-    void (async () => {
-      try {
-        const downloaded = await filerApi.updates.download(targetVersion);
-        setUpdateCheckResult((prev) =>
-          prev && prev.release?.version === downloaded.version
-            ? { ...prev, downloadedFilePath: downloaded.filePath }
-            : prev
-        );
-      } catch (err: unknown) {
-        if (!isAbortError(err)) {
-          setUpdateActionError(
-            err instanceof Error ? err.message : '下载或校验更新安装包失败。'
-          );
-        }
+    } catch (err: unknown) {
+      if (generation === updateGeneration.current && !isAbortError(err)) {
+        setUpdateActionError(err instanceof Error ? err.message : '下载或校验更新安装包失败。');
       }
-    })();
-  }, [isDemoMode, runSimulatedPreviewInstall, updateCheckResult]);
+
+    }
+  }, [updateCheckResult]);
 
   const handleCancelUpdateDownload = useCallback(() => {
-    clearPreviewFlowTimers();
-    if (isDemoMode) {
-      setUpdateProgress(null);
-      return;
-    }
-    void filerApi.updates.cancelDownload().catch(() => {});
-  }, [clearPreviewFlowTimers, isDemoMode]);
+    ++updateGeneration.current;
+    updateBusy.current = false;
+    setCheckingForUpdates(false);
+    setUpdateProgress(null);
+    setUpdateCheckResult(prev => prev ? { ...prev, downloadedFilePath: null } : prev);
+    void filerApi.updates.cancelDownload().catch(() => showToast('未能取消本次更新，请重试。'));
+  }, [showToast]);
 
-  const handleInstallUpdate = useCallback(() => {
-    const targetVersion = updateCheckResult?.release?.version;
+  const handleInstallUpdate = useCallback(async () => {
+    const version = updateCheckResult?.release?.version;
+    if (!version || updateBusy.current) return;
+    const generation = updateGeneration.current;
+    updateBusy.current = true;
     setUpdateActionError(null);
-
-    if (isDemoMode && targetVersion) {
-      setUpdateProgress({
-        version: targetVersion,
-        phase: 'installing',
-        bytesReceived: 1,
-        totalBytes: 1,
-        percent: 100,
-        sha256Verified: true,
-        message: `正在安装 v${targetVersion} 并重启...`,
-      });
-      showToast(`安装程序已启动，Filer 将自动重启完成 v${targetVersion} 更新。`);
-      return;
-    }
-
-    void (async () => {
-      try {
-        const res = await filerApi.updates.install(targetVersion);
-        showToast(res.message || '安装程序已启动，Filer 将自动重启完成更新。');
-      } catch (err: unknown) {
-        setUpdateActionError(
-          err instanceof Error ? err.message : '启动安装程序失败。'
-        );
+    try {
+      const installed = await filerApi.updates.install(version);
+      if (generation === updateGeneration.current && installed.message) showToast(installed.message);
+    } catch (err: unknown) {
+      if (generation === updateGeneration.current && !isAbortError(err)) {
+        setUpdateActionError(err instanceof Error ? err.message : '启动安装程序失败。');
       }
-    })();
-  }, [isDemoMode, updateCheckResult, showToast]);
+    } finally {
+      if (generation === updateGeneration.current) updateBusy.current = false;
+    }
+  }, [updateCheckResult, showToast]);
 
   const handleSkipUpdateVersion = useCallback(
     (version: string) => {

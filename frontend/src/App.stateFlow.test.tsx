@@ -2516,6 +2516,87 @@ describe('App core state flows', () => {
     }
   });
 
+  describe('preview update channel', () => {
+    const version = '1.2.0-release.g0123456789ab';
+    const release = {
+      version, tagName: `v${version}`, name: 'Preview', releaseNotes: 'Preview changes',
+      htmlUrl: 'https://github.com/GaTTGeng/Filer/releases',
+    };
+    const result = {
+      currentVersion: '1.1.0', installKind: 'installed', installScope: 'user',
+      updateAvailable: true, isSkipped: false, checkedAtUtc: '2026-12-01T00:00:00Z', release,
+    };
+    const downloaded = { version, verified: true, filePath: 'preview.exe' };
+
+    beforeEach(() => {
+      updateUpdatesConfigMock.mockImplementation(async ({ previewEnabled }) => ({
+        previewEnabled, autoCheckOnStartup: false,
+        stableReturnAfterUtc: previewEnabled ? null : '2026-12-01T00:00:00Z',
+      }));
+      updateCheckMock.mockResolvedValue(result);
+      updateDownloadMock.mockResolvedValue(downloaded);
+      updateInstallMock.mockResolvedValue({ launched: true });
+    });
+
+    async function enable() {
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+      fireEvent.click(screen.getByText('预览版更新'));
+    }
+
+    it('persists the channel before checking and hands off only a verified preview', async () => {
+      await enable();
+      await waitFor(() => expect(updateInstallMock).toHaveBeenCalledWith(version));
+      expect(updateUpdatesConfigMock).toHaveBeenCalledWith({ previewEnabled: true });
+      expect(updateUpdatesConfigMock.mock.invocationCallOrder[0]).toBeLessThan(updateCheckMock.mock.invocationCallOrder[0]);
+      expect(updateDownloadMock).toHaveBeenCalledWith(version);
+      expect(screen.getByText('预览版')).toBeTruthy();
+      act(() => listeners.updateProgress.forEach(fn => fn({
+        version, phase: 'waiting', percent: 100, message: '正在等待文件传输完成',
+      })));
+      expect(screen.getByText('正在等待文件传输完成')).toBeTruthy();
+      expect(screen.getByRole('button', { name: '取消本次安装' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
+    });
+
+    it('does not install results from a superseded channel even if download resolves late', async () => {
+      let finish!: (v: typeof downloaded) => void;
+      updateDownloadMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      await enable();
+      await waitFor(() => expect(updateDownloadMock).toHaveBeenCalledWith(version));
+      fireEvent.click(screen.getByRole('switch', { name: '切换预览版更新通道' }));
+      await waitFor(() => expect(updateUpdatesConfigMock).toHaveBeenLastCalledWith({ previewEnabled: false }));
+      await act(async () => { finish(downloaded); });
+      expect(updateInstallMock).not.toHaveBeenCalled();
+      expect(updateCheckMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('正在等待下一次正式版发布')).toBeTruthy();
+    });
+
+    it('rejects a stable response on the preview channel and allows a retry', async () => {
+      updateCheckMock.mockResolvedValueOnce({ ...result, release: { ...release, version: '1.3.0' } });
+      await enable();
+      await screen.findByText(/更新源返回了不属于当前通道的版本/);
+      expect(updateDownloadMock).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: '重新检查' }));
+      await waitFor(() => expect(updateInstallMock).toHaveBeenCalledWith(version));
+    });
+
+    it('resumes a pending stable return at startup even after a numerically higher preview', async () => {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+        ...defaultConfig,
+        updates: { autoCheckOnStartup: false, previewEnabled: false, stableReturnAfterUtc: '2026-11-30T00:00:00Z' },
+      });
+      updateCheckMock.mockResolvedValueOnce({
+        ...result, currentVersion: '9.9.9-release.g0123456789ab', release: { ...release, version: '1.3.0', tagName: 'v1.3.0' },
+      });
+      updateDownloadMock.mockResolvedValueOnce({ ...downloaded, version: '1.3.0' });
+      render(<App />);
+      await waitFor(() => expect(updateInstallMock).toHaveBeenCalledWith('1.3.0'), { timeout: 4000 });
+      expect(updateUpdatesConfigMock).not.toHaveBeenCalled();
+    });
+  });
+
   it('checks for updates from Settings, shows release notes, downloads with progress, and launches installer', async () => {
     updateCheckMock.mockResolvedValue({
       currentVersion: '1.0.1',
