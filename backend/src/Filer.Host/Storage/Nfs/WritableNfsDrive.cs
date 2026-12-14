@@ -71,6 +71,14 @@ internal sealed class WritableNfsDrive(NfsStorageProvider provider, Cancellation
 
     private static string Relative(string path) => NfsStorageProvider.ToNfsRelativePath(path);
 
+    // NFSv3 ACCESS3_DELETE concerns a directory entry, not write access to the child.
+    private bool CanRemove(string path, CancellationToken ct)
+    {
+        if (StoragePath.GetParentPathPosix(path) is not { } parent) return false;
+        const NfsAccessMode required = NfsAccessMode.Lookup | NfsAccessMode.Delete;
+        return (Io.AccessAsync(Relative(parent), required, ct).GetAwaiter().GetResult() & required) == required;
+    }
+
     private bool Conflicts(Entry next) => _entries.Keys.Any(other =>
         Same(next.Node, other.Node) && (other.DeleteRequested ||
             (next.Needs != 0 && other.Needs != 0 &&
@@ -109,11 +117,14 @@ internal sealed class WritableNfsDrive(NfsStorageProvider provider, Cancellation
         {
             if (mode is FileMode.Open or FileMode.Truncate) return FileNotFound;
             if (!info.IsDirectory && (access & Writer) == 0) return AccessDenied;
-            node = info.IsDirectory
-                ? Provider.CreateDirectoryAsync(requested, cancellationToken: ct).GetAwaiter().GetResult()
-                : Provider.CreateFileAsync(requested, cancellationToken: ct).GetAwaiter().GetResult();
         }
         else if (mode == FileMode.CreateNew) return FileExists;
+
+        // Reject a denied delete right before creating or truncating anything, including DeleteOnClose.
+        if ((access & Access.Delete) != 0 && !CanRemove(requested, ct)) return AccessDenied;
+        node ??= info.IsDirectory
+            ? Provider.CreateDirectoryAsync(requested, cancellationToken: ct).GetAwaiter().GetResult()
+            : Provider.CreateFileAsync(requested, cancellationToken: ct).GetAwaiter().GetResult();
 
         if (node.Inode == null || !node.IsRegularDriveEntry) return AccessDenied;
         if (info.IsDirectory && node.Kind != FileKind.Folder) return NotADirectory;
@@ -181,7 +192,7 @@ internal sealed class WritableNfsDrive(NfsStorageProvider provider, Cancellation
             if (e.WriteFailed) return Error;
             var length = Current(e, ct).Size;
             if (length < 0) return Error;
-            if (info.WriteToEndOfFile || !e.Has(WriteData)) offset = length;
+            if (!info.PagingIo && (info.WriteToEndOfFile || !e.Has(WriteData))) offset = length;
             if (offset < 0 || offset > long.MaxValue - buffer.Length) return InvalidParameter;
             // The cache manager must not extend a file after a concurrent truncate.
             var count = info.PagingIo ? (int)Math.Clamp(length - offset, 0, buffer.Length) : buffer.Length;
@@ -273,6 +284,7 @@ internal sealed class WritableNfsDrive(NfsStorageProvider provider, Cancellation
         if (node.Path != e.Path || !Same(node, e.Node)) return InvalidHandle;
         if (_entries.Keys.Any(h => h != e && Same(h.Node, node) && !h.Share.HasFlag(FileShare.Delete)))
             return SharingViolation;
+        if (!CanRemove(e.Path, ct)) return AccessDenied;
         if (directory && Provider.ListDirectoryAsync(e.Path, new ListDirectoryOptions
             { IncludeHidden = true, ResolveSymlinks = false, StrictAttributes = true }, ct)
             .GetAwaiter().GetResult().Entries.Count > 0) return DirectoryNotEmpty;
@@ -282,11 +294,9 @@ internal sealed class WritableNfsDrive(NfsStorageProvider provider, Cancellation
     private NtStatus RequestRemoval(string path, bool directory, IDokanFileInfo info) => Serialized(ct =>
     {
         if (info.Context is not Entry e) return InvalidHandle;
-        if (!info.DeletePending)
-        {
-            e.DeleteRequested = false;
-            return Success;
-        }
+        // A failed recheck (including an ACCESS exception) must not leave a previous request armed.
+        e.DeleteRequested = false;
+        if (!info.DeletePending) return Success;
         var status = MayRemove(e, path, directory, ct);
         e.DeleteRequested = status == Success;
         return status;

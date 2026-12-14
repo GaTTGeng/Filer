@@ -163,6 +163,33 @@ public sealed partial class NfsDriveTests
         drive.CloseFile(path, entry);
     }
 
+    [Theory]
+    [InlineData(Access.AppendData, false)]
+    [InlineData(Access.WriteData, true)]
+    public async Task AppendWrites_UseEofExceptDuringPaging(Access access, bool writeToEnd)
+    {
+        var factory = new Factory();
+        await using var manager = new NfsVolumeManager(new StorageRegistry(), factory);
+        await manager.MountAsync(WritableRequest());
+        var session = factory.Last;
+        session.AddFile("report.txt", [1, 2, 3]);
+        var drive = Writable(manager);
+        var entry = new FileInfoStub { WriteToEndOfFile = writeToEnd };
+        const string path = @"\report.txt";
+        Assert.Equal(Success, Open(drive, entry, Shared, access));
+        Assert.Equal(Success, drive.WriteFile(path, [4], out var appended, 0, entry));
+        Assert.Equal(1, appended);
+        Assert.Equal(new byte[] { 1, 2, 3, 4 }, session.GetFileBytes("report.txt"));
+
+        entry.PagingIo = true;
+        Assert.Equal(Success, drive.WriteFile(path, [7, 8, 9], out var paged, 3, entry));
+        Assert.Equal(1, paged);
+        Assert.Equal(Success, drive.WriteFile(path, [5], out var beyond, 4, entry));
+        Assert.Equal(0, beyond);
+        Assert.Equal(new byte[] { 1, 2, 3, 7 }, session.GetFileBytes("report.txt"));
+        drive.CloseFile(path, entry);
+    }
+
     [Fact]
     public async Task Deletes_AreDeferredCancellableNonrecursiveAndIdentityChecked()
     {
@@ -205,6 +232,68 @@ public sealed partial class NfsDriveTests
         drive.Cleanup(path, entry);
         drive.CloseFile(path, entry);
         Assert.Equal("report.txt", Assert.Single(session.DeletedFiles));
+    }
+
+    [Theory]
+    [InlineData(NfsAccessMode.Delete)]
+    [InlineData(NfsAccessMode.Lookup)]
+    public async Task DeniedDeleteOpen_LeavesExistingAndMissingTargetsUntouched(NfsAccessMode denied)
+    {
+        var factory = new Factory();
+        await using var manager = new NfsVolumeManager(new StorageRegistry(), factory);
+        await manager.MountAsync(WritableRequest());
+        var session = factory.Last;
+        session.AddDirectory("Docs");
+        session.AddFile("Docs/report.txt", [1]);
+        // The child is writable, but the canonical parent grants only partial access.
+        session.AccessResponse = (path, desired) => path == "Docs" ? desired & ~denied : desired;
+        var drive = Writable(manager);
+        var entry = new FileInfoStub();
+        const string path = @"\docs\report.txt";
+        Assert.Equal(AccessDenied, Open(drive, entry, Shared, Access.Delete, path));
+        Assert.Equal(AccessDenied, drive.CreateFile(path, Edit, Shared, FileMode.Truncate, 0, 0, entry));
+        Assert.Equal(AccessDenied, drive.CreateFile(@"\docs\new.tmp", Edit, Shared, FileMode.CreateNew,
+            FileOptions.DeleteOnClose, 0, entry));
+        Assert.Null(entry.Context);
+        Assert.Equal(new byte[] { 1 }, session.GetFileBytes("Docs/report.txt"));
+        Assert.False(session.HasEntry("Docs/new.tmp"));
+        Assert.Equal(Success, Open(drive, entry, Shared, Access.GenericWrite, path));
+        drive.CloseFile(path, entry);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeleteDisposition_RechecksParentAccessAndDisarmsOnDenial(bool directory)
+    {
+        var factory = new Factory();
+        await using var manager = new NfsVolumeManager(new StorageRegistry(), factory);
+        await manager.MountAsync(WritableRequest());
+        var session = factory.Last;
+        if (directory) session.AddDirectory("item");
+        else session.AddFile("item", [1]);
+        var drive = Writable(manager);
+        var entry = new FileInfoStub();
+        const string path = @"\item";
+        NtStatus Request() => directory ? drive.DeleteDirectory(path, entry) : drive.DeleteFile(path, entry);
+
+        Assert.Equal(Success, Open(drive, entry, Shared, Access.Delete, path));
+        entry.DeletePending = true;
+        Assert.Equal(Success, Request());
+        Assert.True(session.HasEntry("item"));
+        session.AccessResponse = (parent, desired) =>
+        {
+            if (parent != ".") return desired;
+            if (directory) throw new NfsException("Permission denied", NfsV3Status.Access);
+            return desired & ~NfsAccessMode.Delete;
+        };
+        Assert.Equal(AccessDenied, Request());
+        session.AccessResponse = null;
+        drive.Cleanup(path, entry);
+        drive.CloseFile(path, entry);
+        Assert.True(session.HasEntry("item"));
+        Assert.Empty(session.DeletedFiles);
+        Assert.Empty(session.DeletedDirectories);
     }
 
     [Fact]

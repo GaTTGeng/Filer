@@ -675,6 +675,7 @@ public sealed class NfsMutationsAndQuickLookTests
         public bool Unstable { get; set; }
         public bool ChangeVerifier { get; set; }
         public bool RejectWrites { get; set; }
+        public Func<string, NfsAccessMode, NfsAccessMode>? AccessResponse { get; set; }
 
         private void UpdateContents(NodeEntry node, byte[] data)
         {
@@ -684,7 +685,8 @@ public sealed class NfsMutationsAndQuickLookTests
         }
 
         Task<NfsAccessMode> INfsDriveWriter.AccessAsync(string path, NfsAccessMode desired, CancellationToken ct) =>
-            Task.FromResult(RejectWrites ? desired & ~(NfsAccessMode.Modify | NfsAccessMode.Extend) : desired);
+            Task.FromResult(AccessResponse?.Invoke(path, desired) ??
+                (RejectWrites ? desired & ~(NfsAccessMode.Modify | NfsAccessMode.Extend) : desired));
 
         Task<NfsWriteResult> INfsDriveWriter.WriteAsync(byte[] handle, ulong offset, ReadOnlyMemory<byte> data, CancellationToken ct)
         {
