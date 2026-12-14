@@ -1,0 +1,23 @@
+[Unit]
+Description=Pull verified Filer stable releases from Cloudflare R2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=www-data
+LoadCredential=r2:/etc/filer-r2/stable.env
+StateDirectory=filer-r2-pull-stable
+StateDirectoryMode=0700
+ExecStart=/opt/filer-r2/venv/bin/python -I -B /opt/filer-r2/r2_pull.py stable --drain /var/lib/filer-r2-queue/stable
+ProtectSystem=strict
+ReadWritePaths=/srv/filer-updates
+ReadOnlyPaths=/var/lib/filer-r2-queue/stable
+InaccessiblePaths=/etc/filer-r2 /etc/filer-feedback /var/lib/filer-feedback /srv/filer-preview
+ProtectHome=true
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+CapabilityBoundingSet=
+TimeoutStartSec=15min

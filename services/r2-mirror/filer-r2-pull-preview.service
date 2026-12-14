@@ -1,0 +1,23 @@
+[Unit]
+Description=Pull verified Filer preview releases from Cloudflare R2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=filer-preview
+Group=filer-preview
+LoadCredential=r2:/etc/filer-r2/preview.env
+StateDirectory=filer-r2-pull-preview
+StateDirectoryMode=0700
+ExecStart=/opt/filer-r2/venv/bin/python -I -B /opt/filer-r2/r2_pull.py preview --drain /var/lib/filer-r2-queue/preview
+ProtectSystem=strict
+ReadWritePaths=/srv/filer-preview/preview
+ReadOnlyPaths=/var/lib/filer-r2-queue/preview
+InaccessiblePaths=/etc/filer-r2 /etc/filer-feedback /var/lib/filer-feedback /srv/filer-updates
+ProtectHome=true
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+CapabilityBoundingSet=
+TimeoutStartSec=15min

@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry pending Filer stable R2 mirror pulls
+
+[Timer]
+OnCalendar=*:0/2
+AccuracySec=10s
+Persistent=true
+Unit=filer-r2-pull-stable.service
+
+[Install]
+WantedBy=timers.target

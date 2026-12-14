@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch queued Filer stable R2 mirror events
+
+[Path]
+PathChanged=/var/lib/filer-r2-queue/stable
+Unit=filer-r2-pull-stable.service
+
+[Install]
+WantedBy=multi-user.target
