@@ -64,17 +64,80 @@ def lookup(tag, sha):
     return release
 
 
+def managed_preview(release):
+    """Recognize only complete, commit-bound releases created by this pipeline."""
+    if not isinstance(release, dict):
+        return False
+    tag, sha = release.get("tag_name"), release.get("target_commitish")
+    release_id, body = release.get("id"), release.get("body")
+    if (not isinstance(tag, str) or not isinstance(sha, str) or
+            release.get("prerelease") is not True or release.get("draft") is not False or
+            type(release_id) is not int or release_id <= 0 or
+            not isinstance(body, str) or f"Commit: {sha}" not in body.splitlines()):
+        return False
+    try:
+        order(release)
+        expected = sorted(names(tag, sha) + ["SHA256SUMS.txt"])
+        return sorted(a["name"] for a in release["assets"]) == expected
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def published_previews():
+    repo = os.environ["GITHUB_REPOSITORY"]
+    pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
+    return [release for page in pages for release in page if managed_preview(release)]
+
+
+def is_ancestor(earlier, later):
+    if earlier == later:
+        return False
+    repo = os.environ["GITHUB_REPOSITORY"]
+    status = gh("api", f"repos/{repo}/compare/{earlier}...{later}", "--jq", ".status").strip()
+    require(status in ("ahead", "behind", "identical", "diverged"), "Unknown commit relationship")
+    return status == "ahead"
+
+
+def still_managed(record):
+    # Revalidate the tag ref, release ID and readiness; the list may race a manual edit.
+    current = lookup(record["tag_name"], record["target_commitish"])
+    return managed_preview(current) and current["id"] == record["id"]
+
+
 def publish(tag, sha, folder):
     files = names(tag, sha)
-    if lookup(tag, sha) is not None:
+    old = published_previews()
+    for existing in old:
+        if is_ancestor(sha, existing["target_commitish"]) and still_managed(existing):
+            print(f"Not publishing {tag}: a newer main-line preview is already available.")
+            return False
+
+    current = lookup(tag, sha)
+    if current is None:
+        verify(folder, files)
+        gh("release", "create", tag, "--repo", os.environ["GITHUB_REPOSITORY"],
+           "--title", f"Filer {tag} (Windows preview)", "--notes", f"Windows preview\n\nCommit: {sha}",
+           "--target", sha, "--prerelease", "--latest=false",
+           *(str(folder / f) for f in [*files, "SHA256SUMS.txt"]))
+        current = lookup(tag, sha)
+    else:
         print(f"Reusing published preview {tag}")
-        return
-    verify(folder, files)
-    gh("release", "create", tag, "--repo", os.environ["GITHUB_REPOSITORY"],
-       "--title", f"Filer {tag} (Windows preview)", "--notes", f"Windows preview\n\nCommit: {sha}",
-       "--target", sha, "--prerelease", "--latest=false",
-       *(str(folder / f) for f in [*files, "SHA256SUMS.txt"]))
-    require(lookup(tag, sha) is not None, "Publication could not be confirmed")
+    require(managed_preview(current), "Publication could not be confirmed")
+
+    # Runs under the repository-wide preview publication lock. Delete Releases by ID,
+    # not Git tags. Do not wait for or change any domestic-mirror state.
+    repo = os.environ["GITHUB_REPOSITORY"]
+    for existing in old:
+        try:
+            if (existing["id"] != current["id"] and
+                    is_ancestor(existing["target_commitish"], sha) and still_managed(existing)):
+                gh("api", "--method", "DELETE", f"repos/{repo}/releases/{existing['id']}", allow_missing=True)
+                print(f"Retired preview release {existing['tag_name']}")
+        except (KeyError, TypeError, ValueError, subprocess.CalledProcessError):
+            # The new preview is already available. A cleanup failure should not
+            # block its mirror job; the next current publish can retry the cleanup.
+            print(f"::warning::Could not retire preview release {existing['tag_name']}")
+    return True
 
 
 def bundle(tag, sha, output):
@@ -167,7 +230,10 @@ def receive(source, root, public_url):
 if __name__ == "__main__":
     match sys.argv[1:]:
         case ["publish", tag, sha, folder]:
-            publish(tag, sha, Path(folder))
+            retained = publish(tag, sha, Path(folder))
+            if output := os.environ.get("GITHUB_OUTPUT"):
+                with open(output, "a", encoding="utf-8") as fp:
+                    fp.write(f"retained={str(retained).lower()}\n")
         case ["bundle", tag, sha]:
             bundle(tag, sha, sys.stdout.buffer)
         case ["receive", directory, public_url]:

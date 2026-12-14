@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -23,6 +24,17 @@ class PreviewTests(unittest.TestCase):
         self.url = "https://mirror.invalid/filer/updates/preview"
         self.sha = "a" * 40
         self.tag = "v1.2.0-release.g" + self.sha[:12]
+
+    def release(self, sha=None, release_id=7, **patches):
+        sha = sha or self.sha
+        tag = "v1.2.0-release.g" + sha[:12]
+        result = {
+            "id": release_id, "tag_name": tag, "target_commitish": sha,
+            "body": f"Windows preview\n\nCommit: {sha}",
+            "draft": False, "prerelease": True, "published_at": "2026-11-02T03:04:05Z",
+            "assets": [{"name": n} for n in preview.names(tag, sha) + ["SHA256SUMS.txt"]],
+        }
+        return result | patches
 
     def build(self, tag, sha):
         files = preview.names(tag, sha)
@@ -48,9 +60,12 @@ class PreviewTests(unittest.TestCase):
 
     def test_exact_commit_prerelease_not_latest_and_idempotent(self):
         self.build(self.tag, self.sha)
-        with patch.object(preview, "lookup", side_effect=[None, {}, {}]), patch.object(preview, "gh") as gh:
-            preview.publish(self.tag, self.sha, self.assets)
-            preview.publish(self.tag, self.sha, self.assets)
+        release = self.release()
+        with (patch.object(preview, "published_previews", return_value=[]),
+              patch.object(preview, "lookup", side_effect=[None, release, release]),
+              patch.object(preview, "gh") as gh):
+            self.assertTrue(preview.publish(self.tag, self.sha, self.assets))
+            self.assertTrue(preview.publish(self.tag, self.sha, self.assets))
             gh.assert_called_once()
             args = gh.call_args.args
             self.assertEqual(args[:3], ("release", "create", self.tag))
@@ -60,18 +75,99 @@ class PreviewTests(unittest.TestCase):
             self.assertIn(self.sha, args[args.index("--notes") + 1])
 
     def test_existing_tag_collision_fails_closed(self):
-        with patch.object(preview, "gh", return_value=json.dumps({"object": {"sha": "b" * 40}})):
+        with (patch.object(preview, "published_previews", return_value=[]),
+              patch.object(preview, "gh", return_value=json.dumps({"object": {"sha": "b" * 40}}))):
             with self.assertRaises(ValueError):
                 preview.publish(self.tag, self.sha, self.assets)
 
     def test_missing_sha_or_corrupt_installers_do_not_publish(self):
         self.build(self.tag, self.sha)
         (self.assets / preview.names(self.tag, self.sha)[0]).write_bytes(b"damaged")
-        with patch.object(preview, "lookup", return_value=None), patch.object(preview, "gh") as gh:
+        with (patch.object(preview, "published_previews", return_value=[]),
+              patch.object(preview, "lookup", return_value=None), patch.object(preview, "gh") as gh):
             for tag in (self.tag, "v1.2.0", self.tag.replace("ga", "gb")):
                 with self.assertRaises(ValueError):
                     preview.publish(tag, self.sha, self.assets)
             gh.assert_not_called()
+
+    def test_list_excludes_stable_drafts_unrelated_and_incomplete_previews(self):
+        keep = self.release()
+        other = [
+            self.release("b" * 40, 8, prerelease=False),
+            self.release("c" * 40, 9, draft=True),
+            self.release("d" * 40, 10, body="Third-party prerelease"),
+            self.release("e" * 40, 11, assets=[]),
+            self.release("f" * 40, 12, tag_name="v1.2.0"),
+        ]
+        with patch.object(preview, "gh", return_value=json.dumps([[other[0]], other[1:] + [keep]])) as gh:
+            self.assertEqual(preview.published_previews(), [keep])
+            gh.assert_called_once_with("api", "--paginate", "--slurp", "repos/owner/repo/releases?per_page=100")
+
+    def test_new_release_is_confirmed_before_deleting_only_older_releases(self):
+        old = self.release("b" * 40, 8)
+        divergent = self.release("c" * 40, 9)
+        self.build(self.tag, self.sha)
+        events = []
+
+        def lookup(tag, sha):
+            events.append(("verify", tag))
+            if tag == self.tag:
+                return self.release() if ("create", self.tag) in events else None
+            return old
+
+        def fake_gh(*args, **options):
+            if args[:2] == ("release", "create"):
+                events.append(("create", args[2]))
+            else:
+                self.assertEqual(args, ("api", "--method", "DELETE", "repos/owner/repo/releases/8"))
+                self.assertEqual(options, {"allow_missing": True})
+                events.append(("delete", 8))
+
+        with (patch.object(preview, "published_previews", return_value=[old, divergent]),
+              patch.object(preview, "is_ancestor", side_effect=lambda a, b: a == "b" * 40 and b == self.sha),
+              patch.object(preview, "lookup", side_effect=lookup),
+              patch.object(preview, "gh", side_effect=fake_gh)):
+            self.assertTrue(preview.publish(self.tag, self.sha, self.assets))
+        self.assertEqual(events, [("verify", self.tag), ("create", self.tag), ("verify", self.tag),
+                                  ("verify", old["tag_name"]), ("delete", 8)])
+
+    def test_late_retry_does_not_recreate_a_retired_release(self):
+        newer = self.release("b" * 40, 8)
+        with (patch.object(preview, "published_previews", return_value=[newer]),
+              patch.object(preview, "is_ancestor", return_value=True),
+              patch.object(preview, "lookup", return_value=newer),
+              patch.object(preview, "gh") as gh):
+            self.assertFalse(preview.publish(self.tag, self.sha, self.assets))
+            gh.assert_not_called()
+
+    def test_unconfirmed_new_publication_does_not_delete_previous(self):
+        old = self.release("b" * 40, 8)
+        self.build(self.tag, self.sha)
+        with (patch.object(preview, "published_previews", return_value=[old]),
+              patch.object(preview, "is_ancestor", return_value=False),
+              patch.object(preview, "lookup", return_value=None), patch.object(preview, "gh") as gh):
+            with self.assertRaisesRegex(ValueError, "could not be confirmed"):
+                preview.publish(self.tag, self.sha, self.assets)
+            gh.assert_called_once()
+            self.assertEqual(gh.call_args.args[:3], ("release", "create", self.tag))
+
+    def test_concurrent_manual_edit_never_deletes_replaced_identity(self):
+        old = self.release("b" * 40, 8)
+        changed = self.release("b" * 40, 90)
+        with (patch.object(preview, "published_previews", return_value=[old]),
+              patch.object(preview, "is_ancestor", side_effect=lambda a, b: b == self.sha),
+              patch.object(preview, "lookup", side_effect=[self.release(), changed]),
+              patch.object(preview, "gh") as gh):
+            self.assertTrue(preview.publish(self.tag, self.sha, self.assets))
+            gh.assert_not_called()
+
+    def test_cleanup_failure_does_not_block_mirroring_new_preview(self):
+        old = self.release("b" * 40, 8)
+        with (patch.object(preview, "published_previews", return_value=[old]),
+              patch.object(preview, "is_ancestor", side_effect=lambda a, b: b == self.sha),
+              patch.object(preview, "lookup", side_effect=[self.release(), old]),
+              patch.object(preview, "gh", side_effect=subprocess.CalledProcessError(1, "gh"))):
+            self.assertTrue(preview.publish(self.tag, self.sha, self.assets))
 
     def test_atomic_mirror_only_advances_on_publication_order_and_never_writes_stable(self):
         (self.root / "releases").mkdir()
