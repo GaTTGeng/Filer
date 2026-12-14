@@ -34,13 +34,38 @@ node --test services/feedback/worker/test/worker.test.mjs
 dotnet test backend/tests/Filer.Host.Tests --filter FullyQualifiedName~FeedbackSubmission
 ```
 
-部署 Worker、执行 D1 迁移与部署 Pages：
+### 首次初始化管理员
+
+已有管理员且可以登录的部署跳过此步骤。新部署先为 Worker 配置自己的 D1、R2、域名与 `FEEDBACK_ENC_KEY`，再执行迁移。在可信设备的 Bash 终端（Windows 可用 Git Bash 或 WSL）运行，先在密码管理器中生成并保存一个独立的 16–128 字符随机密码：
 
 ```bash
 cd services/feedback/worker
 npx wrangler d1 migrations apply filer-feedback-db --remote
+(
+  set +x
+  set -eo pipefail
+  umask 077
+  sql="$(mktemp -t filer-feedback-admin.XXXXXXXX)"
+  trap 'rm -f -- "$sql"' EXIT
+  IFS= read -r -s -p 'Initial admin password: ' password
+  printf '\n' >&2
+  printf '%s' "$password" | node scripts/bootstrap-admin.mjs > "$sql"
+  unset password
+  npx wrangler d1 execute filer-feedback-db --remote --file "$sql"
+)
+```
+
+使用自定义数据库名时，两条 Wrangler 命令都替换为你的数据库名，并确认当前 Wrangler 账户正确。脚本复用 Worker 的密码派生函数，只生成含随机盐和密码哈希的 SQL，不把明文传给 Wrangler。不要把密码或生成的 SQL 放进仓库、工单或日志。初始化是一次性的；若管理员已存在，插入会失败并保留原密码。需要改密时请先登录管理后台。
+
+### 部署 Worker 和 Pages
+
+在 `services/feedback/worker` 中执行：
+
+```bash
 npx wrangler deploy
 
 cd ../pages
 npx wrangler pages deploy public --project-name filer-feedback-admin --branch main
 ```
+
+部署完成后，用用户名 `admin` 和保存的密码登录你配置的 Pages 管理地址。

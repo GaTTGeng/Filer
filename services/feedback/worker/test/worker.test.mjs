@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -109,12 +111,14 @@ async function createEnv(opts = {}) {
   const bucket = new MockR2Bucket();
   const encKey = randomHex(32);
   const adminPassword = opts.adminPassword ?? 'Initial-Admin-Password-2026!';
-  const salt = randomHex(16);
-  const hash = await derivePasswordHash(adminPassword, salt, PBKDF2_ITERATIONS);
-  await db
-    .prepare('INSERT INTO admin_auth (id, password_hash, salt, iterations, updated_at) VALUES (1, ?1, ?2, ?3, ?4)')
-    .bind(hash, salt, PBKDF2_ITERATIONS, new Date().toISOString())
-    .run();
+  if (!opts.skipAdmin) {
+    const salt = randomHex(16);
+    const hash = await derivePasswordHash(adminPassword, salt, PBKDF2_ITERATIONS);
+    await db
+      .prepare('INSERT INTO admin_auth (id, password_hash, salt, iterations, updated_at) VALUES (1, ?1, ?2, ?3, ?4)')
+      .bind(hash, salt, PBKDF2_ITERATIONS, new Date().toISOString())
+      .run();
+  }
 
   return {
     env: {
@@ -464,3 +468,33 @@ test('runDomainAutoRenew checks expiry and only renews free domains within 115-d
   assert.equal(stored.results.find(r => r.domain === 'due.dpdns.org').last_result, 'renewed');
 });
 
+
+test('bootstrap CLI initializes an empty D1 database and refuses to replace its administrator', async () => {
+  const { env, db } = await createEnv({ skipAdmin: true });
+  const cli = fileURLToPath(new URL('../scripts/bootstrap-admin.mjs', import.meta.url));
+  const password = "Initial-'Admin-密码-2026!";
+  const login = password => worker.fetch(
+    makeRequest('/filer/inbox/api/login', {
+      method: 'POST',
+      headers: { origin: ORIGIN },
+      body: { username: 'admin', password },
+    }),
+    env
+  );
+  assert.equal((await login(password)).status, 401);
+
+  const run = input => spawnSync(process.execPath, [cli], { input, encoding: 'utf8' });
+  assert.equal(run('too-short').status, 1);
+  const first = run(password);
+  assert.equal(first.status, 0, first.stderr);
+  assert.ok(!first.stdout.includes(password));
+  db.sqlite.exec(first.stdout);
+  assert.equal((await login(password)).status, 200);
+
+  const replacement = 'Different-Admin-Password-2026!';
+  const second = run(replacement);
+  assert.equal(second.status, 0, second.stderr);
+  assert.throws(() => db.sqlite.exec(second.stdout), /UNIQUE constraint failed/);
+  assert.equal((await login(replacement)).status, 401);
+  assert.equal((await login(password)).status, 200);
+});
