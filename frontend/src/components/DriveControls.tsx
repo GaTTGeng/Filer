@@ -26,12 +26,15 @@ export const DriveControls = ({ volume, onChange }: {
   const [letter, setLetter] = useState('');
   const [busy, setBusy] = useState(false);
   const current = volume.driveLetter;
+  const [allowWrite, setAllowWrite] = useState(false);
+  const canApply = !!current || (!!letter && (volume.readOnly || allowWrite));
   const apply = async () => {
-    if (busy || (!current && !letter)) return;
+    if (busy || !canApply) return;
     setBusy(true);
     try {
       await onChange(volume, current || letter, !current);
       setLetter('');
+      setAllowWrite(false);
     } finally {
       setBusy(false);
     }
@@ -40,16 +43,21 @@ export const DriveControls = ({ volume, onChange }: {
   return (
     <div className="ml-8 mr-2 mb-1.5 text-[11px] text-neutral-600 dark:text-neutral-300">
       <div className="flex items-center gap-2">
-        {current ? <span>{current} · 只读</span> : (
-          <DriveLetterSelect label={`选择盘符：${volume.name}`} value={letter} disabled={busy} onChange={setLetter} />
+        {current ? <span>{current} · {volume.readOnly ? '只读' : '读写'}</span> : (
+          <DriveLetterSelect label={`选择盘符：${volume.name}`} value={letter} disabled={busy} onChange={(value) => { setLetter(value); setAllowWrite(false); }} />
         )}
         <button type="button" className="text-[#007AFF] dark:text-[#53A4FF] disabled:opacity-50"
-          disabled={busy || (!current && !letter)} onClick={() => void apply()}>
+          disabled={busy || !canApply} onClick={() => void apply()}>
           {busy ? '处理中…' : current ? '取消映射' : '映射盘符'}
         </button>
       </div>
       {letter && !current && (
-        <p className="mt-1">需安装 Dokany 2.x。当前会话中的其他应用可读取该卷。</p>
+        volume.readOnly ? <p className="mt-1">需安装 Dokany 2.x。当前会话中的其他应用可读取该卷。</p> : (
+          <label className="mt-1 flex items-start gap-1">
+            <input type="checkbox" checked={allowWrite} disabled={busy} onChange={(e) => setAllowWrite(e.target.checked)} />
+            允许读写盘符（实验性，需 Dokany 2.x）。当前会话的其他应用可修改或永久删除共享文件。
+          </label>
+        )
       )}
     </div>
   );

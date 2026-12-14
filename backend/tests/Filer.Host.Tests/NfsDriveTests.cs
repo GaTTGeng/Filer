@@ -10,7 +10,7 @@ using static DokanNet.DokanResult;
 
 namespace Filer.Host.Tests;
 
-public sealed class NfsDriveTests
+public sealed partial class NfsDriveTests
 {
     // Dokan's own mock constructs a WindowsIdentity; these callbacks need no native driver.
     internal sealed class FileInfoStub : IDokanFileInfo
@@ -22,7 +22,7 @@ public sealed class NfsDriveTests
         public bool PagingIo { get; set; }
         public int ProcessId => 42;
         public bool SynchronousIo => true;
-        public bool WriteToEndOfFile => false;
+        public bool WriteToEndOfFile { get; set; }
         public System.Security.Principal.WindowsIdentity GetRequestor() => throw new NotSupportedException();
         public bool TryResetTimeout(int milliseconds) => false;
     }

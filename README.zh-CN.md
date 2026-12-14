@@ -48,7 +48,7 @@ Google Drive 位于云盘选择器的第一格。已保存的坚果云挂载和�
 
 ### v1.0 之后的后续规划
 
-- Windows 盘符的完整读写支持（[#19](https://github.com/GaTTGeng/Filer/issues/19)）。[只读映射实验版](docs/nfs-drive.md)需另装 Dokany 2.x。在只读 NFSv3 挂载弹窗或侧边栏选择盘符，仅当前会话有效。
+- Windows 盘符的完整读写支持（[#19](https://github.com/GaTTGeng/Filer/issues/19)）。[NFSv3 盘符实验版](docs/nfs-drive.md)需另装 Dokany 2.x。支持只读映射，关闭目录缓存的测试共享可单独确认读写；仅当前会话有效，Windows 编辑器实机验收待完成。
 - NFSv4.1 完整挂载与文件系统语义
 - 云盘与对象存储直连（OneDrive / S3 / WebDAV）
 

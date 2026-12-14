@@ -493,7 +493,7 @@ public sealed class NfsMutationsAndQuickLookTests
         public INfsClientSession CreateSession(NfsMountConfigDto config) => session;
     }
 
-    internal sealed class MutableInMemoryNfsSession : INfsClientSession
+    internal sealed class MutableInMemoryNfsSession : INfsClientSession, INfsDriveWriter
     {
         private sealed record NodeEntry(
             NfsType Type,
@@ -655,8 +655,62 @@ public sealed class NfsMutationsAndQuickLookTests
         public Task SetAttributesAsync(string path, NfsSetAttributes attributes, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
 
-        public Task SetAttributesGuardedAsync(string path, NfsSetAttributes attributes, NfsTimestamp guardCtime, CancellationToken cancellationToken = default) =>
-            Task.CompletedTask;
+        public Task SetAttributesGuardedAsync(string path, NfsSetAttributes attributes, NfsTimestamp guardCtime, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var node = _nodes[path];
+            if (guardCtime != ToFattr(node).CtimeTimestamp) throw new NfsException("guard mismatch");
+            if (attributes.Size is { } size)
+            {
+                var data = node.Content;
+                Array.Resize(ref data, checked((int)size));
+                UpdateContents(node, data);
+            }
+            return Task.CompletedTask;
+        }
+
+        public int WriteLimit { get; set; } = int.MaxValue;
+        public int WriteCalls { get; private set; }
+        public int CommitCalls { get; private set; }
+        public bool Unstable { get; set; }
+        public bool ChangeVerifier { get; set; }
+        public bool RejectWrites { get; set; }
+        public Func<string, NfsAccessMode, NfsAccessMode>? AccessResponse { get; set; }
+
+        private void UpdateContents(NodeEntry node, byte[] data)
+        {
+            foreach (var (key, item) in _nodes.ToArray())
+                if (item.FileId == node.FileId && item.FileSystemId == node.FileSystemId)
+                    _nodes[key] = item with { Content = data };
+        }
+
+        Task<NfsAccessMode> INfsDriveWriter.AccessAsync(string path, NfsAccessMode desired, CancellationToken ct) =>
+            Task.FromResult(AccessResponse?.Invoke(path, desired) ??
+                (RejectWrites ? desired & ~(NfsAccessMode.Modify | NfsAccessMode.Extend) : desired));
+
+        Task<NfsWriteResult> INfsDriveWriter.WriteAsync(byte[] handle, ulong offset, ReadOnlyMemory<byte> data, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            Assert.InRange(data.Length, 1, 64 * 1024);
+            WriteCalls++;
+            var node = _nodes.Values.First(n => n.FileId == BitConverter.ToUInt64(handle));
+            var count = Math.Min(WriteLimit, data.Length);
+            var bytes = node.Content;
+            Array.Resize(ref bytes, Math.Max(bytes?.Length ?? 0, checked((int)offset + count)));
+            data.Span[..count].CopyTo(bytes.AsSpan((int)offset));
+            UpdateContents(node, bytes);
+            return Task.FromResult(new NfsWriteResult(count,
+                Unstable ? NfsWriteStableHow.Unstable : NfsWriteStableHow.FileSync, new byte[8]));
+        }
+
+        Task<NfsCommitResult> INfsDriveWriter.CommitAsync(string path, ulong offset, uint count, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            CommitCalls++;
+            var verifier = new byte[8];
+            if (ChangeVerifier) verifier[0]++;
+            return Task.FromResult(new NfsCommitResult(verifier));
+        }
 
         public Task<NfsLookup> CreateDirectoryAsync(string path, CancellationToken cancellationToken = default)
         {
@@ -695,6 +749,7 @@ public sealed class NfsMutationsAndQuickLookTests
             MoveCalls.Add((sourcePath, targetPath));
             _nodes.Remove(sourcePath);
             _nodes[targetPath] = entry;
+            _handleToPath[entry.FileId] = targetPath;
 
             // Remap children when moving a directory
             if (entry.Type == NfsType.Dir)
@@ -857,6 +912,7 @@ public sealed class NfsMutationsAndQuickLookTests
                 Gid = 1000,
                 FileId = entry.FileId,
                 FileSystemId = entry.FileSystemId,
+                CtimeTimestamp = new NfsTimestamp(1234, 1),
             };
         }
     }

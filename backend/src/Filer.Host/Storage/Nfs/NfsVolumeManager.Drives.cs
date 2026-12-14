@@ -9,7 +9,7 @@ public sealed partial class NfsVolumeManager
     private readonly Dictionary<NfsStorageProvider, Mapping> _mappings = new();
 
     public async Task<StorageVolumeDto> SetDriveAsync(string volumeId, string driveLetter, bool map,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool allowWrite = false)
     {
         var id = StoragePath.ValidateVolumeId(volumeId);
         if (driveLetter is not ("W:" or "V:" or "U:" or "T:"))
@@ -24,6 +24,11 @@ public sealed partial class NfsVolumeManager
 
             if (map)
             {
+                // Never infer write consent from a saved mount or a stale UI snapshot.
+                if (allowWrite == provider.Config.ReadOnly)
+                    throw new StorageException(StorageErrorCode.PermissionDenied, "请确认当前挂载的盘符读写权限。", id);
+                if (allowWrite && provider.Config.DirectoryCache)
+                    throw new StorageException(StorageErrorCode.UnsupportedOperation, "读写盘符需要关闭目录缓存后重新挂载。", id);
                 AttachDrive(provider, driveLetter);
             }
             else
@@ -45,8 +50,8 @@ public sealed partial class NfsVolumeManager
     private void AttachDrive(NfsStorageProvider provider, string letter)
     {
         var id = provider.VolumeId;
-        if (_driveHost == null || !provider.Config.ReadOnly || provider.Config.Protocol != "NFSv3 (TCP)")
-            throw new StorageException(StorageErrorCode.UnsupportedOperation, "仅 Windows 桌面端的只读 NFSv3 卷支持盘符映射。", id);
+        if (_driveHost == null || provider.Config.Protocol != NfsConfigValidator.DefaultProtocol)
+            throw new StorageException(StorageErrorCode.UnsupportedOperation, "仅 Windows 桌面端的 NFSv3 卷支持盘符映射。", id);
         if (!provider.IsMounted || provider.ConnectionState != VolumeConnectionState.Connected)
             throw new StorageException(StorageErrorCode.VolumeNotMounted, "请先重新连接 NFS 卷。", id);
         if (_mappings.ContainsKey(provider) || _mappings.Keys.Any(p => p.MappedDriveLetter == letter) ||

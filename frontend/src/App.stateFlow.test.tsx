@@ -3846,7 +3846,7 @@ describe('App core state flows', () => {
     });
   });
 
-  describe('read-only drive mapping', () => {
+  describe('NFSv3 drive mapping', () => {
     const readOnly = {
       ...mockNfsVolume, readOnly: true,
       nfsConfig: { ...mockNfsVolume.nfsConfig!, readOnly: true },
@@ -3872,6 +3872,53 @@ describe('App core state flows', () => {
       expect(vi.mocked(filerApi.nfs.mount).mock.calls[0][0].config.driveLetter).toBeUndefined();
       expect(filerApi.nfs.setDrive).toHaveBeenCalledWith(readOnly.id, 'W:', true);
       expect(filerApi.nfs.unmount).not.toHaveBeenCalled();
+    });
+
+    it('does not inherit writable drive consent when switching modes and disables the directory cache', async () => {
+      const uncached = { ...mockNfsVolume, nfsConfig: { ...mockNfsVolume.nfsConfig!, directoryCache: false } };
+      vi.mocked(filerApi.nfs.mount).mockResolvedValueOnce(uncached);
+      vi.mocked(filerApi.nfs.setDrive).mockResolvedValueOnce({ ...uncached, driveLetter: 'V:' });
+      render(<App />);
+      await screen.findByText('Lab NFS');
+      fireEvent.click(screen.getByRole('button', { name: '挂载 NFS 导出' }));
+      fireEvent.change(screen.getByLabelText('NFS 服务端主机 / IP'), { target: { value: 'test.invalid' } });
+      fireEvent.change(screen.getByLabelText('导出路径 (Export Path)'), { target: { value: '/data' } });
+      fireEvent.click(screen.getByLabelText(/允许读写盘符/));
+      fireEvent.change(screen.getByLabelText('Windows 盘符'), { target: { value: 'T:' } });
+      fireEvent.click(screen.getByLabelText('只读挂载'));
+      expect((screen.getByLabelText('Windows 盘符') as HTMLSelectElement).value).toBe('');
+      fireEvent.click(screen.getByLabelText('只读挂载'));
+      expect(screen.queryByLabelText('Windows 盘符')).toBeNull();
+      fireEvent.click(screen.getByLabelText(/允许读写盘符/));
+      fireEvent.change(screen.getByLabelText('Windows 盘符'), { target: { value: 'V:' } });
+      fireEvent.click(screen.getByText('挂载 NFS'));
+      await waitFor(() => expect(filerApi.nfs.setDrive).toHaveBeenCalledWith(uncached.id, 'V:', true, true));
+      const config = vi.mocked(filerApi.nfs.mount).mock.calls[0][0].config;
+      expect(config).toMatchObject({ readOnly: false, directoryCache: false });
+      expect(config.driveLetter).toBeUndefined();
+    });
+
+    it('requires writable confirmation again when the sidebar letter changes', async () => {
+      const uncached = { ...mockNfsVolume, nfsConfig: { ...mockNfsVolume.nfsConfig!, directoryCache: false } };
+      const mapped = { ...uncached, driveLetter: 'V:' };
+      vi.mocked(filerApi.storage.listVolumes)
+        .mockResolvedValueOnce([mockLocalVolume, uncached])
+        .mockResolvedValueOnce([mockLocalVolume, mapped]);
+      vi.mocked(filerApi.nfs.setDrive).mockResolvedValueOnce(mapped);
+      render(<App />);
+      const drive = await screen.findByLabelText('选择盘符：Lab NFS');
+      fireEvent.change(drive, { target: { value: 'W:' } });
+      const button = screen.getByRole('button', { name: '映射盘符' }) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      fireEvent.click(screen.getByLabelText(/允许读写盘符/));
+      expect(button.disabled).toBe(false);
+      fireEvent.change(drive, { target: { value: 'V:' } });
+      expect(button.disabled).toBe(true);
+      expect(filerApi.nfs.setDrive).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByLabelText(/允许读写盘符/));
+      fireEvent.click(button);
+      await screen.findByText('V: · 读写');
+      expect(filerApi.nfs.setDrive).toHaveBeenCalledWith(uncached.id, 'V:', true, true);
     });
 
     it('shows the live letter only after explicit confirmation and can unmap without ejecting', async () => {
