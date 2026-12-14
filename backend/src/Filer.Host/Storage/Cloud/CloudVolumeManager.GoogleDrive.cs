@@ -5,9 +5,34 @@ namespace Filer.Host.Storage.Cloud;
 public sealed partial class CloudVolumeManager
 {
     private readonly ConcurrentDictionary<string, byte> _signingIn = new(StringComparer.Ordinal);
+    private readonly object _googleBrokerLock = new();
+    private GoogleDriveTokenBroker? _googleTokenBroker;
 
     internal const string GoogleSubjectPrefix = "cloud:google-subject:";
+    internal const string GoogleHandlePrefix = "cloud:google-handle:";
     private static string SubjectKey(long id, string root) => $"{GoogleSubjectPrefix}{id}:{root}";
+    private static string HandleKey(long id, string root) => $"{GoogleHandlePrefix}{id}:{root}";
+
+    private GoogleDriveTokenBroker EnsureGoogleTokenBroker(string relayOrigin)
+    {
+        lock (_googleBrokerLock)
+        {
+            ThrowIfDisposed();
+            _googleTokenBroker ??= new GoogleDriveTokenBroker(_configStore, relayOrigin, _httpClientFactory?.Invoke());
+            return _googleTokenBroker;
+        }
+    }
+
+    private void DisposeGoogleTokenBroker()
+    {
+        GoogleDriveTokenBroker? broker;
+        lock (_googleBrokerLock)
+        {
+            broker = _googleTokenBroker;
+            _googleTokenBroker = null;
+        }
+        broker?.Dispose();
+    }
 
     private GoogleDriveBinding? FindGoogleDrive(string volumeId)
     {
@@ -22,7 +47,34 @@ public sealed partial class CloudVolumeManager
             !Guid.TryParseExact(root.AsSpan(7), "N", out var suffix) || root != $"/filer-{suffix:N}" ||
             !_configStore.TryGetCredential(SubjectKey(id, root), out var subject) || subject is not { Length: 64 })
             return null;
-        return new GoogleDriveBinding(id, root, subject);
+
+        _configStore.TryGetCredential(HandleKey(id, root), out var handleId);
+        return new GoogleDriveBinding(id, root, subject, string.IsNullOrWhiteSpace(handleId) ? null : handleId);
+    }
+
+    private async Task SyncGoogleDriveBrokerIfNeededAsync(string volumeId, CancellationToken cancellationToken)
+    {
+        var mount = FindGoogleDrive(volumeId);
+        if (mount?.HandleId is null || _gatewayService is null) return;
+        var google = GoogleClient;
+        if (google is null) return;
+        var broker = EnsureGoogleTokenBroker(google.RelayOrigin);
+        await _gatewayService.SyncGoogleDriveBrokerUrlAsync(mount, broker.RenewUrl, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private void DeleteGoogleDriveCredentials(long storageId, string root)
+    {
+        var subject = SubjectKey(storageId, root);
+        if (_configStore.HasCredential(subject)) _configStore.DeleteCredential(subject);
+
+        var handleKey = HandleKey(storageId, root);
+        if (_configStore.TryGetCredential(handleKey, out var handleId) && !string.IsNullOrWhiteSpace(handleId))
+        {
+            _googleTokenBroker?.InvalidateCache(handleId);
+            GoogleDriveTokenBroker.DeleteCredential(_configStore, handleId);
+        }
+        if (_configStore.HasCredential(handleKey)) _configStore.DeleteCredential(handleKey);
     }
 
     internal async Task<string?> GoogleDriveStatusAsync(string volumeId, bool probe, CancellationToken cancellationToken)
@@ -31,7 +83,8 @@ public sealed partial class CloudVolumeManager
         if (mount is null) return null;
         try
         {
-            return await _gatewayService!.GoogleDriveOperationAsync(mount, probe, null, cancellationToken)
+            await SyncGoogleDriveBrokerIfNeededAsync(volumeId, cancellationToken).ConfigureAwait(false);
+            return await _gatewayService!.GoogleDriveOperationAsync(mount, probe, null, mount.HandleId, null, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -54,6 +107,13 @@ public sealed partial class CloudVolumeManager
             var grant = await google.SignInAsync(cancellationToken).ConfigureAwait(false);
             if (grant is null) return false;
 
+            var broker = EnsureGoogleTokenBroker(google.RelayOrigin);
+            var handleId = mount.HandleId ?? Guid.NewGuid().ToString("N");
+            var previousCred = GoogleDriveTokenBroker.TryLoadCredential(_configStore, handleId);
+            var nextCred = new GoogleDriveRelayCredential(
+                handleId, grant.Fingerprint, grant.DeviceId, grant.DevicePrivateKeyPkcs8Base64,
+                grant.RefreshToken, grant.Email);
+
             // Leave other mounts usable during consent. Serialize the actual mutation with
             // removal and refuse to update a different mount after a delayed callback.
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -62,9 +122,26 @@ public sealed partial class CloudVolumeManager
                 var current = FindGoogleDrive(volumeId);
                 if (current?.Root != mount.Root || current.Fingerprint != mount.Fingerprint)
                     throw new StorageException(StorageErrorCode.InvalidOperation, "挂载已变更，请检查后重试。");
-                var result = await _gatewayService.GoogleDriveOperationAsync(current, false, grant, cancellationToken)
-                    .ConfigureAwait(false);
-                if (result != "Connected") throw new StorageException(StorageErrorCode.IoError, "本机网关未连接，请重试。");
+
+                GoogleDriveTokenBroker.SaveCredential(_configStore, nextCred);
+                broker.SeedAccessToken(handleId, grant.AccessToken, grant.ExpiresIn);
+                try
+                {
+                    var result = await _gatewayService.GoogleDriveOperationAsync(
+                        current, false, grant, handleId, broker.RenewUrl, cancellationToken).ConfigureAwait(false);
+                    if (result != "Connected") throw new StorageException(StorageErrorCode.IoError, "本机网关未连接，请重试。");
+                    if (current.HandleId != handleId)
+                    {
+                        _configStore.SetCredential(HandleKey(current.Id, current.Root), handleId);
+                    }
+                }
+                catch
+                {
+                    broker.InvalidateCache(handleId);
+                    if (previousCred is not null) GoogleDriveTokenBroker.SaveCredential(_configStore, previousCred);
+                    else GoogleDriveTokenBroker.DeleteCredential(_configStore, handleId);
+                    throw;
+                }
             }
             finally
             {
