@@ -3,17 +3,26 @@ using System.Text.Json.Nodes;
 
 namespace Filer.Host.Storage.Cloud;
 
-internal sealed class GoogleDriveBinding(long id, string root, string fingerprint)
+internal sealed class GoogleDriveBinding(long id, string root, string fingerprint, string? handleId = null)
 {
     internal long Id { get; } = id;
     internal string Root { get; } = root;
     internal string Fingerprint { get; } = fingerprint;
+    internal string? HandleId { get; } = handleId;
+
+    internal void RequireMatchingGrant(GoogleDriveGrant grant)
+    {
+        if (!string.Equals(grant.Fingerprint, Fingerprint, StringComparison.Ordinal))
+            throw new StorageException(StorageErrorCode.PermissionDenied,
+                "请选择原来挂载的 Google 账号。若要使用其他账号，请新建挂载。");
+    }
 }
 
 public sealed partial class CloudWebDavGatewayService
 {
     internal async Task<string> GoogleDriveOperationAsync(
-        GoogleDriveBinding mount, bool probe, GoogleDriveGrant? grant, CancellationToken cancellationToken)
+        GoogleDriveBinding mount, bool probe, GoogleDriveGrant? grant, string? handleId, string? brokerRenewUrl,
+        CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(grant is null ? 8 : 30));
@@ -26,7 +35,59 @@ public sealed partial class CloudWebDavGatewayService
             using var client = CreateLocalAdminClient(status);
             client.MaxResponseContentBufferSize = 256 * 1024;
             var token = await SignInAdminAsync(client, timeout.Token).ConfigureAwait(false);
-            return await GoogleDriveOperationAsync(client, token, mount, probe, grant, timeout.Token).ConfigureAwait(false);
+            return await GoogleDriveOperationAsync(client, token, mount, probe, grant, handleId, brokerRenewUrl, timeout.Token)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
+    }
+
+    internal async Task SyncGoogleDriveBrokerUrlAsync(
+        GoogleDriveBinding mount, string brokerRenewUrl, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(mount.HandleId) || !GoogleDriveTokenBroker.IsLoopbackRenewUrl(brokerRenewUrl))
+            return;
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        await _lifecycleGate.WaitAsync(timeout.Token).ConfigureAwait(false);
+        try
+        {
+            var status = GetStatus();
+            if (!status.Running) return;
+            using var client = CreateLocalAdminClient(status);
+            client.MaxResponseContentBufferSize = 256 * 1024;
+            var token = await SignInAdminAsync(client, timeout.Token).ConfigureAwait(false);
+            var existing = await SendAdminAsync(client, HttpMethod.Get, $"api/admin/storage/get?id={mount.Id}",
+                token, null, timeout.Token).ConfigureAwait(false);
+            if (existing.Code != 200 || existing.Data.ValueKind != JsonValueKind.Object ||
+                existing.Data.Deserialize<JsonObject>() is not { } storage ||
+                storage["id"]?.GetValue<long>() != mount.Id ||
+                storage["mount_path"]?.GetValue<string>() != mount.Root ||
+                storage["driver"]?.GetValue<string>() != GoogleDriveAuthorization.Driver ||
+                JsonNode.Parse(storage["addition"]?.GetValue<string>() ?? "") is not JsonObject fields)
+            {
+                return;
+            }
+
+            var expectedHandle = $"{GoogleDriveTokenBroker.HandlePrefix}{mount.HandleId}";
+            if (fields["use_online_api"]?.GetValue<bool>() == true &&
+                string.Equals(fields["api_url_address"]?.GetValue<string>(), brokerRenewUrl, StringComparison.Ordinal) &&
+                string.Equals(fields["refresh_token"]?.GetValue<string>(), expectedHandle, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            fields["use_online_api"] = true;
+            fields["api_url_address"] = brokerRenewUrl;
+            fields["client_id"] = string.Empty;
+            fields["client_secret"] = string.Empty;
+            fields["refresh_token"] = expectedHandle;
+            storage["addition"] = fields.ToJsonString();
+            await SendAdminAsync(client, HttpMethod.Post, "api/admin/storage/update", token, storage, timeout.Token)
+                .ConfigureAwait(false);
         }
         finally
         {
@@ -35,11 +96,10 @@ public sealed partial class CloudWebDavGatewayService
     }
 
     internal static async Task<string> GoogleDriveOperationAsync(HttpClient client, string token,
-        GoogleDriveBinding mount, bool probe, GoogleDriveGrant? grant, CancellationToken cancellationToken)
+        GoogleDriveBinding mount, bool probe, GoogleDriveGrant? grant, string? handleId, string? brokerRenewUrl,
+        CancellationToken cancellationToken)
     {
-        if (grant is not null && grant.Fingerprint != mount.Fingerprint)
-            throw new StorageException(StorageErrorCode.PermissionDenied,
-                "请选择原来挂载的 Google 账号。若要使用其他账号，请新建挂载。");
+        if (grant is not null) mount.RequireMatchingGrant(grant);
 
         async Task<JsonObject> ReadAsync(CancellationToken ct)
         {
@@ -51,9 +111,8 @@ public sealed partial class CloudWebDavGatewayService
                 storage["driver"]?.GetValue<string>() == GoogleDriveAuthorization.Driver &&
                 storage["disabled"]?.GetValue<bool>() == false && storage["webdav_policy"]?.GetValue<string>() == "native_proxy" &&
                 JsonNode.Parse(storage["addition"]!.GetValue<string>()) is JsonObject addition &&
-                addition["use_online_api"]?.GetValue<bool>() == false &&
-                string.IsNullOrEmpty(addition["api_url_address"]?.GetValue<string>()) &&
-                addition["root_folder_id"]?.GetValue<string>() == "root")
+                addition["root_folder_id"]?.GetValue<string>() == "root" &&
+                IsValidGoogleDriveAddition(addition))
             {
                 return storage;
             }
@@ -66,7 +125,7 @@ public sealed partial class CloudWebDavGatewayService
             // exposes the driver's original invalid_grant via its authenticated list API.
             var result = await SendAdminAsync(client, HttpMethod.Post, "api/fs/list", token,
                 new { path = mount.Root, page = 1, per_page = 1, refresh = true }, ct).ConfigureAwait(false);
-            if (result.Code == 500 && result.Message == "failed get objs: failed to list objs: invalid_grant")
+            if (result.Code == 500 && IsInvalidGrantMessage(result.Message))
                 return "NeedsSignIn";
             return result.Code == 200 && result.Data.ValueKind == JsonValueKind.Object &&
                    result.Data.TryGetProperty("provider", out var provider) &&
@@ -77,15 +136,20 @@ public sealed partial class CloudWebDavGatewayService
         if (grant is null)
         {
             var status = before["status"]?.GetValue<string>();
-            if (status == "invalid_grant") return "NeedsSignIn";
+            if (IsInvalidGrantStatus(status)) return "NeedsSignIn";
             return probe && status == "work" ? await ProbeAsync(cancellationToken).ConfigureAwait(false) : "Retry";
         }
 
-        // Only replace the three local OAuth fields. Never recreate a storage on error.
+        if (string.IsNullOrWhiteSpace(handleId) || !GoogleDriveTokenBroker.IsLoopbackRenewUrl(brokerRenewUrl))
+            throw new StorageException(StorageErrorCode.InvalidOperation, "本地令牌刷新代理未就绪，请重试。");
+
         var next = before.DeepClone().AsObject();
         var fields = JsonNode.Parse(next["addition"]!.GetValue<string>())!.AsObject();
-        foreach (var key in new[] { "client_id", "client_secret", "refresh_token" })
-            fields[key] = (string)grant.Addition[key];
+        fields["use_online_api"] = true;
+        fields["api_url_address"] = brokerRenewUrl;
+        fields["client_id"] = string.Empty;
+        fields["client_secret"] = string.Empty;
+        fields["refresh_token"] = $"{GoogleDriveTokenBroker.HandlePrefix}{handleId}";
         next["addition"] = fields.ToJsonString();
         const string updatePath = "api/admin/storage/update";
         cancellationToken.ThrowIfCancellationRequested();
@@ -100,8 +164,6 @@ public sealed partial class CloudWebDavGatewayService
         }
         catch (Exception) { /* The response may have been lost after a write. Reconcile below. */ }
 
-        // OpenList writes before driver Init. Restore only a positively identified attempted
-        // update, never unrelated changes. An old revoked grant can itself return an Init error.
         using var rollback = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var restored = false;
         try
@@ -120,6 +182,24 @@ public sealed partial class CloudWebDavGatewayService
             ? "未能验证新授权，原挂载配置已保留，请稍后重试。"
             : "已保留 Filer 挂载记录，但无法确认网关凭据，请检查后重试。");
     }
+
+    private static bool IsValidGoogleDriveAddition(JsonObject addition)
+    {
+        var online = addition["use_online_api"]?.GetValue<bool>() == true;
+        var apiUrl = addition["api_url_address"]?.GetValue<string>();
+        if (online)
+        {
+            return GoogleDriveTokenBroker.IsLoopbackRenewUrl(apiUrl);
+        }
+        return string.IsNullOrEmpty(apiUrl);
+    }
+
+    private static bool IsInvalidGrantStatus(string? status) =>
+        status is "invalid_grant" or "failed to refresh token: invalid_grant";
+
+    private static bool IsInvalidGrantMessage(string? message) =>
+        message is "failed get objs: failed to list objs: invalid_grant"
+            or "failed get objs: failed to list objs: failed to refresh token: invalid_grant";
 
     private static bool SameSettings(JsonObject actual, JsonObject expected)
     {

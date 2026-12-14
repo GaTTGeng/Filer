@@ -5,34 +5,27 @@ using Filer.Host.Config;
 
 namespace Filer.Host.Storage.Cloud;
 
-/// <summary>Fail closed rather than change a user's existing gateway settings or permissions.</summary>
+/// <summary>Resolves the Google OAuth relay endpoint and validates local gateway isolation.</summary>
 internal static class GoogleDriveDeployment
 {
-    internal static GoogleDriveAuthorization? Load(AppConfigStore store)
+    internal static GoogleDriveAuthorization? Load(AppConfigStore store, string? relayOriginOverride = null)
     {
-        if (!OperatingSystem.IsWindows() || store.ConfigFilePath != AppConfigStore.DefaultConfigFilePath) return null;
-        try
+        var configured = relayOriginOverride ?? Environment.GetEnvironmentVariable("FILER_GOOGLE_OAUTH_URL");
+        if (string.Equals(configured?.Trim(), "disabled", StringComparison.OrdinalIgnoreCase))
         {
-            var directory = new DirectoryInfo(AppConfigStore.DefaultConfigDirectory);
-            var file = new FileInfo(Path.Combine(directory.FullName, "google-drive.production.json"));
-            if (!file.Exists || file.Length is <= 0 or > 65536 ||
-                !IsPrivate(directory) || !IsPrivate(file)) return null;
-            using var json = JsonDocument.Parse(File.ReadAllBytes(file.FullName));
-            return GoogleDriveAuthorization.ParseClient(json.RootElement);
-        }
-        catch (Exception)
-        {
-            // Do not include file contents or client credentials in diagnostics.
             return null;
         }
+
+        var origin = string.IsNullOrWhiteSpace(configured)
+            ? GoogleDriveAuthorization.DefaultRelayOrigin
+            : GoogleDriveAuthorization.NormalizeRelayOrigin(configured);
+        return origin is null ? null : new GoogleDriveAuthorization(store, origin);
     }
 
     internal static void CheckStorage(string dataDirectory)
     {
         try
         {
-            // OpenList v4.2.10 persists driver additions in SQLite. Restrict this flow to
-            // the private, per-user default store; a redirected or shared DB is not acceptable.
             var data = new DirectoryInfo(dataDirectory);
             var config = new FileInfo(Path.Combine(dataDirectory, "config.json"));
             var db = new FileInfo(Path.Combine(dataDirectory, "data.db"));

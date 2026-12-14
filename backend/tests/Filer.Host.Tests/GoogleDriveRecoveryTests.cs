@@ -1,5 +1,5 @@
 using System.Net;
-using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Filer.Host.Storage;
@@ -11,21 +11,18 @@ namespace Filer.Host.Tests;
 public sealed class GoogleDriveRecoveryTests
 {
     private const string Root = "/filer-1234567890abcdef1234567890abcdef";
-    private const string InvalidGrant = "failed get objs: failed to list objs: invalid_grant";
-    private static readonly GoogleDriveBinding Mount = new(47, Root, "original-subject");
+    private const string InvalidGrant = "failed get objs: failed to list objs: failed to refresh token: invalid_grant";
+    private const string RenewUrl = "http://127.0.0.1:54321/oauth/google/renew/0123456789abcdef0123456789abcdef";
+    private static readonly GoogleDriveBinding Mount = new(47, Root, "original-subject", "oldhandle");
 
     private static GoogleDriveGrant Grant(string subject = "original-subject") =>
-        new(subject, new Dictionary<string, object>
-        {
-            ["client_id"] = "new-id",
-            ["client_secret"] = "new-client-fixture",
-            ["refresh_token"] = "new-grant-fixture",
-            ["root_folder_id"] = "must-not-replace",
-        });
+        new(subject, "new-refresh-fixture", "new-access-fixture", 3600, "alice@gmail.com", "dev-1", "pk-fixture");
 
     [Theory]
     [InlineData("invalid_grant", false, null, "NeedsSignIn", 0)]
+    [InlineData("failed to refresh token: invalid_grant", false, null, "NeedsSignIn", 0)]
     [InlineData("work", true, InvalidGrant, "NeedsSignIn", 1)]
+    [InlineData("work", true, "failed get objs: failed to list objs: invalid_grant", "NeedsSignIn", 1)]
     [InlineData("work", false, InvalidGrant, "Retry", 0)]
     [InlineData("work", true, "invalid_grant in file name", "Retry", 1)]
     [InlineData("work", true, "HTTP 401", "Retry", 1)]
@@ -39,7 +36,7 @@ public sealed class GoogleDriveRecoveryTests
         gateway.Storage["status"] = status;
         using var client = gateway.Client();
         var result = await CloudWebDavGatewayService.GoogleDriveOperationAsync(
-            client, "admin-fixture", Mount, probe, null, CancellationToken.None);
+            client, "admin-fixture", Mount, probe, null, Mount.HandleId, null, CancellationToken.None);
         Assert.Equal(expected, result);
         Assert.Equal(probes, gateway.Probes);
         Assert.Equal(0, gateway.Writes);
@@ -59,18 +56,18 @@ public sealed class GoogleDriveRecoveryTests
         using var client = gateway.Client();
         var grant = scenario == "different-account" ? Grant("other-subject") : Grant();
         await Assert.ThrowsAsync<StorageException>(() => CloudWebDavGatewayService.GoogleDriveOperationAsync(
-            client, "admin-fixture", Mount, false, grant, CancellationToken.None));
+            client, "admin-fixture", Mount, false, grant, "newhandle", RenewUrl, CancellationToken.None));
         Assert.Equal(0, gateway.Probes);
         Assert.Equal(0, gateway.Writes);
     }
 
     [Fact]
-    public async Task Reauthorize_ReplacesOnlyCredentialFieldsAndVerifiesRoot()
+    public async Task Reauthorize_WritesRelayHandleAndVerifiesRootWithoutSecrets()
     {
         var gateway = new Gateway();
         using var client = gateway.Client();
         var result = await CloudWebDavGatewayService.GoogleDriveOperationAsync(
-            client, "admin-fixture", Mount, false, Grant(), CancellationToken.None);
+            client, "admin-fixture", Mount, false, Grant(), "newhandle", RenewUrl, CancellationToken.None);
         Assert.Equal("Connected", result);
         Assert.Equal(1, gateway.Writes);
         Assert.Equal(1, gateway.Probes);
@@ -78,12 +75,13 @@ public sealed class GoogleDriveRecoveryTests
         Assert.Equal(Root, gateway.Storage["mount_path"]!.GetValue<string>());
         Assert.Equal("private-label", gateway.Storage["remark"]!.GetValue<string>());
         var fields = gateway.Settings;
-        Assert.Equal("new-grant-fixture", fields["refresh_token"]!.GetValue<string>());
-        Assert.Equal("new-id", fields["client_id"]!.GetValue<string>());
-        Assert.Equal("new-client-fixture", fields["client_secret"]!.GetValue<string>());
+        Assert.Equal("filer-gd:newhandle", fields["refresh_token"]!.GetValue<string>());
+        Assert.Equal(string.Empty, fields["client_id"]!.GetValue<string>());
+        Assert.Equal(string.Empty, fields["client_secret"]!.GetValue<string>());
+        Assert.Equal(RenewUrl, fields["api_url_address"]!.GetValue<string>());
+        Assert.True(fields["use_online_api"]!.GetValue<bool>());
         Assert.Equal("root", fields["root_folder_id"]!.GetValue<string>());
         Assert.Equal(9, fields["chunk_size"]!.GetValue<int>());
-        Assert.False(fields["use_online_api"]!.GetValue<bool>());
     }
 
     [Theory]
@@ -96,12 +94,12 @@ public sealed class GoogleDriveRecoveryTests
         var gateway = new Gateway { Scenario = scenario, ListingError = "network timeout" };
         using var client = gateway.Client();
         var error = await Assert.ThrowsAsync<StorageException>(() => CloudWebDavGatewayService.GoogleDriveOperationAsync(
-            client, "admin-fixture", Mount, false, Grant(), CancellationToken.None));
+            client, "admin-fixture", Mount, false, Grant(), "newhandle", RenewUrl, CancellationToken.None));
         Assert.Equal(writes, gateway.Writes);
         Assert.DoesNotContain("fixture", error.Message);
         if (restored)
         {
-            Assert.Equal("old-grant-fixture", gateway.Settings["refresh_token"]!.GetValue<string>());
+            Assert.Equal("filer-gd:oldhandle", gateway.Settings["refresh_token"]!.GetValue<string>());
             Assert.Contains("原挂载配置已保留", error.Message);
         }
         else
@@ -121,12 +119,16 @@ public sealed class GoogleDriveRecoveryTests
         {
             ["driver"] = "GoogleDrive", ["id"] = 47, ["mount_path"] = Root,
             ["remark"] = "private-label", ["disabled"] = false, ["webdav_policy"] = "native_proxy",
-            ["status"] = "invalid_grant",
+            ["status"] = "failed to refresh token: invalid_grant",
             ["addition"] = JsonSerializer.Serialize(new
             {
-                use_online_api = false, api_url_address = "", root_folder_id = "root",
-                client_id = "old-id", client_secret = "old-client-fixture",
-                refresh_token = "old-grant-fixture", chunk_size = 9,
+                use_online_api = true,
+                api_url_address = "http://127.0.0.1:50001/oauth/google/renew/oldsecret00000000",
+                root_folder_id = "root",
+                client_id = "",
+                client_secret = "",
+                refresh_token = "filer-gd:oldhandle",
+                chunk_size = 9,
             }),
         };
         public JsonObject Settings => JsonNode.Parse(Storage["addition"]!.GetValue<string>())!.AsObject();
@@ -138,29 +140,39 @@ public sealed class GoogleDriveRecoveryTests
             if (request.Method == HttpMethod.Get)
             {
                 Assert.Equal("/api/admin/storage/get?id=47", request.RequestUri!.PathAndQuery);
-                return Reply(200, Storage);
+                return Response(200, "", Storage);
             }
-            Assert.Equal(HttpMethod.Post, request.Method);
-            var body = (await request.Content!.ReadFromJsonAsync<JsonObject>(cancellationToken))!;
+            var body = await request.Content!.ReadAsStringAsync(cancellationToken);
             if (request.RequestUri!.AbsolutePath == "/api/fs/list")
             {
                 Probes++;
-                Assert.Equal(Root, body["path"]!.GetValue<string>());
-                Assert.Equal(1, body["per_page"]!.GetValue<int>());
-                Assert.True(body["refresh"]!.GetValue<bool>());
-                return ListingError is null ? Reply(200, new { provider = "GoogleDrive" }) : Reply(500, null, ListingError);
+                Assert.Equal(Root, JsonDocument.Parse(body).RootElement.GetProperty("path").GetString());
+                return ListingError is null
+                    ? Response(200, "", new { provider = "GoogleDrive", content = Array.Empty<object>() })
+                    : Response(500, ListingError, null);
             }
             Assert.Equal("/api/admin/storage/update", request.RequestUri.AbsolutePath);
             Writes++;
-            if (Scenario == "before-write") return Reply(500, null);
-            Storage = body;
-            if (Scenario == "concurrent-change") Storage["remark"] = "edited-elsewhere";
-            var failed = Writes == 2 || Scenario == "init-failure";
-            Storage["status"] = failed ? "invalid_grant" : "work";
-            return Reply(failed ? 500 : 200, null);
+            var incoming = JsonNode.Parse(body)!.AsObject();
+            if (Scenario == "before-write" && Writes == 1) throw new HttpRequestException("lost before write");
+            if (Scenario == "concurrent-change" && Writes == 1)
+            {
+                Storage["remark"] = "edited-elsewhere";
+                return Response(500, "conflict", null);
+            }
+            Storage = incoming;
+            Storage["status"] = Scenario == "init-failure" && Writes == 1 ? "failed to refresh token: invalid_grant" : "work";
+            if (Scenario == "read-failure" && Writes == 1) throw new HttpRequestException("lost after write");
+            return Response(200, "", null);
         }
 
-        private static HttpResponseMessage Reply(int code, object? data, string? message = null) =>
-            new(HttpStatusCode.OK) { Content = JsonContent.Create(new { code, message, data }) };
+        private static HttpResponseMessage Response(int code, string message, object? data) =>
+            new(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new { code, message, data }),
+                    Encoding.UTF8,
+                    "application/json"),
+            };
     }
 }

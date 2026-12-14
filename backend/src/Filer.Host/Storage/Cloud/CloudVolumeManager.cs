@@ -105,6 +105,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
 
         string driver;
         string? fingerprint = null;
+        string? googleHandleId = null;
         Dictionary<string, object>? addition;
         try
         {
@@ -116,8 +117,20 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 await _gatewayService.EnsureRunningAsync(autoInstall: true, cancellationToken).ConfigureAwait(false);
                 GoogleDriveDeployment.CheckStorage(_gatewayService.DataDirectory);
                 var grant = await google.SignInAsync(cancellationToken).ConfigureAwait(false);
-                addition = grant?.Addition;
-                fingerprint = grant?.Fingerprint;
+                if (grant is null)
+                {
+                    addition = null;
+                }
+                else
+                {
+                    var broker = EnsureGoogleTokenBroker(google.RelayOrigin);
+                    googleHandleId = Guid.NewGuid().ToString("N");
+                    GoogleDriveTokenBroker.SaveCredential(_configStore, new GoogleDriveRelayCredential(
+                        googleHandleId, grant.Fingerprint, grant.DeviceId, grant.DevicePrivateKeyPkcs8Base64,
+                        grant.RefreshToken, grant.Email));
+                    addition = GoogleDriveGrant.BuildGatewayAddition(googleHandleId, broker.RenewUrl);
+                    fingerprint = grant.Fingerprint;
+                }
             }
             else
             {
@@ -149,6 +162,10 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             {
                 _configStore.SetCredential(SubjectKey(id, root), fingerprint);
             }
+            if (googleHandleId is not null)
+            {
+                _configStore.SetCredential(HandleKey(id, root), googleHandleId);
+            }
             cancellationToken.ThrowIfCancellationRequested();
             return await MountAsync(new CloudMountRequest
             {
@@ -168,7 +185,11 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             if (id > 0)
             {
                 await _gatewayService.TryRemoveCloudDriveAsync(id, root).ConfigureAwait(false);
-                if (fingerprint is not null) _configStore.DeleteCredential(SubjectKey(id, root));
+                DeleteGoogleDriveCredentials(id, root);
+            }
+            else if (googleHandleId is not null)
+            {
+                GoogleDriveTokenBroker.DeleteCredential(_configStore, googleHandleId);
             }
             if (cancellationToken.IsCancellationRequested)
             {
@@ -426,6 +447,11 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 ? BuildDefaultDisplayName(providerId, configWithAccount)
                 : request.DisplayName.Trim();
 
+            if (isBuiltInGatewayMount)
+            {
+                await SyncGoogleDriveBrokerIfNeededAsync(volumeId, cancellationToken).ConfigureAwait(false);
+            }
+
             var mountContext = new CloudProviderMountContext
             {
                 VolumeId = volumeId,
@@ -516,8 +542,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             {
                 await _gatewayService.RemoveCloudDriveAsync(storageId, saved.Config.BucketOrRoot, cancellationToken)
                     .ConfigureAwait(false);
-                var subject = SubjectKey(storageId, saved.Config.BucketOrRoot);
-                if (_configStore.HasCredential(subject)) _configStore.DeleteCredential(subject);
+                DeleteGoogleDriveCredentials(storageId, saved.Config.BucketOrRoot);
             }
 
             ICloudStorageProvider? removedProvider = null;
@@ -584,6 +609,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
 
                 if (gatewayStatus.Running)
                 {
+                    await SyncGoogleDriveBrokerIfNeededAsync(validVolumeId, cancellationToken).ConfigureAwait(false);
                     var expectedEndpoint = _gatewayService.RewriteEndpointToActivePort(active.Config.Endpoint);
                     if (!string.Equals(active.Config.Endpoint, expectedEndpoint, StringComparison.OrdinalIgnoreCase))
                     {
@@ -655,6 +681,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 return;
             }
 
+            await SyncGoogleDriveBrokerIfNeededAsync(provider.VolumeId, cancellationToken).ConfigureAwait(false);
             var expectedEndpoint = _gatewayService.RewriteEndpointToActivePort(provider.Config.Endpoint);
             if (string.Equals(provider.Config.Endpoint, expectedEndpoint, StringComparison.OrdinalIgnoreCase))
             {
@@ -992,6 +1019,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
         }
 
         _providers.Clear();
+        DisposeGoogleTokenBroker();
         _gate.Dispose();
     }
 
@@ -1014,6 +1042,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
         }
 
         _providers.Clear();
+        DisposeGoogleTokenBroker();
         _gate.Dispose();
     }
 }

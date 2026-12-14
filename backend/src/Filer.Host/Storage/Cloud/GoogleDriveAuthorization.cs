@@ -1,55 +1,97 @@
 using System.Diagnostics;
 using System.Net;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Web;
+using Filer.Host.Config;
 
 namespace Filer.Host.Storage.Cloud;
 
-internal sealed class GoogleDriveGrant(string fingerprint, Dictionary<string, object> addition)
+internal sealed class GoogleDriveGrant(
+    string fingerprint,
+    string refreshToken,
+    string accessToken,
+    int expiresIn,
+    string email,
+    string deviceId,
+    string devicePrivateKeyPkcs8Base64)
 {
     internal string Fingerprint { get; } = fingerprint;
-    internal Dictionary<string, object> Addition { get; } = addition;
+    internal string RefreshToken { get; } = refreshToken;
+    internal string AccessToken { get; } = accessToken;
+    internal int ExpiresIn { get; } = expiresIn;
+    internal string Email { get; } = email;
+    internal string DeviceId { get; } = deviceId;
+    internal string DevicePrivateKeyPkcs8Base64 { get; } = devicePrivateKeyPkcs8Base64;
+
+    internal static Dictionary<string, object> BuildGatewayAddition(string handleId, string brokerRenewUrl) => new()
+    {
+        ["root_folder_id"] = "root",
+        ["client_id"] = string.Empty,
+        ["client_secret"] = string.Empty,
+        ["refresh_token"] = $"{GoogleDriveTokenBroker.HandlePrefix}{handleId}",
+        ["use_online_api"] = true,
+        ["api_url_address"] = brokerRenewUrl,
+        ["chunk_size"] = 5,
+    };
 }
 
-/// <summary>Desktop consent only. OpenList owns the refresh grant and all Drive operations.</summary>
+/// <summary>
+/// System-browser Google OAuth sign-in via Cloudflare relay (<c>https://oauth.filer.dpdns.org</c>).
+/// Client never holds Google OAuth client_secret; refresh tokens are delivered encrypted to an
+/// ephemeral ECDH P-256 key and stored locally via Windows DPAPI.
+/// </summary>
 internal sealed class GoogleDriveAuthorization
 {
     internal const string PresetId = "googledrive";
     internal const string Driver = "GoogleDrive";
-    internal const string Unavailable = "尚未配置经验证的 Google Drive 正式版授权，请联系发行方。";
-    private const string DriveScope = "https://www.googleapis.com/auth/drive";
-    private readonly string _clientId;
-    private readonly string _clientSecret;
+    internal const string DefaultRelayOrigin = "https://oauth.filer.dpdns.org";
+    internal const string Unavailable = "Google Drive 授权服务不可用，请检查 Filer 桌面环境或网络配置。";
+    internal const string DeviceIdentityKey = "cloud:google-device-identity";
 
-    private GoogleDriveAuthorization(string clientId, string clientSecret)
+    private static readonly byte[] ClaimHkdfInfo = Encoding.UTF8.GetBytes("filer-google-oauth-claim-v1");
+    private static readonly JsonSerializerOptions JsonOptions = new()
     {
-        _clientId = clientId;
-        _clientSecret = clientSecret;
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+    };
+
+    private readonly AppConfigStore _configStore;
+    private readonly TimeSpan _pollInterval;
+
+    internal string RelayOrigin { get; }
+
+    private sealed record DeviceIdentity(string DeviceId, string PrivateKeyPkcs8Base64, string PublicKeySpkiBase64);
+
+    internal GoogleDriveAuthorization(AppConfigStore configStore, string relayOrigin, TimeSpan? pollInterval = null)
+    {
+        _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
+        RelayOrigin = NormalizeRelayOrigin(relayOrigin)
+            ?? throw new ArgumentException("Invalid relay origin.", nameof(relayOrigin));
+        _pollInterval = pollInterval ?? TimeSpan.FromMilliseconds(1200);
     }
 
-    internal static GoogleDriveAuthorization? ParseClient(JsonElement root)
+    internal static string? NormalizeRelayOrigin(string? raw)
     {
-        // An explicit deployment attestation, not a verification check against Google.
-        // Never use endpoints supplied by a client file or by the renderer.
-        if (root.ValueKind != JsonValueKind.Object ||
-            !root.TryGetProperty("verifiedProduction", out var enabled) || enabled.ValueKind != JsonValueKind.True ||
-            !root.TryGetProperty("installed", out var installed) || installed.ValueKind != JsonValueKind.Object ||
-            Text(installed, "client_id") is not { } id || !id.EndsWith(".apps.googleusercontent.com", StringComparison.Ordinal) ||
-            Text(installed, "client_secret") is not { } secret)
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var trimmed = raw.Trim().TrimEnd('/');
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps ||
+            uri.UserInfo.Length != 0 ||
+            uri.Query.Length != 0 ||
+            uri.Fragment.Length != 0 ||
+            uri.AbsolutePath != "/")
         {
             return null;
         }
-        return new GoogleDriveAuthorization(id, secret);
+        return uri.GetLeftPart(UriPartial.Authority);
     }
 
     internal async Task<GoogleDriveGrant?> SignInAsync(CancellationToken cancellationToken)
     {
         using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
         {
-            Timeout = TimeSpan.FromSeconds(45),
+            Timeout = TimeSpan.FromSeconds(30),
             MaxResponseContentBufferSize = 65536,
         };
         try
@@ -63,7 +105,7 @@ internal sealed class GoogleDriveAuthorization
         catch (StorageException) { throw; }
         catch (Exception)
         {
-            // Browser, listener and HTTP errors must not surface callback URLs, tokens, or response bodies.
+            // Browser and HTTP errors must not surface tokens or response bodies.
             throw Failure();
         }
     }
@@ -72,133 +114,169 @@ internal sealed class GoogleDriveAuthorization
         HttpClient http, Action<Uri> openBrowser, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var verifier = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        var state = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        var challenge = Convert.ToBase64String(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)))
-            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
-        string redirect;
-        string? code;
-        using (var listener = new TcpListener(IPAddress.Loopback, 0) { ExclusiveAddressUse = true })
-        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
-        {
-            timeout.CancelAfter(TimeSpan.FromMinutes(3));
-            listener.Start();
-            var authority = listener.LocalEndpoint.ToString()!;
-            redirect = $"http://{authority}/";
-            var query = HttpUtility.ParseQueryString(string.Empty);
-            query["client_id"] = _clientId;
-            query["redirect_uri"] = redirect;
-            query["response_type"] = "code";
-            query["scope"] = "openid " + DriveScope;
-            query["access_type"] = "offline";
-            query["prompt"] = "consent";
-            query["state"] = state;
-            query["code_challenge_method"] = "S256";
-            query["code_challenge"] = challenge;
-            openBrowser(new UriBuilder("https://accounts.google.com/o/oauth2/v2/auth") { Query = query.ToString() }.Uri);
-            code = await WaitForConsentAsync(listener, authority, state, timeout.Token).ConfigureAwait(false);
-        }
-        if (code is null) return null;
+        var device = GetOrCreateDeviceIdentity();
+        using var eph = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        var ephemeralPubSpki = Convert.ToBase64String(eph.PublicKey.ExportSubjectPublicKeyInfo());
+        var claimSecret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
 
-        using var form = new FormUrlEncodedContent(new Dictionary<string, string>
+        var startPayload = JsonSerializer.Serialize(new
         {
-            ["client_id"] = _clientId,
-            ["client_secret"] = _clientSecret,
-            ["code"] = code,
-            ["code_verifier"] = verifier,
-            ["redirect_uri"] = redirect,
-            ["grant_type"] = "authorization_code",
-        });
-        using var response = await http.PostAsync("https://oauth2.googleapis.com/token", form, cancellationToken)
-            .ConfigureAwait(false);
-        if (response.StatusCode != HttpStatusCode.OK) throw Failure();
-        using var result = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false));
-        var fields = result.RootElement;
-        if (fields.ValueKind != JsonValueKind.Object || Text(fields, "refresh_token") is not { } refresh ||
-            Text(fields, "access_token") is not { } access || Text(fields, "scope") is not { } scope ||
-            !scope.Split(' ').Contains(DriveScope, StringComparer.Ordinal) || !scope.Split(' ').Contains("openid", StringComparer.Ordinal))
+            deviceId = device.DeviceId,
+            devicePublicKeySpki = device.PublicKeySpkiBase64,
+            ephemeralPublicKeySpki = ephemeralPubSpki,
+            claimSecret,
+            deviceLabel = $"Filer ({Environment.MachineName})",
+        }, JsonOptions);
+
+        using var startRes = await http.PostAsync(
+            $"{RelayOrigin}/oauth/google/start",
+            new StringContent(startPayload, Encoding.UTF8, "application/json"),
+            cancellationToken).ConfigureAwait(false);
+
+        if (startRes.StatusCode == HttpStatusCode.ServiceUnavailable)
+            throw new StorageException(StorageErrorCode.UnsupportedOperation, "Google Drive 授权服务尚未配置完成，请联系管理员。");
+        if (startRes.StatusCode == HttpStatusCode.TooManyRequests)
+            throw new StorageException(StorageErrorCode.PermissionDenied, "登录请求过于频繁，请稍后再试。");
+        if (startRes.StatusCode != HttpStatusCode.OK) throw Failure();
+
+        using var startDoc = JsonDocument.Parse(await startRes.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false));
+        var sessionId = Text(startDoc.RootElement, "sessionId");
+        var authorizeUrlRaw = Text(startDoc.RootElement, "authorizeUrl");
+        if (sessionId is null || authorizeUrlRaw is null ||
+            !Uri.TryCreate(authorizeUrlRaw, UriKind.Absolute, out var authorizeUri) ||
+            authorizeUri.Scheme != Uri.UriSchemeHttps ||
+            !string.Equals(authorizeUri.Host, "accounts.google.com", StringComparison.OrdinalIgnoreCase))
         {
             throw Failure();
         }
 
-        // Bind future consent to this Google account, not to a mutable email or display name.
-        // Ask for openid only; never persist the response or give the access token to OpenList.
-        using var request = new HttpRequestMessage(HttpMethod.Get, "https://openidconnect.googleapis.com/v1/userinfo");
-        request.Headers.Authorization = new("Bearer", access);
-        using var user = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
-        if (user.StatusCode != HttpStatusCode.OK) throw Failure();
-        using var info = JsonDocument.Parse(await user.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false));
-        if (info.RootElement.ValueKind != JsonValueKind.Object || Text(info.RootElement, "sub") is not { } subject)
-            throw Failure();
-        var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"https://accounts.google.com\n{subject}")));
+        openBrowser(authorizeUri);
 
-        return new GoogleDriveGrant(fingerprint, new Dictionary<string, object>
-        {
-            ["root_folder_id"] = "root",
-            ["client_id"] = _clientId,
-            ["client_secret"] = _clientSecret,
-            ["refresh_token"] = refresh,
-            ["use_online_api"] = false,
-            ["api_url_address"] = string.Empty,
-            ["chunk_size"] = 5,
-        });
-    }
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMinutes(3));
+        var claimBody = JsonSerializer.Serialize(new { sessionId, claimSecret }, JsonOptions);
 
-    // Bind the ephemeral port once. Never expose the main bridge or register a machine-wide URL prefix.
-    private static async Task<string?> WaitForConsentAsync(
-        TcpListener listener, string authority, string state, CancellationToken cancellationToken)
-    {
-        var buffer = new byte[8192];
         while (true)
         {
-            using var connection = await listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
-            using var request = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            request.CancelAfter(TimeSpan.FromSeconds(5));
-            using var stream = connection.GetStream();
+            await Task.Delay(_pollInterval, timeout.Token).ConfigureAwait(false);
+            using var claimRes = await http.PostAsync(
+                $"{RelayOrigin}/oauth/google/claim",
+                new StringContent(claimBody, Encoding.UTF8, "application/json"),
+                timeout.Token).ConfigureAwait(false);
+
+            if (claimRes.StatusCode != HttpStatusCode.OK) throw Failure();
+
+            using var claimDoc = JsonDocument.Parse(await claimRes.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false));
+            var status = Text(claimDoc.RootElement, "status");
+            if (status == "pending") continue;
+
+            if (status == "pending_approval")
+            {
+                var email = Text(claimDoc.RootElement, "email");
+                var submitted = claimDoc.RootElement.TryGetProperty("requestSubmitted", out var subProp) &&
+                                subProp.ValueKind == JsonValueKind.True;
+                var msg = submitted
+                    ? $"已收到 {email ?? "该 Google 账号"} 的使用申请，请等待管理员审批通过后再重新登录。"
+                    : $"{email ?? "该 Google 账号"} 尚未在受邀名单中，请在浏览器页面提交使用申请，审批通过后即可在任意 Filer 客户端使用。";
+                throw new StorageException(StorageErrorCode.PermissionDenied, msg);
+            }
+
+            if (status == "denied")
+            {
+                var errorCode = Text(claimDoc.RootElement, "error");
+                if (errorCode == "access_denied") return null;
+                if (errorCode == "user_revoked")
+                    throw new StorageException(StorageErrorCode.PermissionDenied, "该 Google 账号的访问权限已被管理员停用，请联系管理员。");
+                if (errorCode == "account_mismatch")
+                    throw new StorageException(StorageErrorCode.PermissionDenied, "授权步骤中切换了不同的 Google 账号，请使用同一账号重试。");
+                throw Failure();
+            }
+
+            if (status == "ready" &&
+                claimDoc.RootElement.TryGetProperty("encrypted", out var encrypted) &&
+                encrypted.ValueKind == JsonValueKind.Object)
+            {
+                return UnsealGrant(eph, sessionId, encrypted, device);
+            }
+
+            throw Failure();
+        }
+    }
+
+    internal static GoogleDriveGrant UnsealGrant(
+        ECDiffieHellman clientEph, string sessionId, JsonElement encrypted,
+        string deviceId, string devicePrivateKeyPkcs8Base64)
+    {
+        var serverPubB64 = Text(encrypted, "serverPublicKeySpki");
+        var ivB64 = Text(encrypted, "iv");
+        var ciphertextB64 = Text(encrypted, "ciphertext");
+        if (serverPubB64 is null || ivB64 is null || ciphertextB64 is null) throw Failure();
+
+        using var serverPub = ECDiffieHellman.Create();
+        serverPub.ImportSubjectPublicKeyInfo(Convert.FromBase64String(serverPubB64), out _);
+        var sharedSecret = clientEph.DeriveRawSecretAgreement(serverPub.PublicKey);
+        var aesKey = HKDF.DeriveKey(
+            HashAlgorithmName.SHA256,
+            sharedSecret,
+            32,
+            Encoding.UTF8.GetBytes(sessionId),
+            ClaimHkdfInfo);
+
+        var iv = Convert.FromBase64String(ivB64);
+        var combined = Convert.FromBase64String(ciphertextB64);
+        if (iv.Length != 12 || combined.Length < 17) throw Failure();
+
+        var cipherBytes = combined.AsSpan(0, combined.Length - 16);
+        var tagBytes = combined.AsSpan(combined.Length - 16);
+        var plainBytes = new byte[cipherBytes.Length];
+        using (var aes = new AesGcm(aesKey, 16))
+        {
+            aes.Decrypt(iv, cipherBytes, tagBytes, plainBytes, Encoding.UTF8.GetBytes(sessionId));
+        }
+
+        using var doc = JsonDocument.Parse(plainBytes);
+        var root = doc.RootElement;
+        var refreshToken = Text(root, "refreshToken");
+        var accessToken = Text(root, "accessToken");
+        var subject = Text(root, "subject");
+        var email = Text(root, "email") ?? string.Empty;
+        var expiresIn = root.TryGetProperty("expiresIn", out var expProp) && expProp.TryGetInt32(out var secs)
+            ? secs : 3600;
+        if (refreshToken is null || accessToken is null || subject is null) throw Failure();
+
+        var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"https://accounts.google.com\n{subject}")));
+        return new GoogleDriveGrant(fingerprint, refreshToken, accessToken, expiresIn, email, deviceId, devicePrivateKeyPkcs8Base64);
+    }
+
+    private static GoogleDriveGrant UnsealGrant(
+        ECDiffieHellman clientEph, string sessionId, JsonElement encrypted, DeviceIdentity device) =>
+        UnsealGrant(clientEph, sessionId, encrypted, device.DeviceId, device.PrivateKeyPkcs8Base64);
+
+    private DeviceIdentity GetOrCreateDeviceIdentity()
+    {
+        if (_configStore.TryGetCredential(DeviceIdentityKey, out var raw) && !string.IsNullOrWhiteSpace(raw))
+        {
             try
             {
-                var length = 0;
-                while (length < buffer.Length)
+                var existing = JsonSerializer.Deserialize<DeviceIdentity>(raw, JsonOptions);
+                if (existing is not null &&
+                    Guid.TryParse(existing.DeviceId, out _) &&
+                    !string.IsNullOrWhiteSpace(existing.PrivateKeyPkcs8Base64) &&
+                    !string.IsNullOrWhiteSpace(existing.PublicKeySpkiBase64))
                 {
-                    var count = await stream.ReadAsync(buffer.AsMemory(length), request.Token).ConfigureAwait(false);
-                    if (count == 0) break;
-                    length += count;
-                    if (buffer.AsSpan(0, length).IndexOf("\r\n\r\n"u8) >= 0) break;
+                    return existing;
                 }
-                var headers = Encoding.ASCII.GetString(buffer, 0, length);
-                if (!headers.EndsWith("\r\n\r\n", StringComparison.Ordinal)) continue;
-                var lines = headers.Split("\r\n");
-                var first = lines[0].Split(' ');
-                var target = first.Length == 3 && first[0] == "GET" && first[1].StartsWith("/?", StringComparison.Ordinal) &&
-                    first[2] == "HTTP/1.1" && lines.Contains($"Host: {authority}", StringComparer.OrdinalIgnoreCase) &&
-                    lines.Count(line => line.StartsWith("Host:", StringComparison.OrdinalIgnoreCase)) == 1;
-                var query = target ? HttpUtility.ParseQueryString(first[1][1..]) : null;
-                if (query is null || query["state"] != state)
-                {
-                    await stream.WriteAsync("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), request.Token)
-                        .ConfigureAwait(false);
-                    continue;
-                }
-                var code = query.GetValues("code");
-                var denied = query["error"] == "access_denied" && code is null;
-                if (!denied && (query["error"] is not null || code is not [var value] || string.IsNullOrWhiteSpace(value)))
-                    throw Failure();
-
-                // Consume the matching attempt once, even if its browser tab has already closed.
-                listener.Stop();
-                try
-                {
-                    const string page = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n" +
-                        "Content-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nReturn to Filer. You may close this tab.";
-                    await stream.WriteAsync(Encoding.ASCII.GetBytes(page), request.Token).ConfigureAwait(false);
-                }
-                catch (IOException) { }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
-                return denied ? null : code![0];
             }
-            catch (IOException) { /* A browser may open and discard a speculative connection. */ }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+            catch { /* Regenerate corrupted identity. */ }
         }
+
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var identity = new DeviceIdentity(
+            Guid.NewGuid().ToString("D"),
+            Convert.ToBase64String(ecdsa.ExportPkcs8PrivateKey()),
+            Convert.ToBase64String(ecdsa.ExportSubjectPublicKeyInfo()));
+        _configStore.SetCredential(DeviceIdentityKey, JsonSerializer.Serialize(identity, JsonOptions), "Filer Google OAuth Device Key");
+        return identity;
     }
 
     private static string? Text(JsonElement obj, string key) =>

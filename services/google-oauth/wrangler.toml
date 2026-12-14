@@ -1,0 +1,23 @@
+name = "filer-google-oauth"
+main = "src/index.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true
+routes = [
+  { pattern = "oauth.filer.dpdns.org", custom_domain = true },
+  { pattern = "filer.dpdns.org", custom_domain = true }
+]
+
+[vars]
+PUBLIC_ORIGIN = "https://oauth.filer.dpdns.org"
+MAX_APPROVED_USERS = "100"
+REFRESH_PER_MINUTE = "30"
+AUTH_PER_MINUTE = "6"
+
+[triggers]
+crons = ["0 */6 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "filer-google-oauth-db"
+database_id = "7bd5c143-96f1-4375-b118-70049dc7b54c"
+migrations_dir = "migrations"
