@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Threading;
 using Filer.Host.Diagnostics;
 using Filer.Host.Host;
+using Filer.Host.Updates;
 using Filer.Host.Storage.Local;
 using Microsoft.Extensions.Logging;
 using Microsoft.Web.WebView2.Core;
@@ -17,6 +18,14 @@ public partial class App : Application
     /// </summary>
     public const string RunningInstanceMutexName = "Filer.Desktop.Running";
 
+    private RestartTransaction? _restart;
+
+    internal void SetRestart(RestartTransaction transaction)
+    {
+        if (Interlocked.CompareExchange(ref _restart, transaction, null) is not null)
+            throw new InvalidOperationException("已安排重启更新。");
+    }
+
     private Mutex? _runningInstanceMutex;
     private FilerLogHost? _logHost;
     private ILogger<App>? _logger;
@@ -24,6 +33,12 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        if (new DefaultUpdateEnvironment().TryStartActive(e.Args))
+        {
+            Shutdown();
+            return;
+        }
+
         _runningInstanceMutex = new Mutex(initiallyOwned: false, name: RunningInstanceMutexName);
 
         _logHost = FilerLogHost.CreateRollingFile(new RollingFileLoggerOptions
@@ -75,6 +90,19 @@ public partial class App : Application
         _runningInstanceMutex?.Dispose();
         _runningInstanceMutex = null;
         base.OnExit(e);
+
+        using var restart = Interlocked.Exchange(ref _restart, null);
+        if (restart is not null && e.ApplicationExitCode == 0)
+        {
+            try
+            {
+                restart.CompleteShutdown();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "Filer 更新未完成", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
     }
 
     private bool EnsureWebView2RuntimeAvailable()

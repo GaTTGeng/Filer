@@ -74,6 +74,8 @@ Google Drive 位于云盘选择器的第一格。已保存的坚果云挂载和�
    Get-FileHash .\Filer-1.0.0-win-x64-setup.exe -Algorithm SHA256
    ```
 
+**重启更新**：新版当前用户安装在普通权限下可后台准备并校验更新；正式版点击“重启更新”后自动返回，预览通道会在传输结束后自动重启。旧版需先按原安装范围手动升级一次。系统级安装、管理员运行或便携版请按提示手动更新。若更新后无法启动，在安装根运行 `Filer.Desktop.exe --recovery` 可打开基座。详见[更新与恢复说明](docs/release-checklist.md)。
+
 ---
 
 ## 快速上手：连接第一台 NFSv3 服务端

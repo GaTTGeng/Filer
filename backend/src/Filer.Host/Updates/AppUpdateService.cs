@@ -16,8 +16,7 @@ namespace Filer.Host.Updates;
 /// Checks configured HTTPS update endpoints (Tencent Cloud domestic mirror with
 /// pinned SPKI first, then GitHub Releases fallback) for newer Filer versions,
 /// downloads installers with progress reporting, verifies SHA256 against
-/// SHA256SUMS.txt, and launches silent Inno Setup upgrades while preserving
-/// installation scope.
+/// SHA256SUMS.txt, and prepares isolated restarts without changing install scope.
 /// </summary>
 public sealed partial class AppUpdateService : IDisposable
 {
@@ -82,6 +81,18 @@ public sealed partial class AppUpdateService : IDisposable
         _trustedReleasePagePrefixes = BuildTrustedReleasePagePrefixes(_latestReleaseUrls);
         _logger = logger ?? NullLogger<AppUpdateService>.Instance;
         _transfers = transfers;
+        if (!_environment.IsTrial) ConfirmStableInstall();
+    }
+
+    public UpdatePreferencesDto ConfirmStartup()
+    {
+        _environment.ConfirmStartup();
+        ConfirmStableInstall();
+        return _configStore.GetSnapshot().Updates;
+    }
+
+    private void ConfirmStableInstall()
+    {
         if (SemanticVersion.TryParse(_environment.CurrentVersion, out var running) && !running.IsPrerelease &&
             _configStore.GetSnapshot().Updates.StableInstallTarget == running.ToString())
         {
@@ -541,18 +552,21 @@ public sealed partial class AppUpdateService : IDisposable
         try
         {
             // Re-check the bytes *after* any wait and keep channel changes atomic with handoff.
-            var currentSha256 = await Sha256SumsParser.ComputeFileSha256Async(installerPath, cancellationToken)
-                .ConfigureAwait(false);
+            // Bridge the hash check and the restart transaction's package lease without a write gap.
+            using var package = File.Open(installerPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var currentSha256 = Convert.ToHexString(await SHA256.HashDataAsync(package, cancellationToken)
+                .ConfigureAwait(false));
             if (!string.Equals(currentSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
             {
+                package.Dispose();
                 TryDeleteFile(installerPath);
                 const string tamperedMessage = "安装前二次 SHA256 校验失败，安装包可能已被篡改，已中止安装。";
                 InvalidateCachedInstallerState(channel, version, tamperedMessage);
                 throw new InvalidOperationException(tamperedMessage);
             }
 
-            var isMachineScope = installation.InstallScope == UpdateInstallScopes.Machine;
-            var arguments = BuildInnoSetupSilentArguments(installation.InstallDirectory, isMachineScope);
+            if (_environment.ManualUpdateReason(version, installerPath) is { } manual)
+                throw new InvalidOperationException(manual);
             lock (_stateGate)
             {
                 RequireCurrentChannel(channel);
@@ -571,7 +585,7 @@ public sealed partial class AppUpdateService : IDisposable
                 {
                     _configStore.RecordChannelInstall(version, release.PublishedAtUtc, release.ReleaseId);
                 }
-                _environment.LaunchInstaller(installerPath, arguments, requireElevation: isMachineScope);
+                _environment.PrepareRestart(installerPath, version);
                 _installing = true;
             }
         }
@@ -590,7 +604,7 @@ public sealed partial class AppUpdateService : IDisposable
             Percent = 100,
             DownloadedFilePath = installerPath,
             Sha256Verified = true,
-            Message = "正在启动安装程序并关闭当前实例...",
+            Message = "正在保存状态并重启 Filer…",
         });
 
         _environment.RequestAppShutdown();
@@ -600,7 +614,7 @@ public sealed partial class AppUpdateService : IDisposable
             Launched = true,
             InstallerPath = installerPath,
             InstallScope = installation.InstallScope,
-            Message = "安装程序已启动，Filer 将自动关闭并在升级完成后重新启动。",
+            Message = "Filer 将在更新后自动重新打开。",
         };
     }
 
@@ -617,13 +631,6 @@ public sealed partial class AppUpdateService : IDisposable
 
         _environment.OpenUrl(target);
         return target;
-    }
-
-    internal static string BuildInnoSetupSilentArguments(string installDirectory, bool isMachineScope)
-    {
-        var scopeFlag = isMachineScope ? "/ALLUSERS" : "/CURRENTUSER";
-        var escapedDir = installDirectory.Replace("\"", string.Empty);
-        return $"/SILENT /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /NORESTART /FILER_AUTOSTART {scopeFlag} /DIR=\"{escapedDir}\"";
     }
 
     private async Task<UpdateReleaseInfo?> ResolveFallbackReleaseAsync(
@@ -839,7 +846,12 @@ public sealed partial class AppUpdateService : IDisposable
         EnsureHttpsAssetUrl(checksumsAsset.DownloadUrl, checksumsAsset.Name);
         EnsureHttpsAssetUrl(asset.DownloadUrl, asset.Name);
 
-        var targetFileName = Path.GetFileName(asset.Name);
+        var targetFileName = $"Filer-{release.Version}-win-x64-setup.exe";
+        if (!RestartLayout.ValidVersion(release.Version) || asset.Name != targetFileName ||
+            checksumsAsset.Name != "SHA256SUMS.txt")
+            throw new UpdateIntegrityException("更新资产与目标版本不匹配。");
+        if (!IsBoundDownload(release, asset, checksumsAsset))
+            throw new UpdateIntegrityException("安装包与 SHA256 校验清单必须来自同一可信发布目录。");
         var finalPath = Path.Combine(cacheDir, targetFileName);
         var partPath = finalPath + ".part";
 
@@ -888,6 +900,7 @@ public sealed partial class AppUpdateService : IDisposable
                         FilePath = finalPath,
                         SizeBytes = existingSize,
                         Sha256 = existingHash,
+                        ManualUpdateReason = _environment.ManualUpdateReason(release.Version, finalPath),
                         Verified = true,
                     };
                 }
@@ -1001,6 +1014,7 @@ public sealed partial class AppUpdateService : IDisposable
                 FilePath = finalPath,
                 SizeBytes = bytesReceived,
                 Sha256 = actualSha256,
+                ManualUpdateReason = _environment.ManualUpdateReason(release.Version, finalPath),
                 Verified = true,
             };
         }
@@ -1009,6 +1023,23 @@ public sealed partial class AppUpdateService : IDisposable
             TryDeleteFile(partPath);
             throw;
         }
+    }
+
+    private bool IsBoundDownload(UpdateReleaseInfo release, UpdateAssetInfo package, UpdateAssetInfo sums)
+    {
+        if (release.TagName != $"v{release.Version}" && release.TagName != release.Version) return false;
+        foreach (var stable in _latestReleaseUrls)
+        {
+            const string suffix = "/releases/latest";
+            if (!stable.EndsWith(suffix, StringComparison.Ordinal)) continue;
+            var root = stable == DefaultGitHubLatestReleaseUrl
+                ? $"https://github.com/{DefaultRepositoryOwner}/{DefaultRepositoryName}"
+                : stable[..^suffix.Length] + (release.CommitSha is null ? "" : "/preview");
+            var prefix = $"{root}/releases/download/{release.TagName}/";
+            if (package.DownloadUrl == prefix + package.Name && sums.DownloadUrl == prefix + sums.Name)
+                return true;
+        }
+        return false;
     }
 
     private async Task<string> DownloadTextAsync(string url, CancellationToken cancellationToken)
@@ -1164,6 +1195,14 @@ public sealed partial class AppUpdateService : IDisposable
         lock (_stateGate)
         {
             RequireCurrentChannel(channel);
+            if (result is { UpdateAvailable: true, Release: { } target, InstallKind: UpdateInstallKinds.Installed })
+            {
+                result = result with
+                {
+                    ManualUpdateReason = _environment.ManualUpdateReason(target.Version, result.DownloadedFilePath),
+                    RestartInterrupted = _environment.RestartInterrupted(target.Version),
+                };
+            }
             _lastCheck = result;
             _lastCheckEndpointUrl = endpointUrl;
         }
@@ -1197,7 +1236,11 @@ public sealed partial class AppUpdateService : IDisposable
             _verifiedInstallerSha256 = sha256;
             if (_lastCheck is not null && _lastCheck.Release?.Version == version)
             {
-                _lastCheck = _lastCheck with { DownloadedFilePath = filePath };
+                _lastCheck = _lastCheck with
+                {
+                    DownloadedFilePath = filePath,
+                    ManualUpdateReason = _environment.ManualUpdateReason(version, filePath),
+                };
             }
         }
 

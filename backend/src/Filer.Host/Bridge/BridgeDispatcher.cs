@@ -1137,6 +1137,9 @@ public sealed class BridgeDispatcher : IDisposable
 
     private void RegisterUpdateHandlers()
     {
+        Register("app.confirmUpdateStartup", (_, _) =>
+            Task.FromResult<object?>(_updateService.ConfirmStartup()));
+
         Register("app.getUpdateStatus", (_, _) =>
             Task.FromResult<object?>(_updateService.GetStatus()));
 

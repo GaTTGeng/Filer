@@ -414,6 +414,7 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         deleteCredential: vi.fn().mockResolvedValue({ key: '', deleted: false }),
       },
       updates: {
+        confirmStartup: vi.fn().mockResolvedValue({ autoCheckOnStartup: false }),
         getStatus: vi.fn().mockResolvedValue({
           currentVersion: '1.0.1',
           installKind: 'installed',
@@ -2557,7 +2558,7 @@ describe('App core state flows', () => {
       })));
       expect(screen.getByText('正在等待文件传输完成')).toBeTruthy();
       expect(screen.getByRole('button', { name: '取消本次安装' })).toBeTruthy();
-      expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
+      expect(screen.queryByRole('button', { name: '重启更新' })).toBeNull();
     });
 
     it('does not install results from a superseded channel even if download resolves late', async () => {
@@ -2573,6 +2574,62 @@ describe('App core state flows', () => {
       expect(screen.getByText('正在等待下一次正式版发布')).toBeTruthy();
     });
 
+    it('never retries an interrupted preview on its own', async () => {
+      updateCheckMock.mockResolvedValueOnce({ ...result, restartInterrupted: true });
+      await enable();
+      await screen.findByText(/上次更新未完成/);
+      expect(updateDownloadMock).not.toHaveBeenCalled();
+      expect(updateInstallMock).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: '下载更新' }));
+      fireEvent.click(await screen.findByRole('button', { name: '重启更新' }));
+      await waitFor(() => expect(updateInstallMock).toHaveBeenCalledWith(version));
+    });
+
+    it('offers the manual path for an incompatible package and never closes', async () => {
+      updateDownloadMock.mockResolvedValueOnce({ ...downloaded, manualUpdateReason: '需要手动安装' });
+      await enable();
+      await screen.findByText('需要手动安装');
+      fireEvent.click(screen.getByRole('button', { name: '前往 Release 页面下载' }));
+      expect(filerApi.updates.openReleasePage).toHaveBeenCalledWith(release.htmlUrl);
+      expect(updateInstallMock).not.toHaveBeenCalled();
+    });
+
+    it('prepares a stable update in the background and flushes tabs before explicit restart', async () => {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+        ...defaultConfig, updates: { autoCheckOnStartup: true, previewEnabled: false },
+      });
+      updateCheckMock.mockResolvedValueOnce({
+        ...result, release: { ...release, version: '1.3.0', tagName: 'v1.3.0' },
+      });
+      updateDownloadMock.mockResolvedValueOnce({ ...downloaded, version: '1.3.0' });
+      render(<App />);
+      const restart = await screen.findByRole('button', { name: '重启更新' }, { timeout: 4000 });
+      expect(filerApi.updates.confirmStartup).toHaveBeenCalled();
+      expect(updateDownloadMock).toHaveBeenCalledWith('1.3.0');
+      expect(updateInstallMock).not.toHaveBeenCalled();
+      vi.mocked(filerApi.config.updateSession).mockClear();
+      fireEvent.click(restart);
+      await waitFor(() => expect(updateInstallMock).toHaveBeenCalledWith('1.3.0'));
+      expect(vi.mocked(filerApi.config.updateSession).mock.invocationCallOrder[0])
+        .toBeLessThan(updateInstallMock.mock.invocationCallOrder[0]);
+    });
+
+    it('leaves the window open if saving the latest tabs fails', async () => {
+      vi.mocked(filerApi.config.updateSession).mockRejectedValueOnce(new Error('无法保存标签页'));
+      await enable();
+      await screen.findByText(/无法保存标签页/);
+      expect(updateInstallMock).not.toHaveBeenCalled();
+    });
+
+    it('offers manual installation instead of silently changing machine scope', async () => {
+      updateCheckMock.mockResolvedValueOnce({ ...result, installScope: 'machine' });
+      await enable();
+      await screen.findByText(/系统级安装需要管理员确认/);
+      expect(screen.getByRole('button', { name: '前往 Release 页面下载' })).toBeTruthy();
+      expect(updateDownloadMock).not.toHaveBeenCalled();
+      expect(updateInstallMock).not.toHaveBeenCalled();
+    });
+
     it('rejects a stable response on the preview channel and allows a retry', async () => {
       updateCheckMock.mockResolvedValueOnce({ ...result, release: { ...release, version: '1.3.0' } });
       await enable();
@@ -2586,6 +2643,9 @@ describe('App core state flows', () => {
       vi.mocked(filerApi.config.get).mockResolvedValueOnce({
         ...defaultConfig,
         updates: { autoCheckOnStartup: false, previewEnabled: false, stableReturnAfterUtc: '2026-11-30T00:00:00Z' },
+      });
+      vi.mocked(filerApi.updates.confirmStartup).mockResolvedValueOnce({
+        autoCheckOnStartup: false, stableReturnAfterUtc: '2026-11-30T00:00:00Z',
       });
       updateCheckMock.mockResolvedValueOnce({
         ...result, currentVersion: '9.9.9-release.g0123456789ab', release: { ...release, version: '1.3.0', tagName: 'v1.3.0' },
@@ -2667,11 +2727,11 @@ describe('App core state flows', () => {
 
     await waitFor(() => {
       expect(screen.getByText('SHA256 校验通过，已准备就绪')).toBeTruthy();
-      expect(screen.getByRole('button', { name: '立即安装并重启' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: '重启更新' })).toBeTruthy();
     });
 
-    // Click "立即安装并重启"
-    fireEvent.click(screen.getByRole('button', { name: '立即安装并重启' }));
+    // Click "重启更新"
+    fireEvent.click(screen.getByRole('button', { name: '重启更新' }));
     await waitFor(() => {
       expect(updateInstallMock).toHaveBeenCalledWith('1.1.0');
     });
@@ -2762,12 +2822,12 @@ describe('App core state flows', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '下载更新' }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: '立即安装并重启' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: '重启更新' })).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole('button', { name: '稍后提醒' }));
 
-    // Re-check later when v1.2.0 is published: must offer "下载更新", NOT "立即安装并重启"
+    // Re-check later when v1.2.0 is published: must offer "下载更新", NOT "重启更新"
     fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
     fireEvent.click(screen.getByText('查看新版本 v1.1.0'));
 
@@ -2775,7 +2835,7 @@ describe('App core state flows', () => {
       expect(screen.getByText('发现新版本 v1.2.0')).toBeTruthy();
     });
     expect(screen.getByRole('button', { name: '下载更新' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '重启更新' })).toBeNull();
   });
 
   it('does not attach a completed download from version A to a newly checked version B', async () => {
@@ -2875,7 +2935,7 @@ describe('App core state flows', () => {
     });
 
     expect(screen.getByRole('button', { name: '下载更新' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '重启更新' })).toBeNull();
   });
 
   it('reverts from Install to Download when pre-install verification rejects a damaged installer', async () => {
@@ -2927,16 +2987,16 @@ describe('App core state flows', () => {
     fireEvent.click(screen.getByText('检查更新'));
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: '立即安装并重启' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: '重启更新' })).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: '立即安装并重启' }));
+    fireEvent.click(screen.getByRole('button', { name: '重启更新' }));
 
     await waitFor(() => {
       expect(screen.getByText(/安装前二次 SHA256 校验失败/)).toBeTruthy();
       expect(screen.getByRole('button', { name: '下载更新' })).toBeTruthy();
     });
-    expect(screen.queryByRole('button', { name: '立即安装并重启' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '重启更新' })).toBeNull();
   });
 
   describe('Miller columns', () => {

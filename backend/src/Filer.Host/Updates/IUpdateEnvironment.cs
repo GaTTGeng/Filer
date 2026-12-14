@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Security.Principal;
 using Filer.Host.Bridge;
 using Filer.Host.Config;
 
@@ -12,7 +13,11 @@ public interface IUpdateEnvironment
     string CurrentVersion { get; }
     string UpdatesCacheDirectory { get; }
     UpdateInstallationInfo DetectInstallation();
-    void LaunchInstaller(string installerPath, string arguments, bool requireElevation);
+    string? ManualUpdateReason(string version, string? installerPath = null);
+    bool RestartInterrupted(string version);
+    void PrepareRestart(string installerPath, string version);
+    bool IsTrial { get; }
+    void ConfirmStartup();
     void OpenUrl(string url);
     void RequestAppShutdown();
 }
@@ -27,6 +32,8 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
 
     private readonly IWindowController? _windowController;
     private readonly string _installDirectory;
+    private readonly string _runningDirectory;
+    private string? _trial = Environment.GetEnvironmentVariable(RestartLayout.TrialVariable);
     private readonly string _updatesCacheDirectory;
     private readonly string _currentVersion;
     private readonly Func<string, string?>? _registryScopeResolver;
@@ -39,9 +46,10 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
         Func<string, string?>? registryScopeResolver = null)
     {
         _windowController = windowController;
-        _installDirectory = string.IsNullOrWhiteSpace(installDirectory)
+        _runningDirectory = string.IsNullOrWhiteSpace(installDirectory)
             ? AppContext.BaseDirectory
             : installDirectory;
+        _installDirectory = RestartLayout.InstallationRoot(_runningDirectory);
         _updatesCacheDirectory = string.IsNullOrWhiteSpace(updatesCacheDirectory)
             ? Path.Combine(AppConfigStore.DefaultConfigDirectory, "updates")
             : updatesCacheDirectory;
@@ -94,24 +102,96 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
             normalizedDir);
     }
 
-    public void LaunchInstaller(string installerPath, string arguments, bool requireElevation)
+    internal static bool IsRecovery(IEnumerable<string> args) =>
+        args.Contains("--recovery", StringComparer.OrdinalIgnoreCase);
+
+    private RestartLayout? SupportedLayout()
     {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = installerPath,
-            Arguments = arguments,
-            UseShellExecute = true,
-        };
+        if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess || IsRecovery(Environment.GetCommandLineArgs()) ||
+            _installDirectory.StartsWith(@"\\", StringComparison.Ordinal) ||
+            IsMachineInstallDirectory(_installDirectory) ||
+            TryReadInstallScopeMetadata(_installDirectory) != UpdateInstallScopes.User ||
+            TryDetectScopeFromRegistry(_installDirectory) != UpdateInstallScopes.User)
+            return null;
 
-        if (requireElevation && RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        using var identity = WindowsIdentity.GetCurrent();
+        if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)) return null;
+        var layout = new RestartLayout(_installDirectory);
+        return layout.IsSupportedBase() ? layout : null;
+    }
+
+    public string? ManualUpdateReason(string version, string? installerPath = null)
+    {
+        try
         {
-            startInfo.Verb = "runas";
+            if (DetectInstallation().InstallScope == UpdateInstallScopes.Machine)
+                return "系统级安装需要管理员确认，请下载安装包并选择“所有用户”覆盖原目录。";
+            if (_windowController is not IRestartUpdateHost || SupportedLayout() is null)
+                return "仅非管理员运行的新版当前用户安装支持重启更新；请下载安装包，按原安装范围手动更新。";
+            if (!RestartLayout.ValidVersion(version) ||
+                (installerPath is not null && !SupportsPackage(installerPath, version)))
+                return "此安装包不支持隔离更新，请按原安装范围手动安装。";
+            return null;
         }
-
-        var process = Process.Start(startInfo);
-        if (process is null)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
-            throw new InvalidOperationException($"无法启动安装程序：{installerPath}");
+            return "无法确认安装范围或更新包格式，请手动更新。";
+        }
+    }
+
+    private static bool SupportsPackage(string package, string version)
+    {
+        var info = FileVersionInfo.GetVersionInfo(package);
+        return Path.GetFileName(package) == $"Filer-{version}-win-x64-setup.exe" &&
+            info.FileDescription == RestartLayout.Protocol && info.ProductVersion == version;
+    }
+
+    public bool RestartInterrupted(string version) => new RestartLayout(_installDirectory).InterruptedVersion == version;
+
+    public void PrepareRestart(string installerPath, string version)
+    {
+        if (ManualUpdateReason(version, installerPath) is { } reason)
+            throw new InvalidOperationException(reason);
+        var transaction = new RestartTransaction(new RestartLayout(_installDirectory), installerPath, version);
+        try
+        {
+            ((IRestartUpdateHost)_windowController!).PrepareRestart(transaction);
+        }
+        catch
+        {
+            transaction.Dispose();
+            throw;
+        }
+    }
+
+    public bool IsTrial => !string.IsNullOrEmpty(_trial);
+
+    public void ConfirmStartup()
+    {
+        if (!IsTrial) return;
+        var layout = SupportedLayout();
+        if (layout is null || !layout.Confirm(_runningDirectory, _currentVersion, _trial))
+            throw new InvalidOperationException("更新未能确认，原安装仍可使用。");
+        _trial = null;
+        Environment.SetEnvironmentVariable(RestartLayout.TrialVariable, null);
+    }
+
+    public bool TryStartActive(string[] args)
+    {
+        if (IsRecovery(args) || !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(_runningDirectory)),
+                _installDirectory, StringComparison.OrdinalIgnoreCase)) return false;
+        try
+        {
+            if (SupportedLayout()?.ActiveExecutable() is not { } entry) return false;
+            var start = RestartTransaction.StartInfo(entry);
+            foreach (var arg in args) start.ArgumentList.Add(arg);
+            using var child = Process.Start(start);
+            // A bad runtime or damaged payload can fail before the UI is created.
+            return child is not null && (!child.WaitForExit(1500) || child.ExitCode == 0);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            return false; // The original installed copy is always a usable fallback.
         }
     }
 

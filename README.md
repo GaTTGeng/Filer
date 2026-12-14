@@ -74,6 +74,8 @@ Visit the [GitHub Releases](https://github.com/GaTTGeng/Filer/releases) page and
    Get-FileHash .\Filer-1.0.0-win-x64-setup.exe -Algorithm SHA256
    ```
 
+**Restart to update:** Supported per-user installations prepare and verify updates in the background. Click **重启更新** for a stable release. Preview channel changes restart automatically after transfers finish. Install a compatible base manually once on older versions. Machine-wide, elevated and portable runs use the manual update path. If startup fails, run `Filer.Desktop.exe --recovery` from the installation root to open the base version.
+
 ---
 
 ## Quick Start: Connecting to an NFSv3 Server

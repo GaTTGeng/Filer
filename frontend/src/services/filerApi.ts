@@ -1902,6 +1902,8 @@ export class FilerApiService {
   };
 
   readonly updates = {
+    confirmStartup: async (): Promise<UpdatePreferences> =>
+      this.isDemoMode ? { autoCheckOnStartup: false } : hostBridge.updates.confirmStartup(),
     getStatus: async (): Promise<UpdateStatusSnapshot> => {
       if (this.isDemoMode) {
         const cfg = this.getDemoConfig();

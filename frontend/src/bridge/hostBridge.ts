@@ -772,6 +772,8 @@ export class HostBridgeClient {
   };
 
   readonly updates = {
+    confirmStartup: (): Promise<UpdatePreferences> =>
+      this.call<UpdatePreferences>('app.confirmUpdateStartup'),
     getStatus: (): Promise<UpdateStatusSnapshot> =>
       this.call<UpdateStatusSnapshot>('app.getUpdateStatus'),
     check: (options?: { includeSkipped?: boolean }): Promise<UpdateCheckResult> =>

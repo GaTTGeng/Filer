@@ -24,6 +24,10 @@
 AppId={{8E9A7B2C-4D5F-4E1A-9B3C-6F2A1D8E5C70}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+VersionInfoDescription=Filer Setup (restart-v1)
+VersionInfoProductTextVersion={#MyAppVersion}
+Uninstallable=not IsRestartSlot
+CreateUninstallRegKey=not IsRestartSlot
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
@@ -61,15 +65,17 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
-Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Check: not IsRestartSlot; Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
+Check: not IsRestartSlot; Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
+Check: not IsRestartSlot; Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall; Check: ShouldLaunchAfterSilentUpdate
 
 [UninstallDelete]
+Type: filesandordirs; Name: "{app}\.filer-versions"
+Type: files; Name: "{app}\restart-layout.txt"
 Type: filesandordirs; Name: "{app}\dist"
 Type: files; Name: "{app}\install-scope.txt"
 
@@ -78,12 +84,48 @@ const
   WebView2ClientGuid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
   WebView2DownloadUrl = 'https://developer.microsoft.com/microsoft-edge/webview2/';
 
+function IsRestartSlot(): Boolean;
+begin
+  Result := ExpandConstant('{param:FILER_SLOT|}') <> '';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Slot, Target, Root, Registered: String;
+  I: Integer;
+begin
+  Result := '';
+  if not IsRestartSlot then
+    Exit;
+
+  { A slot is a new payload directory, never an in-place or elevated install. }
+  Result := 'Filer restart target is invalid.';
+  Slot := ExpandConstant('{param:FILER_SLOT|}');
+  if (Length(Slot) <> 32) or IsAdminInstallMode or (not WizardSilent) then
+    Exit;
+  for I := 1 to Length(Slot) do
+    if Pos(Copy(Slot, I, 1), '0123456789abcdef') = 0 then
+      Exit;
+
+  Target := ExpandConstant('{app}');
+  Root := ExtractFileDir(ExtractFileDir(Target));
+  if not RegQueryStringValue(HKCU,
+      'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E9A7B2C-4D5F-4E1A-9B3C-6F2A1D8E5C70}_is1',
+      'InstallLocation', Registered) then
+    Exit;
+  if (CompareText(Root, RemoveBackslashUnlessRoot(Registered)) <> 0) or
+      (CompareText(Target, Root + '\.filer-versions\' + Slot) <> 0) or
+      (not FileExists(Root + '\restart-layout.txt')) or DirExists(Target) then
+    Exit;
+  Result := '';
+end;
+
 function ShouldLaunchAfterSilentUpdate(): Boolean;
 var
   I: Integer;
 begin
   Result := False;
-  if not WizardSilent then
+  if (not WizardSilent) or IsRestartSlot then
     Exit;
 
   for I := 1 to ParamCount do
@@ -118,6 +160,12 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
+    if IsRestartSlot then
+      Exit;
+    { A completed manual installation supersedes any previously activated slot. }
+    DeleteFile(ExpandConstant('{app}\.filer-versions\active.json'));
+    DeleteFile(ExpandConstant('{app}\.filer-versions\pending.json'));
+    SaveStringToFile(ExpandConstant('{app}\restart-layout.txt'), 'restart-v1', False);
     if IsAdminInstallMode then
       ScopeValue := 'machine'
     else

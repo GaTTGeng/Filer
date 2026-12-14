@@ -1,10 +1,11 @@
 using System.Windows;
 using Filer.Desktop.Interop;
 using Filer.Host.Bridge;
+using Filer.Host.Updates;
 
 namespace Filer.Desktop;
 
-internal sealed class WpfWindowController : IWindowController, IDisposable
+internal sealed class WpfWindowController : IWindowController, IRestartUpdateHost, IDisposable
 {
     private readonly Window _window;
     private bool _disposed;
@@ -41,6 +42,13 @@ internal sealed class WpfWindowController : IWindowController, IDisposable
                 : WindowState.Maximized;
             return ReadStateUnsafe();
         });
+    }
+
+    public void PrepareRestart(RestartTransaction transaction)
+    {
+        if (_disposed || _window.Dispatcher.HasShutdownStarted || _window.Dispatcher.HasShutdownFinished)
+            throw new InvalidOperationException("窗口正在关闭，已中止更新。");
+        ((App)Application.Current).SetRestart(transaction);
     }
 
     public void Close()
