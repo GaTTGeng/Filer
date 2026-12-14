@@ -12,7 +12,10 @@ import {
   sha256Hex,
 } from '../src/crypto.mjs';
 
-const SCHEMA = await readFile(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8');
+const SCHEMA =
+  (await readFile(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8')) +
+  '\n' +
+  (await readFile(new URL('../migrations/0002_device_grants.sql', import.meta.url), 'utf8'));
 const ORIGIN = 'https://oauth.filer.dpdns.org';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -411,4 +414,99 @@ test('full lifecycle: first-login access request -> admin approve -> Drive login
   );
   assert.equal(revokedRes.status, 403);
   assert.equal((await revokedRes.json()).error, 'invalid_grant');
+});
+
+test('one installation can refresh two accounts independently across revocation and reapproval', async () => {
+  const alice = { sub: 'sub-alice', email: 'alice@example.org', scope: 'openid email profile' };
+  const bob = { sub: 'sub-bob', email: 'bob@example.org', scope: 'openid email profile' };
+  const scope = 'openid email https://www.googleapis.com/auth/drive';
+  const { worker, env, db, adminPassword } = await setup({
+    alice,
+    bob,
+    alice_drive: { ...alice, scope, refreshToken: 'rt_alice' },
+    alice_mobile: { ...alice, scope, refreshToken: 'rt_alice_mobile' },
+    alice_new: { ...alice, scope, refreshToken: 'rt_alice_new' },
+    bob_drive: { ...bob, scope, refreshToken: 'rt_bob' },
+  });
+  const post = (path, body, headers = {}) => worker.fetch(req(path, { method: 'POST', body, headers }), env);
+  const login = await post('/admin/api/login', { username: 'admin', password: adminPassword }, { origin: ORIGIN });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const admin = async (action, email) => {
+    assert.equal((await post('/admin/api/users/' + action, { email }, { cookie, origin: ORIGIN })).status, 200);
+  };
+  const counts = async () => {
+    const overview = await (await worker.fetch(req('/admin/api/overview', { headers: { cookie } }), env)).json();
+    return Object.fromEntries(overview.users.map(u => [u.email, u.device_count]));
+  };
+  const pc = { id: crypto.randomUUID(), ...await generateClientKeys() };
+  const mobile = { id: crypto.randomUUID(), ...await generateClientKeys() };
+  const authorize = async (device, identity, consent) => {
+    const claimSecret = randomHex(32);
+    const start = await (await post('/oauth/google/start', {
+      deviceId: device.id,
+      devicePublicKeySpki: device.deviceSpki,
+      ephemeralPublicKeySpki: device.ephSpki,
+      claimSecret,
+    })).json();
+    const state = new URL(start.authorizeUrl).searchParams.get('state');
+    const callback = await worker.fetch(req(`/oauth/google/callback?state=${state}&code=${identity}`), env);
+    assert.equal(callback.status, 302);
+    const next = new URL(callback.headers.get('location')).searchParams.get('state');
+    assert.equal((await worker.fetch(req(`/oauth/google/callback?state=${next}&code=${consent}`), env)).status, 200);
+    const claim = await (await post('/oauth/google/claim', { sessionId: start.sessionId, claimSecret })).json();
+    const payload = await unsealClaim(device.ephKey.privateKey, start.sessionId, claim.encrypted);
+    return payload.refreshToken;
+  };
+  const refresh = async (device, refreshToken) => {
+    const body = JSON.stringify({ refreshToken });
+    const headers = await signRefresh(device.deviceKey.privateKey, device.id, body);
+    return (await post('/oauth/google/refresh', body, headers)).status;
+  };
+
+  await admin('add', alice.email);
+  await admin('add', bob.email);
+  const a = await authorize(pc, 'alice', 'alice_drive');
+  const b = await authorize(pc, 'bob', 'bob_drive');
+  const other = await authorize(mobile, 'alice', 'alice_mobile');
+  assert.deepEqual(await counts(), { [alice.email]: 2, [bob.email]: 1 });
+  assert.equal(await refresh(pc, a), 200);
+  assert.equal(await refresh(pc, b), 200);
+  assert.equal(await refresh(mobile, other), 200);
+  assert.equal(await refresh(pc, other), 401);
+  const rows = db.sqlite.prepare('SELECT * FROM device_grants').all();
+  assert.equal(rows.length, 3);
+  assert.ok(!JSON.stringify(rows).includes('rt_alice'));
+  assert.equal(rows.find(row => row.user_email === bob.email).refresh_token_hash, await sha256Hex(b));
+
+  await admin('revoke', alice.email);
+  assert.deepEqual(await counts(), { [alice.email]: 0, [bob.email]: 1 });
+  assert.equal(await refresh(pc, a), 403);
+  assert.equal(await refresh(mobile, other), 403);
+  assert.equal(await refresh(pc, b), 200);
+
+  await admin('add', alice.email);
+  assert.equal(await refresh(pc, a), 403);
+  const renewed = await authorize(pc, 'alice', 'alice_new');
+  assert.equal(await refresh(pc, renewed), 200);
+  assert.equal(await refresh(pc, a), 403);
+  await admin('revoke', bob.email);
+  assert.deepEqual(await counts(), { [alice.email]: 1, [bob.email]: 0 });
+  assert.equal(await refresh(pc, b), 403);
+  assert.equal(await refresh(pc, renewed), 200);
+});
+
+test('upgrading a legacy device does not invent a refresh grant or change approvals', async () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec(await readFile(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8'));
+  db.exec(`INSERT INTO allowed_users(email, google_sub, approved_at, updated_at)
+           VALUES ('alice@example.org', 'sub-alice', 'now', 'now');
+           INSERT INTO user_devices(device_id, user_email, google_sub, public_key_spki, created_at, last_used_at)
+           VALUES ('legacy', 'alice@example.org', 'sub-alice', 'legacy-key', 'now', 'now');`);
+  db.exec(await readFile(new URL('../migrations/0002_device_grants.sql', import.meta.url), 'utf8'));
+  assert.equal(db.prepare('SELECT status FROM allowed_users').get().status, 'approved');
+  assert.equal(db.prepare('SELECT revoked FROM user_devices').get().revoked, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM device_grants').get().n, 0);
+  db.close();
 });

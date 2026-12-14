@@ -69,6 +69,7 @@ export function renderPrivacyPage() {
 <ul>
 <li><strong>账号识别信息</strong>：Google 唯一标识符（<code>sub</code>）、已验证邮箱地址及您主动填写的申请备注，用于白名单审批与权限管理。</li>
 <li><strong>设备公钥</strong>：您的 Filer 客户端在本地生成的设备标识与公钥，用于验证令牌刷新请求归属您的已批准账号。</li>
+<li><strong>授权绑定</strong>：服务端保存刷新令牌的 SHA-256 指纹，与已授权的 Google 账号及设备公钥关联，以便逐个账号核验和撤销授权。</li>
 <li><strong>不保存明文令牌</strong>：首次登录换取的 <code>refresh_token</code> 会立即使用客户端一次性临时公钥加密后交付，服务端不持久化保存明文 <code>refresh_token</code> 或 <code>access_token</code>，也不将其写入日志。</li>
 <li><strong>不接触网盘文件</strong>：所有 Google Drive 文件读写均由您的本地 Filer 客户端直接与 Google 服务器通信完成，不经过本服务。</li>
 </ul>

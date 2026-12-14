@@ -293,7 +293,7 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
       .bind(user.sub, user.email)
       .first();
 
-    if (allowed && allowed.status === 'revoked') {
+    if (allowed && (allowed.status !== 'approved' || (allowed.google_sub && allowed.google_sub !== user.sub))) {
       await env.DB.prepare(
         'UPDATE oauth_sessions SET stage = ?1, verified_email = ?2, verified_sub = ?3, error_code = ?4, expires_at = ?5 WHERE session_id = ?6'
       )
@@ -327,9 +327,13 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
     // Approved user! Backfill google_sub if pre-approved by email and proceed directly to Drive scope (Stage B).
     const nowIso = new Date().toISOString();
     if (!allowed.google_sub) {
-      await env.DB.prepare('UPDATE allowed_users SET google_sub = ?1, updated_at = ?2 WHERE email = ?3')
-        .bind(user.sub, nowIso, allowed.email)
-        .run();
+      const bound = await env.DB.prepare(
+        `UPDATE allowed_users SET google_sub = ?1, updated_at = ?2
+         WHERE email = ?3 AND status = 'approved' AND (google_sub IS NULL OR google_sub = ?1)`
+      ).bind(user.sub, nowIso, allowed.email).run();
+      if (!bound.meta.changes) {
+        return htmlResponse(403, renderStatusPage('授权已失效', '请返回 Filer 重新发起登录。'));
+      }
     }
 
     const nextState = randomHex(24);
@@ -375,31 +379,38 @@ async function handleOAuthCallback(request, env, url, fetchImpl) {
       email: session.verified_email || user.email,
     });
 
-    await env.DB.batch([
+    // Derive the binding from Google's response, never from an account provided by the client.
+    const tokenHash = await sha256Hex(exchanged.refreshToken);
+    const [, ready] = await env.DB.batch([
       env.DB.prepare(
-        `INSERT INTO user_devices (device_id, user_email, google_sub, public_key_spki, device_label, created_at, last_used_at, revoked)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)
-         ON CONFLICT(device_id) DO UPDATE SET
-           user_email = excluded.user_email,
-           google_sub = excluded.google_sub,
-           public_key_spki = excluded.public_key_spki,
-           device_label = excluded.device_label,
-           last_used_at = excluded.last_used_at,
-           revoked = 0`
-      ).bind(
-        session.device_id,
-        session.verified_email || user.email,
-        user.sub,
-        session.device_public_key_spki,
-        session.device_label || 'Windows Desktop',
-        nowIso
-      ),
+        `INSERT INTO device_grants
+           (device_id, refresh_token_hash, user_email, google_sub, public_key_spki, device_label, created_at, last_used_at)
+         SELECT s.device_id, ?1, u.email, u.google_sub, s.device_public_key_spki, s.device_label, ?2, ?2
+         FROM oauth_sessions s
+         JOIN allowed_users u ON u.email = s.verified_email AND u.google_sub = s.verified_sub
+         WHERE s.session_id = ?3 AND s.stage = 'drive' AND s.verified_sub = ?4 AND u.status = 'approved'
+         ON CONFLICT(device_id, refresh_token_hash) DO UPDATE SET
+           last_used_at = excluded.last_used_at, revoked = 0
+         WHERE device_grants.google_sub = excluded.google_sub
+           AND device_grants.user_email = excluded.user_email
+           AND device_grants.public_key_spki = excluded.public_key_spki`
+      ).bind(tokenHash, nowIso, session.session_id, user.sub),
       env.DB.prepare(
         `UPDATE oauth_sessions
          SET stage = 'ready', encrypted_payload = ?1, expires_at = ?2
-         WHERE session_id = ?3`
-      ).bind(JSON.stringify(sealed), nowSec + READY_TTL_SEC, session.session_id),
+         WHERE session_id = ?3 AND stage = 'drive' AND EXISTS (
+           SELECT 1 FROM device_grants g
+           JOIN allowed_users u ON u.email = g.user_email AND u.google_sub = g.google_sub
+           WHERE g.device_id = oauth_sessions.device_id AND g.refresh_token_hash = ?4
+             AND g.public_key_spki = oauth_sessions.device_public_key_spki
+             AND g.google_sub = oauth_sessions.verified_sub AND g.user_email = oauth_sessions.verified_email
+             AND g.revoked = 0 AND u.status = 'approved'
+         )`
+      ).bind(JSON.stringify(sealed), nowSec + READY_TTL_SEC, session.session_id, tokenHash),
     ]);
+    if (!ready.meta.changes) {
+      return htmlResponse(403, renderStatusPage('授权已失效', '请返回 Filer 重新发起登录。'));
+    }
 
     return htmlResponse(
       200,
@@ -548,29 +559,6 @@ async function handleOAuthRefresh(request, env, fetchImpl) {
   const body = await readBoundedText(request, 8192);
   if (body.error) return jsonResponse(body.error);
 
-  const device = await env.DB.prepare(
-    `SELECT d.device_id, d.public_key_spki, d.revoked, u.status AS user_status
-     FROM user_devices d
-     JOIN allowed_users u ON u.email = d.user_email
-     WHERE d.device_id = ?1`
-  )
-    .bind(deviceId)
-    .first();
-
-  if (!device) return jsonResponse(401, { error: 'unknown_device' });
-  if (device.revoked || device.user_status !== 'approved') {
-    return jsonResponse(403, { error: 'invalid_grant', reason: 'access_revoked' });
-  }
-
-  const bodyHash = await sha256Hex(body.text);
-  const signingInput = `${tsRaw}\nPOST\n/oauth/google/refresh\n${bodyHash}`;
-  const validSig = await verifyDeviceSignature(device.public_key_spki, sigB64, signingInput);
-  if (!validSig) return jsonResponse(401, { error: 'invalid_signature' });
-
-  if (!(await checkRateLimit(env, 'refresh', deviceId, Number(env.REFRESH_PER_MINUTE ?? 30)))) {
-    return jsonResponse(429, { error: 'rate_limited' });
-  }
-
   let input;
   try {
     input = JSON.parse(body.text);
@@ -582,6 +570,29 @@ async function handleOAuthRefresh(request, env, fetchImpl) {
     return jsonResponse(400, { error: 'missing_refresh_token' });
   }
 
+  const tokenHash = await sha256Hex(refreshToken);
+  const grant = await env.DB.prepare(
+    `SELECT g.public_key_spki, g.revoked, u.status AS user_status
+     FROM device_grants g
+     JOIN allowed_users u ON u.email = g.user_email AND u.google_sub = g.google_sub
+     WHERE g.device_id = ?1 AND g.refresh_token_hash = ?2`
+  )
+    .bind(deviceId, tokenHash)
+    .first();
+
+  if (!grant) return jsonResponse(401, { error: 'invalid_grant' });
+  const bodyHash = await sha256Hex(body.text);
+  const signingInput = `${tsRaw}\nPOST\n/oauth/google/refresh\n${bodyHash}`;
+  const validSig = await verifyDeviceSignature(grant.public_key_spki, sigB64, signingInput);
+  if (!validSig) return jsonResponse(401, { error: 'invalid_signature' });
+  if (grant.revoked || grant.user_status !== 'approved') {
+    return jsonResponse(403, { error: 'invalid_grant', reason: 'access_revoked' });
+  }
+
+  if (!(await checkRateLimit(env, 'refresh', deviceId, Number(env.REFRESH_PER_MINUTE ?? 30)))) {
+    return jsonResponse(429, { error: 'rate_limited' });
+  }
+
   const refreshed = await refreshGoogleAccessToken(
     {
       clientId: env.GOOGLE_CLIENT_ID,
@@ -591,17 +602,21 @@ async function handleOAuthRefresh(request, env, fetchImpl) {
     fetchImpl
   );
 
-  await env.DB.prepare('UPDATE user_devices SET last_used_at = ?1 WHERE device_id = ?2')
-    .bind(new Date().toISOString(), deviceId)
-    .run()
-    .catch(() => {});
-
   if (!refreshed.ok) {
     if (refreshed.error === 'invalid_grant') {
       return jsonResponse(401, { error: 'invalid_grant' });
     }
     return jsonResponse(502, { error: refreshed.error });
   }
+
+  // A revocation while Google was processing the refresh must also suppress delivery.
+  const active = await env.DB.prepare(
+    `UPDATE device_grants SET last_used_at = ?1
+     WHERE device_id = ?2 AND refresh_token_hash = ?3 AND revoked = 0
+       AND EXISTS (SELECT 1 FROM allowed_users u WHERE u.email = device_grants.user_email
+                   AND u.google_sub = device_grants.google_sub AND u.status = 'approved')`
+  ).bind(new Date().toISOString(), deviceId, tokenHash).run();
+  if (!active.meta.changes) return jsonResponse(403, { error: 'invalid_grant', reason: 'access_revoked' });
 
   return jsonResponse(200, {
     access_token: refreshed.accessToken,
@@ -623,7 +638,8 @@ async function handleAdminApi(request, env, path) {
         ).all(),
         env.DB.prepare(
           `SELECT u.email, u.google_sub, u.status, u.note, u.approved_at,
-                  (SELECT COUNT(*) FROM user_devices d WHERE d.user_email = u.email AND d.revoked = 0) AS device_count
+                  (SELECT COUNT(DISTINCT g.device_id) FROM device_grants g
+                   WHERE g.user_email = u.email AND g.google_sub = u.google_sub AND g.revoked = 0) AS device_count
            FROM allowed_users u
            ORDER BY u.status ASC, u.approved_at DESC`
         ).all(),
@@ -743,7 +759,8 @@ async function handleAdminApi(request, env, path) {
   if (path === 'users/revoke') {
     await env.DB.batch([
       env.DB.prepare("UPDATE allowed_users SET status = 'revoked', updated_at = ?1 WHERE email = ?2").bind(nowIso, email),
-      env.DB.prepare('UPDATE user_devices SET revoked = 1 WHERE user_email = ?1').bind(email),
+      env.DB.prepare('UPDATE device_grants SET revoked = 1 WHERE user_email = ?1').bind(email),
+      env.DB.prepare("DELETE FROM oauth_sessions WHERE verified_email = ?1 AND stage IN ('drive', 'ready')").bind(email),
     ]);
     return jsonResponse(200, { email, status: 'revoked' });
   }
