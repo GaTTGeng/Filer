@@ -10,7 +10,7 @@
 - 简介中的 `AUTH_SYS UID:GID` 是挂载时配置的身份，`属主 UID:GID` 是项目的数字所有者和组。服务端仅返回名称时，数字字段显示 `--`，可点「查看 NFSv4 ACL」查看服务端返回的名称。权限位以四位八进制显示，`s/S` 表示 setuid 或 setgid，`t/T` 表示粘滞位；大写表示对应的执行位未设置。未返回权限位时显示「权限未知」，不会当作 `0000` 或允许修改。
 - 上传先在目标目录创建独立临时文件，写入确认后再发布。禁止覆盖时依赖服务端支持硬链接（LINK），不支持时保留现有目标并报告失败；覆盖使用 RENAME 替换文件，不保留旧文件 ACL。连接中断可能遗留 `.filer-*.tmp`，请核对实际结果后再重连或重试。
 - 服务端重启、会话过期或请求中断后，使用侧边栏「重新连接」建立新会话。不会自动重放写入或恢复打开的文件、锁及委派。仅支持单连接、单槽、非 pNFS 的常规文件工作流，非完整协议实现。
-- Filer 将 NfsSharp.Protocol 的 XDR、RPC、位图、状态和数据模型适配到自己的存储接口。NfsSharp.Client 的高层 API 仍限于 v3，实验性 V4Client 不提供这里所需的会话序列管理。会话和属性参照 [RFC 8881](https://www.rfc-editor.org/rfc/rfc8881.html) 和 [RFC 5662](https://www.rfc-editor.org/rfc/rfc5662.html)。
+- Filer 将 NfsSharp.Protocol 的 XDR、RPC、位图、状态和数据模型适配到自己的存储接口。NfsSharp.Client 1.5.0 的稳定路径是 v3；实验性高层 V4Client 仅支持 v4.0，会在连接前拒绝 v4.1/v4.2。Filer 的 v4.1 继续使用自有会话实现，不经过该高层客户端。会话和属性参照 [RFC 8881](https://www.rfc-editor.org/rfc/rfc8881.html) 和 [RFC 5662](https://www.rfc-editor.org/rfc/rfc5662.html)。
 
 ### 在隔离的 Docker 测试环境验证
 
