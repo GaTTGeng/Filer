@@ -401,6 +401,36 @@ public sealed class NfsDriveTests
         Assert.Equal(0, session.ReadAtCallCount);
     }
 
+    [Fact]
+    public async Task Explorer_OnlyUsesALiveMapping_AndNeverReinterpretsPosixNames()
+    {
+        var registry = new StorageRegistry();
+        var host = new Host();
+        await using var manager = new NfsVolumeManager(registry, new Factory(), driveHost: host);
+        using var bridge = new BridgeDispatcher(storageRegistry: registry, nfsVolumeManager: manager);
+        var volume = await manager.MountAsync(Request());
+        var provider = Assert.Single(manager.GetMountedProviders());
+        Task<RpcResponse> Open(string path) => bridge.DispatchAsync(new RpcRequest
+        {
+            Method = "storage.openDirectoryInExplorer",
+            Params = JsonSerializer.SerializeToElement(new { volumeId = volume.Id, path, driveLetter = "T:" }),
+        });
+
+        Assert.Equal(RpcErrorCodes.UnsupportedOperation, (await Open("/")).Error?.Code);
+        await manager.SetDriveAsync(volume.Id, "W:", true);
+        var root = await manager.ResolveMappedDirectoryAsync(provider, "/", CancellationToken.None);
+        Assert.Equal(@"W:\", root.NativePath);
+        var docs = await manager.ResolveMappedDirectoryAsync(provider, "/My Files/文档", CancellationToken.None);
+        Assert.Equal(@"W:\My Files\文档", docs.NativePath);
+        Assert.False(docs.Lifetime.IsCancellationRequested);
+        foreach (var invalid in new[] { @"/a\b", "/A:stream", "/CON.txt", "/bad.", "/../bad" })
+            Assert.Equal(RpcErrorCodes.InvalidParams, (await Open(invalid)).Error?.Code);
+
+        await manager.SetDriveAsync(volume.Id, "W:", false);
+        Assert.True(docs.Lifetime.IsCancellationRequested);
+        Assert.Equal(RpcErrorCodes.UnsupportedOperation, (await Open("/My Files")).Error?.Code);
+    }
+
     private sealed class Probe : ILocalDriveEnumerator
     {
         public event Action<LocalDriveSnapshot>? DriveProbeCompletedLate;

@@ -400,6 +400,31 @@ public sealed class LocalPreviewAndShellTests : IDisposable
     }
 
     [Fact]
+    public async Task ExplorerDirectoryRpc_OpensTheExactFolder_AndDoesNotRecreateMissingDirectories()
+    {
+        var (_, provider, dispatcher, shell) = CreateHarness();
+        using var _ = dispatcher;
+        const string method = "storage.openDirectoryInExplorer";
+        Task<RpcResponse> Open(string path) =>
+            DispatchAsync(dispatcher, method, new { volumeId = provider.VolumeId, path, nativePath = "ignored" });
+
+        var folder = Directory.CreateDirectory(Path.Combine(_tempRoot, "My Files", "文档"));
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "report.txt"), "test");
+        Assert.Null((await Open("/")).Error);
+        Assert.Null((await Open("/My Files/文档")).Error);
+        Assert.Equal([provider.RootNativePath, folder.FullName], shell.OpenedDirectories);
+        Assert.Empty(shell.RevealedPaths);
+        Assert.Empty(shell.OpenedPaths);
+
+        folder.Delete();
+        Assert.Equal(RpcErrorCodes.PathNotFound, (await Open("/My Files/文档")).Error?.Code);
+        Assert.False(Directory.Exists(folder.FullName));
+        Assert.Equal(RpcErrorCodes.PathNotFound, (await Open("/report.txt")).Error?.Code);
+        Assert.Equal(RpcErrorCodes.InvalidParams, (await Open("/../outside")).Error?.Code);
+        Assert.Equal(2, shell.OpenedDirectories.Count);
+    }
+
+    [Fact]
     public void BuildExplorerRevealArguments_FormatsFilesAndDriveRootsProperly()
     {
         Assert.Equal(
@@ -430,6 +455,7 @@ public sealed class LocalPreviewAndShellTests : IDisposable
         public bool SupportsRecycleBin => false;
         public List<string> OpenedPaths { get; } = new();
         public List<string> RevealedPaths { get; } = new();
+        public List<string> OpenedDirectories { get; } = new();
 
         public void MoveToRecycleBin(string nativePath) => throw new NotSupportedException();
         public void DeletePermanently(string nativePath, bool recursive) => throw new NotSupportedException();
@@ -439,5 +465,6 @@ public sealed class LocalPreviewAndShellTests : IDisposable
 
         public void OpenWithDefaultApp(string nativePath) => OpenedPaths.Add(nativePath);
         public void RevealInExplorer(string nativePath) => RevealedPaths.Add(nativePath);
+        public void OpenDirectory(string nativePath) => OpenedDirectories.Add(nativePath);
     }
 }

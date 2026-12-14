@@ -421,6 +421,7 @@ export interface DirectoryWatchResult {
 }
 
 export interface ListDirectoryOptions {
+  bypassCache?: boolean;
   includeHidden?: boolean;
   resolveSymlinks?: boolean;
 }

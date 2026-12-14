@@ -416,12 +416,17 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
 
         var includeHidden = options?.IncludeHidden ?? true;
         var resolveSymlinks = options?.ResolveSymlinks ?? true;
-        var strictAttributes = options?.StrictAttributes ?? false;
+        // A partial manual refresh could otherwise prune still-live items from the UI.
+        var strictAttributes = options?.StrictAttributes == true || options?.BypassCache == true;
         var nfsPath = ToNfsRelativePath(normalized);
 
         try
         {
-            var rawEntries = await ReadDirectoryEntriesAsync(nfsPath, normalized, cancellationToken).ConfigureAwait(false);
+            // READDIRPLUS can return a cached snapshot. A user refresh reads the
+            // directory and attributes through the existing session, without remounting.
+            var rawEntries = options?.BypassCache == true && Config.DirectoryCache
+                ? await ReadBasicDirectoryAsync(nfsPath, cancellationToken).ConfigureAwait(false)
+                : await ReadDirectoryEntriesAsync(nfsPath, normalized, cancellationToken).ConfigureAwait(false);
             var entries = new List<FileNodeDto>(rawEntries.Count);
 
             foreach (var raw in rawEntries)
@@ -805,6 +810,12 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
             // Fall back to READDIR + GETATTR when READDIRPLUS is unsupported.
         }
 
+        return await ReadBasicDirectoryAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<(string Name, ulong FileId, NfsFattr? Attr)>> ReadBasicDirectoryAsync(
+        string nfsPath, CancellationToken cancellationToken)
+    {
         var basicEntries = await _session.GetItemListAsync(nfsPath, cancellationToken).ConfigureAwait(false);
         return basicEntries
             .Select(e => (e.Name, e.FileId, (NfsFattr?)null))

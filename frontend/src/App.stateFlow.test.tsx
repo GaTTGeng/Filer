@@ -249,6 +249,7 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         }),
         releasePreview: vi.fn().mockResolvedValue({ released: true }),
         openWithDefaultApp: vi.fn().mockResolvedValue({ opened: true, nativePath: 'C:\\readme.md' }),
+        openDirectoryInExplorer: vi.fn().mockResolvedValue({ opened: true }),
         revealInExplorer: vi.fn().mockResolvedValue({ revealed: true, nativePath: 'C:\\readme.md' }),
         resolveNativePath: vi.fn().mockResolvedValue({ nativePath: 'C:\\' }),
       },
@@ -515,6 +516,95 @@ describe('App core state flows', () => {
 
     await waitFor(() => {
       expect(screen.getByText('readme.md')).toBeTruthy();
+    });
+  });
+
+  describe('current location toolbar', () => {
+    const refresh = () => screen.getByRole<HTMLButtonElement>('button', { name: '刷新' });
+    const explorer = () => screen.getByRole<HTMLButtonElement>('button', { name: '在系统资源管理器中打开' });
+
+    it('rereads a nested folder once, keeps its path and opens it instead of selecting it in its parent', async () => {
+      render(<App />);
+      fireEvent.doubleClick(await screen.findByText('Projects'));
+      fireEvent.click(await screen.findByText('filer-spec.txt'));
+      const address = { volumeId: mockLocalVolume.id, path: '/Projects' };
+      fireEvent.click(explorer());
+      expect(filerApi.storage.openDirectoryInExplorer).toHaveBeenCalledWith(address);
+      expect(filerApi.storage.revealInExplorer).not.toHaveBeenCalled();
+
+      let finish!: (value: DirectoryListing) => void;
+      listDirectoryMock.mockClear().mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      fireEvent.click(refresh());
+      expect(refresh().disabled).toBe(true);
+      fireEvent.click(refresh());
+      fireEvent.keyDown(window, { key: 'F5' });
+      fireEvent.keyDown(window, { key: 'r', ctrlKey: true });
+      await act(async () => finish({ address, entries: [], listedAtUtc: new Date().toISOString() }));
+      await screen.findByText('此文件夹为空');
+      expect(refresh().disabled).toBe(false);
+      expect(listDirectoryMock.mock.calls).toEqual([[address]]);
+      expect(filerApi.storage.listVolumes).toHaveBeenCalledOnce();
+      expect(filerApi.storage.refreshLocalVolumes).not.toHaveBeenCalled();
+    });
+
+    it('refreshes the live remote directory without mounting or using a saved letter, and permits retry', async () => {
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([
+        mockLocalVolume, { ...mockNfsVolume, nfsConfig: { ...mockNfsVolume.nfsConfig!, driveLetter: 'T:' } },
+      ]);
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.click(screen.getByText('Lab NFS'));
+      await screen.findByText('此文件夹为空');
+      expect(explorer().disabled).toBe(true);
+      expect(explorer().getAttribute('aria-description')).toContain('盘符映射');
+      fireEvent.click(explorer());
+      expect(filerApi.storage.openDirectoryInExplorer).not.toHaveBeenCalled();
+      listDirectoryMock.mockClear().mockRejectedValueOnce(new Error('无法刷新测试目录'));
+      fireEvent.click(refresh());
+      await screen.findAllByText(/无法刷新测试目录/);
+      expect(refresh().disabled).toBe(false);
+      fireEvent.click(refresh());
+      await screen.findByText('此文件夹为空');
+      const address = { volumeId: mockNfsVolume.id, path: '/' };
+      expect(listDirectoryMock.mock.calls).toEqual([[address], [address]]);
+      expect(filerApi.storage.listDirectory).toHaveBeenLastCalledWith(address, {
+        includeHidden: false, bypassCache: true,
+      });
+      expect(filerApi.nfs.mount).not.toHaveBeenCalled();
+      expect(filerApi.nfs.reconnect).not.toHaveBeenCalled();
+    });
+
+    it('sends only the storage address for a connected mapped share and reports a lost mapping', async () => {
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([
+        mockLocalVolume, { ...mockNfsVolume, driveLetter: 'W:', readOnly: true },
+      ]);
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.click(screen.getByText('Lab NFS'));
+      await screen.findByText('此文件夹为空');
+      expect(explorer().disabled).toBe(false);
+      vi.mocked(filerApi.storage.openDirectoryInExplorer).mockRejectedValueOnce(new Error('盘符已失效'));
+      fireEvent.click(explorer());
+      await screen.findByText('盘符已失效');
+      expect(filerApi.storage.openDirectoryInExplorer).toHaveBeenCalledWith({ volumeId: mockNfsVolume.id, path: '/' });
+    });
+
+    it('coalesces trash refreshes and disables Explorer if the host reports no Recycle Bin', async () => {
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.click(screen.getByText('废纸篓'));
+      await screen.findByText('Windows 系统回收站是空的');
+      let finish!: (value: { supported: boolean; itemCount: number; totalBytes: number }) => void;
+      vi.mocked(filerApi.storage.getRecycleBinInfo).mockClear()
+        .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      vi.mocked(filerApi.storage.listRecycleBinItems).mockClear();
+      fireEvent.click(refresh());
+      expect(refresh().disabled).toBe(true);
+      fireEvent.keyDown(window, { key: 'F5' });
+      await act(async () => finish({ supported: false, itemCount: 0, totalBytes: 0 }));
+      expect(filerApi.storage.getRecycleBinInfo).toHaveBeenCalledOnce();
+      expect(filerApi.storage.listRecycleBinItems).not.toHaveBeenCalled();
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: '打开系统回收站' }).disabled).toBe(true);
     });
   });
 
@@ -2874,7 +2964,7 @@ describe('App core state flows', () => {
       const explorerBtn = screen.getByRole('button', { name: '在系统资源管理器中打开' });
       expect((explorerBtn as HTMLButtonElement).disabled).toBe(false);
       fireEvent.click(explorerBtn);
-      expect(filerApi.storage.revealInExplorer).toHaveBeenCalledWith({
+      expect(filerApi.storage.openDirectoryInExplorer).toHaveBeenCalledWith({
         volumeId: 'vol-local-c',
         path: '/',
       });

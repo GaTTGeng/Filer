@@ -15,6 +15,19 @@ describe('filerApi error and helper utilities', () => {
     vi.restoreAllMocks();
   });
 
+  it('keeps Explorer directory opens distinct from reveal and never sends a caller-supplied native path', async () => {
+    const client = new FilerApiService('host');
+    const address = { volumeId: 'vol-nfs-lab', path: '/docs', nativePath: 'ignored' };
+    vi.spyOn(hostBridge, 'isDesktopHost', 'get').mockReturnValue(true);
+    const call = vi.spyOn(hostBridge, 'call').mockResolvedValue({ opened: true });
+    await expect(client.storage.openDirectoryInExplorer(address)).resolves.toEqual({ opened: true });
+    expect(call).toHaveBeenCalledWith('storage.openDirectoryInExplorer', {
+      volumeId: address.volumeId, path: address.path,
+    });
+    await expect(new FilerApiService('demo').storage.openDirectoryInExplorer(address)).rejects.toThrow('Windows');
+    expect(call).toHaveBeenCalledOnce();
+  });
+
   it('detects ?demo=1 and ?demo=true query parameters', () => {
     window.history.replaceState({}, '', '/');
     expect(isDemoModeRequested()).toBe(false);

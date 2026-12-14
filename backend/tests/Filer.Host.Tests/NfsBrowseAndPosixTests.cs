@@ -88,6 +88,42 @@ public sealed class NfsBrowseAndPosixTests
     }
 
     [Fact]
+    public async Task ManualRefreshRpc_BypassesCachedReadDirPlus_WithoutReplacingTheSession()
+    {
+        var session = new InMemoryNfsSession();
+        session.Directories["docs"] = [];
+        session.BasicDirectories["docs"] = [new NfsEntry("new.txt", 201), new NfsEntry(".hidden", 202)];
+        session.Attributes["docs/new.txt"] = CreateAttr(NfsType.Reg, 42, 0x1A4, 500, 500, 201);
+        var registry = new StorageRegistry();
+        await using var manager = new NfsVolumeManager(registry, new SingleSessionFactory(session));
+        using var bridge = new BridgeDispatcher(storageRegistry: registry, nfsVolumeManager: manager);
+        var volume = await manager.MountAsync(new NfsMountRequest
+        {
+            Config = new NfsMountConfigDto { Host = "test.invalid", ExportPath = "/share", DirectoryCache = true },
+        });
+        var provider = Assert.Single(manager.GetMountedProviders());
+        Assert.Empty((await provider.ListDirectoryAsync("/docs")).Entries);
+
+        var request = new RpcRequest
+        {
+            Method = "storage.listDirectory",
+            Params = JsonSerializer.SerializeToElement(new
+            {
+                volumeId = volume.Id, path = "/docs", includeHidden = false, bypassCache = true,
+            }),
+        };
+        var response = await bridge.DispatchAsync(request);
+        Assert.Null(response.Error);
+        var listing = Assert.IsType<DirectoryListingDto>(response.Result);
+        Assert.Equal("/docs/new.txt", Assert.Single(listing.Entries).Path);
+        Assert.Same(provider, Assert.Single(manager.GetMountedProviders()));
+        Assert.Same(session, provider.Session);
+
+        session.Attributes.Clear();
+        Assert.NotNull((await bridge.DispatchAsync(request)).Error);
+    }
+
+    [Fact]
     public async Task ListDirectoryAsync_FallsBackToGetItemList_WhenReadDirPlusNotSupported()
     {
         var session = new InMemoryNfsSession
