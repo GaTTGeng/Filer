@@ -146,6 +146,12 @@ if (-not (Test-Path $publishedIndex)) {
     throw "Published frontend entry not found: $publishedIndex"
 }
 
+$desktopDll = Join-Path $PublishDir "Filer.Desktop.dll"
+$desktopVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($desktopDll).ProductVersion
+if (($desktopVersion -split '\+', 2)[0] -cne ($CleanVersion -split '\+', 2)[0]) {
+    throw "Desktop version does not match the restart payload: $desktopVersion"
+}
+
 # Bundle built-in WebDAV gateway binary (OpenList) if staged in artifacts/gateway
 $stagedGatewayExe = Join-Path $ArtifactsRoot "gateway\openlist.exe"
 if (Test-Path $stagedGatewayExe) {
@@ -206,6 +212,11 @@ if (-not $SkipInstaller) {
         throw "Expected installer was not produced: $installerExePath"
     }
 
+    # The desktop host will never send a legacy in-place installer to a restart slot.
+    $identity = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($installerExePath)
+    if ($identity.FileDescription -cne "Filer Setup (restart-v1)" -or $identity.ProductVersion -cne $CleanVersion) {
+        throw "Missing restart protocol or version mismatch in installer resources."
+    }
     $producedFiles.Add($installerExePath)
 }
 

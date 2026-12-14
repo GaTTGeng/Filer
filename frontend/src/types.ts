@@ -690,6 +690,8 @@ export interface UpdateReleaseInfo {
 }
 
 export interface UpdateCheckResult {
+  manualUpdateReason?: string | null;
+  restartInterrupted?: boolean;
   currentVersion: string;
   installKind: UpdateInstallKind;
   installScope: UpdateInstallScope;
@@ -713,6 +715,7 @@ export interface UpdateDownloadProgressEvent {
 }
 
 export interface UpdateDownloadResult {
+  manualUpdateReason?: string | null;
   version: string;
   filePath: string;
   sizeBytes: number;

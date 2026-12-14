@@ -71,6 +71,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const installKind = checkResult?.installKind ?? 'portable';
   const installScope = checkResult?.installScope ?? 'portable';
   const isInstalled = installKind === 'installed';
+  const manualReason = checkResult?.manualUpdateReason || (installScope === 'machine'
+    ? '系统级安装需要管理员确认，请按原安装范围手动更新。' : null);
+  const canRestart = isInstalled && !manualReason;
   const activeProgress =
     release && progress?.version && progress.version === release.version ? progress : null;
   const phase = activeProgress?.phase ?? 'idle';
@@ -79,7 +82,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const waiting = phase === 'waiting';
   const isReadyToInstall =
     hasUpdate &&
-    isInstalled &&
+    canRestart &&
     !waiting &&
     (phase === 'ready' || Boolean(checkResult?.downloadedFilePath));
   const errorText =
@@ -293,6 +296,12 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 </div>
               )}
 
+              {isInstalled && (manualReason || checkResult?.restartInterrupted) && (
+                <div role="status" className="rounded-[9px] bg-amber-50/80 dark:bg-amber-500/10 px-3.5 py-2.5 text-[12px] text-amber-800 dark:text-amber-200">
+                  {manualReason || '上次更新未完成，已保留原版本。本次不会自动重启，请手动重试。'}
+                </div>
+              )}
+
               {/* Download / Verify progress */}
               {(isDownloading || isInstalling || waiting || isReadyToInstall) && (
                 <div className="rounded-[9px] bg-neutral-50 dark:bg-[#191B1F] border border-neutral-200/80 dark:border-white/[0.08] p-3 space-y-2">
@@ -396,7 +405,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             )}
 
             {hasUpdate && release && !checking && !waiting && (
-              isInstalled ? (
+              canRestart ? (
                 isReadyToInstall ? (
                   <button
                     type="button"
@@ -409,7 +418,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     ) : (
                       <ShieldCheck className="w-3.5 h-3.5" />
                     )}
-                    <span>{isInstalling ? '正在重启安装...' : '立即安装并重启'}</span>
+                    <span>{isInstalling ? '正在重启…' : '重启更新'}</span>
                   </button>
                 ) : (
                   <button

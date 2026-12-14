@@ -1063,23 +1063,23 @@ export const App: React.FC = () => {
     rememberWindowBounds,
   ]);
 
-  // Persist open tabs & active tab index whenever they change after initial hydration.
+  // Keep the latest hydrated session available even while a download is in flight.
+  const waitingToRestart = updateProgress?.phase === 'waiting';
+  const flushUpdateSession = useRef<(() => Promise<unknown>) | null>(null);
   useEffect(() => {
     if (!configHydrated || !hasInitializedTabRef.current || autoMountInProgress) return;
-    const timer = window.setTimeout(() => {
-      const activeIdx = Math.max(
-        0,
-        tabs.findIndex((t) => t.id === activeTabId)
-      );
-      void filerApi.config
-        .updateSession({
-          tabs: tabs.map((t) => toPersistedTab(t.location)),
-          activeTabIndex: activeIdx,
-        })
-        .catch(() => {});
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [configHydrated, autoMountInProgress, tabs, activeTabId]);
+    const save = () => filerApi.config.updateSession({
+      tabs: tabs.map((t) => toPersistedTab(t.location)),
+      activeTabIndex: Math.max(0, tabs.findIndex((t) => t.id === activeTabId)),
+    });
+    flushUpdateSession.current = save;
+    const timer = window.setTimeout(() => { void save().catch(() => {}); },
+      waitingToRestart ? 0 : 250);
+    return () => {
+      window.clearTimeout(timer);
+      flushUpdateSession.current = null;
+    };
+  }, [configHydrated, autoMountInProgress, tabs, activeTabId, waitingToRestart]);
 
   // Bootstrap host bridge / demo API and subscribe to push events.
   useEffect(() => {
@@ -3817,6 +3817,25 @@ export const App: React.FC = () => {
     return unsubscribe;
   }, [isDemoMode, previewUpdatesEnabled]);
 
+  // Navigating WebView2 alone is not a successful restart. Wait until the actual UI
+  // has restored the configuration, volumes and tabs before committing the slot.
+  useEffect(() => {
+    if (!configHydrated || isDemoMode) return;
+    void filerApi.updates.confirmStartup().then(preferences => {
+      if (updateGeneration.current === 0) {
+        setPendingStableReturn(Boolean(preferences.stableReturnAfterUtc));
+      }
+    }).catch(() => showToast('未能确认更新，原版本仍可从快捷方式启动。'));
+  }, [configHydrated, isDemoMode, showToast]);
+
+  const restartForUpdate = useCallback(async (version: string, generation: number) => {
+    if (!flushUpdateSession.current) throw new Error('请等待标签页恢复完成后重试更新。');
+    await flushUpdateSession.current();
+    if (generation !== updateGeneration.current) return;
+    const installed = await filerApi.updates.install(version);
+    if (generation === updateGeneration.current && installed.message) showToast(installed.message);
+  }, [showToast]);
+
   // A channel switch invalidates earlier checks, queued callbacks and downloaded results.
   const checkUpdates = useCallback(async (
     generation: number, preview: boolean, returning: boolean, silent: boolean
@@ -3838,24 +3857,32 @@ export const App: React.FC = () => {
       setUpdateCheckResult(result);
       const version = result.release?.version;
       setUpdateProgress(prev => prev?.version === version ? prev : null);
-      if (result.error || !result.updateAvailable || !version || (!preview && !returning)) return;
+      if (result.error || !result.updateAvailable || !version) return;
+      const automaticRestart = preview || returning;
+      if (!automaticRestart && !silent) return; // Manual checks keep the download button.
 
       if (preview !== /^\d+\.\d+\.\d+-release\.g[0-9a-f]{12}$/.test(version) ||
           (returning && !/^\d+\.\d+\.\d+$/.test(version))) {
         setUpdateCheckResult(null);
         throw new Error('更新源返回了不属于当前通道的版本，已停止安装。');
       }
-      setUpdateModalOpen(true);
-      if (result.installKind !== 'installed') return;
+      if (automaticRestart || result.restartInterrupted) setUpdateModalOpen(true);
+      if (result.installKind !== 'installed' || result.installScope !== 'user' ||
+          result.manualUpdateReason || result.restartInterrupted) return;
 
       const downloaded = await filerApi.updates.download(version);
       if (generation !== updateGeneration.current) return;
       if (downloaded.version !== version || !downloaded.verified) {
         throw new Error('更新安装包校验失败，请重试。');
       }
-      setUpdateCheckResult({ ...result, downloadedFilePath: downloaded.filePath });
-      const installed = await filerApi.updates.install(version);
-      if (generation === updateGeneration.current && installed.message) showToast(installed.message);
+      setUpdateCheckResult({
+        ...result, downloadedFilePath: downloaded.filePath, manualUpdateReason: downloaded.manualUpdateReason,
+      });
+      if (downloaded.manualUpdateReason || !automaticRestart) {
+        setUpdateModalOpen(true);
+        return;
+      }
+      await restartForUpdate(version, generation);
     } catch (err: unknown) {
       if (generation === updateGeneration.current && !isAbortError(err)) {
         setUpdateActionError(err instanceof Error ? err.message : '更新失败，请重试。');
@@ -3866,7 +3893,7 @@ export const App: React.FC = () => {
         setCheckingForUpdates(false);
       }
     }
-  }, [showToast]);
+  }, [restartForUpdate]);
 
   useEffect(() => {
     if (!configHydrated || isDemoMode || (!autoCheckUpdates && !pendingStableReturn) ||
@@ -3955,7 +3982,7 @@ export const App: React.FC = () => {
       const downloaded = await filerApi.updates.download(version);
       if (generation === updateGeneration.current && downloaded.verified && downloaded.version === version) {
         setUpdateCheckResult(prev => prev?.release?.version === version
-          ? { ...prev, downloadedFilePath: downloaded.filePath } : prev);
+          ? { ...prev, downloadedFilePath: downloaded.filePath, manualUpdateReason: downloaded.manualUpdateReason } : prev);
       }
     } catch (err: unknown) {
       if (generation === updateGeneration.current && !isAbortError(err)) {
@@ -3981,8 +4008,7 @@ export const App: React.FC = () => {
     updateBusy.current = true;
     setUpdateActionError(null);
     try {
-      const installed = await filerApi.updates.install(version);
-      if (generation === updateGeneration.current && installed.message) showToast(installed.message);
+      await restartForUpdate(version, generation);
     } catch (err: unknown) {
       if (generation === updateGeneration.current && !isAbortError(err)) {
         setUpdateActionError(err instanceof Error ? err.message : '启动安装程序失败。');
@@ -3990,7 +4016,7 @@ export const App: React.FC = () => {
     } finally {
       if (generation === updateGeneration.current) updateBusy.current = false;
     }
-  }, [updateCheckResult, showToast]);
+  }, [updateCheckResult, restartForUpdate]);
 
   const handleSkipUpdateVersion = useCallback(
     (version: string) => {

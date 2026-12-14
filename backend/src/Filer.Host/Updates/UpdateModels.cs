@@ -57,6 +57,8 @@ public sealed record UpdateReleaseInfo
 
 public sealed record UpdateCheckResult
 {
+    public string? ManualUpdateReason { get; init; }
+    public bool RestartInterrupted { get; init; }
     public string CurrentVersion { get; init; } = string.Empty;
     public string InstallKind { get; init; } = UpdateInstallKinds.Portable;
     public string InstallScope { get; init; } = UpdateInstallScopes.Portable;
@@ -82,6 +84,7 @@ public sealed record UpdateDownloadProgressEvent
 
 public sealed record UpdateDownloadResult
 {
+    public string? ManualUpdateReason { get; init; }
     public string Version { get; init; } = string.Empty;
     public string FilePath { get; init; } = string.Empty;
     public long SizeBytes { get; init; }

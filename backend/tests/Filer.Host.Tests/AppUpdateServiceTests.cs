@@ -9,6 +9,7 @@ using Filer.Host.Bridge;
 using Filer.Host.Config;
 using Filer.Host.Host;
 using Filer.Host.Storage;
+using Filer.Host.Storage.Local;
 using Filer.Host.Transfer;
 using Filer.Host.Updates;
 using Xunit;
@@ -167,7 +168,7 @@ public sealed class AppUpdateServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task DownloadAndInstall_VerifiesSha256AndLaunchesSilentInstallerWithMatchingScope()
+    public async Task MachineInstall_RequiresManualUpdateAndNeverLaunchesOrCloses()
     {
         var store = AppConfigStore.CreateInMemory();
         var env = new FakeUpdateEnvironment("1.0.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.Machine);
@@ -189,17 +190,10 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.Contains(UpdateProgressPhases.Verifying, phases);
         Assert.Contains(UpdateProgressPhases.Ready, phases);
 
-        var installResult = await service.InstallUpdateAsync("1.2.0");
-        Assert.True(installResult.Launched);
-        Assert.Equal(UpdateInstallScopes.Machine, installResult.InstallScope);
-        Assert.Equal(downloaded.FilePath, env.LaunchedInstallerPath);
-        Assert.True(env.LaunchedWithElevation);
-        Assert.Contains("/SILENT", env.LaunchedArguments);
-        Assert.Contains("/CLOSEAPPLICATIONS", env.LaunchedArguments);
-        Assert.Contains("/FILER_AUTOSTART", env.LaunchedArguments);
-        Assert.Contains("/ALLUSERS", env.LaunchedArguments);
-        Assert.Contains($"/DIR=\"{env.InstallDirectory}\"", env.LaunchedArguments);
-        Assert.True(env.ShutdownRequested);
+        Assert.NotNull(downloaded.ManualUpdateReason);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.InstallUpdateAsync("1.2.0"));
+        Assert.Null(env.LaunchedInstallerPath);
+        Assert.False(env.ShutdownRequested);
     }
 
     [Fact]
@@ -926,7 +920,10 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.True((await restarted.InstallUpdateAsync("1.3.1")).Launched);
         Assert.NotNull(new AppConfigStore(path).GetSnapshot().Updates.StableReturnAfterUtc);
         var installed = new FakeUpdateEnvironment("1.3.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        installed.IsTrial = true;
         using var confirmed = new AppUpdateService(new AppConfigStore(path), installed, client);
+        Assert.NotNull(confirmed.GetStatus().Preferences.StableReturnAfterUtc);
+        confirmed.ConfirmStartup();
         Assert.Null(confirmed.GetStatus().Preferences.StableReturnAfterUtc);
         Assert.Null(confirmed.GetStatus().Preferences.StableInstallTarget);
     }
@@ -1017,6 +1014,78 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.Null(env.LaunchedInstallerPath);
     }
 
+    [Fact]
+    public async Task TransferQueuedDuringPreparation_DelaysRestartAndBlocksNewWorkAfterHandoff()
+    {
+        var env = new FakeUpdateEnvironment("1.0.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var registry = new StorageRegistry();
+        registry.Register(new LocalStorageProvider(new LocalDriveSnapshot
+        {
+            VolumeId = "test", Name = "test", RootNativePath = _tempDir,
+            DriveType = LocalDriveType.Fixed, FileSystem = "NTFS", IsReady = true,
+            FreeBytes = 1_000_000, TotalBytes = 2_000_000,
+        }));
+        using var manager = new TransferManager(registry);
+        using var http = new HttpClient(CreateMockReleaseHandler("v1.3.0", PreviewBytes));
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env, http, transfers: manager);
+        await service.CheckForUpdatesAsync();
+        await service.DownloadUpdateAsync();
+
+        // Run the restart request while the new task is queued, before the worker can finish.
+        Task<UpdateInstallResult>? restart = null;
+        manager.TaskUpdated += (_, task) =>
+        {
+            if (task.Status == TransferTaskStatus.Pending) restart = service.InstallUpdateAsync();
+        };
+        await File.WriteAllTextAsync(Path.Combine(_tempDir, "source.txt"), "complete me");
+        TransferEnqueueRequest Copy(string path) => new()
+        {
+            Source = StorageAddress.Create("test", "/source.txt"),
+            Destination = StorageAddress.Create("test", path),
+            Operation = TransferOperationKind.Copy,
+        };
+        await manager.EnqueueAsync(Copy("/done.txt"));
+        Assert.NotNull(restart);
+        Assert.False(env.ShutdownRequested);
+        Assert.Equal(UpdateProgressPhases.Waiting, service.GetStatus().Progress.Phase);
+        await restart.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("complete me", await File.ReadAllTextAsync(Path.Combine(_tempDir, "done.txt")));
+        Assert.True(env.ShutdownRequested);
+        await Assert.ThrowsAsync<StorageException>(() => manager.EnqueueAsync(Copy("/late.txt")));
+    }
+
+    [Fact]
+    public async Task UntrustedReleaseDirectory_IsNotDownloadedOrExecuted()
+    {
+        var env = new FakeUpdateEnvironment("1.0.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var calls = 0;
+        using var http = new HttpClient(new StubHttpMessageHandler(_ =>
+        {
+            calls++;
+            return JsonReply(JsonNode.Parse(BuildReleaseJson("v1.2.0", "https://other.invalid", 10, 20))!);
+        }));
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env, http);
+        await service.CheckForUpdatesAsync();
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => service.DownloadUpdateAsync());
+        Assert.Contains("可信发布目录", error.Message);
+        Assert.Equal(1, calls);
+        Assert.False(env.ShutdownRequested);
+    }
+
+    [Fact]
+    public async Task InterruptedPreviewIsReportedWithoutLosingManualRetry()
+    {
+        var env = new FakeUpdateEnvironment("1.0.1", _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User)
+            { Interrupted = true };
+        using var http = new HttpClient(new StubHttpMessageHandler(PreviewReply));
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), env, http, Mirror + "/releases/latest");
+        service.UpdatePreferences(new() { PreviewEnabled = true });
+        var check = await service.CheckForUpdatesAsync();
+        Assert.True(check.RestartInterrupted);
+        Assert.True(check.UpdateAvailable);
+        Assert.False(env.ShutdownRequested);
+    }
+
     private static string BuildReleaseJson(
         string tagName,
         string baseUrl,
@@ -1087,19 +1156,19 @@ public sealed class AppUpdateServiceTests : IDisposable
                 {
                     name = installerName,
                     size = installerBytes.Length,
-                    browser_download_url = $"https://example.invalid/downloads/{installerName}",
+                    browser_download_url = $"https://github.com/GaTTGeng/Filer/releases/download/{tagName}/{installerName}",
                 },
                 new
                 {
                     name = portableName,
                     size = 1024,
-                    browser_download_url = $"https://example.invalid/downloads/{portableName}",
+                    browser_download_url = $"https://github.com/GaTTGeng/Filer/releases/download/{tagName}/{portableName}",
                 },
                 new
                 {
                     name = "SHA256SUMS.txt",
                     size = sumsContent.Length,
-                    browser_download_url = "https://example.invalid/downloads/SHA256SUMS.txt",
+                    browser_download_url = $"https://github.com/GaTTGeng/Filer/releases/download/{tagName}/SHA256SUMS.txt",
                 },
             },
         });
@@ -1175,18 +1244,20 @@ public sealed class AppUpdateServiceTests : IDisposable
         public string UpdatesCacheDirectory { get; }
 
         public string? LaunchedInstallerPath { get; private set; }
-        public string? LaunchedArguments { get; private set; }
-        public bool LaunchedWithElevation { get; private set; }
         public string? OpenedUrl { get; private set; }
         public bool ShutdownRequested { get; private set; }
 
         public UpdateInstallationInfo DetectInstallation() => new(_installKind, _installScope, InstallDirectory);
 
-        public void LaunchInstaller(string installerPath, string arguments, bool requireElevation)
+        public bool IsTrial { get; set; }
+        public bool Interrupted { get; set; }
+        public void ConfirmStartup() => IsTrial = false;
+        public string? ManualUpdateReason(string version, string? installerPath = null) =>
+            _installScope == UpdateInstallScopes.User ? null : "手动更新";
+        public bool RestartInterrupted(string version) => Interrupted;
+        public void PrepareRestart(string installerPath, string version)
         {
             LaunchedInstallerPath = installerPath;
-            LaunchedArguments = arguments;
-            LaunchedWithElevation = requireElevation;
         }
 
         public void OpenUrl(string url) => OpenedUrl = url;
