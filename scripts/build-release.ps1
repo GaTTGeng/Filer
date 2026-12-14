@@ -214,8 +214,11 @@ if (-not $SkipInstaller) {
 
     # The desktop host will never send a legacy in-place installer to a restart slot.
     $identity = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($installerExePath)
-    if ($identity.FileDescription -cne "Filer Setup (restart-v1)" -or $identity.ProductVersion -cne $CleanVersion) {
-        throw "Missing restart protocol or version mismatch in installer resources."
+    # Inno Setup 6.7 leaves ASCII space padding in its version resource strings.
+    $description = ([string]$identity.FileDescription).TrimEnd([char]' ')
+    $productVersion = ([string]$identity.ProductVersion).TrimEnd([char]' ')
+    if ($description -cne "Filer Setup (restart-v1)" -or $productVersion -cne $CleanVersion) {
+        throw "Invalid installer resources: description='$description', version='$productVersion', expected version='$CleanVersion'."
     }
     $producedFiles.Add($installerExePath)
 }

@@ -143,8 +143,12 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
     {
         var info = FileVersionInfo.GetVersionInfo(package);
         return Path.GetFileName(package) == $"Filer-{version}-win-x64-setup.exe" &&
-            info.FileDescription == RestartLayout.Protocol && info.ProductVersion == version;
+            HasInstallerIdentity(info.FileDescription, info.ProductVersion, version);
     }
+
+    // Inno Setup 6.7 fills fixed-width version resource strings with trailing ASCII spaces.
+    internal static bool HasInstallerIdentity(string? description, string? productVersion, string expectedVersion) =>
+        description?.TrimEnd(' ') == RestartLayout.Protocol && productVersion?.TrimEnd(' ') == expectedVersion;
 
     public bool RestartInterrupted(string version) => new RestartLayout(_installDirectory).InterruptedVersion == version;
 
