@@ -17,6 +17,13 @@ export function withVerifiedDownload(check: UpdateCheckResult, download: UpdateD
 }
 
 // Display only: downloads, skip preferences and signatures need the original version.
+export function getUpdateVersionDisplay(version: string): { label: string; shortCommit: string | null } {
+  const preview = /^(v?\d+\.\d+\.\d+)-release\.g([0-9a-f]{12})$/.exec(version);
+  return preview
+    ? { label: `${preview[1]}-pre`, shortCommit: preview[2].slice(0, 6) }
+    : { label: version, shortCommit: null };
+}
+
 export function formatUpdateVersionForDisplay(version: string): string {
-  return version.replace(/^(v?\d+\.\d+\.\d+)-release\.g([0-9a-f]{6})[0-9a-f]{6}$/, '$1-pre.g$2');
+  return getUpdateVersionDisplay(version).label;
 }

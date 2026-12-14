@@ -2556,8 +2556,9 @@ describe('App core state flows', () => {
       expect(updateUpdatesConfigMock).toHaveBeenCalledWith({ previewEnabled: true });
       expect(updateUpdatesConfigMock.mock.invocationCallOrder[0]).toBeLessThan(updateCheckMock.mock.invocationCallOrder[0]);
       expect(updateDownloadMock).toHaveBeenCalledWith(version);
-      expect(screen.getByText('发现新版本 v1.2.0-pre.g012345').getAttribute('title')).toBe(`v${version}`);
+      expect(screen.getByText('发现新版本 v1.2.0-pre').getAttribute('title')).toBe(`v${version}`);
       expect(screen.getByText('预览版')).toBeTruthy();
+      expect(screen.getByText('提交 012345').getAttribute('title')).toBe(`v${version}`);
       act(() => listeners.updateProgress.forEach(fn => fn({
         version, phase: 'waiting', percent: 100, message: '正在等待文件传输完成',
       })));

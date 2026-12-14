@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { UpdateCheckResult, UpdateDownloadProgressEvent } from '../types';
 import { formatBytes, formatDateTime } from '../utils/format';
-import { canRestartUpdate, formatUpdateVersionForDisplay } from '../utils/updates';
+import { canRestartUpdate, getUpdateVersionDisplay } from '../utils/updates';
 
 const ReleaseNotes = React.lazy(() => import('./ReleaseNotes'));
 
@@ -95,6 +95,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     release && (/-release(?:\.g[0-9a-f]{12})?$/i.test(release.version) || /-release(?:\.g[0-9a-f]{12})?$/i.test(release.tagName))
   );
 
+  const currentDisplay = getUpdateVersionDisplay(currentVersion);
+  const nextDisplay = release ? getUpdateVersionDisplay(release.version) : null;
+
   const installBadgeLabel = isInstalled
     ? installScope === 'machine'
       ? '标准安装版（系统级）'
@@ -124,7 +127,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 软件更新
               </h2>
               <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 flex items-center gap-2 mt-0.5 flex-wrap">
-                <span className="font-mono">当前版本 v{formatUpdateVersionForDisplay(currentVersion)}</span>
+                <span className="font-mono">当前版本 v{currentDisplay.label}</span>
                 <span>·</span>
                 <span>{installBadgeLabel}</span>
                 {previewUpdatesEnabled ? (
@@ -143,6 +146,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   </>
                 ) : null}
               </div>
+              {currentDisplay.shortCommit && (
+                <div className="mt-0.5 font-mono text-[10.5px] text-neutral-500 dark:text-neutral-400" title={currentVersion}>
+                  提交 {currentDisplay.shortCommit}
+                </div>
+              )}
             </div>
           </div>
           <button
@@ -224,7 +232,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <div className="opacity-90">{errorText}</div>
               </div>
             </div>
-          ) : hasUpdate && release ? (
+          ) : hasUpdate && release && nextDisplay ? (
             <>
               {/* Version comparison banner */}
               <div
@@ -236,29 +244,24 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               >
                 <div>
                   <div className="text-[13.5px] font-semibold text-neutral-900 dark:text-white flex items-center gap-2">
-                    <span title={release.tagName}>发现新版本 {formatUpdateVersionForDisplay(release.tagName)}</span>
+                    <span title={release.tagName}>发现新版本 {`v${nextDisplay.label}`}</span>
                     {isPreviewRelease && (
                       <span className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold leading-none bg-amber-500/20 text-amber-800 dark:text-amber-200">
                         预览版
                       </span>
                     )}
                   </div>
+                  {nextDisplay.shortCommit && (
+                    <div className="mt-0.5 font-mono text-[11.5px] text-neutral-500 dark:text-neutral-400" title={release.tagName}>
+                      提交 {nextDisplay.shortCommit}
+                    </div>
+                  )}
                   <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 mt-0.5 flex items-center gap-2 flex-wrap">
-                    <span className="font-mono">
-                      v{formatUpdateVersionForDisplay(currentVersion)} → v{formatUpdateVersionForDisplay(release.version)}
-                    </span>
-                    {release.publishedAtUtc && (
-                      <>
-                        <span>·</span>
-                        <span>发布于 {formatDateTime(release.publishedAtUtc)}</span>
-                      </>
+                    {currentDisplay.label !== nextDisplay.label && (
+                      <span className="font-mono">v{currentDisplay.label} → v{nextDisplay.label}</span>
                     )}
-                    {release.installerAsset?.sizeBytes ? (
-                      <>
-                        <span>·</span>
-                        <span>{formatBytes(release.installerAsset.sizeBytes)}</span>
-                      </>
-                    ) : null}
+                    {release.publishedAtUtc && <span>发布于 {formatDateTime(release.publishedAtUtc)}</span>}
+                    {release.installerAsset?.sizeBytes ? <span>{formatBytes(release.installerAsset.sizeBytes)}</span> : null}
                   </div>
                 </div>
                 <button
@@ -361,10 +364,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <div className="text-[14px] font-medium">{pendingStableReturn ? '正在等待下一次正式版发布' : '当前已是最新版本'}</div>
               <div className="text-[12px] text-neutral-500 dark:text-neutral-400">
                 {previewUpdatesEnabled
-                  ? `Filer v${formatUpdateVersionForDisplay(currentVersion)} 已与远程最新预览版保持同步。`
+                  ? `Filer v${currentDisplay.label} 已与远程最新预览版保持同步。`
                   : pendingStableReturn
                     ? '已关闭预览版更新，下一次正式版发布时将自动检查更新。'
-                    : `Filer v${formatUpdateVersionForDisplay(currentVersion)} 已与远程最新正式版保持同步。`}
+                    : `Filer v${currentDisplay.label} 已与远程最新正式版保持同步。`}
               </div>
             </div>
           )}

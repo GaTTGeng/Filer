@@ -49,7 +49,7 @@ import {
   ViewMode,
 } from '../types';
 import { Tooltip } from './Tooltip';
-import { formatUpdateVersionForDisplay } from '../utils/updates';
+import { formatUpdateVersionForDisplay, getUpdateVersionDisplay } from '../utils/updates';
 import { AddressInput } from './AddressInput';
 
 interface WindowHeaderProps {
@@ -1093,6 +1093,11 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                             className="text-[10.5px] font-mono tabular-nums text-neutral-400 dark:text-neutral-500 truncate"
                           >
                             当前版本 v{formatUpdateVersionForDisplay(appVersion)}
+                          </div>
+                        )}
+                        {appVersion && getUpdateVersionDisplay(appVersion).shortCommit && (
+                          <div className="text-[10.5px] font-mono text-neutral-400 dark:text-neutral-500">
+                            提交 {getUpdateVersionDisplay(appVersion).shortCommit}
                           </div>
                         )}
                       </div>
