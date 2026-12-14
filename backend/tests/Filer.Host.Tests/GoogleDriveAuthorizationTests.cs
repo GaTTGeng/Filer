@@ -112,6 +112,43 @@ public sealed class GoogleDriveAuthorizationTests
         Assert.DoesNotContain(RefreshFixture, JsonSerializer.Serialize(addition));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reauthorization_UpdatesCredentialAndBrokerOnlyForTheMountedAccount(bool matchingAccount)
+    {
+        var store = AppConfigStore.CreateInMemory();
+        var mount = new GoogleDriveBinding(47, "/filer-test", "original-account", "existing-handle");
+        const string handle = "existing-handle";
+        var original = new GoogleDriveRelayCredential(
+            handle, mount.Fingerprint, "device", "fixture-key", "old-refresh", "original@example.test");
+        GoogleDriveTokenBroker.SaveCredential(store, original);
+        using var broker = new GoogleDriveTokenBroker(store, RelayOrigin);
+        broker.SeedAccessToken(handle, "old-access", 3600);
+        var grant = new GoogleDriveGrant(
+            matchingAccount ? mount.Fingerprint : "different-account",
+            RefreshFixture, AccessFixture, 3600, "login@example.test", "device", "fixture-key");
+
+        if (matchingAccount)
+        {
+            CloudVolumeManager.PublishReauthorizedGoogleDriveCredential(store, broker, mount, handle, grant);
+            Assert.Equal(RefreshFixture, GoogleDriveTokenBroker.TryLoadCredential(store, handle)?.RefreshToken);
+        }
+        else
+        {
+            var error = Assert.Throws<StorageException>(() =>
+                CloudVolumeManager.PublishReauthorizedGoogleDriveCredential(store, broker, mount, handle, grant));
+            Assert.Equal(StorageErrorCode.PermissionDenied, error.ErrorCode);
+            Assert.Equal(original, GoogleDriveTokenBroker.TryLoadCredential(store, handle));
+        }
+
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
+        using var json = JsonDocument.Parse(await client.GetStringAsync(
+            $"{broker.RenewUrl}?refresh_ui=filer-gd:{handle}"));
+        Assert.Equal(matchingAccount ? AccessFixture : "old-access",
+            json.RootElement.GetProperty("access_token").GetString());
+    }
+
     [Fact]
     public async Task TokenBroker_VerifiesSecretSignsRefreshAndNeverExposesRefreshToken()
     {

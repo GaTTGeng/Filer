@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Filer.Host.Config;
 
 namespace Filer.Host.Storage.Cloud;
 
@@ -91,6 +92,17 @@ public sealed partial class CloudVolumeManager
         catch (Exception) { return "Retry"; }
     }
 
+    internal static void PublishReauthorizedGoogleDriveCredential(AppConfigStore store, GoogleDriveTokenBroker broker,
+        GoogleDriveBinding mount, string handleId, GoogleDriveGrant grant)
+    {
+        // OpenList can read the broker without the mount gate. Check before publishing either secret.
+        mount.RequireMatchingGrant(grant);
+        GoogleDriveTokenBroker.SaveCredential(store, new GoogleDriveRelayCredential(
+            handleId, grant.Fingerprint, grant.DeviceId, grant.DevicePrivateKeyPkcs8Base64,
+            grant.RefreshToken, grant.Email));
+        broker.SeedAccessToken(handleId, grant.AccessToken, grant.ExpiresIn);
+    }
+
     internal async Task<bool> SignInAgainAsync(string volumeId, CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
@@ -107,13 +119,6 @@ public sealed partial class CloudVolumeManager
             var grant = await google.SignInAsync(cancellationToken).ConfigureAwait(false);
             if (grant is null) return false;
 
-            var broker = EnsureGoogleTokenBroker(google.RelayOrigin);
-            var handleId = mount.HandleId ?? Guid.NewGuid().ToString("N");
-            var previousCred = GoogleDriveTokenBroker.TryLoadCredential(_configStore, handleId);
-            var nextCred = new GoogleDriveRelayCredential(
-                handleId, grant.Fingerprint, grant.DeviceId, grant.DevicePrivateKeyPkcs8Base64,
-                grant.RefreshToken, grant.Email);
-
             // Leave other mounts usable during consent. Serialize the actual mutation with
             // removal and refuse to update a different mount after a delayed callback.
             await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -123,8 +128,10 @@ public sealed partial class CloudVolumeManager
                 if (current?.Root != mount.Root || current.Fingerprint != mount.Fingerprint)
                     throw new StorageException(StorageErrorCode.InvalidOperation, "挂载已变更，请检查后重试。");
 
-                GoogleDriveTokenBroker.SaveCredential(_configStore, nextCred);
-                broker.SeedAccessToken(handleId, grant.AccessToken, grant.ExpiresIn);
+                var broker = EnsureGoogleTokenBroker(google.RelayOrigin);
+                var handleId = current.HandleId ?? Guid.NewGuid().ToString("N");
+                var previousCred = GoogleDriveTokenBroker.TryLoadCredential(_configStore, handleId);
+                PublishReauthorizedGoogleDriveCredential(_configStore, broker, current, handleId, grant);
                 try
                 {
                     var result = await _gatewayService.GoogleDriveOperationAsync(

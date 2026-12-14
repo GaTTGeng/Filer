@@ -9,6 +9,13 @@ internal sealed class GoogleDriveBinding(long id, string root, string fingerprin
     internal string Root { get; } = root;
     internal string Fingerprint { get; } = fingerprint;
     internal string? HandleId { get; } = handleId;
+
+    internal void RequireMatchingGrant(GoogleDriveGrant grant)
+    {
+        if (!string.Equals(grant.Fingerprint, Fingerprint, StringComparison.Ordinal))
+            throw new StorageException(StorageErrorCode.PermissionDenied,
+                "请选择原来挂载的 Google 账号。若要使用其他账号，请新建挂载。");
+    }
 }
 
 public sealed partial class CloudWebDavGatewayService
@@ -92,9 +99,7 @@ public sealed partial class CloudWebDavGatewayService
         GoogleDriveBinding mount, bool probe, GoogleDriveGrant? grant, string? handleId, string? brokerRenewUrl,
         CancellationToken cancellationToken)
     {
-        if (grant is not null && grant.Fingerprint != mount.Fingerprint)
-            throw new StorageException(StorageErrorCode.PermissionDenied,
-                "请选择原来挂载的 Google 账号。若要使用其他账号，请新建挂载。");
+        if (grant is not null) mount.RequireMatchingGrant(grant);
 
         async Task<JsonObject> ReadAsync(CancellationToken ct)
         {
