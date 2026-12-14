@@ -67,7 +67,7 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Lists NFSv3 exports via mountd or NFSv4.1 pseudo-root directory candidates.
+    /// Lists NFSv3 exports via mountd or one level of the NFSv4.1 pseudo-filesystem.
     /// The temporary client session is always disposed when discovery completes or fails.
     /// </summary>
     public async Task<NfsDiscoverExportsResult> DiscoverExportsAsync(
@@ -77,13 +77,24 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(request);
 
+        var directory = StoragePath.Root;
+        if (request.PseudoPath is { } path)
+        {
+            if (NfsConfigValidator.ValidateProtocol(request.Protocol) != NfsConfigValidator.Protocol41)
+                throw new StorageException(StorageErrorCode.UnsupportedOperation, "仅 NFSv4.1 支持浏览伪根下的子目录。");
+            var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (!path.StartsWith('/') || path.Contains('\\') || segments.Any(name => name != name.Trim()))
+                throw new StorageException(StorageErrorCode.InvalidPath, "请填写从 / 开始的 NFSv4.1 伪根路径。");
+            directory = "/" + string.Join('/', segments);
+        }
+
         var probeConfig = NfsConfigValidator.NormalizeAndValidate(
             new NfsMountConfigDto
             {
                 Host = request.Host,
                 Port = request.Port,
                 PortmapPort = request.PortmapPort,
-                ExportPath = StoragePath.Root,
+                ExportPath = directory,
                 Protocol = request.Protocol,
                 Uid = request.Uid,
                 Gid = request.Gid,

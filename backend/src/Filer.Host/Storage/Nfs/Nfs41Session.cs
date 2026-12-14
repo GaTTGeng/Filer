@@ -21,10 +21,13 @@ internal sealed partial class Nfs41Session(NfsMountConfigDto config, TimeSpan ti
 
     public async Task<IReadOnlyList<NfsExport>> GetExportedDevicesAsync(CancellationToken ct = default)
     {
-        var root = await LookupAsync(null, "/", ct).ConfigureAwait(false);
-        var entries = await ReadDirectoryAsync(root, ct).ConfigureAwait(false);
+        // Discovery uses a temporary read-only session, not a mounted provider.
+        // Walk only the requested path; a server may deny READDIR on its ancestors.
+        var directory = await LookupAsync(null, config.ExportPath, ct).ConfigureAwait(false);
+        var entries = await ReadDirectoryAsync(directory, ct).ConfigureAwait(false);
+        var prefix = config.ExportPath == "/" ? "/" : config.ExportPath + "/";
         return entries.Where(e => e.Attr?.Type == NfsType.Dir && !e.Name.Contains('\\') && e.Name == e.Name.Trim())
-            .Select(e => new NfsExport("/" + e.Name, [])).ToArray();
+            .Select(e => new NfsExport(prefix + e.Name, [])).ToArray();
     }
 
     public async Task MountDeviceAsync(string exportPath, CancellationToken ct = default)

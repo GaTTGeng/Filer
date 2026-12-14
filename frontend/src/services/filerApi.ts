@@ -1331,6 +1331,16 @@ export class FilerApiService {
       request: NfsDiscoverExportsRequest
     ): Promise<NfsDiscoverExportsResult> => {
       if (this.isDemoMode) {
+        if (request.protocol === 'NFSv4.1 (实验)') {
+          const directory = request.pseudoPath ?? '/';
+          const paths = directory === '/' ? ['/srv', '/volume1']
+            : directory === '/srv' ? ['/srv/datasets']
+            : directory === '/volume1' ? ['/volume1/media'] : [];
+          return {
+            host: request.host, protocol: request.protocol,
+            exports: paths.map((path) => ({ path, groups: [] })),
+          };
+        }
         return {
           host: request.host,
           protocol: request.protocol ?? 'NFSv3 (TCP)',
