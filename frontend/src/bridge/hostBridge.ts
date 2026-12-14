@@ -611,8 +611,8 @@ export class HostBridgeClient {
         { volumeId },
         LONG_RUNNING_RPC_TIMEOUT_MS
       ),
-    setDrive: (volumeId: string, driveLetter: string, map: boolean): Promise<StorageVolume> =>
-      this.call<StorageVolume>(map ? 'nfs.mapDrive' : 'nfs.unmapDrive', { volumeId, driveLetter }, LONG_RUNNING_RPC_TIMEOUT_MS),
+    setDrive: (volumeId: string, driveLetter: string, map: boolean, allowWrite = false): Promise<StorageVolume> =>
+      this.call<StorageVolume>(map ? 'nfs.mapDrive' : 'nfs.unmapDrive', { volumeId, driveLetter, allowWrite: map && allowWrite }, LONG_RUNNING_RPC_TIMEOUT_MS),
     getVolumeStat: (volumeId: string): Promise<NfsVolumeStat> =>
       this.call<NfsVolumeStat>('nfs.getVolumeStat', { volumeId }),
     getAcl: (address: StorageAddress): Promise<NfsAcl> =>

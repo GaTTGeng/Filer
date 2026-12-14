@@ -626,7 +626,7 @@ public sealed class BridgeDispatcher : IDisposable
         Register("nfs.mapDrive", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<NfsDriveParams>(parameters, "nfs.mapDrive");
-            return await _nfsVolumeManager.SetDriveAsync(request.VolumeId, request.DriveLetter, true, ct).ConfigureAwait(false);
+            return await _nfsVolumeManager.SetDriveAsync(request.VolumeId, request.DriveLetter, true, ct, request.AllowWrite).ConfigureAwait(false);
         });
 
         Register("nfs.unmapDrive", async (parameters, ct) =>
@@ -1330,7 +1330,7 @@ public sealed class BridgeDispatcher : IDisposable
 
     private sealed record ListVolumesParams(StorageCategory? Category);
     private sealed record VolumeIdParams(string VolumeId);
-    private sealed record NfsDriveParams(string VolumeId, string DriveLetter);
+    private sealed record NfsDriveParams(string VolumeId, string DriveLetter, bool AllowWrite = false);
     private sealed record CloudSignInParams(string PresetId);
     private sealed record GoogleDriveStatusParams(string VolumeId, bool Probe);
     private sealed record CloudUnmountParams(string VolumeId, bool? RemoveSaved);

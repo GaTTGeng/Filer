@@ -333,6 +333,61 @@ public sealed class NfsV3IntegrationTests : IDisposable
     }
 
     [NfsIntegrationFact]
+    public async Task WritableDrive_SavesTruncatesAndReplacesOverNfsV3()
+    {
+        var registry = new StorageRegistry();
+        await using var manager = new NfsVolumeManager(registry);
+        var volume = await manager.MountAsync(new NfsMountRequest
+        {
+            DisplayName = "Writable drive fixture",
+            Config = CreateMountConfig(_primaryExport),
+        });
+        var fixture = $"/itest-drive-write-{Guid.NewGuid():N}";
+        await registry.CreateDirectoryAsync(StorageAddress.CreatePosix(volume.Id, fixture));
+        try
+        {
+            var provider = Assert.Single(manager.GetMountedProviders());
+            var drive = new WritableNfsDrive(provider, CancellationToken.None, () => { });
+            var original = $"{fixture}/Document.bin";
+            await provider.CreateFileAsync(original);
+            var temp = fixture.Replace('/', '\\') + @"\save.tmp";
+            var target = fixture.Replace('/', '\\') + @"\document.bin";
+            var edit = new NfsDriveTests.FileInfoStub();
+            const DokanNet.NtStatus ok = DokanNet.DokanResult.Success;
+            Assert.Equal(ok, drive.CreateFile(temp, DokanNet.FileAccess.GenericWrite | DokanNet.FileAccess.Delete,
+                FileShare.None, FileMode.CreateNew, 0, 0, edit));
+            var payload = CreateDeterministicBytes(96 * 1024);
+            try
+            {
+                Assert.Equal(ok, drive.WriteFile(temp, payload, out var count, 0, edit));
+                Assert.Equal(payload.Length, count);
+                Assert.Equal(ok, drive.SetEndOfFile(temp, payload.Length - 21, edit));
+                Assert.Equal(ok, drive.FlushFileBuffers(temp, edit));
+                Assert.Equal(ok, drive.MoveFile(temp, target, true, edit));
+            }
+            finally { drive.CloseFile(target, edit); }
+
+            await using (var stream = await provider.OpenReadAsync(original))
+            using (var actual = new MemoryStream())
+            {
+                await stream.CopyToAsync(actual);
+                Assert.Equal(payload[..^21], actual.ToArray());
+            }
+            var delete = new NfsDriveTests.FileInfoStub();
+            Assert.Equal(ok, drive.CreateFile(target, DokanNet.FileAccess.Delete, FileShare.None, FileMode.Open, 0, 0, delete));
+            delete.DeletePending = true;
+            Assert.Equal(ok, drive.DeleteFile(target, delete));
+            drive.Cleanup(target, delete);
+            drive.CloseFile(target, delete);
+            Assert.Empty((await provider.ListDirectoryAsync(fixture)).Entries);
+        }
+        finally
+        {
+            await SafeDeleteRemoteDirAsync(registry, volume.Id, fixture);
+        }
+    }
+
+    [NfsIntegrationFact]
     public async Task ReadOnlyDrive_EnumeratesAndReadsDisposablePayload_OverNfsV3()
     {
         var registry = new StorageRegistry();

@@ -73,7 +73,7 @@ public interface INfsClientFactory
 /// <summary>
 /// Default <see cref="INfsClientSession"/> backed by <see cref="NfsSharp.Client.NfsClient"/>.
 /// </summary>
-public sealed class NfsSharpClientSession : INfsClientSession
+public sealed class NfsSharpClientSession : INfsClientSession, INfsDriveWriter
 {
     private readonly NfsClient _client;
     private int _disposed;
@@ -84,6 +84,15 @@ public sealed class NfsSharpClientSession : INfsClientSession
     }
 
     public NfsClient InnerClient => _client;
+
+    Task<NfsAccessMode> INfsDriveWriter.AccessAsync(string path, NfsAccessMode desired, CancellationToken ct) =>
+        _client.AccessAsync(path, desired, ct);
+
+    Task<NfsWriteResult> INfsDriveWriter.WriteAsync(byte[] handle, ulong offset, ReadOnlyMemory<byte> data, CancellationToken ct) =>
+        _client.WriteAtWithResultAsync(handle, offset, data, ct);
+
+    Task<NfsCommitResult> INfsDriveWriter.CommitAsync(string path, ulong offset, uint count, CancellationToken ct) =>
+        _client.CommitWithResultAsync(path, offset, count, ct);
 
     public bool IsConnected => Volatile.Read(ref _disposed) == 0 && _client.IsConnected;
 

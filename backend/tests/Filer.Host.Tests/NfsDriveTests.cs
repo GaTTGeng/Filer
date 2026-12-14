@@ -10,7 +10,7 @@ using static DokanNet.DokanResult;
 
 namespace Filer.Host.Tests;
 
-public sealed class NfsDriveTests
+public sealed partial class NfsDriveTests
 {
     // Dokan's own mock constructs a WindowsIdentity; these callbacks need no native driver.
     internal sealed class FileInfoStub : IDokanFileInfo

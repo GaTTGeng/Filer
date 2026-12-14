@@ -4225,8 +4225,12 @@ export const App: React.FC = () => {
   const handleNfsDrive = useCallback(
     async (volume: StorageVolume, letter: string, map: boolean) => {
       try {
-        await filerApi.nfs.setDrive(volume.id, letter, map);
-        showToast(map ? `已只读映射到 ${letter}` : `已取消 ${letter} 映射，应用内仍可访问`);
+        if (map && volume.readOnly === false) {
+          await filerApi.nfs.setDrive(volume.id, letter, true, true);
+        } else {
+          await filerApi.nfs.setDrive(volume.id, letter, map);
+        }
+        showToast(map ? `已${volume.readOnly ? '只读' : '读写'}映射到 ${letter}` : `已取消 ${letter} 映射，应用内仍可访问`);
       } catch (err) {
         const detail = err instanceof Error ? err.message : '请检查驱动和盘符';
         showToast(`${map ? '映射失败，已保留应用内挂载' : '取消映射失败'}：${detail}`);
@@ -4285,7 +4289,10 @@ export const App: React.FC = () => {
           })
           .catch(() => {});
       }
-      if (driveLetter) {
+      if (driveLetter && config.readOnly !== mountedVol.readOnly) {
+        await syncAllVolumes(false);
+        showToast('挂载的读写权限已变化，未映射盘符，请在侧边栏重新确认。');
+      } else if (driveLetter) {
         await handleNfsDrive(mountedVol, driveLetter, true);
       } else {
         await syncAllVolumes(false);

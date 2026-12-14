@@ -9,15 +9,17 @@ namespace Filer.Host.Storage.Nfs;
 /// A read-only translation layer. Never forward a Windows path directly to the provider:
 /// walk the exported namespace and keep the exact POSIX spelling and opened file handle.
 /// </summary>
-internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, CancellationToken lifetime, Action stopped)
+internal class ReadOnlyNfsDrive(NfsStorageProvider provider, CancellationToken lifetime, Action stopped)
     : IDokanOperations
 {
+    protected NfsStorageProvider Provider => provider;
+    protected virtual bool Writable => false;
     internal const string FileSystemName = "FilerNFS";
-    private const Access ReadAccess = Access.ReadData | Access.ReadAttributes | Access.ReadExtendedAttributes |
+    protected const Access ReadAccess = Access.ReadData | Access.ReadAttributes | Access.ReadExtendedAttributes |
         Access.ReadPermissions | Access.Execute | Access.Synchronize | Access.GenericRead | Access.GenericExecute;
 
-    private const Access DataRead = Access.ReadData | Access.GenericRead;
-    private const Access Reader = DataRead | Access.Execute | Access.GenericExecute;
+    protected const Access DataRead = Access.ReadData | Access.GenericRead;
+    protected const Access Reader = DataRead | Access.Execute | Access.GenericExecute;
 
     private sealed class Handle(FileNodeDto node, Stream? stream, bool canRead, Action? release)
     {
@@ -95,7 +97,7 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         return !(stem.Length == 4 && stem[..3] is "COM" or "LPT" && "123456789¹²³".Contains(stem[3]));
     }
 
-    private IEnumerable<FileNodeDto> Children(string parent, CancellationToken ct)
+    protected IEnumerable<FileNodeDto> Children(string parent, CancellationToken ct)
     {
         var listing = provider.ListDirectoryAsync(parent, Listing, ct).GetAwaiter().GetResult();
         // Do not let the server's listing order choose a winner for ambiguous Windows names.
@@ -114,7 +116,31 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         }
     }
 
-    private FileNodeDto Resolve(string fileName, CancellationToken ct)
+    // Creation must distinguish a missing leaf from one hidden by the Windows projection.
+    // A filtered directory listing alone cannot safely make this distinction.
+    protected (string Path, FileNodeDto? Existing) ResolveLeaf(string fileName, CancellationToken ct)
+    {
+        var split = fileName.LastIndexOf('\\');
+        if (split < 0 || fileName.StartsWith(@"\\", StringComparison.Ordinal) || !fileName.StartsWith('\\') ||
+            !Representable(fileName[(split + 1)..]))
+            throw new StorageException(StorageErrorCode.InvalidPath, "无效的盘符路径。");
+        var name = fileName[(split + 1)..];
+        var parent = Resolve(split == 0 ? @"\" : fileName[..split], ct);
+        if (parent.Kind != FileKind.Folder)
+            throw new StorageException(StorageErrorCode.NotADirectory, "路径不是目录。");
+        var prefix = parent.Path == "/" ? "/" : parent.Path + "/";
+        var listing = provider.ListDirectoryAsync(parent.Path, Listing, ct).GetAwaiter().GetResult();
+        var matches = listing.Entries.Where(n => string.Equals(n.Name, name, StringComparison.OrdinalIgnoreCase))
+            .Take(2).ToArray();
+        if (matches.Length == 0) return (prefix + name, null);
+        var node = matches[0];
+        if (matches.Length != 1 || !node.IsRegularDriveEntry || !Representable(node.Name) ||
+            node.VolumeId != provider.VolumeId || node.ParentPath != parent.Path || node.Path != prefix + node.Name)
+            throw new StorageException(StorageErrorCode.PermissionDenied, "该项目无法安全映射到 Windows 盘符。");
+        return (prefix + name, node);
+    }
+
+    protected FileNodeDto Resolve(string fileName, CancellationToken ct)
     {
         if (fileName == @"\") return provider.GetNodeAsync("/", ct).GetAwaiter().GetResult();
         if (!fileName.StartsWith('\\')) throw new StorageException(StorageErrorCode.InvalidPath, "无效的盘符路径。");
@@ -134,12 +160,13 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         return node!;
     }
 
-    private static FileInformation Describe(FileNodeDto node) => new()
+    protected FileInformation Describe(FileNodeDto node) => new()
     {
         FileName = node.Path == "/" ? @"\" : node.Name,
-        Attributes = FileAttributes.ReadOnly |
+        Attributes = (Writable ? 0 : FileAttributes.ReadOnly) |
             (node.IsHidden == true ? FileAttributes.Hidden : 0) |
-            (node.Kind == FileKind.Folder ? FileAttributes.Directory : 0),
+            (node.Kind == FileKind.Folder ? FileAttributes.Directory :
+                Writable && node.IsHidden != true ? FileAttributes.Normal : 0),
         Length = node.SizeBytes,
         CreationTime = node.CreatedAt.UtcDateTime,
         LastWriteTime = node.ModifiedAt.UtcDateTime,
@@ -147,11 +174,13 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
     };
 
     // Dokan calls on native worker threads. Keep exceptions inside the callback boundary.
-    private NtStatus Run(Func<CancellationToken, NtStatus> operation)
+    protected NtStatus Run(Func<CancellationToken, NtStatus> operation)
     {
         try
         {
-            if (lifetime.IsCancellationRequested || !provider.Config.ReadOnly) return NotReady;
+            if (lifetime.IsCancellationRequested || provider.Config.ReadOnly == Writable ||
+                provider.Config.Protocol != NfsConfigValidator.DefaultProtocol ||
+                (Writable && provider.Config.DirectoryCache)) return NotReady;
             if (!provider.IsMounted || provider.ConnectionState != VolumeConnectionState.Connected)
             {
                 stopped();
@@ -161,13 +190,19 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
             timeout.CancelAfter(TimeSpan.FromSeconds(15));
             return operation(timeout.Token);
         }
-        catch (StorageException ex)
+        catch (OperationCanceledException) { return NotReady; }
+        catch (Exception error)
         {
+            var ex = StorageErrorMapper.FromException(error, provider.VolumeId,
+                context: StorageErrorContext.FromNfsConfig(provider.Config));
             if (ex.ErrorCode is StorageErrorCode.NetworkUnreachable or StorageErrorCode.NetworkTimeout or StorageErrorCode.VolumeNotMounted)
                 stopped();
             return ex.ErrorCode switch
             {
-                StorageErrorCode.PermissionDenied => AccessDenied,
+                StorageErrorCode.PermissionDenied or StorageErrorCode.ReadOnlyVolume => AccessDenied,
+                StorageErrorCode.AlreadyExists => FileExists,
+                StorageErrorCode.InsufficientSpace => DiskFull,
+                StorageErrorCode.DirectoryNotEmpty => DirectoryNotEmpty,
                 StorageErrorCode.VolumeNotMounted or StorageErrorCode.NetworkTimeout or
                     StorageErrorCode.NetworkUnreachable or StorageErrorCode.Cancelled => NotReady,
                 StorageErrorCode.InvalidPath => InvalidName,
@@ -176,11 +211,9 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
                 _ => Error,
             };
         }
-        catch (OperationCanceledException) { return NotReady; }
-        catch (Exception) { return Error; }
     }
 
-    public NtStatus CreateFile(string fileName, Access access, FileShare share, FileMode mode,
+    public virtual NtStatus CreateFile(string fileName, Access access, FileShare share, FileMode mode,
         FileOptions options, FileAttributes attributes, IDokanFileInfo info)
     {
         if (mode != FileMode.Open || (access & ~ReadAccess) != 0 ||
@@ -220,7 +253,7 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         });
     }
 
-    public NtStatus ReadFile(string fileName, byte[] buffer, out int bytesRead, long offset, IDokanFileInfo info)
+    public virtual NtStatus ReadFile(string fileName, byte[] buffer, out int bytesRead, long offset, IDokanFileInfo info)
     {
         int total = 0;
         var status = Run(ct =>
@@ -249,7 +282,7 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         return status;
     }
 
-    public NtStatus GetFileInformation(string fileName, out FileInformation fileInfo, IDokanFileInfo info)
+    public virtual NtStatus GetFileInformation(string fileName, out FileInformation fileInfo, IDokanFileInfo info)
     {
         FileInformation result = default;
         var status = Run(ct =>
@@ -261,7 +294,7 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         return status;
     }
 
-    public NtStatus FindFiles(string fileName, out IList<FileInformation> files, IDokanFileInfo info)
+    public virtual NtStatus FindFiles(string fileName, out IList<FileInformation> files, IDokanFileInfo info)
     {
         var result = new List<FileInformation>();
         var status = Run(ct =>
@@ -288,7 +321,8 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         out uint maxComponentLength, IDokanFileInfo info)
     {
         label = "Filer NFS";
-        features = FileSystemFeatures.ReadOnlyVolume | FileSystemFeatures.CasePreservedNames | FileSystemFeatures.UnicodeOnDisk;
+        features = FileSystemFeatures.CasePreservedNames | FileSystemFeatures.UnicodeOnDisk;
+        if (!Writable) features |= FileSystemFeatures.ReadOnlyVolume;
         fileSystem = FileSystemName;
         maxComponentLength = 255;
         return Success;
@@ -299,7 +333,7 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         var volume = provider.ToVolumeDtoSnapshot();
         total = volume.TotalBytes;
         free = Math.Max(0, total - volume.UsedBytes);
-        available = 0;
+        available = Writable ? free : 0;
         return Success;
     }
 
@@ -313,7 +347,7 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
 
     // Cleanup drops the share reservation; paging reads can still arrive until CloseFile.
     // Neither callback may act on DeletePending on a read-only mount.
-    public void Cleanup(string path, IDokanFileInfo info)
+    public virtual void Cleanup(string path, IDokanFileInfo info)
     {
         if (info.Context is Handle handle)
         {
@@ -321,7 +355,7 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         }
     }
 
-    public void CloseFile(string path, IDokanFileInfo info)
+    public virtual void CloseFile(string path, IDokanFileInfo info)
     {
         if (info.Context is Handle handle)
         {
@@ -330,20 +364,20 @@ internal sealed class ReadOnlyNfsDrive(NfsStorageProvider provider, Cancellation
         info.Context = null;
     }
 
-    public NtStatus FlushFileBuffers(string path, IDokanFileInfo info) => Success;
-    public NtStatus WriteFile(string path, byte[] buffer, out int written, long offset, IDokanFileInfo info)
+    public virtual NtStatus FlushFileBuffers(string path, IDokanFileInfo info) => Success;
+    public virtual NtStatus WriteFile(string path, byte[] buffer, out int written, long offset, IDokanFileInfo info)
     {
         written = 0;
         return AccessDenied;
     }
 
-    public NtStatus DeleteFile(string path, IDokanFileInfo info) => AccessDenied;
-    public NtStatus DeleteDirectory(string path, IDokanFileInfo info) => AccessDenied;
-    public NtStatus MoveFile(string path, string target, bool replace, IDokanFileInfo info) => AccessDenied;
-    public NtStatus SetAllocationSize(string path, long length, IDokanFileInfo info) => AccessDenied;
-    public NtStatus SetEndOfFile(string path, long length, IDokanFileInfo info) => AccessDenied;
+    public virtual NtStatus DeleteFile(string path, IDokanFileInfo info) => AccessDenied;
+    public virtual NtStatus DeleteDirectory(string path, IDokanFileInfo info) => AccessDenied;
+    public virtual NtStatus MoveFile(string path, string target, bool replace, IDokanFileInfo info) => AccessDenied;
+    public virtual NtStatus SetAllocationSize(string path, long length, IDokanFileInfo info) => AccessDenied;
+    public virtual NtStatus SetEndOfFile(string path, long length, IDokanFileInfo info) => AccessDenied;
     public NtStatus SetFileAttributes(string path, FileAttributes attributes, IDokanFileInfo info) => AccessDenied;
-    public NtStatus SetFileTime(string path, DateTime? created, DateTime? accessed, DateTime? written, IDokanFileInfo info) => AccessDenied;
+    public virtual NtStatus SetFileTime(string path, DateTime? created, DateTime? accessed, DateTime? written, IDokanFileInfo info) => AccessDenied;
     public NtStatus SetFileSecurity(string path, FileSystemSecurity security, AccessControlSections sections, IDokanFileInfo info) => AccessDenied;
     public NtStatus GetFileSecurity(string path, out FileSystemSecurity? security, AccessControlSections sections, IDokanFileInfo info)
     {

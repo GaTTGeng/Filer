@@ -479,8 +479,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           )}
         </div>
-        {onNfsDrive && isNfsConnected && vol.readOnly && vol.nfsConfig?.protocol === 'NFSv3 (TCP)' && (
-          <DriveControls volume={vol} onChange={onNfsDrive} />
+        {onNfsDrive && isNfsConnected && vol.nfsConfig?.protocol === 'NFSv3 (TCP)' &&
+          (vol.readOnly || vol.nfsConfig.directoryCache === false) && (
+          <DriveControls key={vol.readOnly ? "ro" : "rw"} volume={vol} onChange={onNfsDrive} />
         )}
       </div>
     );

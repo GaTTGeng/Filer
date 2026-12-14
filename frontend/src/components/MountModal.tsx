@@ -77,8 +77,14 @@ const MountForm: React.FC<MountModalProps> = ({
   const [directoryCache, setDirectoryCache] = useState(initial?.directoryCache ?? true);
   const [readOnly, setReadOnly] = useState(initial?.readOnly ?? false);
   const [driveLetter, setDriveLetter] = useState('');
-  const canMap = !editingNfs && filerApi.isDesktopHost && !filerApi.isDemoMode && readOnly && protocol === 'NFSv3 (TCP)';
-  useEffect(() => { if (!canMap) setDriveLetter(''); }, [canMap]);
+  const [allowWrite, setAllowWrite] = useState(false);
+  const offerDrive = !editingNfs && filerApi.isDesktopHost && !filerApi.isDemoMode && protocol === 'NFSv3 (TCP)';
+  const writableDrive = offerDrive && !readOnly && allowWrite;
+  const canMap = offerDrive && (readOnly || writableDrive);
+  useEffect(() => {
+    if (!offerDrive || readOnly) setAllowWrite(false);
+    setDriveLetter('');
+  }, [offerDrive, readOnly, allowWrite]);
 
   const discoveryId = useRef(0);
   const [discovering, setDiscovering] = useState(false);
@@ -387,7 +393,7 @@ const MountForm: React.FC<MountModalProps> = ({
         uid: Number(uid),
         gid: Number(gid),
         privilegedSourcePort: !isExperimentalV4 && privilegedSourcePort,
-        directoryCache: !isExperimentalV4 && directoryCache,
+        directoryCache: !isExperimentalV4 && !writableDrive && directoryCache,
         readOnly,
         authMode: initial?.authMode ?? 'AUTH_SYS',
       }, canMap && driveLetter ? driveLetter : undefined);
@@ -888,8 +894,8 @@ const MountForm: React.FC<MountModalProps> = ({
                 <label className="inline-flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
-                    disabled={isExperimentalV4}
-                    checked={!isExperimentalV4 && directoryCache}
+                    disabled={isExperimentalV4 || writableDrive}
+                    checked={!isExperimentalV4 && !writableDrive && directoryCache}
                     onChange={(e) => setDirectoryCache(e.target.checked)}
                     className="accent-[#007AFF] rounded"
                   />
@@ -915,10 +921,17 @@ const MountForm: React.FC<MountModalProps> = ({
                   <span>只读挂载</span>
                 </label>
               </div>
+              {offerDrive && !readOnly && (
+                <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
+                  <input type="checkbox" checked={allowWrite} disabled={mounting}
+                    onChange={(e) => setAllowWrite(e.target.checked)} className="accent-[#007AFF] rounded" />
+                  <span>允许读写盘符（实验性，关闭目录缓存）。映射后，当前会话的其他应用可修改或永久删除共享文件。</span>
+                </label>
+              )}
               {canMap && (
                 <div className="flex items-center gap-3 text-xs text-neutral-600 dark:text-neutral-300">
                   <DriveLetterSelect label="Windows 盘符" value={driveLetter} onChange={setDriveLetter} disabled={mounting} />
-                  <span>可选：只读盘符需另装 Dokany 2.x。映射后当前会话中的其他应用可读取该卷，退出后不保留。</span>
+                  <span>需另装 Dokany 2.x。{readOnly ? '当前会话的其他应用可读取该卷。' : '请仅使用独立测试共享。'}退出后不保留盘符。</span>
                 </div>
               )}
             </form>

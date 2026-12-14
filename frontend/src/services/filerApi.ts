@@ -1355,9 +1355,9 @@ export class FilerApiService {
       if (this.isDemoMode) return this.demo.unmountVolume(volumeId);
       return hostBridge.nfs.unmount(volumeId);
     },
-    setDrive: async (volumeId: string, driveLetter: string, map: boolean): Promise<StorageVolume> => {
+    setDrive: async (volumeId: string, driveLetter: string, map: boolean, allowWrite = false): Promise<StorageVolume> => {
       if (!this.isDesktopHost || this.isDemoMode) throw new Error('仅 Windows 桌面端支持映射盘符');
-      return hostBridge.nfs.setDrive(volumeId, driveLetter, map);
+      return hostBridge.nfs.setDrive(volumeId, driveLetter, map, allowWrite);
     },
     getVolumeStat: async (volumeId: string): Promise<NfsVolumeStat> => {
       if (this.isDemoMode) {

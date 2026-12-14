@@ -29,10 +29,11 @@ public sealed class DokanDriveHost : INfsDriveHost
             throw new StorageException(StorageErrorCode.UnsupportedOperation,
                 "请先在 Windows 中单独安装官方 Dokany 2.x 驱动。", provider.VolumeId);
 
-        if (letter is not ("W:" or "V:" or "U:" or "T:") || !provider.Config.ReadOnly ||
+        if (letter is not ("W:" or "V:" or "U:" or "T:") ||
+            (!provider.Config.ReadOnly && (provider.Config.DirectoryCache || provider.Session is not INfsDriveWriter)) ||
             provider.Config.Protocol != "NFSv3 (TCP)" || !provider.IsMounted ||
             provider.ConnectionState != VolumeConnectionState.Connected)
-            throw new StorageException(StorageErrorCode.InvalidOperation, "请检查盘符和只读 NFSv3 连接。", provider.VolumeId);
+            throw new StorageException(StorageErrorCode.InvalidOperation, "请检查盘符和 NFSv3 挂载配置。", provider.VolumeId);
 
         try
         {
@@ -45,10 +46,13 @@ public sealed class DokanDriveHost : INfsDriveHost
                 .ConfigureOptions(options =>
                 {
                     options.MountPoint = letter + @"\";
-                    options.Options = DokanOptions.CurrentSession | DokanOptions.WriteProtection;
+                    options.Options = DokanOptions.CurrentSession;
+                    if (provider.Config.ReadOnly) options.Options |= DokanOptions.WriteProtection;
                     options.TimeOut = TimeSpan.FromSeconds(30);
                 })
-                .Build(new ReadOnlyNfsDrive(provider, lifetime, stopped));
+                .Build(provider.Config.ReadOnly
+                    ? new ReadOnlyNfsDrive(provider, lifetime, stopped)
+                    : new WritableNfsDrive(provider, lifetime, stopped));
 
             // DokanInstance.Dispose closes its own handle, never an unrelated mount by letter.
             if (instance.IsFileSystemRunning()) return instance;

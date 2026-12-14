@@ -47,7 +47,7 @@ Google Drive occupies the first cloud picker slot. Existing Jianguoyun mounts an
 
 ### Planned Beyond v1.0
 
-- Full read/write support for NFS drive letters ([#19](https://github.com/GaTTGeng/Filer/issues/19)). The [experimental read-only adapter](docs/nfs-drive.md) requires a separate Dokany 2.x install and an explicit selection on a read-only NFSv3 mount. The drive is not restored on startup.
+- Full read/write support for NFS drive letters ([#19](https://github.com/GaTTGeng/Filer/issues/19)). The [experimental NFSv3 adapter](docs/nfs-drive.md) supports read-only mapping and opt-in writes on uncached test shares. Install Dokany 2.x separately. Mappings are session-only; Windows editor validation is pending.
 - Full NFSv4.1 mounting semantics
 - Direct cloud & object storage providers (OneDrive / S3 / WebDAV)
 
