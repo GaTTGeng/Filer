@@ -290,6 +290,7 @@ public sealed class BridgeDispatcher : IDisposable
                     "app.credentials.dpapi",
                     "app.updater",
                     "diagnostics.logging",
+                    "diagnostics.submitFeedback",
                 ]);
 
             return Task.FromResult<object?>(result);
@@ -1045,6 +1046,8 @@ public sealed class BridgeDispatcher : IDisposable
 
     private void RegisterDiagnosticsHandlers()
     {
+        FeedbackSubmission.Register(this);
+
         Register("diagnostics.getLogInfo", (_, _) =>
             Task.FromResult<object?>(_logHost.GetDiagnostics()));
 

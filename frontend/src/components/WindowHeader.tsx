@@ -1204,7 +1204,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                         <div className="min-w-0 flex-1">
                           <div>意见反馈</div>
                           <div className="text-[10.5px] text-neutral-400 dark:text-neutral-500 truncate">
-                            填写反馈与附件，自动附带近 3 天日志
+                            填写反馈与附件，可选附带诊断日志摘要
                           </div>
                         </div>
                       </button>
