@@ -35,10 +35,10 @@ jobs:
       - name: Frontend install, lint, test, and build
         working-directory: frontend
         run: |
-          npm ci
-          npm run lint
-          npm test
-          npm run build
+          npm --prefix . ci
+          npm --prefix . run lint
+          npm --prefix . test
+          npm --prefix . run build
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
