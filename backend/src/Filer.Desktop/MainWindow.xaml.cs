@@ -310,7 +310,7 @@ public partial class MainWindow : Window
                         _frontendTarget.DistDirectory ?? "<null>");
                     RenderStartupError(
                         "未找到前端打包产物（dist/index.html）",
-                        "请先在仓库根目录执行 <code>npm run build</code>，或使用 <code>--dev</code> 启动参数连接 Vite 开发服务器。");
+                        "请先进入 <code>frontend/</code> 目录，执行 <code>npm run build</code>，或使用 <code>--dev</code> 启动参数连接 Vite 开发服务器。");
                     return;
                 }
 
@@ -448,7 +448,7 @@ public partial class MainWindow : Window
             var encodedUrl = WebUtility.HtmlEncode(_frontendTarget.EntryUri.ToString());
             RenderStartupError(
                 "无法连接到 Vite 开发服务器",
-                $"当前目标地址：<code>{encodedUrl}</code>（错误状态：{e.WebErrorStatus}）。<br/>请先在仓库根目录运行 <code>npm run dev</code>，然后点击下方重试按钮。");
+                $"当前目标地址：<code>{encodedUrl}</code>（错误状态：{e.WebErrorStatus}）。<br/>请先进入 <code>frontend/</code> 目录，运行 <code>npm run dev</code>，然后点击下方重试按钮。");
         }
     }
 
