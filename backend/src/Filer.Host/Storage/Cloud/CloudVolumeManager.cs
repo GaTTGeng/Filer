@@ -213,8 +213,20 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             {
                 _logger.LogWarning("Could not mount authorized drive {PresetId}: {ErrorType}.", preset.Id, ex.GetType().Name);
             }
-            throw new StorageException(StorageErrorCode.IoError, $"无法挂载{preset.Name}，请检查网络和账号授权后重试。");
+            throw CreateManagedMountError(preset.Name, googleDrive && id > 0, ex);
         }
+    }
+
+    internal static StorageException CreateManagedMountError(string presetName, bool verifyingGoogleDirectory, Exception error)
+    {
+        if (verifyingGoogleDirectory && error is StorageException
+            { ErrorCode: StorageErrorCode.NetworkTimeout or StorageErrorCode.NetworkUnreachable } connectivity)
+        {
+            return new StorageException(connectivity.ErrorCode,
+                "Google Drive 已授权，但内置网关未能读取目录。请先确认当前网络或系统代理可访问 Google Drive API，然后重试挂载。");
+        }
+
+        return new StorageException(StorageErrorCode.IoError, $"无法挂载{presetName}，请检查网络和账号授权后重试。");
     }
 
     private static string SafeGoogleFailureType(Exception ex) =>
