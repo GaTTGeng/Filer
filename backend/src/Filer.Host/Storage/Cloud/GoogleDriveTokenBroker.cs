@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -41,11 +40,8 @@ internal sealed class GoogleDriveTokenBroker : IDisposable
     private readonly string _secretPath;
     private readonly string _authority;
     private readonly CancellationTokenSource _cts = new();
-    private readonly ConcurrentDictionary<string, CachedAccessToken> _cache = new(StringComparer.Ordinal);
     private readonly Task _acceptLoop;
     private bool _disposed;
-
-    private sealed record CachedAccessToken(string AccessToken, DateTimeOffset ExpiresAtUtc);
 
     internal GoogleDriveTokenBroker(AppConfigStore configStore, string relayOrigin, HttpClient? httpClient = null)
     {
@@ -94,15 +90,6 @@ internal sealed class GoogleDriveTokenBroker : IDisposable
         var key = CredentialKey(handleId);
         if (store.HasCredential(key)) store.DeleteCredential(key);
     }
-
-    internal void SeedAccessToken(string handleId, string accessToken, int expiresInSeconds)
-    {
-        if (string.IsNullOrWhiteSpace(handleId) || string.IsNullOrWhiteSpace(accessToken)) return;
-        var ttl = Math.Max(30, expiresInSeconds - 60);
-        _cache[handleId] = new CachedAccessToken(accessToken, DateTimeOffset.UtcNow.AddSeconds(ttl));
-    }
-
-    internal void InvalidateCache(string handleId) => _cache.TryRemove(handleId, out _);
 
     internal static (string Timestamp, string SignatureBase64) SignRefreshRequest(
         string privateKeyPkcs8Base64, string bodyText, long? unixSecondsOverride = null)
@@ -209,11 +196,8 @@ internal sealed class GoogleDriveTokenBroker : IDisposable
 
     private async Task<string> ResolveTokenJsonAsync(string handleId, string rawHandle, CancellationToken ct)
     {
-        if (_cache.TryGetValue(handleId, out var cached) && cached.ExpiresAtUtc > DateTimeOffset.UtcNow)
-        {
-            return JsonSerializer.Serialize(new { access_token = cached.AccessToken, refresh_token = rawHandle });
-        }
-
+        // OpenList calls this renewal endpoint when Drive rejects its current access token.
+        // Returning a cached token could return the exact rejected token again.
         var cred = TryLoadCredential(_configStore, handleId);
         if (cred is null || string.IsNullOrWhiteSpace(cred.RefreshToken) ||
             string.IsNullOrWhiteSpace(cred.DeviceId) || string.IsNullOrWhiteSpace(cred.DevicePrivateKeyPkcs8Base64))
@@ -242,15 +226,13 @@ internal sealed class GoogleDriveTokenBroker : IDisposable
                 root.TryGetProperty("access_token", out var atProp) &&
                 atProp.GetString() is { Length: > 0 } accessToken)
             {
-                var expiresIn = root.TryGetProperty("expires_in", out var expProp) && expProp.TryGetInt32(out var secs)
-                    ? secs : 3600;
-                SeedAccessToken(handleId, accessToken, expiresIn);
+                if (TryLoadCredential(_configStore, handleId) != cred)
+                    return """{"text":"invalid_grant"}""";
                 return JsonSerializer.Serialize(new { access_token = accessToken, refresh_token = rawHandle });
             }
 
             if (res.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             {
-                InvalidateCache(handleId);
                 return """{"text":"invalid_grant"}""";
             }
 

@@ -115,29 +115,33 @@ public sealed class GoogleDriveAuthorizationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Reauthorization_UpdatesCredentialAndBrokerOnlyForTheMountedAccount(bool matchingAccount)
+    public async Task Reauthorization_UpdatesCredentialOnlyForTheMountedAccount(bool matchingAccount)
     {
         var store = AppConfigStore.CreateInMemory();
         var mount = new GoogleDriveBinding(47, "/filer-test", "original-account", "existing-handle");
         const string handle = "existing-handle";
+        using var device = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var key = Convert.ToBase64String(device.ExportPkcs8PrivateKey());
         var original = new GoogleDriveRelayCredential(
-            handle, mount.Fingerprint, "device", "fixture-key", "old-refresh", "original@example.test");
+            handle, mount.Fingerprint, "device", key, "old-refresh", "original@example.test");
         GoogleDriveTokenBroker.SaveCredential(store, original);
-        using var broker = new GoogleDriveTokenBroker(store, RelayOrigin);
-        broker.SeedAccessToken(handle, "old-access", 3600);
+        var relay = new FakeRefreshHandler(device.ExportSubjectPublicKeyInfo(), "device",
+            matchingAccount ? RefreshFixture : "old-refresh");
+        using var relayClient = new HttpClient(relay);
+        using var broker = new GoogleDriveTokenBroker(store, RelayOrigin, relayClient);
         var grant = new GoogleDriveGrant(
             matchingAccount ? mount.Fingerprint : "different-account",
-            RefreshFixture, AccessFixture, 3600, "login@example.test", "device", "fixture-key");
+            RefreshFixture, AccessFixture, 3600, "login@example.test", "device", key);
 
         if (matchingAccount)
         {
-            CloudVolumeManager.PublishReauthorizedGoogleDriveCredential(store, broker, mount, handle, grant);
+            CloudVolumeManager.PublishReauthorizedGoogleDriveCredential(store, mount, handle, grant);
             Assert.Equal(RefreshFixture, GoogleDriveTokenBroker.TryLoadCredential(store, handle)?.RefreshToken);
         }
         else
         {
             var error = Assert.Throws<StorageException>(() =>
-                CloudVolumeManager.PublishReauthorizedGoogleDriveCredential(store, broker, mount, handle, grant));
+                CloudVolumeManager.PublishReauthorizedGoogleDriveCredential(store, mount, handle, grant));
             Assert.Equal(StorageErrorCode.PermissionDenied, error.ErrorCode);
             Assert.Equal(original, GoogleDriveTokenBroker.TryLoadCredential(store, handle));
         }
@@ -145,8 +149,8 @@ public sealed class GoogleDriveAuthorizationTests
         using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
         using var json = JsonDocument.Parse(await client.GetStringAsync(
             $"{broker.RenewUrl}?refresh_ui=filer-gd:{handle}"));
-        Assert.Equal(matchingAccount ? AccessFixture : "old-access",
-            json.RootElement.GetProperty("access_token").GetString());
+        Assert.Equal("fresh_at_1", json.RootElement.GetProperty("access_token").GetString());
+        Assert.Equal(1, relay.Calls);
     }
 
     [Fact]
@@ -179,16 +183,16 @@ public sealed class GoogleDriveAuthorizationTests
         Assert.Equal("filer-gd:hdl001", okDoc.RootElement.GetProperty("refresh_token").GetString());
         Assert.Equal(1, refreshHandler.Calls);
 
-        // Cached in memory -> second request doesn't hit relay
-        var cachedRes = await localClient.GetStringAsync($"{broker.RenewUrl}?refresh_ui=filer-gd:hdl001");
-        Assert.Contains("fresh_at_1", cachedRes);
-        Assert.Equal(1, refreshHandler.Calls);
+        // Each renewal asks the relay, even when the previous access token has not expired.
+        var second = await localClient.GetStringAsync($"{broker.RenewUrl}?refresh_ui=filer-gd:hdl001");
+        Assert.Contains("fresh_at_2", second);
+        Assert.Equal(2, refreshHandler.Calls);
 
-        // Revoked upstream -> returns OpenList invalid_grant error text
-        broker.InvalidateCache("hdl001");
+        // Revocation surfaces immediately without manual cache invalidation.
         refreshHandler.Revoked = true;
         var revJson = await localClient.GetStringAsync($"{broker.RenewUrl}?refresh_ui=filer-gd:hdl001");
         Assert.Contains("invalid_grant", revJson);
+        Assert.Equal(3, refreshHandler.Calls);
     }
 
     private sealed class FakeRelayHandler(string scenario) : HttpMessageHandler
@@ -269,7 +273,7 @@ public sealed class GoogleDriveAuthorizationTests
             new(status) { Content = new StringContent(JsonSerializer.Serialize(value), Encoding.UTF8, "application/json") };
     }
 
-    private sealed class FakeRefreshHandler(byte[] expectedPubSpki, string expectedDeviceId) : HttpMessageHandler
+    private sealed class FakeRefreshHandler(byte[] expectedPubSpki, string expectedDeviceId, string expectedToken = RefreshFixture) : HttpMessageHandler
     {
         public int Calls { get; private set; }
         public bool Revoked { get; set; }
@@ -284,6 +288,8 @@ public sealed class GoogleDriveAuthorizationTests
             Assert.Equal(expectedDeviceId, deviceId);
 
             var body = await request.Content!.ReadAsStringAsync(ct);
+            using var requestJson = JsonDocument.Parse(body);
+            Assert.Equal(expectedToken, requestJson.RootElement.GetProperty("refreshToken").GetString());
             var bodyHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
             var msg = Encoding.UTF8.GetBytes($"{ts}\nPOST\n/oauth/google/refresh\n{bodyHash}");
             using var verifier = ECDsa.Create();

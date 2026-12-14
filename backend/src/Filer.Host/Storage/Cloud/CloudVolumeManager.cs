@@ -128,7 +128,6 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                     GoogleDriveTokenBroker.SaveCredential(_configStore, new GoogleDriveRelayCredential(
                         googleHandleId, grant.Fingerprint, grant.DeviceId, grant.DevicePrivateKeyPkcs8Base64,
                         grant.RefreshToken, grant.Email));
-                    broker.SeedAccessToken(googleHandleId, grant.AccessToken, grant.ExpiresIn);
                     addition = GoogleDriveGrant.BuildGatewayAddition(googleHandleId, broker.RenewUrl);
                     fingerprint = grant.Fingerprint;
                 }
@@ -190,7 +189,6 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             }
             else if (googleHandleId is not null)
             {
-                _googleTokenBroker?.InvalidateCache(googleHandleId);
                 GoogleDriveTokenBroker.DeleteCredential(_configStore, googleHandleId);
             }
             if (cancellationToken.IsCancellationRequested)
