@@ -618,6 +618,58 @@ public sealed partial class AppUpdateService : IDisposable
         };
     }
 
+    internal async Task RevealDownloadedUpdateAsync(
+        string? expectedVersion, Action<string> reveal, CancellationToken cancellationToken)
+    {
+        using var operation = BeginOperation(cancellationToken, out var channel);
+        var ct = operation.Token;
+        if (_environment.DetectInstallation().InstallKind != UpdateInstallKinds.Installed ||
+            !SemanticVersion.TryParse(expectedVersion, out var requested))
+        {
+            throw new InvalidOperationException("没有可以显示的安装包，请先下载更新。");
+        }
+
+        var version = requested.ToString();
+        string path;
+        string sha;
+        lock (_stateGate)
+        {
+            RequireCurrentChannel(channel);
+            if (_lastCheck is not { UpdateAvailable: true } check || check.Release?.Version != version ||
+                _verifiedInstallerVersion != version || _verifiedInstallerPath is not { } cached ||
+                _verifiedInstallerSha256 is not { } verified || !File.Exists(cached))
+            {
+                throw new InvalidOperationException("没有可以显示的安装包，请先下载更新。");
+            }
+
+            path = cached;
+            sha = verified;
+        }
+
+        using var package = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var actual = Convert.ToHexString(await SHA256.HashDataAsync(package, ct).ConfigureAwait(false));
+        if (!string.Equals(actual, sha, StringComparison.OrdinalIgnoreCase))
+        {
+            InvalidateCachedInstallerState(channel, version, "安装包已改变，请重新下载。");
+            throw new InvalidOperationException("安装包已改变，请重新下载。");
+        }
+
+        lock (_stateGate)
+        {
+            RequireCurrentChannel(channel);
+            ct.ThrowIfCancellationRequested();
+            if (_lastCheck is not { UpdateAvailable: true } check || check.Release?.Version != version ||
+                _verifiedInstallerPath != path || _verifiedInstallerVersion != version ||
+                _verifiedInstallerSha256 != sha)
+            {
+                throw new InvalidOperationException("此更新已经失效，请重新检查更新。");
+            }
+
+            // Reveal only. The renderer cannot supply a path or invoke an elevated installer.
+            reveal(path);
+        }
+    }
+
     public string OpenReleasePage(string? url = null)
     {
         var target = string.IsNullOrWhiteSpace(url)
@@ -786,7 +838,7 @@ public sealed partial class AppUpdateService : IDisposable
                             links.Any(value => value.Contains("rel=\"next\"", StringComparison.Ordinal)),
                     };
                 }
-                return SelectPreview(json.RootElement, reqUri);
+                return SelectPreview(json.RootElement, reqUri, currentVersion);
             }
 
             var releaseDto = await JsonSerializer

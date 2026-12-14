@@ -79,14 +79,15 @@ public sealed partial class AppUpdateService
         return stable[..^suffix.Length] + "/preview" + suffix;
     }
 
-    private static EndpointProbeResult SelectPreview(JsonElement json, Uri endpoint)
+    private static EndpointProbeResult SelectPreview(JsonElement json, Uri endpoint, SemanticVersion current)
     {
         var releases = json.ValueKind == JsonValueKind.Array
             ? json.Deserialize<GitHubReleaseDto[]>(GitHubJsonOptions) ?? []
             : [json.Deserialize<GitHubReleaseDto>(GitHubJsonOptions)!];
 
         var latest = releases
-            .Where(dto => dto is not null && IsBoundPreview(dto, endpoint))
+            .Where(dto => dto is not null && IsBoundPreview(dto, endpoint) &&
+                SemanticVersion.TryParse(dto.TagName, out var candidate) && CanUsePreview(current, candidate))
             .OrderByDescending(dto => dto.PublishedAt)
             .ThenByDescending(dto => dto.Id)
             .FirstOrDefault();
@@ -97,6 +98,14 @@ public sealed partial class AppUpdateService
         }
 
         return EndpointProbeResult.Succeeded(BuildReleaseInfo(latest, version), version);
+    }
+
+    private static bool CanUsePreview(SemanticVersion current, SemanticVersion candidate)
+    {
+        var currentBase = new SemanticVersion(current.Major, current.Minor, current.Patch);
+        var candidateBase = new SemanticVersion(candidate.Major, candidate.Minor, candidate.Patch);
+        // A preview of an already installed stable version does not replace that stable version.
+        return current.IsPrerelease ? candidateBase >= currentBase : candidateBase > currentBase;
     }
 
     private static bool IsBoundPreview(GitHubReleaseDto dto, Uri endpoint)

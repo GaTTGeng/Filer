@@ -46,6 +46,7 @@ import { PathStatusBar } from './components/PathStatusBar';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ConflictDialog } from './components/ConflictDialog';
 import { UpdateModal } from './components/UpdateModal';
+import { canRestartUpdate, withVerifiedDownload } from './utils/updates';
 import { FeedbackModal } from './components/FeedbackModal';
 import {
   BridgeRpcError,
@@ -3867,18 +3868,13 @@ export const App: React.FC = () => {
         throw new Error('更新源返回了不属于当前通道的版本，已停止安装。');
       }
       if (automaticRestart || result.restartInterrupted) setUpdateModalOpen(true);
-      if (result.installKind !== 'installed' || result.installScope !== 'user' ||
-          result.manualUpdateReason || result.restartInterrupted) return;
+      if (result.installKind !== 'installed' || result.restartInterrupted) return;
 
       const downloaded = await filerApi.updates.download(version);
       if (generation !== updateGeneration.current) return;
-      if (downloaded.version !== version || !downloaded.verified) {
-        throw new Error('更新安装包校验失败，请重试。');
-      }
-      setUpdateCheckResult({
-        ...result, downloadedFilePath: downloaded.filePath, manualUpdateReason: downloaded.manualUpdateReason,
-      });
-      if (downloaded.manualUpdateReason || !automaticRestart) {
+      const prepared = withVerifiedDownload(result, downloaded);
+      setUpdateCheckResult(prepared);
+      if (!automaticRestart || !canRestartUpdate(prepared)) {
         setUpdateModalOpen(true);
         return;
       }
@@ -3980,10 +3976,11 @@ export const App: React.FC = () => {
     setUpdateActionError(null);
     try {
       const downloaded = await filerApi.updates.download(version);
-      if (generation === updateGeneration.current && downloaded.verified && downloaded.version === version) {
-        setUpdateCheckResult(prev => prev?.release?.version === version
-          ? { ...prev, downloadedFilePath: downloaded.filePath, manualUpdateReason: downloaded.manualUpdateReason } : prev);
-      }
+      if (generation !== updateGeneration.current) return;
+      const prepared = withVerifiedDownload(updateCheckResult, downloaded);
+      setUpdateCheckResult(prev => prev?.release?.version === version
+        ? { ...prev, downloadedFilePath: prepared.downloadedFilePath,
+            manualUpdateReason: prepared.manualUpdateReason || prev.manualUpdateReason } : prev);
     } catch (err: unknown) {
       if (generation === updateGeneration.current && !isAbortError(err)) {
         setUpdateActionError(err instanceof Error ? err.message : '下载或校验更新安装包失败。');
@@ -4001,9 +3998,29 @@ export const App: React.FC = () => {
     void filerApi.updates.cancelDownload().catch(() => showToast('未能取消本次更新，请重试。'));
   }, [showToast]);
 
+  const handleRevealUpdate = useCallback(async () => {
+    const version = updateCheckResult?.release?.version;
+    if (!version || !updateCheckResult.downloadedFilePath || updateBusy.current) return;
+    const generation = updateGeneration.current;
+    updateBusy.current = true;
+    setUpdateActionError(null);
+    try {
+      const result = await filerApi.updates.reveal(version);
+      if (!result.revealed) throw new Error('未能在资源管理器中显示安装包，请重试。');
+    } catch (err: unknown) {
+      if (generation === updateGeneration.current && !isAbortError(err)) {
+        setUpdateProgress(null);
+        setUpdateCheckResult(prev => prev ? { ...prev, downloadedFilePath: null } : prev);
+        setUpdateActionError(err instanceof Error ? err.message : '无法显示更新安装包，请重新下载。');
+      }
+    } finally {
+      if (generation === updateGeneration.current) updateBusy.current = false;
+    }
+  }, [updateCheckResult]);
+
   const handleInstallUpdate = useCallback(async () => {
     const version = updateCheckResult?.release?.version;
-    if (!version || updateBusy.current) return;
+    if (!version || updateBusy.current || !canRestartUpdate(updateCheckResult)) return;
     const generation = updateGeneration.current;
     updateBusy.current = true;
     setUpdateActionError(null);
@@ -4989,6 +5006,7 @@ export const App: React.FC = () => {
         onDownload={handleDownloadUpdate}
         onCancelDownload={handleCancelUpdateDownload}
         onInstall={handleInstallUpdate}
+        onReveal={handleRevealUpdate}
         onOpenReleasePage={handleOpenReleasePage}
         onSkipVersion={handleSkipUpdateVersion}
       />

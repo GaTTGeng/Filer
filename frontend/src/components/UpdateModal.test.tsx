@@ -30,6 +30,7 @@ function renderNotes(releaseNotes: string) {
       onDownload={vi.fn()}
       onCancelDownload={vi.fn()}
       onInstall={vi.fn()}
+      onReveal={vi.fn()}
       onOpenReleasePage={onOpenReleasePage}
       onSkipVersion={vi.fn()}
     />

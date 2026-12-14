@@ -74,7 +74,7 @@ Visit the [GitHub Releases](https://github.com/GaTTGeng/Filer/releases) page and
    Get-FileHash .\Filer-1.0.0-win-x64-setup.exe -Algorithm SHA256
    ```
 
-**Restart to update:** Supported per-user installations prepare and verify updates in the background. Click **重启更新** for a stable release. Preview channel changes restart automatically after transfers finish. Install a compatible base manually once on older versions. Machine-wide, elevated and portable runs use the manual update path. If startup fails, run `Filer.Desktop.exe --recovery` from the installation root to open the base version.
+**Restart to update:** Supported per-user installations prepare and verify updates in the background. Click **重启更新** for a stable release. Preview channel changes restart automatically after transfers finish. Install a compatible base manually once on older versions. Machine-wide and other manual-only installed versions can download and verify an installer in Filer, then reveal it in Explorer for manual installation. Portable versions use the release ZIP. If startup fails, run `Filer.Desktop.exe --recovery` from the installation root to open the base version.
 
 ---
 
