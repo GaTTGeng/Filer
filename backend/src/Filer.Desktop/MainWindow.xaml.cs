@@ -133,7 +133,9 @@ public partial class MainWindow : Window
 
         ApplyWindowThemeBrushes(snapshot.Ui.DarkMode);
 
-        if (!snapshot.Ui.RememberWindowBounds || snapshot.WindowBounds is not { } bounds)
+        // A hidden trial must not schedule maximization after App places it off-screen.
+        if (_backgroundUpdateTrial || !snapshot.Ui.RememberWindowBounds ||
+            snapshot.WindowBounds is not { } bounds)
         {
             return;
         }
