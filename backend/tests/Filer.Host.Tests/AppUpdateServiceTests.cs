@@ -1079,6 +1079,43 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.Equal(2, pages.Count);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OrdinaryStableMachineUpdateLooksForTheExactSignedTag(bool authorizedAssetExists)
+    {
+        var endpoint = AppUpdateService.DefaultGitHubLatestReleaseUrl;
+        const string tag = "v1.4.2";
+        var calls = new List<string>();
+        using var client = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            calls.Add(path);
+            if (path.EndsWith("/tags/" + tag, StringComparison.Ordinal))
+                return authorizedAssetExists
+                    ? JsonReply(JsonNode.Parse(BuildReleaseJson(tag, "https://github.com/GaTTGeng/Filer", 400, 100))!)
+                    : new HttpResponseMessage(HttpStatusCode.NotFound);
+            return JsonReply(JsonNode.Parse(BuildReleaseJson("v1.4.3", "https://github.com/GaTTGeng/Filer", 400, 100))!);
+        }));
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), httpClient: client,
+            latestReleaseUrl: endpoint);
+
+        var result = await service.ProbeMachineReleaseAsync(endpoint, "1.4.2", new SemanticVersion(1, 4, 1),
+            CancellationToken.None);
+        Assert.EndsWith("/releases/tags/" + tag, calls[0]);
+        if (authorizedAssetExists)
+        {
+            Assert.Equal("1.4.2", result.Release?.Version);
+            Assert.Single(calls);
+        }
+        else
+        {
+            Assert.Null(result.Release);
+            Assert.Equal(2, calls.Count);
+            Assert.EndsWith("/releases/latest", calls[1]);
+        }
+    }
+
     [Fact]
     public async Task BusyTransferGateCanBeCancelledAndRetriedBeforeVerifiedHandoff()
     {

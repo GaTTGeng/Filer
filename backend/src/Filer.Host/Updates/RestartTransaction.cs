@@ -45,12 +45,20 @@ public sealed class RestartTransaction : IDisposable
         else Run(Stage, Launch);
     }
 
-    private void RunMachine(string version)
+    private void RunMachine(string version) => RunMachine(version,
+        () => new MachineUpdateClient().CallAsync(new("prepare", version), _package).GetAwaiter().GetResult(),
+        LaunchMachineTrial, start =>
+        {
+            using var recovery = Start(start);
+            return recovery is not null;
+        });
+
+    internal void RunMachine(string version, Func<MachineUpdateReply> prepare,
+        Func<ProcessStartInfo, RestartLayout.Slot, bool> launch, Func<ProcessStartInfo, bool> recover)
     {
         try
         {
-            var response = new MachineUpdateClient().CallAsync(new("prepare", version), _package)
-                .GetAwaiter().GetResult();
+            var response = prepare();
             var slot = _layout.PendingSlot;
             if (response.Result != "staged" || slot is null || response.Slot != slot.Id ||
                 response.Version != version || slot.Version != version || _layout.Resolve(slot) is not { } executable)
@@ -62,23 +70,24 @@ public sealed class RestartTransaction : IDisposable
             start.Environment.Remove("FILER_DIST_DIR");
             start.Environment[RestartLayout.TrialVariable] = slot.Id;
             start.ArgumentList.Add("--prod");
-            using var trial = Start(start) ?? throw new IOException("未能启动新的 Filer。");
-            while (_layout.IsPending(slot))
-            {
-                if (trial.WaitForExit(200))
-                {
-                    if (_layout.IsPending(slot)) throw new IOException("新版本未确认就绪，保留原版本。");
-                    break;
-                }
-            }
+            if (!launch(start, slot)) throw new IOException("新版本未确认就绪，保留原版本。");
         }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or TimeoutException or
-            UnauthorizedAccessException or InvalidOperationException)
+        catch (Exception ex) when (ex is InvalidDataException or IOException or OperationCanceledException or TimeoutException or
+            UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
         {
             // Active never changes until a healthy candidate confirms this exact slot.
-            using var recovery = Start(StartInfo(_layout.Bootstrap));
-            if (recovery is null) throw new InvalidOperationException("更新未完成，请从原快捷方式打开 Filer。", ex);
+            if (!recover(StartInfo(_layout.Bootstrap)))
+                throw new InvalidOperationException("更新未完成，请从原快捷方式打开 Filer。", ex);
         }
+    }
+
+    private bool LaunchMachineTrial(ProcessStartInfo start, RestartLayout.Slot slot)
+    {
+        using var trial = Start(start);
+        if (trial is null) return false;
+        while (_layout.IsPending(slot))
+            if (trial.WaitForExit(200)) return !_layout.IsPending(slot);
+        return true;
     }
 
     // A false step result is only returned after its process has exited or was never started.

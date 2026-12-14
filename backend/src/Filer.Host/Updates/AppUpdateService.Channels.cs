@@ -212,7 +212,9 @@ public sealed partial class AppUpdateService
         var probes = await Task.WhenAll(_latestReleaseUrls.Select(async stable =>
         {
             var probe = preview
-                ? await ProbeEndpointReleaseAsync(PreviewEndpoint(stable), current, ct, preview: true).ConfigureAwait(false)
+                ? machineCandidate is null
+                    ? await ProbeEndpointReleaseAsync(PreviewEndpoint(stable), current, ct, preview: true).ConfigureAwait(false)
+                    : await ProbeMachineReleaseAsync(stable, machineCandidate, current, ct).ConfigureAwait(false)
                 : await ProbeStableReturnAsync(stable, preferences.StableReturnAfterUtc!.Value, current, ct,
                     authorizedVersion: machineCandidate).ConfigureAwait(false);
             return (stable, probe);

@@ -178,8 +178,10 @@ public sealed partial class AppUpdateService : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var probe = await ProbeEndpointReleaseAsync(endpointUrl, currentVersion, cancellationToken)
-                .ConfigureAwait(false);
+            var probe = machineCandidate is null
+                ? await ProbeEndpointReleaseAsync(endpointUrl, currentVersion, cancellationToken).ConfigureAwait(false)
+                : await ProbeMachineReleaseAsync(endpointUrl, machineCandidate, currentVersion, cancellationToken)
+                    .ConfigureAwait(false);
 
             if (probe.IsDraftOrPrerelease)
             {
@@ -197,8 +199,7 @@ public sealed partial class AppUpdateService : IDisposable
 
             var releaseInfo = probe.Release;
             var latestVersion = probe.ParsedVersion;
-            var isNewer = latestVersion > currentVersion &&
-                (machineCandidate is null || releaseInfo.Version == machineCandidate);
+            var isNewer = latestVersion > currentVersion;
             var skippedVersion = _configStore.GetSnapshot().Updates.SkippedVersion;
             var isSkipped = !string.IsNullOrWhiteSpace(skippedVersion) &&
                             SemanticVersion.TryParse(skippedVersion, out var parsedSkipped) &&
@@ -714,6 +715,23 @@ public sealed partial class AppUpdateService : IDisposable
 
         _environment.OpenUrl(target);
         return target;
+    }
+
+    internal async Task<EndpointProbeResult> ProbeMachineReleaseAsync(
+        string latestEndpointUrl, string authorizedVersion, SemanticVersion currentVersion,
+        CancellationToken cancellationToken)
+    {
+        if (!RestartLayout.ValidVersion(authorizedVersion) ||
+            !SemanticVersion.TryParse(authorizedVersion, out var version) || version.ToString() != authorizedVersion)
+            return EndpointProbeResult.Failed("签名更新版本不正确。");
+
+        // The ordinary latest release can already be newer than the independently signed feed.
+        var tag = $"v{authorizedVersion}";
+        var release = await ResolveFallbackReleaseAsync(latestEndpointUrl, tag, version, currentVersion,
+            cancellationToken).ConfigureAwait(false);
+        return release is not null && release.TagName == tag
+            ? EndpointProbeResult.Succeeded(release, version)
+            : EndpointProbeResult.Failed("暂时找不到已签名版本的发布资产。");
     }
 
     private async Task<UpdateReleaseInfo?> ResolveFallbackReleaseAsync(
