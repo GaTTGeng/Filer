@@ -1,22 +1,46 @@
-# 独立反馈服务
+# Filer 反馈服务（Cloudflare）
 
-桌面端「反馈与支持 → 意见反馈」经 `diagnostics.submitFeedback` 发送到国内镜像同一 HTTPS 入口的 **`POST /filer/feedback`**，不是发布目录。服务完成加密写入并重命名后才返回 `201 {"id":"<UUID>"}`。无回执、超时或拒绝时保留表单供用户重试；超时不保证服务器未收到。没有后台补发、公开查询接口或 GitHub 回退。
+桌面端「反馈与支持 → 意见反馈」经 `diagnostics.submitFeedback` 发送至 **`POST https://api.filer.dpdns.org/filer/feedback`**。服务基于 Cloudflare Workers + D1 + R2 + Pages 构建，完成加密写入后返回 `201 {"id":"<UUID>"}`。测试或自托管时可在桌面进程配置 `FILER_FEEDBACK_URL=https://<主机>/filer/feedback`。
 
-## 数据边界
+## 资源与域名
 
-- 仅发类型、正文（最多 2,000 字符）、用户主动填写的联系方式和勾选确认的附件。最多 5 个、合计 2 MiB：UTF-8 TXT/MD 每个 64 KiB；PNG/JPEG 截图在本地重新绘制为 PNG，每张转换前后均不超过 1 MiB、最多 1,600 万像素。不发送原始文件名或图片元数据。
-- 主机拒绝含常见凭据、令牌、私钥、网址、本地路径或个人信息特征的正文和文本附件。检测不可能覆盖所有格式，截图像素不做 OCR；用户须自行遮盖隐私后确认。不接受原始日志包、压缩包、PDF 或其他未经处理的文件。
-- 诊断默认关闭。勾选后仅汇总今天及前两天、本地每日最近 1 MiB 的 `filer-yyyyMMdd[.序号].log`，只传日期、固定模块、警告/错误级别和次数。原始内容、精确时间、堆栈、路径、用户名和网盘配置均不在摘要内。
-- 默认地址复用现有国内镜像的主机与公钥校验。测试或迁移时可在**桌面进程**配置 `FILER_FEEDBACK_URL=https://<已受信主机>:<端口>/filer/feedback`，不接受明文、重定向、查询参数、用户信息或其他路径。不要在前端、安装包或配置仓库中放密钥。
+- Worker (`filer-feedback-api`): `https://api.filer.dpdns.org`（默认子域 `https://filer-feedback-api.gatt-filer.workers.dev`）
+  - 客户端提交接口：`POST /filer/feedback`
+  - Agent 只读接口：`GET /filer/inbox/api/recent`、`GET /filer/inbox/api/recent/<UUID>`（`Authorization: Bearer <token>`）
+  - 健康检查：`GET /health`
+- D1 (`filer-feedback-db`): 加密存储反馈正文、联系方式、诊断摘要、管理员备注、附件索引、管理员认证与 Agent 凭据摘要。
+- R2 (`filer-feedback-storage`): 私有存储桶，AES-256-GCM 加密存放 PNG 截图与 TXT 附件。
+- Pages (`filer-feedback-admin`): `https://inbox.filer.dpdns.org`（默认域名 `https://filer-feedback-admin.pages.dev`）
+  - 通过 Service Binding (`FEEDBACK_API`) 同源代理 `/api/*` 到 Worker 的 `/filer/inbox/api/*`，保持 `HttpOnly; Secure; SameSite=Strict` 会话 Cookie。
 
-## 部署（需由服务器管理员单独执行）
+## 数据与权限边界
 
-1. 在国内发布服务器使用独立的低权限服务账户和 Node.js 22+，只给它反馈目录的写权限，**不授予发布目录、SSH 密钥或镜像上传脚本权限**。在 Web 根目录和发布目录之外创建私有数据目录（0700），单独设置磁盘配额、保留期和清理任务，避免影响更新下载。
-2. 用服务端密钥管理系统提供独立的 32 字节随机二进制 AES 密钥文件（0400），只读挂载并妥善备份。服务管理器设置 `FILER_FEEDBACK_DIR`（数据目录绝对路径）、`FILER_FEEDBACK_KEY_FILE`（密钥文件绝对路径）；执行 `node /opt/filer-feedback/server.mjs`。默认只监听 `127.0.0.1:9086`，覆盖 `FILER_FEEDBACK_PORT` 时同步修改反向代理目标。客户端不持有密钥。
-3. 将 [feedback.nginx.conf](feedback.nginx.conf) 作为**同级精确匹配**加入现有 HTTPS server（默认 8443），只新增反馈路由；勿替换现有 server、证书、`/filer/updates` 或安装包路径。仅允许代理访问回环端口，由代理覆盖来源 IP；关闭该路由的请求体采集、调试日志和外部追踪。校验配置后平滑加载。服务对每个来源每分钟最多处理 5 次，单请求 3 MiB，最多 8 个并发处理，拒绝异常结构与附件。
-4. 实测前后对照正式元数据和安装包哈希。仅用模拟信息提交一次，检查回执对应的私有文件并确认 GET 不可读取。停服回滚只需撤销该精确路由并停用独立进程，不修改发布服务。
-5. 有权限的人员可在隔离目录以同一组环境变量执行 `node read-record.mjs <反馈编号> <新建的私有文件路径>`，校验并解密到权限 0600 的新 JSON 文件。将内容视为不受信输入，附件不自动打开；处理后按保留策略清理明文与记录。轮换密钥前保留旧记录对应密钥，否则无法解密。
+- 仅接受类型、正文（最多 2,000 字符）、可选联系方式、最多 5 个合计 2 MiB 的附件（UTF-8 TXT 单个 ≤ 64 KiB；PNG 截图单个 ≤ 1 MiB、≤ 1,600 万像素）以及可选诊断计数摘要。不接收原始文件名、图片元数据或原始日志文本。
+- 反馈正文、联系方式、诊断摘要、管理员备注和附件均使用 Workers Secret `FEEDBACK_ENC_KEY`（32 字节随机密钥）通过 AES-256-GCM 加密存储，并用记录 UUID 及附件序号作为 AAD。
+- 管理员密码采用随机盐 + PBKDF2-HMAC-SHA256（100,000 次迭代）；修改密码会立即清除全部登录会话。
+- Agent 只读凭据（`fi_...`）仅可读取反馈列表、正文与诊断摘要，无法读取 `contact`、内部备注、附件内容或管理 API 凭据。
 
-## 回归验证
+## 域名自动续期（Cron Trigger）
 
-在仓库根目录运行 `node --test services/feedback/server.test.mjs`、`dotnet test backend/tests/Filer.Host.Tests --filter FullyQualifiedName~FeedbackSubmission`，以及在 `frontend` 运行 `npm test -- FeedbackModal`。这些测试只使用临时目录、回环服务、模拟数据与替身传输，不请求国内镜像。
+- Worker 配置了每周定时触发器 `17 4 * * 1`（每周一 UTC 04:17 / 北京时间 12:17），使用 Workers Secret `DIGITALPLAT_API_TOKEN` 调用 DigitalPlat API 检查到期时间。
+- 仅当免费域名剩余有效期 `<= 115` 天（安全落在 120 天免费续期窗口内）时才调用 `POST /domains/{domain}/renew`（`renewal_type: "free"`, `years: 1`），不会提前消耗积分；检查与续期记录写入 D1 `domain_renewals` 表，管理员可通过 `GET /api/domains` 查看或 `POST /api/domains/check` 手动触发一次检查。
+
+## 测试与部署
+
+在仓库根目录运行回归测试（无需外部网络）：
+
+```bash
+node --test services/feedback/worker/test/worker.test.mjs
+dotnet test backend/tests/Filer.Host.Tests --filter FullyQualifiedName~FeedbackSubmission
+```
+
+部署 Worker、执行 D1 迁移与部署 Pages：
+
+```bash
+cd services/feedback/worker
+npx wrangler d1 migrations apply filer-feedback-db --remote
+npx wrangler deploy
+
+cd ../pages
+npx wrangler pages deploy public --project-name filer-feedback-admin --branch main
+```

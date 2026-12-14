@@ -54,6 +54,7 @@ public sealed class FeedbackSubmissionTests : IDisposable
             url = "https://invalid.invalid", diagnostics = "do not send",
         });
         Assert.Equal(Id, result.GetProperty("result").GetProperty("id").GetString());
+        Assert.Equal("https://api.filer.dpdns.org/filer/feedback", FeedbackSubmission.DefaultUrl);
         Assert.Equal(FeedbackSubmission.DefaultUrl, transport.Address?.AbsoluteUri);
         Assert.DoesNotContain("/updates", transport.Address!.AbsolutePath);
         using var json = JsonDocument.Parse(transport.Payload!);
