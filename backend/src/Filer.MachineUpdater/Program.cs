@@ -90,8 +90,14 @@ internal static class Program
             "start=", "auto", "obj=", "LocalSystem", "DisplayName=", "Filer signed update service");
         if (created != 0) return created;
         var started = Sc("start", MachineUpdateProtocol.ServiceName);
-        if (started != 0) _ = Sc("delete", MachineUpdateProtocol.ServiceName);
-        return started;
+        if (started != 0)
+        {
+            _ = Sc("delete", MachineUpdateProtocol.ServiceName);
+            return started;
+        }
+        using var service = new ServiceController(MachineUpdateProtocol.ServiceName);
+        service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(20));
+        return 0;
     }
 }
 
@@ -224,8 +230,9 @@ internal sealed class MachineUpdateService : ServiceBase
         acl.AddAccessRule(new PipeAccessRule(NetworkSid, PipeAccessRights.FullControl, AccessControlType.Deny));
         acl.AddAccessRule(new PipeAccessRule(SystemSid, PipeAccessRights.FullControl, AccessControlType.Allow));
         // No CreateNewInstance right for interactive callers.
-        acl.AddAccessRule(new PipeAccessRule(InteractiveSid, PipeAccessRights.Read | PipeAccessRights.WriteData |
-            PipeAccessRights.Synchronize, AccessControlType.Allow));
+        foreach (var sid in new[] { InteractiveSid, AdminSid })
+            acl.AddAccessRule(new PipeAccessRule(sid, PipeAccessRights.Read | PipeAccessRights.WriteData |
+                PipeAccessRights.Synchronize, AccessControlType.Allow));
         return NamedPipeServerStreamAcl.Create(MachineUpdateProtocol.PipeName, PipeDirection.InOut, 1,
             PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 64 * 1024, 64 * 1024, acl);
     }

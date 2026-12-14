@@ -117,20 +117,22 @@ end;
 function TrustedMachineDirectories(var ExitCode: Integer): Boolean;
 var
   Script: String;
+  Output: TExecOutput;
+  I: Integer;
 begin
   { Validate ACLs before launching any installed service executable. Do not use user profiles,
     environment-supplied commands or user-selected paths in an elevated PowerShell invocation. }
   Script :=
-    '$ErrorActionPreference=''Stop''; ' +
+    '$ErrorActionPreference=''Stop''; $env:PSModulePath=Join-Path $PSHOME ''Modules''; ' +
     '$admins=@(''S-1-5-18'',''S-1-5-32-544'',''S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464''); ' +
     '$pf=[Environment]::GetFolderPath(''ProgramFiles''); $root=Join-Path $pf ''Filer''; ' +
     'function TestProtected($p) { ' +
-      '$i=Get-Item -LiteralPath $p -Force; if($i.Attributes -band [IO.FileAttributes]::ReparsePoint){throw ''reparse''}; ' +
+      '$i=Get-Item -LiteralPath $p -Force; if($i.Attributes -band [IO.FileAttributes]::ReparsePoint){throw (''Reparse point: ''+$p)}; ' +
       '$a=Get-Acl -LiteralPath $p; $sid=[Security.Principal.SecurityIdentifier]; ' +
-      'if($a.GetOwner($sid).Value -notin $admins){throw ''owner''}; ' +
+      'if($a.GetOwner($sid).Value -notin $admins){throw (''Untrusted owner: ''+$p+'' ''+$a.GetOwner($sid).Value)}; ' +
       'foreach($r in $a.GetAccessRules($true,$true,$sid)){ ' +
         'if($r.AccessControlType -eq ''Allow'' -and -not ($r.PropagationFlags -band 2) -and ' +
-          '($r.FileSystemRights -band 0x400d0156) -and $r.IdentityReference.Value -notin $admins){throw ''write''} ' +
+          '($r.FileSystemRights -band 0x400d0156) -and $r.IdentityReference.Value -notin $admins){throw (''Untrusted write access: ''+$p+'' ''+$r.IdentityReference.Value)} ' +
       '} ' +
     '}; TestProtected $pf; if(Test-Path -LiteralPath $root){ TestProtected $root }; ' +
     '$up=Join-Path $root ''machine-updater''; if(Test-Path -LiteralPath $up){ ' +
@@ -139,9 +141,17 @@ begin
         'foreach($f in Get-ChildItem -LiteralPath $d -Force){ TestProtected $f.FullName; if($f.PSIsContainer){$dirs.Push($f.FullName)} } ' +
       '} ' +
     '}; exit 0';
-  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+  Result := ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoLogo -NoProfile -NonInteractive -Command "' + Script + '"', '',
-    SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
+    SW_HIDE, ewWaitUntilTerminated, ExitCode, Output);
+  if Result then
+  begin
+    for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+      Log('Machine setup protection check: ' + Output.StdErr[I]);
+    Result := not Output.Error and (ExitCode = 0);
+  end
+  else
+    Log('Machine setup protection check could not start: ' + IntToStr(ExitCode));
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
