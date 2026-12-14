@@ -186,6 +186,27 @@ public sealed class FeedbackSubmissionTests : IDisposable
         Assert.Equal(sent, Encoding.UTF8.GetString(bytes));
     }
 
+    [Theory]
+    [InlineData("password: |\n  value-one\n\n  value-two\nnext: GATEWAY-403", "***\n***\n\n***\nnext: GATEWAY-403")]
+    [InlineData("  token: >- # note\r\n    alpha\r\n    beta\r\n  next: GATEWAY-403", "***\r\n***\r\n***\r\n  next: GATEWAY-403")]
+    [InlineData("  api_key: |2-\n    fragment\nnext: GATEWAY-403", "***\n***\nnext: GATEWAY-403")]
+    [InlineData("password:\ntoken: |\n  secret-fragment\nnext: GATEWAY-403", "***\n***\n***\nnext: GATEWAY-403")]
+    public async Task RedactsWholeCredentialBlockInBodyErrorAndTextAttachment(string original, string expected)
+    {
+        var transport = new Transport();
+        var attachment = new { type = "text/plain", data = Convert.ToBase64String(Encoding.UTF8.GetBytes(original)) };
+        var result = await Submit(transport, new
+        {
+            category = "bug", body = original, errorMessage = "Report\n" + original, attachments = new[] { attachment },
+        });
+        Assert.True(result.GetProperty("result").GetProperty("contentRedacted").GetBoolean());
+        using var doc = JsonDocument.Parse(transport.Payload!);
+        Assert.Equal(expected, doc.RootElement.GetProperty("body").GetString());
+        Assert.Equal("Report\n" + expected, doc.RootElement.GetProperty("errorMessage").GetString());
+        Assert.Equal(expected, Encoding.UTF8.GetString(
+            doc.RootElement.GetProperty("attachments")[0].GetProperty("data").GetBytesFromBase64()));
+    }
+
     [Fact]
     public async Task RejectsInvalidDestinationAndTooManyOrTooLargeAttachments()
     {

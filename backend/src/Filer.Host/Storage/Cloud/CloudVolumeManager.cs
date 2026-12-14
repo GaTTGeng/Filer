@@ -143,6 +143,11 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 addition = refreshToken is null ? null : CloudWebDavGatewayService.RelayAddition(authorization, refreshToken);
             }
         }
+        catch (StorageException ex) when (googleDrive && !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Google Drive authorization failed ({ErrorType}).", SafeGoogleFailureType(ex));
+            throw;
+        }
         catch (Exception ex) when (ex is HttpRequestException or JsonException ||
                                    (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {

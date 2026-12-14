@@ -176,6 +176,7 @@ internal static class FeedbackSubmission
     {
         var keyBlock = false;
         var skipValue = false;
+        int? credentialIndent = null;
         // Keep line separators and all untouched text exactly as provided.
         var safe = Regex.Replace(value, @"[^\r\n]+", reported =>
         {
@@ -187,19 +188,36 @@ internal static class FeedbackSubmission
                 return Hidden;
             }
 
-            if (skipValue)
+            var indent = normalized.Length - normalized.TrimStart(' ', '\t').Length;
+            if (credentialIndent is { } parentIndent)
             {
                 if (string.IsNullOrWhiteSpace(normalized)) return original;
-                skipValue = false;
-                return Hidden;
+                // Hide the whole indented value of a credential (including YAML |, >,
+                // chomping/indent modifiers and comments) until a sibling dedents.
+                if (indent > parentIndent)
+                {
+                    skipValue = false;
+                    return Hidden;
+                }
+
+                credentialIndent = null;
             }
 
             if (Credential.IsMatch(normalized))
             {
+                credentialIndent = indent;
                 var trimmed = normalized.TrimEnd();
                 skipValue = trimmed.EndsWith(':') || trimmed.EndsWith('=') ||
                     trimmed.EndsWith("Bearer", StringComparison.OrdinalIgnoreCase) ||
                     trimmed.EndsWith("Basic", StringComparison.OrdinalIgnoreCase);
+                return Hidden;
+            }
+
+            if (skipValue)
+            {
+                if (string.IsNullOrWhiteSpace(normalized)) return original;
+                skipValue = false;
+                credentialIndent = indent;
                 return Hidden;
             }
 
