@@ -46,6 +46,7 @@ import { PathStatusBar } from './components/PathStatusBar';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ConflictDialog } from './components/ConflictDialog';
 import { UpdateModal } from './components/UpdateModal';
+import { FeedbackModal } from './components/FeedbackModal';
 import {
   BridgeRpcError,
   DirectoryChangedEvent,
@@ -359,13 +360,29 @@ export const App: React.FC = () => {
   const [restoreTabsOnStartup, setRestoreTabsOnStartup] = useState(true);
   const [rememberWindowBounds, setRememberWindowBounds] = useState(true);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
+  const [previewUpdatesEnabled, setPreviewUpdatesEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('filer.updates.previewChannel.v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [pendingStableReturn, setPendingStableReturn] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('filer.updates.pendingStableReturn.v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [appVersion, setAppVersion] = useState('1.0.1');
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
   const [checkingForUpdates, setCheckingForUpdates] = useState(false);
   const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgressEvent | null>(null);
   const [updateActionError, setUpdateActionError] = useState<string | null>(null);
   const hasRunStartupUpdateCheckRef = useRef(false);
+  const previewFlowTimersRef = useRef<number[]>([]);
   const [isMaximized, setIsMaximized] = useState(false);
 
   useEffect(() => {
@@ -3818,6 +3835,109 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [configHydrated, isDemoMode, autoCheckUpdates]);
 
+  const clearPreviewFlowTimers = useCallback(() => {
+    for (const timerId of previewFlowTimersRef.current) {
+      window.clearTimeout(timerId);
+    }
+    previewFlowTimersRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    return () => clearPreviewFlowTimers();
+  }, [clearPreviewFlowTimers]);
+
+  const buildPreviewCheckResult = useCallback(
+    (currentVer: string): UpdateCheckResult => {
+      const base = currentVer.replace(/-release$/i, '');
+      const match = base.match(/^(\d+)\.(\d+)\.(\d+)/);
+      const nextPreviewVersion = match
+        ? `${match[1]}.${match[2]}.${Number(match[3]) + 1}-release`
+        : '1.0.2-release';
+      const totalBytes = 28 * 1024 * 1024;
+      return {
+        currentVersion: currentVer,
+        installKind: 'installed',
+        installScope: 'user',
+        updateAvailable: true,
+        isSkipped: false,
+        checkedAtUtc: new Date().toISOString(),
+        release: {
+          tagName: `v${nextPreviewVersion}`,
+          version: nextPreviewVersion,
+          name: `Filer v${nextPreviewVersion}`,
+          publishedAtUtc: new Date().toISOString(),
+          htmlUrl: `https://github.com/GaTTGeng/Filer/releases/tag/v${nextPreviewVersion}`,
+          releaseNotes: [
+            `## Filer v${nextPreviewVersion}（预览版）`,
+            '- 预览版通道会优先推送最新构建，方便抢先体验与验证最新功能改进。',
+            '- 关闭「预览版更新」后，应用会在下一次正式版发布时自动安装回稳定正式版。',
+          ].join('\n'),
+          installerAsset: {
+            name: `Filer-${nextPreviewVersion}-win-x64-setup.exe`,
+            downloadUrl: `https://github.com/GaTTGeng/Filer/releases/download/v${nextPreviewVersion}/Filer-${nextPreviewVersion}-win-x64-setup.exe`,
+            sizeBytes: totalBytes,
+          },
+        },
+      };
+    },
+    []
+  );
+
+  const runSimulatedPreviewInstall = useCallback(
+    (previewResult: UpdateCheckResult) => {
+      clearPreviewFlowTimers();
+      const previewRelease = previewResult.release;
+      if (!previewRelease) return;
+      const totalBytes = previewRelease.installerAsset?.sizeBytes ?? 28 * 1024 * 1024;
+
+      setUpdateProgress({
+        version: previewRelease.version,
+        phase: 'downloading',
+        bytesReceived: Math.round(totalBytes * 0.25),
+        totalBytes,
+        percent: 25,
+        sha256Verified: false,
+        message: `正在下载最新预览版 v${previewRelease.version}...`,
+      });
+
+      const t1 = window.setTimeout(() => {
+        setUpdateProgress({
+          version: previewRelease.version,
+          phase: 'verifying',
+          bytesReceived: totalBytes,
+          totalBytes,
+          percent: 88,
+          sha256Verified: false,
+          message: '正在校验预览版安装包 SHA256...',
+        });
+      }, 650);
+
+      const t2 = window.setTimeout(() => {
+        setUpdateCheckResult((prev) =>
+          prev && prev.release?.version === previewRelease.version
+            ? {
+                ...prev,
+                downloadedFilePath: `%LOCALAPPDATA%\\Filer\\updates\\Filer-${previewRelease.version}-win-x64-setup.exe`,
+              }
+            : prev
+        );
+        setUpdateProgress({
+          version: previewRelease.version,
+          phase: 'installing',
+          bytesReceived: totalBytes,
+          totalBytes,
+          percent: 100,
+          sha256Verified: true,
+          message: `校验通过，正在立即安装预览版 v${previewRelease.version} 并重启...`,
+        });
+        showToast(`已开启预览版更新，正在立即安装最新预览版 v${previewRelease.version}`);
+      }, 1300);
+
+      previewFlowTimersRef.current = [t1, t2];
+    },
+    [clearPreviewFlowTimers, showToast]
+  );
+
   const handleToggleAutoCheckUpdates = useCallback(() => {
     setAutoCheckUpdates((prev) => {
       const next = !prev;
@@ -3826,10 +3946,129 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const handleTogglePreviewUpdates = useCallback(() => {
+    const nextEnabled = !previewUpdatesEnabled;
+    clearPreviewFlowTimers();
+    setPreviewUpdatesEnabled(nextEnabled);
+
+    if (nextEnabled) {
+      setPendingStableReturn(false);
+      try {
+        window.localStorage.setItem('filer.updates.previewChannel.v1', 'true');
+        window.localStorage.setItem('filer.updates.pendingStableReturn.v1', 'false');
+      } catch {
+        // Ignore storage errors in restricted environments.
+      }
+
+      // OFF -> ON: immediately fetch and install the latest 1.x.x-release preview version.
+      setUpdateModalOpen(true);
+      setUpdateActionError(null);
+      setCheckingForUpdates(true);
+
+      if (isDemoMode) {
+        const previewResult = buildPreviewCheckResult(appVersion);
+        const tCheck = window.setTimeout(() => {
+          setCheckingForUpdates(false);
+          setUpdateCheckResult(previewResult);
+          runSimulatedPreviewInstall(previewResult);
+        }, 350);
+        previewFlowTimersRef.current = [tCheck];
+        return;
+      }
+
+      void (async () => {
+        try {
+          const result = await filerApi.updates.check({ includeSkipped: true });
+          if (result.currentVersion) {
+            setAppVersion(result.currentVersion);
+          }
+          setUpdateCheckResult(result);
+          setCheckingForUpdates(false);
+
+          if (result.updateAvailable && result.release?.version && result.installKind === 'installed') {
+            const downloaded = await filerApi.updates.download(result.release.version);
+            setUpdateCheckResult((prev) =>
+              prev && prev.release?.version === downloaded.version
+                ? { ...prev, downloadedFilePath: downloaded.filePath }
+                : prev
+            );
+            const installed = await filerApi.updates.install(result.release.version);
+            showToast(
+              installed.message || `已开启预览版更新，正在立即安装最新预览版 v${result.release.version}`
+            );
+          } else {
+            showToast('已开启预览版更新，将优先获取最新预览版');
+          }
+        } catch (err: unknown) {
+          setCheckingForUpdates(false);
+          if (!isAbortError(err)) {
+            setUpdateActionError(
+              err instanceof Error ? err.message : '获取最新预览版失败，请检查网络连接后重试。'
+            );
+          }
+        }
+      })();
+      return;
+    }
+
+    // ON -> OFF: return to stable channel on the next stable release.
+    setPendingStableReturn(true);
+    try {
+      window.localStorage.setItem('filer.updates.previewChannel.v1', 'false');
+      window.localStorage.setItem('filer.updates.pendingStableReturn.v1', 'true');
+    } catch {
+      // Ignore storage errors in restricted environments.
+    }
+
+    setUpdateCheckResult((prev) =>
+      prev?.release?.version && /-release$/i.test(prev.release.version)
+        ? {
+            ...prev,
+            updateAvailable: false,
+            release: undefined,
+            downloadedFilePath: undefined,
+          }
+        : prev
+    );
+    setUpdateProgress((prev) =>
+      prev?.version && /-release$/i.test(prev.version) ? null : prev
+    );
+    showToast('已关闭预览版更新，将在下一次正式版发布时自动安装回正式版本');
+  }, [
+    appVersion,
+    buildPreviewCheckResult,
+    clearPreviewFlowTimers,
+    isDemoMode,
+    previewUpdatesEnabled,
+    runSimulatedPreviewInstall,
+    showToast,
+  ]);
+
   const handleCheckForUpdates = useCallback(() => {
+    clearPreviewFlowTimers();
     setUpdateModalOpen(true);
     setUpdateActionError(null);
     setCheckingForUpdates(true);
+
+    if (isDemoMode) {
+      const tCheck = window.setTimeout(() => {
+        setCheckingForUpdates(false);
+        if (previewUpdatesEnabled) {
+          setUpdateCheckResult(buildPreviewCheckResult(appVersion));
+        } else {
+          setUpdateCheckResult({
+            currentVersion: appVersion,
+            installKind: 'installed',
+            installScope: 'user',
+            updateAvailable: false,
+            isSkipped: false,
+            checkedAtUtc: new Date().toISOString(),
+          });
+        }
+      }, 300);
+      previewFlowTimersRef.current = [tCheck];
+      return;
+    }
 
     void (async () => {
       try {
@@ -3859,11 +4098,16 @@ export const App: React.FC = () => {
         setCheckingForUpdates(false);
       }
     })();
-  }, []);
+  }, [appVersion, buildPreviewCheckResult, clearPreviewFlowTimers, isDemoMode, previewUpdatesEnabled]);
 
   const handleDownloadUpdate = useCallback(() => {
     const targetVersion = updateCheckResult?.release?.version;
     setUpdateActionError(null);
+
+    if (isDemoMode && updateCheckResult?.release) {
+      runSimulatedPreviewInstall(updateCheckResult);
+      return;
+    }
 
     void (async () => {
       try {
@@ -3881,15 +4125,34 @@ export const App: React.FC = () => {
         }
       }
     })();
-  }, [updateCheckResult]);
+  }, [isDemoMode, runSimulatedPreviewInstall, updateCheckResult]);
 
   const handleCancelUpdateDownload = useCallback(() => {
+    clearPreviewFlowTimers();
+    if (isDemoMode) {
+      setUpdateProgress(null);
+      return;
+    }
     void filerApi.updates.cancelDownload().catch(() => {});
-  }, []);
+  }, [clearPreviewFlowTimers, isDemoMode]);
 
   const handleInstallUpdate = useCallback(() => {
     const targetVersion = updateCheckResult?.release?.version;
     setUpdateActionError(null);
+
+    if (isDemoMode && targetVersion) {
+      setUpdateProgress({
+        version: targetVersion,
+        phase: 'installing',
+        bytesReceived: 1,
+        totalBytes: 1,
+        percent: 100,
+        sha256Verified: true,
+        message: `正在安装 v${targetVersion} 并重启...`,
+      });
+      showToast(`安装程序已启动，Filer 将自动重启完成 v${targetVersion} 更新。`);
+      return;
+    }
 
     void (async () => {
       try {
@@ -3901,7 +4164,7 @@ export const App: React.FC = () => {
         );
       }
     })();
-  }, [updateCheckResult, showToast]);
+  }, [isDemoMode, updateCheckResult, showToast]);
 
   const handleSkipUpdateVersion = useCallback(
     (version: string) => {
@@ -4170,7 +4433,7 @@ export const App: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Leave native selection, clipboard and player shortcuts to the preview.
       if (e.defaultPrevented || e.isComposing || quickLookNode || mountModalOpen ||
-        confirmDialog || conflictPrompt || updateModalOpen || contextMenu || transferPopoverOpen) return;
+        confirmDialog || conflictPrompt || updateModalOpen || feedbackModalOpen || contextMenu || transferPopoverOpen) return;
 
       const target = e.target instanceof Element ? e.target : document.activeElement;
       const inInput = target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], video, audio');
@@ -4268,6 +4531,7 @@ export const App: React.FC = () => {
     draggingIds,
     addressEditing,
     updateModalOpen,
+    feedbackModalOpen,
     renamingId,
     mountModalOpen,
     confirmDialog,
@@ -4365,6 +4629,19 @@ export const App: React.FC = () => {
   const reconnectingActiveNfs = activeNfsVolume?.connectionState === 'reconnecting';
 
   const canCreateFolderInActiveDir = Boolean(writableFolder && !creatingEntry);
+  const canOpenInSystemExplorer =
+    (activeTab.location.type === 'folder' &&
+      isLocalVolume(activeTab.location.address.volumeId)) ||
+    (activeTab.location.type === 'trash' &&
+      (!isDemoMode || Boolean(recycleBinInfo?.supported)));
+
+  const handleOpenInSystemExplorer = useCallback(() => {
+    if (activeTab.location.type === 'trash') {
+      handleOpenSystemRecycleBin();
+      return;
+    }
+    void handleRevealInExplorer(null);
+  }, [activeTab.location.type, handleOpenSystemRecycleBin, handleRevealInExplorer]);
 
   const useSimulatedBrowserFrame = !isDesktopHost && !isMaximized;
   const useDesktopInnerFrame = isDesktopHost && !isMaximized;
@@ -4469,6 +4746,8 @@ export const App: React.FC = () => {
             showJunctions={showJunctions}
             showHiddenFiles={showHiddenFiles}
             autoCheckUpdates={autoCheckUpdates}
+            previewUpdatesEnabled={previewUpdatesEnabled}
+            pendingStableReturn={pendingStableReturn}
             appVersion={appVersion}
             checkingForUpdates={checkingForUpdates}
             updateAvailableVersion={
@@ -4476,12 +4755,13 @@ export const App: React.FC = () => {
                 ? (updateCheckResult.release?.version ?? null)
                 : null
             }
-            logDirectoryPath={logDirectoryPath}
             isDesktopHost={isDesktopHost}
             isDemoMode={isDemoMode}
             isMaximized={isMaximized}
             hasSelection={selectedIds.length > 0}
             canCreateFolder={canCreateFolderInActiveDir}
+            refreshing={activeTab.location.type === 'trash' && !isDemoMode ? trashLoading : activeLoading}
+            canOpenInSystemExplorer={canOpenInSystemExplorer}
             tabs={tabs}
             activeTabId={activeTab.id}
             getTabTitle={getTabTitle}
@@ -4500,6 +4780,8 @@ export const App: React.FC = () => {
             onSearchChange={setSearchQuery}
             onSearchOpenChange={setSearchOpen}
             onSearchScopeChange={setSearchScope}
+            onRefresh={handleRetryActiveView}
+            onOpenInSystemExplorer={handleOpenInSystemExplorer}
             onNewFolder={handleNewFolder}
             onNewFile={handleNewFile}
             onQuickLook={() => {
@@ -4518,8 +4800,9 @@ export const App: React.FC = () => {
             onToggleShowJunctions={handleToggleShowJunctions}
             onToggleShowHiddenFiles={handleToggleHidden}
             onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
+            onTogglePreviewUpdates={handleTogglePreviewUpdates}
             onCheckForUpdates={handleCheckForUpdates}
-            onOpenLogDirectory={handleOpenLogDirectory}
+            onOpenFeedback={() => setFeedbackModalOpen(true)}
             onMinimizeWindow={handleMinimizeWindow}
             onToggleMaximize={handleToggleMaximize}
             onCloseWindow={handleCloseWindow}
@@ -4593,9 +4876,7 @@ export const App: React.FC = () => {
               trashError={trashError}
               onEmptyTrash={handleEmptyTrash}
               recycleBinInfo={recycleBinInfo}
-              onOpenSystemRecycleBin={handleOpenSystemRecycleBin}
               onEmptySystemRecycleBin={handleEmptyTrash}
-              onRefreshRecycleBin={() => void refreshRecycleBinInfo()}
               onQuickLook={(node) => {
                 recordRecentNode(node);
                 setQuickLookId(node.id);
@@ -4814,6 +5095,9 @@ export const App: React.FC = () => {
         checkResult={updateCheckResult}
         progress={updateProgress}
         actionError={updateActionError}
+        previewUpdatesEnabled={previewUpdatesEnabled}
+        pendingStableReturn={pendingStableReturn}
+        onTogglePreviewUpdates={handleTogglePreviewUpdates}
         onClose={() => setUpdateModalOpen(false)}
         onCheckAgain={handleCheckForUpdates}
         onDownload={handleDownloadUpdate}
@@ -4821,6 +5105,20 @@ export const App: React.FC = () => {
         onInstall={handleInstallUpdate}
         onOpenReleasePage={handleOpenReleasePage}
         onSkipVersion={handleSkipUpdateVersion}
+      />
+
+      <FeedbackModal
+        open={feedbackModalOpen}
+        appVersion={appVersion}
+        logDirectoryPath={logDirectoryPath}
+        onClose={() => setFeedbackModalOpen(false)}
+        onSubmitted={({ attachmentCount, logDays }) => {
+          showToast(
+            attachmentCount > 0
+              ? `反馈已提交（已附带 ${attachmentCount} 个附件及近 ${logDays} 天日志）`
+              : `反馈已提交（已自动附带近 ${logDays} 天日志）`
+          );
+        }}
       />
 
       {/* Subtle Floating Action Toast */}

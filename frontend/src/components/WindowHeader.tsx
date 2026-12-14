@@ -31,8 +31,11 @@ import {
   Star,
   Trash2,
   Loader2,
-  FolderOpen,
   Sparkles,
+  RefreshCw,
+  ExternalLink,
+  MessageSquareText,
+  FlaskConical,
 } from 'lucide-react';
 import {
   BreadcrumbItem,
@@ -76,15 +79,18 @@ interface WindowHeaderProps {
   showJunctions?: boolean;
   showHiddenFiles?: boolean;
   autoCheckUpdates?: boolean;
+  previewUpdatesEnabled?: boolean;
+  pendingStableReturn?: boolean;
   appVersion?: string;
   checkingForUpdates?: boolean;
   updateAvailableVersion?: string | null;
-  logDirectoryPath?: string;
   isDesktopHost: boolean;
   isDemoMode?: boolean;
   isMaximized: boolean;
   hasSelection: boolean;
   canCreateFolder: boolean;
+  refreshing?: boolean;
+  canOpenInSystemExplorer: boolean;
   tabs: FinderTab[];
   activeTabId: string;
   getTabTitle: (tab: FinderTab) => string;
@@ -100,6 +106,8 @@ interface WindowHeaderProps {
   onSearchChange: (q: string) => void;
   onSearchOpenChange: (open: boolean) => void;
   onSearchScopeChange?: (scope: 'current' | 'all') => void;
+  onRefresh: () => void;
+  onOpenInSystemExplorer: () => void;
   onNewFolder: () => void;
   onNewFile: () => void;
   onQuickLook: () => void;
@@ -111,8 +119,9 @@ interface WindowHeaderProps {
   onToggleShowJunctions?: () => void;
   onToggleShowHiddenFiles?: () => void;
   onToggleAutoCheckUpdates?: () => void;
+  onTogglePreviewUpdates?: () => void;
   onCheckForUpdates?: () => void;
-  onOpenLogDirectory?: () => void;
+  onOpenFeedback?: () => void;
   onMinimizeWindow: () => void;
   onToggleMaximize: () => void;
   onCloseWindow: () => void;
@@ -151,15 +160,18 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   showJunctions = false,
   showHiddenFiles = false,
   autoCheckUpdates = true,
+  previewUpdatesEnabled = false,
+  pendingStableReturn = false,
   appVersion,
   checkingForUpdates = false,
   updateAvailableVersion = null,
-  logDirectoryPath,
   isDesktopHost,
   isDemoMode = false,
   isMaximized,
   hasSelection,
   canCreateFolder,
+  refreshing = false,
+  canOpenInSystemExplorer,
   tabs,
   activeTabId,
   getTabTitle,
@@ -175,6 +187,8 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   onSearchChange,
   onSearchOpenChange,
   onSearchScopeChange,
+  onRefresh,
+  onOpenInSystemExplorer,
   onNewFolder,
   onNewFile,
   onQuickLook,
@@ -186,8 +200,9 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   onToggleShowJunctions,
   onToggleShowHiddenFiles,
   onToggleAutoCheckUpdates,
+  onTogglePreviewUpdates,
   onCheckForUpdates,
-  onOpenLogDirectory,
+  onOpenFeedback,
   onMinimizeWindow,
   onToggleMaximize,
   onCloseWindow,
@@ -812,6 +827,35 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
 
           <div className="h-4 w-px mx-0.5 bg-neutral-200 dark:bg-white/[0.1]" />
 
+          {/* Refresh Current Location */}
+          <Tooltip label="刷新" shortcut="F5" disabled={refreshing}>
+            <button
+              type="button"
+              aria-label="刷新"
+              onClick={onRefresh}
+              disabled={refreshing}
+              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
+            </button>
+          </Tooltip>
+
+          {/* Open in System Explorer / Recycle Bin */}
+          <Tooltip
+            label={activeLocation.type === 'trash' ? '打开系统回收站' : '在系统资源管理器中打开'}
+            disabled={!canOpenInSystemExplorer}
+          >
+            <button
+              type="button"
+              aria-label={activeLocation.type === 'trash' ? '打开系统回收站' : '在系统资源管理器中打开'}
+              onClick={onOpenInSystemExplorer}
+              disabled={!canOpenInSystemExplorer}
+              className="p-1.5 rounded-[7px] text-neutral-600 dark:text-neutral-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+            >
+              <ExternalLink className="w-4 h-4" />
+            </button>
+          </Tooltip>
+
           {/* New Folder */}
           <Tooltip label="新建文件夹" disabled={!canCreateFolder}>
             <button
@@ -906,7 +950,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
             onToggleShowHiddenFiles ||
             onToggleAutoCheckUpdates ||
             onCheckForUpdates ||
-            onOpenLogDirectory) && (
+            onOpenFeedback) && (
             <div className="relative" ref={settingsRef}>
               <Tooltip
                 label={
@@ -1023,13 +1067,24 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                       </span>
                     </button>
                   )}
-                  {(onToggleAutoCheckUpdates || onCheckForUpdates) && (
+                  {(onToggleAutoCheckUpdates || onTogglePreviewUpdates || onCheckForUpdates) && (
                     <>
                       <div className="my-1.5 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
-                      <div className="px-2 py-1 text-[11px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400 flex items-center justify-between">
-                        <span>应用更新</span>
+                      <div className="px-2 py-1 text-[11px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400 flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span>应用更新</span>
+                          {previewUpdatesEnabled ? (
+                            <span className="px-1.5 py-0.5 rounded-[4px] text-[9.5px] font-semibold leading-none bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                              预览版
+                            </span>
+                          ) : pendingStableReturn ? (
+                            <span className="px-1.5 py-0.5 rounded-[4px] text-[9.5px] font-medium leading-none bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF]">
+                              待回归正式版
+                            </span>
+                          ) : null}
+                        </span>
                         {appVersion && (
-                          <span className="font-mono font-normal text-[10.5px]">
+                          <span className="font-mono font-normal text-[10.5px] shrink-0">
                             v{appVersion}
                           </span>
                         )}
@@ -1042,9 +1097,52 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                         >
                           <span>启动时自动检查更新</span>
                           <span
-                            className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center ${
+                            className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
                               autoCheckUpdates
                                 ? 'bg-[#007AFF] justify-end'
+                                : 'bg-neutral-300 dark:bg-neutral-600 justify-start'
+                            }`}
+                          >
+                            <span className="w-3 h-3 rounded-full bg-white shadow-xs" />
+                          </span>
+                        </button>
+                      )}
+                      {onTogglePreviewUpdates && (
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={previewUpdatesEnabled}
+                          onClick={() => {
+                            if (!previewUpdatesEnabled) {
+                              setSettingsMenuOpen(false);
+                            }
+                            onTogglePreviewUpdates();
+                          }}
+                          className="w-full px-2 py-2 rounded-[6px] text-left text-[12.5px] flex items-start justify-between gap-2.5 text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.05] dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <FlaskConical
+                                className={`w-3.5 h-3.5 shrink-0 ${
+                                  previewUpdatesEnabled
+                                    ? 'text-amber-500 dark:text-amber-400'
+                                    : 'text-neutral-400 dark:text-neutral-500'
+                                }`}
+                              />
+                              <span>预览版更新</span>
+                            </div>
+                            <div className="text-[10.5px] leading-snug text-neutral-400 dark:text-neutral-500 mt-0.5">
+                              {previewUpdatesEnabled
+                                ? '优先获取最新预览版，关闭后将于下个正式版恢复稳定通道'
+                                : pendingStableReturn
+                                  ? '已切回正式版通道，将在下一次正式版发布时自动更新'
+                                  : '抢先体验新功能，开启后将立即更新至最新预览版'}
+                            </div>
+                          </div>
+                          <span
+                            className={`mt-0.5 w-7 h-4 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
+                              previewUpdatesEnabled
+                                ? 'bg-amber-500 justify-end'
                                 : 'bg-neutral-300 dark:bg-neutral-600 justify-start'
                             }`}
                           >
@@ -1074,33 +1172,39 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                             </span>
                           </span>
                           {updateAvailableVersion && (
-                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#007AFF]/15 text-[#007AFF] dark:text-[#409CFF] shrink-0">
-                              NEW
+                            <span
+                              className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
+                                /-release$/i.test(updateAvailableVersion)
+                                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                  : 'bg-[#007AFF]/15 text-[#007AFF] dark:text-[#409CFF]'
+                              }`}
+                            >
+                              {/-release$/i.test(updateAvailableVersion) ? 'PREVIEW' : 'NEW'}
                             </span>
                           )}
                         </button>
                       )}
                     </>
                   )}
-                  {onOpenLogDirectory && (
+                  {onOpenFeedback && (
                     <>
                       <div className="my-1.5 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
                       <div className="px-2 py-1 text-[11px] font-semibold tracking-wide text-neutral-500 dark:text-neutral-400">
-                        诊断与日志
+                        反馈与支持
                       </div>
                       <button
                         type="button"
                         onClick={() => {
                           setSettingsMenuOpen(false);
-                          onOpenLogDirectory();
+                          onOpenFeedback();
                         }}
                         className="w-full px-2 py-2 rounded-[6px] text-left text-[12.5px] flex items-center gap-2 text-neutral-700 dark:text-neutral-200 hover:bg-black/[0.05] dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
                       >
-                        <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF]" />
+                        <MessageSquareText className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF]" />
                         <div className="min-w-0 flex-1">
-                          <div>打开日志目录</div>
-                          <div className="text-[10.5px] text-neutral-400 dark:text-neutral-500 font-mono truncate">
-                            {logDirectoryPath || '%LOCALAPPDATA%\\Filer\\logs'}
+                          <div>意见反馈</div>
+                          <div className="text-[10.5px] text-neutral-400 dark:text-neutral-500 truncate">
+                            填写反馈与附件，自动附带近 3 天日志
                           </div>
                         </div>
                       </button>

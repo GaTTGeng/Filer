@@ -2871,6 +2871,17 @@ describe('App core state flows', () => {
     it('renders the system recycle bin count and controls in an empty trash view', async () => {
       renderColumns();
       await screen.findByText('Projects');
+      const explorerBtn = screen.getByRole('button', { name: '在系统资源管理器中打开' });
+      expect((explorerBtn as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(explorerBtn);
+      expect(filerApi.storage.revealInExplorer).toHaveBeenCalledWith({
+        volumeId: 'vol-local-c',
+        path: '/',
+      });
+      fireEvent.click(screen.getByText('Lab NFS'));
+      await screen.findByText('此文件夹为空');
+      expect((screen.getByRole('button', { name: '在系统资源管理器中打开' }) as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByRole('button', { name: '刷新' }) as HTMLButtonElement).disabled).toBe(false);
       vi.mocked(filerApi.storage.getRecycleBinInfo).mockResolvedValueOnce({
         supported: true, itemCount: 3, totalBytes: 2048,
       });
@@ -2881,7 +2892,7 @@ describe('App core state flows', () => {
       expect(screen.getByRole('button', { name: '清空系统回收站' })).toBeTruthy();
       fireEvent.click(screen.getByRole('button', { name: '打开系统回收站' }));
       expect(filerApi.storage.openRecycleBin).toHaveBeenCalledOnce();
-      fireEvent.click(screen.getByRole('button', { name: '刷新状态' }));
+      fireEvent.click(screen.getByRole('button', { name: '刷新' }));
       await screen.findByText('Windows 系统回收站是空的');
       expect(screen.queryByText('清空系统回收站')).toBeNull();
     });

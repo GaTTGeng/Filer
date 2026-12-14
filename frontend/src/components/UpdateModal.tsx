@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  FlaskConical,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -22,6 +23,9 @@ interface UpdateModalProps {
   checkResult: UpdateCheckResult | null;
   progress: UpdateDownloadProgressEvent | null;
   actionError?: string | null;
+  previewUpdatesEnabled?: boolean;
+  pendingStableReturn?: boolean;
+  onTogglePreviewUpdates?: () => void;
   onClose: () => void;
   onCheckAgain: () => void;
   onDownload: () => void;
@@ -38,6 +42,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   checkResult,
   progress,
   actionError,
+  previewUpdatesEnabled = false,
+  pendingStableReturn = false,
+  onTogglePreviewUpdates,
   onClose,
   onCheckAgain,
   onDownload,
@@ -76,6 +83,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const errorText =
     actionError || checkResult?.error || (phase === 'error' ? activeProgress?.message : null);
   const isGitHubRelease = Boolean(release?.htmlUrl && /^https:\/\/github\.com\//i.test(release.htmlUrl));
+  const isPreviewRelease = Boolean(
+    release && (/-release$/i.test(release.version) || /-release$/i.test(release.tagName))
+  );
 
   const installBadgeLabel = isInstalled
     ? installScope === 'machine'
@@ -105,10 +115,25 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <h2 id="update-modal-title" className="text-[14.5px] font-semibold leading-tight">
                 软件更新
               </h2>
-              <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 flex items-center gap-2 mt-0.5">
+              <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 flex items-center gap-2 mt-0.5 flex-wrap">
                 <span className="font-mono">当前版本 v{currentVersion}</span>
                 <span>·</span>
                 <span>{installBadgeLabel}</span>
+                {previewUpdatesEnabled ? (
+                  <>
+                    <span>·</span>
+                    <span className="text-amber-600 dark:text-amber-300 font-medium">
+                      预览版通道
+                    </span>
+                  </>
+                ) : pendingStableReturn ? (
+                  <>
+                    <span>·</span>
+                    <span className="text-[#007AFF] dark:text-[#409CFF] font-medium">
+                      待切回正式版
+                    </span>
+                  </>
+                ) : null}
               </div>
             </div>
           </div>
@@ -124,10 +149,63 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
         {/* Body */}
         <div className="px-5 py-4 space-y-4">
+          {onTogglePreviewUpdates && (
+            <div
+              className={`rounded-[10px] border px-3.5 py-2.5 flex items-center justify-between gap-3 ${
+                previewUpdatesEnabled
+                  ? 'border-amber-300/70 dark:border-amber-400/25 bg-amber-50/75 dark:bg-amber-500/[0.09]'
+                  : 'border-neutral-200/80 dark:border-white/[0.08] bg-neutral-50/80 dark:bg-white/[0.03]'
+              }`}
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <FlaskConical
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    previewUpdatesEnabled
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-neutral-400 dark:text-neutral-500'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium text-neutral-800 dark:text-neutral-100 flex items-center gap-1.5">
+                    <span>预览版更新</span>
+                    <span className="text-[10.5px] font-normal text-neutral-500 dark:text-neutral-400">
+                      {previewUpdatesEnabled ? '预览通道' : '正式通道'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] leading-snug text-neutral-500 dark:text-neutral-400 mt-0.5">
+                    {previewUpdatesEnabled
+                      ? '已开启：优先接收最新预览版更新，关闭后将在下一次正式版发布时自动切换回正式版。'
+                      : pendingStableReturn
+                        ? '已关闭预览版更新，将在下一次正式版发布时为您自动安装回正式版本。'
+                        : '当前仅接收稳定正式版；开启后将立即获取并安装最新预览版，抢先体验新功能。'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-label="切换预览版更新通道"
+                aria-checked={previewUpdatesEnabled}
+                onClick={onTogglePreviewUpdates}
+                className={`w-8 h-[18px] rounded-full p-0.5 transition-colors flex items-center shrink-0 cursor-pointer ${
+                  previewUpdatesEnabled
+                    ? 'bg-amber-500 justify-end'
+                    : 'bg-neutral-300 dark:bg-neutral-600 justify-start'
+                }`}
+              >
+                <span className="w-3.5 h-3.5 rounded-full bg-white shadow-xs" />
+              </button>
+            </div>
+          )}
+
           {checking ? (
             <div className="py-8 flex flex-col items-center justify-center gap-2.5 text-neutral-500 dark:text-neutral-400">
               <Loader2 className="w-6 h-6 animate-spin text-[#007AFF]" />
-              <div className="text-[13px]">正在检查远程最新版本...</div>
+              <div className="text-[13px]">
+                {previewUpdatesEnabled
+                  ? '正在检查最新预览版...'
+                  : '正在检查远程最新版本...'}
+              </div>
             </div>
           ) : errorText && !hasUpdate ? (
             <div className="rounded-[10px] border border-rose-200 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-500/[0.08] p-3.5 flex items-start gap-2.5 text-[12.5px] text-rose-700 dark:text-rose-300">
@@ -140,12 +218,23 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           ) : hasUpdate && release ? (
             <>
               {/* Version comparison banner */}
-              <div className="rounded-[10px] bg-[#007AFF]/[0.07] dark:bg-[#0A84FF]/[0.12] border border-[#007AFF]/20 px-4 py-3 flex items-center justify-between gap-3">
+              <div
+                className={`rounded-[10px] border px-4 py-3 flex items-center justify-between gap-3 ${
+                  isPreviewRelease
+                    ? 'bg-amber-500/[0.08] dark:bg-amber-400/[0.11] border-amber-500/25'
+                    : 'bg-[#007AFF]/[0.07] dark:bg-[#0A84FF]/[0.12] border-[#007AFF]/20'
+                }`}
+              >
                 <div>
-                  <div className="text-[13.5px] font-semibold text-neutral-900 dark:text-white">
-                    发现新版本 {release.tagName}
+                  <div className="text-[13.5px] font-semibold text-neutral-900 dark:text-white flex items-center gap-2">
+                    <span>发现新版本 {release.tagName}</span>
+                    {isPreviewRelease && (
+                      <span className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold leading-none bg-amber-500/20 text-amber-800 dark:text-amber-200">
+                        预览版
+                      </span>
+                    )}
                   </div>
-                  <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 mt-0.5 flex items-center gap-2">
+                  <div className="text-[11.5px] text-neutral-500 dark:text-neutral-400 mt-0.5 flex items-center gap-2 flex-wrap">
                     <span className="font-mono">
                       v{currentVersion} → v{release.version}
                     </span>
@@ -250,7 +339,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <CheckCircle2 className="w-8 h-8 text-emerald-500" />
               <div className="text-[14px] font-medium">当前已是最新版本</div>
               <div className="text-[12px] text-neutral-500 dark:text-neutral-400">
-                Filer v{currentVersion} 已与远程最新正式版保持同步。
+                {previewUpdatesEnabled
+                  ? `Filer v${currentVersion} 已与远程最新预览版保持同步。`
+                  : pendingStableReturn
+                    ? '已切回正式版通道，将在下一次正式版发布时为您安装回正式版本。'
+                    : `Filer v${currentVersion} 已与远程最新正式版保持同步。`}
               </div>
             </div>
           )}
