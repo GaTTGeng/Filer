@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, FolderInput, X } from 'lucide-react';
 import { ConflictResolution } from '../types';
+import { Checkbox } from './Checkbox';
 
 export interface ConflictDialogProps {
   open: boolean;
@@ -92,12 +93,10 @@ export const ConflictDialog: React.FC<ConflictDialogProps> = ({
             </p>
 
             {remainingCount > 0 && (
-              <label className="mt-3 flex items-center gap-2 text-[12px] text-neutral-600 dark:text-neutral-300 cursor-pointer">
-                <input
-                  type="checkbox"
+              <label className="mt-3 inline-flex items-center gap-2 text-[12px] text-neutral-600 dark:text-neutral-300 cursor-pointer select-none">
+                <Checkbox
                   checked={applyToAll}
                   onChange={(e) => setApplyToAll(e.target.checked)}
-                  className="rounded border-neutral-300 dark:border-white/20 text-[#007AFF] focus:ring-[#007AFF]"
                 />
                 <span>对剩余 {remainingCount} 个同名冲突全部应用此选择</span>
               </label>

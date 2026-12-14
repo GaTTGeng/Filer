@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { StorageVolume } from '../types';
+import { Checkbox } from './Checkbox';
 
 export const DriveLetterSelect = ({ label, value, onChange, disabled }: {
   label: string;
@@ -53,9 +54,15 @@ export const DriveControls = ({ volume, onChange }: {
       </div>
       {letter && !current && (
         volume.readOnly ? <p className="mt-1">需安装 Dokany 2.x。当前会话中的其他应用可读取该卷。</p> : (
-          <label className="mt-1 flex items-start gap-1">
-            <input type="checkbox" checked={allowWrite} disabled={busy} onChange={(e) => setAllowWrite(e.target.checked)} />
-            允许读写盘符（实验性，需 Dokany 2.x）。当前会话的其他应用可修改或永久删除共享文件。
+          <label className="mt-1.5 flex items-start gap-2 cursor-pointer select-none">
+            <Checkbox
+              size="sm"
+              className="mt-0.5"
+              checked={allowWrite}
+              disabled={busy}
+              onChange={(e) => setAllowWrite(e.target.checked)}
+            />
+            <span>允许读写盘符（实验性，需 Dokany 2.x）。当前会话的其他应用可修改或永久删除共享文件。</span>
           </label>
         )
       )}

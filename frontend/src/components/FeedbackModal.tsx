@@ -18,6 +18,7 @@ import {
   type FeedbackReceipt,
 } from '../services/feedback';
 import { formatBytes } from '../utils/format';
+import { Checkbox } from './Checkbox';
 
 interface FeedbackAttachment {
   id: string;
@@ -417,15 +418,22 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                 单张截图最多 1 MiB，单个 UTF-8 文本最多 64 KiB，合计最多 2 MiB。请勿提交密码、令牌、云盘凭据或隐私信息。
               </p>
               {attachments.length > 0 && (
-                <label className="flex gap-2 items-start text-[12px]">
-                  <input type="checkbox" checked={reviewed} onChange={e => setReviewed(e.target.checked)} />
-                  我已检查并遮盖附件中的敏感信息（截图中的文字不会自动打码）
+                <label className="flex gap-2 items-start text-[12px] cursor-pointer select-none">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={reviewed}
+                    onChange={(e) => setReviewed(e.target.checked)}
+                  />
+                  <span>我已检查并遮盖附件中的敏感信息（截图中的文字不会自动打码）</span>
                 </label>
               )}
               <div className="rounded-[10px] bg-[#007AFF]/[0.045] px-3.5 py-2.5 text-[12px]">
-                <label className="flex items-center gap-2 font-medium">
-                  <input type="checkbox" checked={includeLogs} onChange={e => setIncludeLogs(e.target.checked)} />
-                  附带最近 3 天的诊断日志摘要（选填）
+                <label className="flex items-center gap-2 font-medium cursor-pointer select-none">
+                  <Checkbox
+                    checked={includeLogs}
+                    onChange={(e) => setIncludeLogs(e.target.checked)}
+                  />
+                  <span>附带最近 3 天的诊断日志摘要（选填）</span>
                   <ShieldCheck className="w-4 h-4 text-[#007AFF]" />
                 </label>
                 <p className="mt-1 text-neutral-500 dark:text-neutral-400">

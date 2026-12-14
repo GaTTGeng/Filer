@@ -19,6 +19,7 @@ import {
   WebDavPreset,
 } from '../types';
 import { DriveLetterSelect } from './DriveControls';
+import { Checkbox } from './Checkbox';
 import { createCloudPresets } from '../data/cloudPresets';
 import { filerApi } from '../services/filerApi';
 
@@ -941,40 +942,38 @@ const MountForm: React.FC<MountModalProps> = ({
 
               {/* Mount Options */}
               <div className="pt-1 flex flex-wrap gap-x-5 gap-y-2 text-[12.5px] text-neutral-700 dark:text-neutral-300">
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <Checkbox
                     disabled={isExperimentalV4 || writableDrive}
                     checked={!isExperimentalV4 && !writableDrive && directoryCache}
                     onChange={(e) => setDirectoryCache(e.target.checked)}
-                    className="accent-[#007AFF] rounded"
                   />
                   <span>启用目录缓存 (READDIRPLUS)</span>
                 </label>
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <Checkbox
                     disabled={isExperimentalV4}
                     checked={!isExperimentalV4 && privilegedSourcePort}
                     onChange={(e) => setPrivilegedSourcePort(e.target.checked)}
-                    className="accent-[#007AFF] rounded"
                   />
                   <span>使用特权源端口</span>
                 </label>
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <Checkbox
                     checked={readOnly}
                     onChange={(e) => setReadOnly(e.target.checked)}
-                    className="accent-[#007AFF] rounded"
                   />
                   <span>只读挂载</span>
                 </label>
               </div>
               {offerDrive && !readOnly && (
-                <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
-                  <input type="checkbox" checked={allowWrite} disabled={mounting}
-                    onChange={(e) => setAllowWrite(e.target.checked)} className="accent-[#007AFF] rounded" />
+                <label className="flex items-start gap-2 text-xs text-neutral-600 dark:text-neutral-300 cursor-pointer select-none">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={allowWrite}
+                    disabled={mounting}
+                    onChange={(e) => setAllowWrite(e.target.checked)}
+                  />
                   <span>允许读写盘符（实验性，关闭目录缓存）。映射后，当前会话的其他应用可修改或永久删除共享文件。</span>
                 </label>
               )}

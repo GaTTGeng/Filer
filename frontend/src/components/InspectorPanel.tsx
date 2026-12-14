@@ -22,6 +22,7 @@ import {
 import { isVolumeReadOnly } from '../utils/volumeAccess';
 import { InlinePreview } from './InlinePreview';
 import { Tooltip } from './Tooltip';
+import { Checkbox } from './Checkbox';
 
 // Load separately: an ACL can be much larger than the regular directory metadata.
 const NfsPermissions = ({ node }: { node: FileNode }) => {
@@ -382,12 +383,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             const checked = hasKnownPosixMode && ((singleNode.posixMode! & mask) !== 0);
                             return (
                               <div key={mask} className="flex justify-center">
-                                <input
-                                  type="checkbox"
+                                <Checkbox
+                                  size="sm"
                                   checked={checked}
                                   disabled={isNfsReadOnly || posixUpdating || !hasKnownPosixMode}
                                   onChange={() => onUpdatePosixBit(singleNode.id, mask)}
-                                  className="w-3.5 h-3.5 accent-[#007AFF] rounded cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                                 />
                               </div>
                             );

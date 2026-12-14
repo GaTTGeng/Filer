@@ -1,0 +1,5 @@
+{
+  "name": "访达中心 · FindaWin",
+  "description": "面向 Windows 的 macOS 访达风格统一文件管理中心，基于 NfsSharp 协议统一管理本地磁盘、云盘存储与 NFS 共享盘。",
+  "requestFramePermissions": []
+}

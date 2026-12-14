@@ -20,6 +20,7 @@ import {
   ArrowUpLeft,
   FolderOpen,
 } from 'lucide-react';
+import { Checkbox } from './Checkbox';
 import {
   DirectoryErrorState,
   FileNode,
@@ -537,14 +538,27 @@ export const FileViews: React.FC<FileViewsProps> = ({
         ) : (
           <div ref={selectionRoot} className="flex-1 overflow-auto" onClick={handleCanvasClick}>
             <table className="w-full min-w-[660px] table-fixed text-left text-[12.5px]">
-              <thead className="sticky top-0 bg-neutral-100 dark:bg-[#242529] text-neutral-500 dark:text-neutral-400">
+              <thead className="sticky top-0 z-10 bg-neutral-100/95 dark:bg-[#242529]/95 backdrop-blur-xs text-neutral-500 dark:text-neutral-400 border-b border-neutral-200/80 dark:border-white/[0.08]">
                 <tr>
-                  <th className="w-9 p-2"><input type="checkbox" aria-label="全选回收站项目" checked={selectedIds.length === items.length}
-                    onClick={(e) => e.stopPropagation()} onChange={(e) => onSelect(e.target.checked ? items.map((n) => n.id) : [])} /></th>
-                  <th className="p-2 w-[26%]">名称</th>
-                  <th className="p-2">原路径</th>
-                  <th className="p-2 w-40">删除时间</th>
-                  <th className="p-2 w-24 text-right">大小</th>
+                  <th className="w-10 px-3 py-2 align-middle">
+                    <div className="flex items-center justify-center">
+                      <Checkbox
+                        aria-label="全选回收站项目"
+                        checked={items.length > 0 && selectedIds.length === items.length}
+                        indeterminate={selectedIds.length > 0 && selectedIds.length < items.length}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() =>
+                          onSelect(
+                            selectedIds.length === items.length ? [] : items.map((n) => n.id)
+                          )
+                        }
+                      />
+                    </div>
+                  </th>
+                  <th className="p-2 w-[26%] font-medium">名称</th>
+                  <th className="p-2 font-medium">原路径</th>
+                  <th className="p-2 w-40 font-medium">删除时间</th>
+                  <th className="p-2 w-24 text-right font-medium">大小</th>
                 </tr>
               </thead>
               <tbody>
@@ -553,24 +567,35 @@ export const FileViews: React.FC<FileViewsProps> = ({
                   const selected = selectedSet.has(node.id);
                   return (
                     <tr key={node.id} data-file-item="true" data-file-id={node.id} tabIndex={-1} aria-selected={selected}
-                      className={selected ? 'bg-blue-500/15' : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.05]'}
+                      className={selected ? 'bg-[#007AFF]/[0.12] dark:bg-[#0A84FF]/[0.18]' : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.05]'}
                       onClick={(e) => handleRowClick(e, node)}
                       onContextMenu={(e) => {
                         if (!selected) onSelect([node.id]);
                         onContextMenu(e, node.id);
                       }}>
-                      <td className="p-2">
-                        <input type="checkbox" checked={selected} aria-label={'选择 ' + node.name}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={() => onSelect(selected ? selectedIds.filter((id) => id !== node.id) : [...selectedIds, node.id])} />
+                      <td className="px-3 py-2 align-middle">
+                        <div className="flex items-center justify-center">
+                          <Checkbox
+                            checked={selected}
+                            aria-label={'选择 ' + node.name}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={() =>
+                              onSelect(
+                                selected
+                                  ? selectedIds.filter((id) => id !== node.id)
+                                  : [...selectedIds, node.id]
+                              )
+                            }
+                          />
+                        </div>
                       </td>
                       <td className="p-2"><div className="flex items-center gap-2">
                         <FileIcon node={node} size="sm" showThumbnail={false} />
                         <span className="truncate" title={node.name}>{node.name}</span>
                       </div></td>
                       <td className="p-2 truncate" title={entry.originalPath ?? undefined}>{entry.originalPath || '未知'}</td>
-                      <td className="p-2">{entry.deletedAtUtc ? formatDateTime(entry.deletedAtUtc) : '未知'}</td>
-                      <td className="p-2 text-right">{entry.sizeBytes == null ? '—' : formatBytes(entry.sizeBytes)}</td>
+                      <td className="p-2 tabular-nums">{entry.deletedAtUtc ? formatDateTime(entry.deletedAtUtc) : '未知'}</td>
+                      <td className="p-2 text-right tabular-nums">{entry.sizeBytes == null ? '—' : formatBytes(entry.sizeBytes)}</td>
                     </tr>
                   );
                 })}
