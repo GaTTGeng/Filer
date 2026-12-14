@@ -1,0 +1,27 @@
+name = "filer-feedback-api"
+main = "src/index.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true
+routes = [
+  { pattern = "api.filer.dpdns.org", custom_domain = true }
+]
+
+[vars]
+ALLOWED_ORIGIN = "https://inbox.filer.dpdns.org,https://filer-feedback-admin.pages.dev"
+FEEDBACK_PER_MINUTE = "5"
+AUTH_PER_MINUTE = "6"
+DIGITALPLAT_API_BASE = "https://domain-api.digitalplat.org/api/v1"
+DIGITALPLAT_RENEW_BEFORE_DAYS = "115"
+
+[triggers]
+crons = ["17 4 * * 1"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "filer-feedback-db"
+database_id = "59c33ed5-7e43-4845-84f7-789ae9bc3a65"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "filer-feedback-storage"

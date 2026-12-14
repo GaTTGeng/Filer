@@ -4,19 +4,16 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Filer.Host.Bridge;
-using Filer.Host.Updates;
 
 namespace Filer.Host.Diagnostics;
 
 internal static class FeedbackSubmission
 {
-    internal const string DefaultUrl = "https://" + AppUpdateService.DefaultDomesticMirrorHost + ":8443/filer/feedback";
+    internal const string DefaultUrl = "https://api.filer.dpdns.org/filer/feedback";
     private static readonly HttpClient Client = new(new HttpClientHandler
     {
         AllowAutoRedirect = false,
         UseCookies = false,
-        ServerCertificateCustomValidationCallback = (request, cert, _, errors) =>
-            AppUpdateService.ValidateServerCertificate(request.RequestUri?.Host, cert, errors),
     })
     {
         Timeout = TimeSpan.FromSeconds(20),
