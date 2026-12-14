@@ -51,6 +51,55 @@ public sealed class Nfs41IntegrationTests : IDisposable
     };
 
     [Nfs41IntegrationFact]
+    public async Task DiscoverNestedDirectoriesViaBridge_ListsOneLevelAndMountsTheChosenPath()
+    {
+        var registry = new StorageRegistry();
+        await using var manager = new NfsVolumeManager(registry);
+        using var dispatcher = new BridgeDispatcher(storageRegistry: registry, nfsVolumeManager: manager);
+        var volume = await manager.MountAsync(Mount(false));
+        Assert.True(manager.TryGetProvider(volume.Id, out var provider));
+        Assert.NotNull(provider);
+        var folder = $"/browse-{Guid.NewGuid():N}";
+        await provider.CreateDirectoryAsync(folder);
+        try
+        {
+            await provider.CreateDirectoryAsync(folder + "/团队");
+            await provider.CreateFileAsync(folder + "/not-a-directory.txt");
+            await provider.CreateFileAsync(folder + "/团队/hello.txt");
+            var json = await dispatcher.DispatchJsonAsync(JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0", id = "discover", method = "nfs.discoverExports",
+                @params = new
+                {
+                    host = "127.0.0.1", protocol = "NFSv4.1", pseudoPath = "/export" + folder,
+                },
+            }));
+            using var doc = JsonDocument.Parse(json);
+            Assert.True(doc.RootElement.TryGetProperty("result", out var result), json);
+            var entry = Assert.Single(result.GetProperty("exports").EnumerateArray());
+            var path = entry.GetProperty("path").GetString();
+            Assert.Equal("/export" + folder + "/团队", path);
+            Assert.Equal(1, manager.ActiveSessionCount);
+            var mount = Mount(true);
+            var nested = await manager.MountAsync(mount with { Config = mount.Config with { ExportPath = path! } });
+            try
+            {
+                Assert.True(manager.TryGetProvider(nested.Id, out var child));
+                Assert.NotNull(child);
+                Assert.Equal("hello.txt", Assert.Single((await child.ListDirectoryAsync("/")).Entries).Name);
+            }
+            finally
+            {
+                await manager.UnmountAsync(nested.Id);
+            }
+        }
+        finally
+        {
+            await provider.DeleteAsync(folder, new DeleteOptions { Recursive = true });
+        }
+    }
+
+    [Nfs41IntegrationFact]
     public async Task ReadOnlyMount_ReconnectReplacesDroppedSessionAndRetainsIdentity()
     {
         var registry = new StorageRegistry();

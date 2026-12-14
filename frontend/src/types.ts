@@ -76,6 +76,8 @@ export interface NfsExportInfo {
 
 export interface NfsDiscoverExportsRequest {
   host: string;
+  /** NFSv4.1 only: list one level below this absolute pseudo-filesystem path. */
+  pseudoPath?: string;
   port?: number;
   portmapPort?: number;
   protocol?: 'NFSv3 (TCP)' | 'NFSv4.1 (实验)';

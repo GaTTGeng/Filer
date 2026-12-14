@@ -51,6 +51,49 @@ public sealed class NfsVolumeLifecycleTests
     }
 
     [Fact]
+    public async Task DiscoverExportsAsync_V41ProbesOnlyTheChosenPseudoDirectory()
+    {
+        var factory = new FakeNfsClientFactory(_ => new FakeNfsClientSession());
+        await using var manager = new NfsVolumeManager(new StorageRegistry(), factory);
+        var request = new NfsDiscoverExportsRequest
+        {
+            Host = "nas.invalid", Protocol = "NFSv4.1", PseudoPath = "/部门//project/",
+            Port = 3049, PortmapPort = -1, Uid = 42, Gid = 21,
+        };
+        var result = await manager.DiscoverExportsAsync(request);
+        Assert.Empty(result.Exports);
+        var config = Assert.Single(factory.CapturedConfigs);
+        Assert.Equal("/部门/project", config.ExportPath);
+        Assert.Equal(3049, config.Port);
+        Assert.Equal(42, config.Uid);
+        Assert.Equal(21, config.Gid);
+        Assert.True(config.ReadOnly);
+        var session = Assert.Single(factory.CreatedSessions);
+        Assert.Null(session.MountedExportPath);
+        Assert.Equal(1, session.DisposeCount);
+        Assert.Equal(0, manager.ActiveSessionCount);
+    }
+
+    [Theory]
+    [InlineData("NFSv3", "/projects", StorageErrorCode.UnsupportedOperation)]
+    [InlineData("NFSv4.1", "/a/../b", StorageErrorCode.InvalidPath)]
+    [InlineData("NFSv4.1", "/a/.", StorageErrorCode.InvalidPath)]
+    [InlineData("NFSv4.1", "relative", StorageErrorCode.InvalidPath)]
+    [InlineData("NFSv4.1", "/projects /", StorageErrorCode.InvalidPath)]
+    [InlineData("NFSv4.1", "/a\\b", StorageErrorCode.InvalidPath)]
+    [InlineData("NFSv4.1", "/a\0b", StorageErrorCode.InvalidPath)]
+    public async Task DiscoverExportsAsync_RejectsInvalidPseudoPathBeforeConnecting(
+        string protocol, string path, StorageErrorCode expected)
+    {
+        var factory = new FakeNfsClientFactory(_ => new FakeNfsClientSession());
+        await using var manager = new NfsVolumeManager(new StorageRegistry(), factory);
+        var error = await Assert.ThrowsAsync<StorageException>(() => manager.DiscoverExportsAsync(
+            new NfsDiscoverExportsRequest { Host = "nas.invalid", Protocol = protocol, PseudoPath = path }));
+        Assert.Equal(expected, error.ErrorCode);
+        Assert.Empty(factory.CreatedSessions);
+    }
+
+    [Fact]
     public async Task DiscoverExportsAsync_AlwaysDisposesSession_WhenServerThrows()
     {
         var factory = new FakeNfsClientFactory(_ => new FakeNfsClientSession

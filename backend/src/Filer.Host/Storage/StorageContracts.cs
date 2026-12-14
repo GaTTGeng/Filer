@@ -90,6 +90,8 @@ public sealed record NfsExportDto
 
 public sealed record NfsDiscoverExportsRequest
 {
+    /// <summary>NFSv4.1 only. List immediate children of this directory in the server's pseudo-filesystem.</summary>
+    public string? PseudoPath { get; init; }
     public string Host { get; init; } = string.Empty;
     public int Port { get; init; } = 2049;
     public int PortmapPort { get; init; } = 111;

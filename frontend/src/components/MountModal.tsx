@@ -83,6 +83,8 @@ const MountForm: React.FC<MountModalProps> = ({
   const discoveryId = useRef(0);
   const [discovering, setDiscovering] = useState(false);
   const [discoveredExports, setDiscoveredExports] = useState<NfsExportInfo[]>([]);
+  const [browsedPath, setBrowsedPath] = useState<string | null>(null);
+  const pathFromDiscovery = useRef(false);
   const [discoverNotice, setDiscoverNotice] = useState<string | null>(null);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
   const [mounting, setMounting] = useState(false);
@@ -156,6 +158,11 @@ const MountForm: React.FC<MountModalProps> = ({
     discoveryId.current++;
     setDiscovering(false);
     setDiscoveredExports([]);
+    setBrowsedPath(null);
+    if (pathFromDiscovery.current) {
+      setExportPath('');
+      pathFromDiscovery.current = false;
+    }
     setDiscoverNotice(null);
     setDiscoverError(null);
   }, [host, port, portmapPort, protocol, uid, gid, privilegedSourcePort]);
@@ -167,7 +174,8 @@ const MountForm: React.FC<MountModalProps> = ({
     : Number(port) === 2049 && validNumber(portmapPort, 1, 65535);
   const canDiscover = Boolean(host.trim()) && validEndpoint &&
     validNumber(uid, 0, 2147483647) && validNumber(gid, 0, 2147483647);
-  const canSubmitNfs = canDiscover && Boolean(exportPath.trim());
+  const canSubmitNfs = canDiscover && Boolean(exportPath.trim()) && !discovering;
+  const browseTarget = '/' + exportPath.trim().split('/').filter(Boolean).join('/');
 
   const buildCloudMountRequest = (override?: {
     credentialKey?: string;
@@ -324,9 +332,15 @@ const MountForm: React.FC<MountModalProps> = ({
     await executeCloudMount();
   };
 
-  const handleDiscoverExports = async () => {
+  const selectDiscoveredPath = (path: string) => {
+    pathFromDiscovery.current = true;
+    setExportPath(path);
+    setMountError(null);
+  };
+
+  const handleDiscoverExports = async (directory = '/') => {
     const trimmedHost = host.trim();
-    if (!canDiscover || discovering) return;
+    if (!canDiscover || discovering || mounting) return;
     const requestId = ++discoveryId.current;
 
     setDiscovering(true);
@@ -343,6 +357,7 @@ const MountForm: React.FC<MountModalProps> = ({
     try {
       const result = await filerApi.nfs.discoverExports({
         host: trimmedHost,
+        ...(isExperimentalV4 && directory !== '/' ? { pseudoPath: directory } : {}),
         port: Number(port),
         portmapPort: isExperimentalV4 ? undefined : Number(portmapPort),
         protocol,
@@ -352,17 +367,19 @@ const MountForm: React.FC<MountModalProps> = ({
       });
 
       if (requestId !== discoveryId.current) return;
+      setBrowsedPath(isExperimentalV4 ? directory : null);
       setDiscoveredExports(result.exports);
       if (result.exports.length === 0) {
         setDiscoverNotice(isExperimentalV4
-          ? '伪根中没有可见的子目录。可填写 / 或服务端提供的完整路径。'
+          ? '没有可见的子目录。可选择当前目录或填写服务端提供的完整路径。'
           : `已连接到 ${result.host}，但服务端未返回任何可见的 NFS 导出目录。`);
-      } else {
-        setExportPath((prev) => prev.trim() ? prev : result.exports[0].path);
+      } else if (!exportPath.trim()) {
+        selectDiscoveredPath(result.exports[0].path);
       }
     } catch (err: unknown) {
       if (requestId !== discoveryId.current) return;
       setDiscoveredExports([]);
+      setBrowsedPath(null);
       const message = err instanceof Error ? err.message : isExperimentalV4 ? '伪根目录读取失败' : 'Portmap 导出目录探测失败';
       setDiscoverError(message);
     } finally {
@@ -717,6 +734,16 @@ const MountForm: React.FC<MountModalProps> = ({
                   <label htmlFor="nfs-exportPath" className="text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
                     导出路径 (Export Path)
                   </label>
+                  {isExperimentalV4 && browseTarget !== '/' && (
+                    <button
+                      type="button"
+                      disabled={discovering || !canDiscover || mounting}
+                      onClick={() => void handleDiscoverExports(browseTarget)}
+                      className="ml-auto mr-3 text-[11.5px] font-medium text-[#007AFF] dark:text-[#409CFF] hover:underline disabled:opacity-50"
+                    >
+                      浏览此路径
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void handleDiscoverExports()}
@@ -730,7 +757,7 @@ const MountForm: React.FC<MountModalProps> = ({
                     )}
                     <span>
                       {isExperimentalV4
-                        ? discovering ? '正在读取伪根...' : '浏览伪根目录'
+                        ? discovering ? '正在读取目录...' : '浏览伪根目录'
                         : discovering ? '正在通过 Portmap 探测...' : '探测导出目录'}
                     </span>
                   </button>
@@ -740,7 +767,15 @@ const MountForm: React.FC<MountModalProps> = ({
                   required
                   id="nfs-exportPath"
                   value={exportPath}
-                  onChange={(e) => setExportPath(e.target.value)}
+                  onChange={(e) => {
+                    // A pending lookup must never replace a manually entered path.
+                    discoveryId.current++;
+                    setDiscovering(false);
+                    pathFromDiscovery.current = false;
+                    setExportPath(e.target.value);
+                    setDiscoverError(null);
+                    setMountError(null);
+                  }}
                   placeholder="/srv/data"
                   className={`${inputClass} font-mono`}
                 />
@@ -757,14 +792,28 @@ const MountForm: React.FC<MountModalProps> = ({
                   </div>
                 )}
 
-                {discoveredExports.length > 0 && (
+                {(browsedPath || discoveredExports.length > 0) && (
                   <div className="mt-2 p-2 rounded-lg bg-white dark:bg-[#141518] border border-neutral-200 dark:border-white/[0.1] space-y-1.5">
-                    <div className="text-[11px] text-neutral-500 dark:text-neutral-400 px-1">
-                      {isExperimentalV4
-                        ? `伪根下的 ${discoveredExports.length} 个目录（单击选择，也可手动输入更深路径）：`
-                        : `通过 Portmap 发现 ${discoveredExports.length} 个可用导出（单击选择）：`}
+                    <div className="flex items-center gap-2 text-[11px] text-neutral-500 dark:text-neutral-400 px-1">
+                      {browsedPath ? (
+                        <>
+                          <span className="flex-1 break-all">当前浏览：{browsedPath}</span>
+                          {browsedPath !== '/' && (
+                            <button type="button" disabled={discovering || mounting}
+                              className="text-[#007AFF] dark:text-[#409CFF] hover:underline disabled:opacity-50"
+                              onClick={() => void handleDiscoverExports(browsedPath.slice(0, browsedPath.lastIndexOf('/')) || '/')}>
+                              上一级
+                            </button>
+                          )}
+                          <button type="button" disabled={discovering || mounting}
+                            className="text-[#007AFF] dark:text-[#409CFF] hover:underline disabled:opacity-50"
+                            onClick={() => selectDiscoveredPath(browsedPath)}>
+                            选择当前目录
+                          </button>
+                        </>
+                      ) : `通过 Portmap 发现 ${discoveredExports.length} 个可用导出（单击选择）：`}
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
+                    <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto">
                       {discoveredExports.map((ep) => (
                         <button
                           key={ep.path}
@@ -774,7 +823,8 @@ const MountForm: React.FC<MountModalProps> = ({
                               ? `允许客户端：${ep.groups.join(', ')}`
                               : '无客户端访问组限制信息'
                           }
-                          onClick={() => setExportPath(ep.path)}
+                          disabled={discovering || mounting}
+                          onClick={() => selectDiscoveredPath(ep.path)}
                           className={`flex items-center gap-1 px-2.5 py-1 rounded-[6px] text-[12px] font-mono transition-colors cursor-pointer ${
                             exportPath === ep.path
                               ? 'bg-[#007AFF] text-white'
@@ -782,7 +832,7 @@ const MountForm: React.FC<MountModalProps> = ({
                           }`}
                         >
                           <FolderCheck className="w-3 h-3 shrink-0" />
-                          <span>{ep.path}</span>
+                          <span className="break-all">{ep.path}</span>
                         </button>
                       ))}
                     </div>
