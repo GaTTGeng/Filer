@@ -7,17 +7,12 @@ namespace Filer.Host.Storage.Nfs;
 /// <summary>Map only the attributes used by the storage provider, in bitmap order (RFC 8881 §5).</summary>
 internal static class Nfs41Attributes
 {
-    // RFC 5662 §2.2: these attribute positions differ from the experimental
-    // constants in NfsSharp.Protocol 1.3 (19 is FILEHANDLE, 51 is TIME_DELTA).
-    private const uint Fileid = 20, FilesAvail = 21, FilesFree = 22, FilesTotal = 23;
-    private const uint TimeMetadata = 52, TimeModify = 53;
-
     internal static readonly NfsV4Bitmap Node = NfsV4Bitmap.Of(
-        A.Type, A.Size, Fileid, A.Mode, A.Owner, A.OwnerGroup, A.TimeAccess, TimeMetadata, TimeModify);
+        A.Type, A.Size, A.Fileid, A.Mode, A.Owner, A.OwnerGroup, A.TimeAccess, A.TimeMetadata, A.TimeModify);
     internal static readonly NfsV4Bitmap Directory = NfsV4Bitmap.Of(
-        A.Type, A.Size, A.RdattrError, Fileid, A.Mode, A.Owner, A.OwnerGroup, A.TimeAccess, TimeMetadata, TimeModify);
+        A.Type, A.Size, A.RdattrError, A.Fileid, A.Mode, A.Owner, A.OwnerGroup, A.TimeAccess, A.TimeMetadata, A.TimeModify);
     internal static readonly NfsV4Bitmap Space = NfsV4Bitmap.Of(
-        FilesAvail, FilesFree, FilesTotal, A.SpaceAvail, A.SpaceFree, A.SpaceTotal);
+        A.FilesAvail, A.FilesFree, A.FilesTotal, A.SpaceAvail, A.SpaceFree, A.SpaceTotal);
 
     internal static NfsV4Bitmap Bitmap(XdrReader r)
     {
@@ -45,14 +40,14 @@ internal static class Nfs41Attributes
         var size = attrs.HasAttr(A.Size) ? checked((long)r.ULong()) : 0;
         if (attrs.HasAttr(A.RdattrError) && r.UInt() != 0) return null;
         if (type == NfsType.None || (type == NfsType.Reg && !attrs.HasAttr(A.Size))) return null;
-        var id = attrs.HasAttr(Fileid) ? r.ULong() : 0;
+        var id = attrs.HasAttr(A.Fileid) ? r.ULong() : 0;
         var mode = attrs.HasAttr(A.Mode) ? r.UInt() : uint.MaxValue;
         // Do not invent UID 0 for NFSv4 principals such as "alice@example.org".
         var uid = attrs.HasAttr(A.Owner) && uint.TryParse(r.Str(), out var u) ? u : uint.MaxValue;
         var gid = attrs.HasAttr(A.OwnerGroup) && uint.TryParse(r.Str(), out var g) ? g : uint.MaxValue;
         var atime = attrs.HasAttr(A.TimeAccess) ? ReadTime(r) : null;
-        var ctime = attrs.HasAttr(TimeMetadata) ? ReadTime(r) : null;
-        var mtime = attrs.HasAttr(TimeModify) ? ReadTime(r) : null;
+        var ctime = attrs.HasAttr(A.TimeMetadata) ? ReadTime(r) : null;
+        var mtime = attrs.HasAttr(A.TimeModify) ? ReadTime(r) : null;
         Require(r.Remaining == 0);
         return new NfsFattr(type, size, mtime?.ToDateTimeUtc())
         {
@@ -73,9 +68,9 @@ internal static class Nfs41Attributes
     {
         var r = Values(reader, Space, out var attrs);
         ulong Read(uint attr) => attrs.HasAttr(attr) ? r.ULong() : 0;
-        var availableFiles = Read(FilesAvail);
-        var freeFiles = Read(FilesFree);
-        var totalFiles = Read(FilesTotal);
+        var availableFiles = Read(A.FilesAvail);
+        var freeFiles = Read(A.FilesFree);
+        var totalFiles = Read(A.FilesTotal);
         var available = Read(A.SpaceAvail);
         var free = Read(A.SpaceFree);
         var total = Read(A.SpaceTotal);
@@ -131,7 +126,7 @@ internal static class Nfs41Attributes
 
     internal static void WriteGuard(XdrWriter writer, NfsTimestamp time)
     {
-        NfsV4Bitmap.Of(TimeMetadata).Encode(writer);
+        NfsV4Bitmap.Of(A.TimeMetadata).Encode(writer);
         var values = new XdrWriter();
         values.ULong(time.Seconds);
         values.UInt(time.Nanoseconds);
