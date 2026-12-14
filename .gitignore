@@ -53,3 +53,7 @@ Desktop.ini
 *.bak
 *.swp
 *~
+
+# Root-only development scaffolding
+/metadata.json
+/package.json
