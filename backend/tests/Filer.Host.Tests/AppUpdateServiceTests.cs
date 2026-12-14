@@ -1041,6 +1041,44 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.All(pages, url => Assert.StartsWith("https://api.github.com/repos/GaTTGeng/Filer/releases?", url));
     }
 
+    [Theory]
+    [InlineData("1.4.2", "1.4.2")]
+    [InlineData("1.4.0", null)]
+    [InlineData("1.4.3", null)]
+    public async Task MachineStableReturnSelectsOnlyTheAuthorizedReleaseFromHistory(
+        string authorizedVersion, string? expected)
+    {
+        var cutoff = DateTimeOffset.UtcNow.AddDays(-7);
+        JsonObject Stable(string tag, int day)
+        {
+            var dto = JsonNode.Parse(BuildReleaseJson(tag, "https://github.com/GaTTGeng/Filer", 400, 100))!.AsObject();
+            dto["published_at"] = cutoff.AddDays(day);
+            return dto;
+        }
+
+        var pages = new List<string>();
+        using var client = new HttpClient(new StubHttpMessageHandler(req =>
+        {
+            var query = req.RequestUri!.Query;
+            pages.Add(query);
+            if (query.EndsWith("page=1"))
+            {
+                var next = JsonReply(new JsonArray(Stable("v1.4.1", 1)));
+                next.Headers.TryAddWithoutValidation("Link", "<https://example.invalid/ignored>; rel=\"next\"");
+                return next;
+            }
+            return JsonReply(new JsonArray(Stable("v1.4.0", -1), Stable("v1.4.2", 2), Stable("v1.4.4", 3)));
+        }));
+        var endpoint = AppUpdateService.DefaultGitHubLatestReleaseUrl;
+        using var service = new AppUpdateService(AppConfigStore.CreateInMemory(), httpClient: client,
+            latestReleaseUrl: endpoint);
+        var current = new SemanticVersion(1, 4, 0, "release.gaaaaaaaaaaaa");
+        var result = await service.ProbeStableReturnAsync(endpoint, cutoff, current, CancellationToken.None,
+            authorizedVersion);
+        Assert.Equal(expected, result.Release?.Version);
+        Assert.Equal(2, pages.Count);
+    }
+
     [Fact]
     public async Task BusyTransferGateCanBeCancelledAndRetriedBeforeVerifiedHandoff()
     {

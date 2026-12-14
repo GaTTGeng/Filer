@@ -134,13 +134,14 @@ public sealed partial class AppUpdateService
     }
 
     private static EndpointProbeResult SelectFirstStable(
-        JsonElement json, DateTimeOffset cutoff, SemanticVersion current)
+        JsonElement json, DateTimeOffset cutoff, SemanticVersion current, string? authorizedVersion)
     {
         var releases = json.Deserialize<GitHubReleaseDto[]>(GitHubJsonOptions) ?? [];
         foreach (var dto in releases.Where(r => r is { Draft: false, Prerelease: false } && r.PublishedAt > cutoff)
                      .OrderBy(r => r.PublishedAt).ThenBy(r => r.Id))
         {
             if (!SemanticVersion.TryParse(dto.TagName, out var version) || version.IsPrerelease ||
+                (authorizedVersion is not null && $"v{authorizedVersion}" != dto.TagName) ||
                 (!current.IsPrerelease && version <= current))
             {
                 continue;
@@ -157,8 +158,9 @@ public sealed partial class AppUpdateService
         return EndpointProbeResult.DraftOrPrerelease();
     }
 
-    private async Task<EndpointProbeResult> ProbeStableReturnAsync(
-        string stable, DateTimeOffset cutoff, SemanticVersion current, CancellationToken ct)
+    internal async Task<EndpointProbeResult> ProbeStableReturnAsync(
+        string stable, DateTimeOffset cutoff, SemanticVersion current, CancellationToken ct,
+        string? authorizedVersion = null)
     {
         // A device may have been offline for several releases. /latest alone would skip the first one.
         if (stable.EndsWith("/releases/latest", StringComparison.Ordinal))
@@ -170,13 +172,16 @@ public sealed partial class AppUpdateService
             {
                 // Never follow a URL supplied in the Link header; use the original trusted origin.
                 var url = github ? $"{root}?per_page=100&page={page}" : $"{root}/history";
-                var candidate = await ProbeEndpointReleaseAsync(url, current, ct, stableCutoff: cutoff)
+                var candidate = await ProbeEndpointReleaseAsync(url, current, ct, stableCutoff: cutoff, authorizedVersion: authorizedVersion)
                     .ConfigureAwait(false);
                 if (candidate.Error is not null)
                 {
                     if (page == 1) break; // Older mirrors may not expose a history feed.
                     return candidate;
                 }
+
+                // An authorized release is unique; do not let another release or page hide it.
+                if (authorizedVersion is not null && candidate.Release is not null) return candidate;
 
                 if (candidate.Release is { } release &&
                     (best.Release is null || release.PublishedAtUtc < best.Release.PublishedAtUtc ||
@@ -208,7 +213,8 @@ public sealed partial class AppUpdateService
         {
             var probe = preview
                 ? await ProbeEndpointReleaseAsync(PreviewEndpoint(stable), current, ct, preview: true).ConfigureAwait(false)
-                : await ProbeStableReturnAsync(stable, preferences.StableReturnAfterUtc!.Value, current, ct).ConfigureAwait(false);
+                : await ProbeStableReturnAsync(stable, preferences.StableReturnAfterUtc!.Value, current, ct,
+                    authorizedVersion: machineCandidate).ConfigureAwait(false);
             return (stable, probe);
         })).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();

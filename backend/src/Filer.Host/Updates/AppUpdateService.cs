@@ -807,7 +807,8 @@ public sealed partial class AppUpdateService : IDisposable
         SemanticVersion currentVersion,
         CancellationToken cancellationToken,
         bool preview = false,
-        DateTimeOffset? stableCutoff = null)
+        DateTimeOffset? stableCutoff = null,
+        string? authorizedVersion = null)
     {
         if (!IsHttpsUri(endpointUrl, out var reqUri))
         {
@@ -862,7 +863,7 @@ public sealed partial class AppUpdateService : IDisposable
                     .ConfigureAwait(false);
                 if (stableCutoff is { } cutoff)
                 {
-                    var first = SelectFirstStable(json.RootElement, cutoff, currentVersion);
+                    var first = SelectFirstStable(json.RootElement, cutoff, currentVersion, authorizedVersion);
                     return first with
                     {
                         HasNextPage = response.Headers.TryGetValues("Link", out var links) &&
@@ -1518,7 +1519,7 @@ public sealed partial class AppUpdateService : IDisposable
         }
     }
 
-    private readonly record struct EndpointProbeResult(
+    internal readonly record struct EndpointProbeResult(
         UpdateReleaseInfo? Release,
         SemanticVersion ParsedVersion,
         bool IsDraftOrPrerelease,
