@@ -62,7 +62,7 @@ internal sealed class NativeRecoveryView : Grid
         // application's window, normal file listing, or the feedback form.
         var (preview, png) = TryCaptureErrorCard();
         var form = new StackPanel { Margin = new Thickness(20) };
-        form.Children.Add(Paragraph("描述你当时在做什么。提交会附版本和近期错误摘要，不上传日志原文。截图只包含此错误页，可检查或移除。"));
+        form.Children.Add(Paragraph("提交会附版本及安装环境、近 30 分钟最多 64 条操作摘要（含此前运行的最近一次启动或渲染故障等；记录阶段、耗时、网络路由类别和状态码）及近 3 天告警计数。不上传日志原文、账号或路径。截图仅含此错误页，可检查或移除。"));
         var description = new TextBox
         {
             AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MaxLength = 2000,
@@ -133,6 +133,7 @@ internal sealed class NativeRecoveryView : Grid
                         errorMessage = _error.Length <= 500 ? _error : _error[..500],
                         includeEnvironment = true,
                         includeExceptionContext = true,
+                        includeLogs = true,
                         attachments = png is null ? [] : new[] { new { type = "image/png", data = png } },
                     },
                 });

@@ -292,7 +292,10 @@ export interface LogDiagnosticsInfo {
   loggingEnabled: boolean;
 }
 
+export type ClientErrorKind = 'TypeError' | 'SyntaxError' | 'RangeError' | 'ReferenceError' | 'AbortError' | 'Other';
+
 export interface ClientErrorReport {
+  errorKind?: ClientErrorKind;
   source: string;
   message: string;
   stack?: string;

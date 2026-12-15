@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography;
@@ -38,6 +39,50 @@ public sealed class AppUpdateServiceTests : IDisposable
         catch
         {
             // Ignore temp cleanup races.
+        }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, "http_response", "HttpError")]
+    [InlineData(HttpStatusCode.OK, "metadata_parse", "InvalidMetadata")]
+    public async Task CheckForUpdates_RecordsFailureStageWithoutEndpointOrBody(
+        HttpStatusCode status, string stage, string error)
+    {
+        var logger = new ProbeLogger();
+        using var http = new HttpClient(new StubHttpMessageHandler(_ => new(status)
+        {
+            Content = new StringContent("SENSITIVE_RESPONSE_BODY"),
+        }));
+        using var service = new AppUpdateService(
+            new AppConfigStore(Path.Combine(_tempDir, "probe.json")),
+            new FakeUpdateEnvironment("1.0.0", _tempDir, UpdateInstallKinds.Portable, UpdateInstallScopes.Portable),
+            http, latestReleaseUrl: "https://example.invalid/SENSITIVE_PATH/releases/latest", logger: logger);
+        _ = await service.CheckForUpdatesAsync();
+        var record = Assert.Single(logger.Events);
+        Assert.Equal("app.checkForUpdates", record["Operation"]);
+        Assert.Equal(stage, record["Stage"]);
+        Assert.Equal("failure", record["Outcome"]);
+        Assert.Equal(error, record["ErrorType"]);
+        Assert.Equal((int)status, record["HttpStatus"]);
+        Assert.All(record.Values, value =>
+        {
+            Assert.DoesNotContain("SENSITIVE_", value?.ToString() ?? string.Empty);
+        });
+    }
+
+    private sealed class ProbeLogger : ILogger<AppUpdateService>
+    {
+        public List<Dictionary<string, object?>> Events { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel level) => true;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (state is not IEnumerable<KeyValuePair<string, object?>> properties)
+                return;
+            var values = properties.ToDictionary();
+            if (Equals(values.GetValueOrDefault("Event"), "update_probe"))
+                Events.Add(values);
         }
     }
 

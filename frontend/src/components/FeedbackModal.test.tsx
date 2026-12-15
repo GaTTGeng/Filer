@@ -17,10 +17,14 @@ describe('FeedbackModal', () => {
   afterEach(cleanup);
 
   it('discloses the automatically attached diagnostics and submits only on user action', async () => {
-    const maskedReceipt = { ...receipt, contentRedacted: true };
+    const maskedReceipt = {
+      ...receipt, contentRedacted: true, diagnosticsIncluded: true,
+      eventCount: 6, summaryCount: 0, capture: { context: 'captured', history: 'unavailable' },
+    };
     const rpc = vi.spyOn(hostBridge, 'call').mockResolvedValue(maskedReceipt);
     const { submit, onSubmitted } = open();
     expect(screen.getByText('提交时附带的诊断信息')).toBeTruthy();
+    expect(screen.getByText(/最多 64 条事件.*近 3 天/)).toBeTruthy();
     expect(screen.queryByRole('checkbox', { name: /诊断|日志/ })).toBeNull();
     fireEvent.change(screen.getByLabelText('错误提示或错误码（选填）'), { target: { value: ' GATEWAY-403 ' } });
     expect(rpc).not.toHaveBeenCalled();
@@ -28,9 +32,10 @@ describe('FeedbackModal', () => {
     expect(screen.queryByText('感谢您的反馈')).toBeNull();
     expect(await screen.findByText(receipt.id)).toBeTruthy();
     expect(rpc.mock.calls[0].slice(0, 2)).toEqual([
-      'diagnostics.submitFeedback', { category: 'bug', body: '示例正文', errorMessage: 'GATEWAY-403', attachments: [], includeEnvironment: true, includeExceptionContext: true },
+      'diagnostics.submitFeedback', { category: 'bug', body: '示例正文', errorMessage: 'GATEWAY-403', attachments: [], includeEnvironment: true, includeExceptionContext: true, includeLogs: true },
     ]);
     expect(screen.getByText(/已在发送副本中遮盖/)).toBeTruthy();
+    expect(screen.getByText(/已附 6 条事件、0 组告警计数，部分诊断缺失或已截断/)).toBeTruthy();
     expect(onSubmitted).toHaveBeenCalledExactlyOnceWith(maskedReceipt);
   });
 
@@ -52,7 +57,7 @@ describe('FeedbackModal', () => {
     fireEvent.click(submit);
     expect(await screen.findByText(receipt.id)).toBeTruthy();
     expect(rpc.mock.calls[3][1]).toEqual({
-      category: 'feature', body: '示例正文', contact: 'test@example.invalid', attachments: [], includeEnvironment: true, includeExceptionContext: true,
+      category: 'feature', body: '示例正文', contact: 'test@example.invalid', attachments: [], includeEnvironment: true, includeExceptionContext: true, includeLogs: true,
     });
   });
 

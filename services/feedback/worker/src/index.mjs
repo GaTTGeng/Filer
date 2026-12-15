@@ -203,6 +203,7 @@ async function handleSubmitFeedback(request, env) {
   if (validated.contact !== undefined) payload.contact = validated.contact;
   if (validated.errorMessage !== undefined) payload.errorMessage = validated.errorMessage;
   if (validated.environment !== undefined) payload.environment = validated.environment;
+  if (validated.capture !== undefined) payload.capture = validated.capture;
   if (validated.exceptionContext !== undefined) payload.exceptionContext = validated.exceptionContext;
   if (validated.diagnostics !== undefined) payload.diagnostics = validated.diagnostics;
 
@@ -622,6 +623,7 @@ async function handleInbox(request, env, url) {
     if (payload.diagnostics !== undefined) result.diagnostics = payload.diagnostics;
     if (payload.environment !== undefined) result.environment = payload.environment;
     if (payload.errorMessage !== undefined) result.errorMessage = payload.errorMessage;
+    if (payload.capture !== undefined) result.capture = payload.capture;
     if (payload.exceptionContext !== undefined) result.exceptionContext = payload.exceptionContext;
     if (payload.contact !== undefined) result.contact = payload.contact;
     if (row.notes_enc) {

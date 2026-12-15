@@ -276,7 +276,9 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
             </h3>
             <p className="mt-1.5 text-[12.5px] text-neutral-500 dark:text-neutral-400 max-w-[360px] leading-relaxed">
               反馈已收到，编号：<code className="break-all">{receipt.id}</code>
-              {!receipt.diagnosticsIncluded && '（没有符合条件的近期异常事件）'}
+              {receipt.capture
+                ? `（已附 ${receipt.eventCount ?? 0} 条事件、${receipt.summaryCount ?? 0} 组告警计数${[receipt.capture.context, receipt.capture.history].some(value => ['partial', 'unavailable'].includes(value)) ? '，部分诊断缺失或已截断' : ''}）`
+                : !receipt.diagnosticsIncluded && '（没有符合条件的近期事件）'}
             </p>
             {receipt.contentRedacted && (
               <p className="mt-2 text-[12.5px] text-neutral-500 dark:text-neutral-400">
@@ -515,7 +517,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                     提交时附带的诊断信息
                   </p>
                   <p className="mt-1 text-neutral-500 dark:text-neutral-400">
-                    发送 Filer 版本、Windows 版本和架构、安装范围。若近 30 分钟有告警或异常，附带前后各最多 10 条事件的时间、模块、级别和可安全识别的报错。不发送原始日志、堆栈、账号或路径。
+                    发送 Filer 和 Windows 版本、架构及安装范围，附上近 30 分钟的最多 64 条事件（含此前运行的最近一次启动或渲染故障等；记录操作、阶段、结果、耗时、网络路由类别和状态码）及近 3 天分模块的告警和错误计数。诊断不含日志原文、堆栈、地址、账号、文件名或路径。
                   </p>
                   {logDirectoryPath && <p className="mt-1 truncate">本地日志目录：{logDirectoryPath}</p>}
                 </div>
@@ -552,7 +554,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
             {/* Footer */}
             <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-neutral-50 dark:bg-[#1D1F24] border-t border-neutral-200/80 dark:border-white/[0.08]">
               <span className="text-[11.5px] text-neutral-500 dark:text-neutral-400 truncate">
-                附带基础环境与近期异常摘要
+                附带基础环境、操作记录与告警计数
                 {attachments.length > 0 ? ` · ${attachments.length} 个附件` : ''}
               </span>
               <div className="flex items-center gap-2 shrink-0">

@@ -1,32 +1,28 @@
-# 反馈诊断上下文：部署与验收
+# 反馈诊断 v2：部署与验收
 
-先审阅并合并对应 PR，**在发布包含此改动的 Windows 版本前**，先部署 Cloudflare Worker，再部署管理后台 Pages。腾讯云、Nginx、更新镜像、D1 表结构、R2 桶、加密密钥和现有令牌都不需要修改。不要重跑初始化或执行数据库迁移。
+**先部署反馈 Worker 和收件箱 Pages，再发 Windows 预览。** 已部署的新 Worker 兼容旧客户端。旧 Worker 不认识新字段，会拒收新客户端反馈。
 
-## 1. 从合并后的提交部署
+本次不改 D1 结构、R2、密钥、域名、腾讯云或更新镜像，不要重新初始化管理员或为了这次改动重复执行迁移。
 
-在有 Cloudflare 发布权限的终端执行。工作树须干净，确认 `main` 已包含这份文档和本次代码：
+## 部署
 
-```bash
-git switch main
-git pull --ff-only
-git status --short
-git log -1 --oneline
+1. 合入 `main` 后，查看 GitHub Actions 的 **Deploy Cloudflare services → Deploy feedback Worker and Pages**。它会先校验迁移指纹并跑测试，再依次部署 `filer-feedback-api` 与 `filer-feedback-admin`，最后检查端点。已有部署凭据和 `cloudflare-deploy` 环境限制不变。
+2. 如果 **Check acknowledged D1 migrations** 失败，先按[已有部署流程](README.md#部署-worker-和-pages)确认生产库没有待应用的迁移，再在该 `main` 提交的根目录执行 `python3 scripts/cloudflare_migration_gate.py feedback`，核对并登记环境变量 `FILER_FEEDBACK_D1_MIGRATIONS_SHA256`。仅凭本地指纹不能证明生产库已完成迁移。不要跳过检查或给部署令牌增加数据库权限。
+3. 确需补发时，在同一工作流选择 `main` 和目标 `feedback`，不要重发其他服务。等反馈部署完成再手动发预览；仅检查 `/health` 不足以验证新数据格式。
 
-(cd services/feedback/worker && npx wrangler whoami && npx wrangler deploy) &&
-(cd services/feedback/pages && npx wrangler pages deploy public --project-name filer-feedback-admin --branch main)
-```
+## 验收
 
-现有 Worker 名为 `filer-feedback-api`，Pages 项目名为 `filer-feedback-admin`。检查命令输出确实指向现有账号与项目；不要另建 D1、R2 或新站点。只部署 Worker 也能让新客户端写入；后台要部署 Pages 后才显示新增字段。
+- 先从收件箱打开一条旧反馈，应仍可查看。缺少 `capture` 表示客户端没有提供 v2 采集状态，不等于没有异常。
+- 在测试机用合成数据制造一次可控失败，随即主动提交反馈，确认返回回执。核对应用版本、Windows 环境、操作、阶段、结果、耗时、可用的状态码和错误分类；详情里的定位事件和同一反馈内的关联编号能帮助串起请求，但时间接近不代表因果。参见[排查指南](../../docs/feedback-diagnostics.md)。
+- 也提交一次没有报错的建议：正常操作可以作为上下文；没有记录、采集不可用、部分缺失或截断应能区分。截图仍需确认，可以移除。
+- 登录后台或使用已有授权调用 `GET /filer/inbox/api/recent/<回执 UUID>`。详情应包含 `capture`，以及实际采到的 `exceptionContext` 和 `diagnostics`。现有 API 凭据可读取与后台一致的详情及附件，并具有删除权限；仅用于受控环境，验收不需要删除、改状态或获取真实用户的附件。不要把令牌贴到工单、日志或聊天里。
 
-## 2. 验收
+## 数据范围
 
-1. 打开 `https://api.filer.dpdns.org/health` 应返回 `{"ok":true}`；登录 `https://inbox.filer.dpdns.org` 后，旧反馈应继续可读，且不会凭空补出新字段。
-2. 用新预览版在 **测试机** 复现一次安全、可控的错误。紧接着提交带「验收」标记的反馈，错误提示填不含账号、路径或令牌的示例文本。核对客户端确实返回回执。
-3. 打开这条反馈：应看到 Filer 完整版本、Windows 版本与架构、安装范围，以及主动填写的错误提示。若当前会话近 30 分钟有告警或异常，详情应标记定位事件，上下各最多 10 条且总计不超过 21 条。没有异常时没有事件表是正常结果。
-4. 另提交一条含虚构网址的测试反馈，确认提交成功、回执说明已遮盖，后台只显示遮盖后的文本。不要用真实凭据测试。
-5. 用现有只读凭据查 `GET /filer/inbox/api/recent/<回执 UUID>`，应读取新增的环境、错误提示和事件摘要，但仍看不到联系方式、后台备注、附件内容。不要将凭据贴到命令历史、工单或聊天。
+- 本次运行的近 30 分钟内最多 64 条结构化事件，包含安全分类、UTC 毫秒时间、HTTP 状态及耗时等。关联号只在单份反馈内有效。保留最近告警前后的线索，高频轮询可能采样。另在 Filer 日志目录用 `feedback-last-failure.json` 覆盖保存一条启动、渲染或桌面严重异常摘要（上限 2 KiB）。重启时重新校验固定字段，仅在 30 分钟内可附带，标记为“此前运行”，不会携带跨进程关联标识。
+- 最近 3 个本地自然日的滚动日志每天最多读取 1 MiB，仅按日期、模块、级别统计告警和错误次数，不上传日志正文、调用栈、用户名、路径、端点、令牌、文件内容或搜索词。日志不可读不影响正文和回执。用户另行填写的文字、联系方式及确认过的附件仍按原规则处理。
+- 诊断随主动提交的反馈发送，并和正文一起加密。3 MiB 总请求限制、附件合计 2 MiB 和单张 PNG 1 MiB 的限制不变。
 
-## 数据范围和回退
+## 回退
 
-- 事件来自桌面进程的内存缓冲，不读取或上传日志文件。只发送 UTC 时间、模块、级别、已知事件及允许的错误类型；不发送任意日志正文、堆栈、文件路径、主机名、账号或令牌。已知 Google Drive 阶段可区分授权、登记、挂载验证。新字段与正文一起加密，既有保留策略不变。
-- 若只有显示问题，可只回退 Pages，同时保留新 Worker 兼容。新 Windows 版已发布后，**不要直接回退到只认识旧字段的 Worker**，否则新客户端提交会收到 400。先保留兼容的 Worker，或先停止投放新客户端再决定完整回退。已写入的 D1/R2 数据无需清理或迁移。
+显示问题可单独回退 Pages。新客户端已发行时保留能解析 v2 的 Worker，否则新格式会收到 HTTP 400。先停止投放有问题的客户端，再决定是否需要回退；不要删除已有 D1/R2 数据。

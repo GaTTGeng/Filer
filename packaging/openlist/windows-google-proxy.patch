@@ -1,3 +1,711 @@
+diff --git a/drivers/aliyundrive_open/util.go b/drivers/aliyundrive_open/util.go
+index 2211233..5d20ea8 100644
+--- a/drivers/aliyundrive_open/util.go
++++ b/drivers/aliyundrive_open/util.go
+@@ -10,6 +10,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
++	"github.com/OpenListTeam/OpenList/v4/internal/filerproxy"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+ 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+@@ -37,7 +38,7 @@ func (d *AliyundriveOpen) _refreshToken(ctx context.Context) (string, string, er
+ 		if err != nil {
+ 			return "", "", err
+ 		}
+-		_, err = base.RestyClient.R().
++		renewRes, err := base.RestyClient.R().
+ 			SetResult(&resp).
+ 			SetQueryParams(map[string]string{
+ 				"refresh_ui": d.RefreshToken,
+@@ -49,6 +50,7 @@ func (d *AliyundriveOpen) _refreshToken(ctx context.Context) (string, string, er
+ 			return "", "", err
+ 		}
+ 		if resp.RefreshToken == "" || resp.AccessToken == "" {
++			filerproxy.ProviderFailure(renewRes, "authError")
+ 			if resp.ErrorMessage != "" {
+ 				return "", "", fmt.Errorf("failed to refresh token: %s", resp.ErrorMessage)
+ 			}
+@@ -167,6 +169,7 @@ func (d *AliyundriveOpen) requestReturnErrResp(ctx context.Context, limitTy limi
+ 	}
+ 	isRetry := len(retry) > 0 && retry[0]
+ 	if e.Code != "" {
++		filerproxy.ProviderFailure(res, e.Code)
+ 		if !isRetry && (utils.SliceContains([]string{"AccessTokenInvalid", "AccessTokenExpired", "I400JD"}, e.Code) || d.getAccessToken() == "") {
+ 			err = d.refreshToken(ctx)
+ 			if err != nil {
+diff --git a/drivers/baidu_netdisk/util.go b/drivers/baidu_netdisk/util.go
+index 31f3125..d247d2d 100644
+--- a/drivers/baidu_netdisk/util.go
++++ b/drivers/baidu_netdisk/util.go
+@@ -13,6 +13,7 @@ import (
+ 
+ 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
++	"github.com/OpenListTeam/OpenList/v4/internal/filerproxy"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+ 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+@@ -40,7 +41,7 @@ func (d *BaiduNetdisk) _refreshToken() error {
+ 			AccessToken  string `json:"access_token"`
+ 			ErrorMessage string `json:"text"`
+ 		}
+-		_, err := base.RestyClient.R().
++		renewRes, err := base.RestyClient.R().
+ 			SetResult(&resp).
+ 			SetQueryParams(map[string]string{
+ 				"refresh_ui": d.RefreshToken,
+@@ -52,6 +53,7 @@ func (d *BaiduNetdisk) _refreshToken() error {
+ 			return err
+ 		}
+ 		if resp.RefreshToken == "" || resp.AccessToken == "" {
++			filerproxy.ProviderFailure(renewRes, "authError")
+ 			if resp.ErrorMessage != "" {
+ 				return fmt.Errorf("failed to refresh token: %s", resp.ErrorMessage)
+ 			}
+@@ -112,6 +114,9 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
+ 		log.Debugf("[baidu_netdisk] req: %s, resp: %s", furl, res.String())
+ 		errno := utils.Json.Get(res.Body(), "errno").ToInt()
+ 		if errno != 0 {
++			if errno != 31023 || d.DownloadAPI != "crack_video" {
++				filerproxy.ProviderFailure(res, strconv.Itoa(errno))
++			}
+ 			if utils.SliceContains([]int{111, -6, 20016, 20017}, errno) {
+ 				log.Info("[baidu_netdisk] refreshing baidu_netdisk token.")
+ 				err2 := d.refreshToken()
+diff --git a/drivers/google_drive/util.go b/drivers/google_drive/util.go
+index e4f5f1a..6681d0f 100644
+--- a/drivers/google_drive/util.go
++++ b/drivers/google_drive/util.go
+@@ -18,6 +18,7 @@ import (
+ 
+ 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
++	"github.com/OpenListTeam/OpenList/v4/internal/filerproxy"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+ 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+ 	"github.com/go-resty/resty/v2"
+@@ -57,7 +58,7 @@ func (d *GoogleDrive) refreshToken() error {
+ 			AccessToken  string `json:"access_token"`
+ 			ErrorMessage string `json:"text"`
+ 		}
+-		_, err := base.RestyClient.R().
++		renewRes, err := base.RestyClient.R().
+ 			SetResult(&resp).
+ 			SetQueryParams(map[string]string{
+ 				"refresh_ui": d.RefreshToken,
+@@ -69,6 +70,7 @@ func (d *GoogleDrive) refreshToken() error {
+ 			return err
+ 		}
+ 		if resp.RefreshToken == "" || resp.AccessToken == "" {
++			filerproxy.ProviderFailure(renewRes, "authError")
+ 			if resp.ErrorMessage != "" {
+ 				return fmt.Errorf("failed to refresh token: %s", resp.ErrorMessage)
+ 			}
+@@ -216,6 +218,11 @@ func (d *GoogleDrive) request(url string, method string, callback base.ReqCallba
+ 		return nil, err
+ 	}
+ 	if e.Error.Code != 0 {
++		reason := ""
++		if len(e.Error.Errors) > 0 {
++			reason = e.Error.Errors[0].Reason
++		}
++		filerproxy.ProviderFailure(res, reason)
+ 		if e.Error.Code == 401 {
+ 			err = d.refreshToken()
+ 			if err != nil {
+diff --git a/drivers/onedrive/util.go b/drivers/onedrive/util.go
+index 945f5fe..3d25418 100644
+--- a/drivers/onedrive/util.go
++++ b/drivers/onedrive/util.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
++	"github.com/OpenListTeam/OpenList/v4/internal/filerproxy"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+ 	streamPkg "github.com/OpenListTeam/OpenList/v4/internal/stream"
+@@ -81,7 +82,7 @@ func (d *Onedrive) _refreshToken() error {
+ 			AccessToken  string `json:"access_token"`
+ 			ErrorMessage string `json:"text"`
+ 		}
+-		_, err := base.RestyClient.R().
++		renewRes, err := base.RestyClient.R().
+ 			SetResult(&resp).
+ 			SetQueryParams(map[string]string{
+ 				"refresh_ui": d.RefreshToken,
+@@ -93,6 +94,7 @@ func (d *Onedrive) _refreshToken() error {
+ 			return err
+ 		}
+ 		if resp.RefreshToken == "" || resp.AccessToken == "" {
++			filerproxy.ProviderFailure(renewRes, "authError")
+ 			if resp.ErrorMessage != "" {
+ 				return fmt.Errorf("failed to refresh token: %s", resp.ErrorMessage)
+ 			}
+@@ -151,6 +153,7 @@ func (d *Onedrive) Request(url string, method string, callback base.ReqCallback,
+ 		return nil, err
+ 	}
+ 	if e.Error.Code != "" {
++		filerproxy.ProviderFailure(res, e.Error.Code)
+ 		if e.Error.Code == "InvalidAuthenticationToken" && !utils.IsBool(noRetry...) {
+ 			err = d.refreshToken()
+ 			if err != nil {
+diff --git a/internal/filerproxy/diagnostics.go b/internal/filerproxy/diagnostics.go
+new file mode 100644
+index 0000000..ae1e8a5
+--- /dev/null
++++ b/internal/filerproxy/diagnostics.go
+@@ -0,0 +1,316 @@
++package filerproxy
++
++import (
++	"context"
++	"crypto/tls"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptrace"
++	"net/url"
++	"os"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	"github.com/go-resty/resty/v2"
++	"golang.org/x/time/rate"
++)
++
++// One local sequence per RoundTrip. A provider or body error may follow a
++// successful HTTP response, in which case both events carry the same number.
++// Nothing in this protocol is a URL, a header, a body or an error string.
++type attemptKey struct{}
++
++type attempt struct {
++	writer       io.Writer
++	start        time.Time
++	id           uint64
++	op, target   string
++	stage, route atomic.Value // httptrace callbacks can run concurrently, even after RoundTrip
++	tunnel       atomic.Int32
++}
++
++type observed struct {
++	http.RoundTripper
++	writer    io.Writer
++	successes *rate.Limiter
++	streaming bool
++}
++
++var nextID atomic.Uint64
++
++// Observe runs only during client setup. Preserve the caller's configured
++// transport, proxy choice (including explicit overrides), and CONNECT hooks.
++// outer includes any existing preflight checks, e.g. safeTransport.
++func Observe(base *http.Transport, outer http.RoundTripper) http.RoundTripper {
++	if os.Getenv("FILER_GATEWAY_DIAGNOSTICS") != "1" {
++		return outer
++	}
++	t := observe(base, outer, os.Stderr)
++	t.streaming = true
++	return t
++}
++
++func observe(base *http.Transport, outer http.RoundTripper, writer io.Writer) *observed {
++	proxy := base.Proxy
++	base.Proxy = func(req *http.Request) (*url.URL, error) {
++		a, _ := req.Context().Value(attemptKey{}).(*attempt)
++		if a != nil {
++			a.stage.Store("proxy")
++		}
++		var selected *url.URL
++		var err error
++		if proxy != nil {
++			selected, err = proxy(req)
++		}
++		if a != nil && err == nil {
++			if selected == nil {
++				a.route.Store("direct")
++			} else {
++				a.route.Store("proxy")
++			}
++			a.stage.Store("connect")
++		}
++		return selected, err
++	}
++	onConnect := base.OnProxyConnectResponse
++	base.OnProxyConnectResponse = func(ctx context.Context, proxyURL *url.URL, req *http.Request, res *http.Response) error {
++		if a, ok := ctx.Value(attemptKey{}).(*attempt); ok && res.StatusCode != http.StatusOK {
++			a.tunnel.Store(int32(res.StatusCode))
++		}
++		if onConnect != nil {
++			return onConnect(ctx, proxyURL, req, res)
++		}
++		return nil
++	}
++	return &observed{RoundTripper: outer, writer: writer, successes: rate.NewLimiter(8, 16)}
++}
++
++func (t *observed) CloseIdleConnections() {
++	if closer, ok := t.RoundTripper.(interface{ CloseIdleConnections() }); ok {
++		closer.CloseIdleConnections()
++	}
++}
++
++func (t *observed) RoundTrip(req *http.Request) (*http.Response, error) {
++	op, target := classify(req)
++	a := &attempt{writer: t.writer, start: time.Now(), id: (nextID.Add(1)-1)%2147483647 + 1, op: op, target: target}
++	a.route.Store("unknown")
++	a.stage.Store("request")
++	ctx := context.WithValue(req.Context(), attemptKey{}, a)
++	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
++		DNSStart:          func(httptrace.DNSStartInfo) { a.stage.Store("dns") },
++		ConnectStart:      func(string, string) { a.stage.Store("connect") },
++		TLSHandshakeStart: func() { a.stage.Store("tls") },
++		GotConn:           func(httptrace.GotConnInfo) { a.stage.Store("request") },
++		WroteRequest: func(info httptrace.WroteRequestInfo) {
++			if info.Err == nil {
++				a.stage.Store("response")
++			}
++		},
++	})
++	res, err := t.RoundTripper.RoundTrip(req.WithContext(ctx))
++	if err != nil {
++		stage, failure := transportError(a.stage.Load().(string), err)
++		status := int(a.tunnel.Load())
++		if status != 0 {
++			stage, failure = "proxy", "http"
++		}
++		a.record(stage, failure, status)
++	} else if res != nil {
++		failure := "none"
++		if res.StatusCode >= 400 {
++			failure = "http"
++		}
++		// Avoid flooding the host with multipart chunks. Never suppress a
++		// failure, directory listing, authentication or provider detail.
++		if failure != "none" || op == "list" || op == "refresh" || t.successes.Allow() {
++			a.record("response", failure, res.StatusCode)
++		}
++		// Resty reports its own read/decode failures via OnError. Watch
++		// streamed downloads without copying any bytes or hiding upgrades.
++		if t.streaming && res.Body != nil && res.Body != http.NoBody && res.StatusCode != http.StatusSwitchingProtocols {
++			res.Body = &streamBody{ReadCloser: res.Body, attempt: a, status: res.StatusCode}
++		}
++	}
++	return res, err
++}
++
++type streamBody struct {
++	io.ReadCloser
++	attempt  *attempt
++	status   int
++	reported atomic.Bool
++}
++
++func (b *streamBody) Read(p []byte) (int, error) {
++	n, err := b.ReadCloser.Read(p)
++	if err != nil && err != io.EOF && !b.reported.Swap(true) {
++		_, failure := transportError("response", err)
++		b.attempt.record("response", failure, b.status)
++	}
++	return n, err
++}
++
++func (a *attempt) record(stage, failure string, status int) {
++	if status < 100 || status > 599 {
++		status = 0
++	}
++	elapsed := min(max(time.Since(a.start).Milliseconds(), 0), 600000)
++	fmt.Fprintf(a.writer, "FILER_GATEWAY_V1 %s %s %s %s %s %d %d %d\n", stage, a.op, a.target, a.route.Load(), failure, status, elapsed, a.id)
++}
++
++func transportError(stage string, err error) (string, string) {
++	var dns *net.DNSError
++	var cert *tls.CertificateVerificationError
++	var timeout net.Error
++	switch {
++	case errors.Is(err, context.Canceled):
++		return stage, "canceled"
++	case errors.As(err, &cert):
++		return "tls", "certificate"
++	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()):
++		return stage, "timeout"
++	case stage == "proxy":
++		return stage, "resolve"
++	case errors.As(err, &dns):
++		return "dns", "dns"
++	case stage == "tls" || stage == "connect" || stage == "dns":
++		return stage, stage
++	}
++	return stage, "transport"
++}
++
++// Only compare with known constants. Never use the raw host, path, query,
++// method or provider-defined error text as a label.
++func classify(req *http.Request) (string, string) {
++	host := strings.TrimSuffix(strings.ToLower(req.URL.Hostname()), ".")
++	path := req.URL.Path
++	target := "cloud"
++	switch host {
++	case "127.0.0.1":
++		if strings.HasPrefix(path, "/oauth/google/renew/") {
++			return "refresh", "broker"
++		}
++	case "api.oplist.org":
++		switch path {
++		case "/baiduyun/renewapi":
++			return "refresh", "baidu"
++		case "/alicloud/renewapi":
++			return "refresh", "aliyun"
++		case "/onedrive/renewapi":
++			return "refresh", "onedrive"
++		}
++	case "www.googleapis.com", "drive.googleapis.com":
++		if path == "/oauth2/v4/token" {
++			return "refresh", "oauth"
++		}
++		if req.Method == http.MethodGet && path == "/drive/v3/files" {
++			return "list", "api"
++		}
++		target = "api"
++	case "oauth2.googleapis.com":
++		return "refresh", "oauth"
++	case "drive.google.com":
++		target = "drive"
++	case "content.googleapis.com", "googleusercontent.com":
++		target = "content"
++	case "openapi.baidu.com":
++		return "refresh", "baidu"
++	case "pan.baidu.com", "d.pcs.baidu.com":
++		if path == "/rest/2.0/xpan/file" && req.Method == http.MethodGet && req.URL.Query().Get("method") == "list" {
++			return "list", "baidu"
++		}
++		target = "baidu"
++	case "openapi.alipan.com", "openapi.aliyundrive.com":
++		switch path {
++		case "/adrive/v1.0/openFile/list":
++			return "list", "aliyun"
++		case "/oauth/access_token":
++			return "refresh", "aliyun"
++		}
++		target = "aliyun"
++	case "graph.microsoft.com", "microsoftgraph.chinacloudapi.cn", "graph.microsoft.us", "graph.microsoft.de":
++		if req.Method == http.MethodGet && strings.HasSuffix(path, "/children") {
++			return "list", "onedrive"
++		}
++		target = "onedrive"
++	case "login.microsoftonline.com", "login.chinacloudapi.cn", "login.microsoftonline.us", "login.microsoftonline.de":
++		return "refresh", "onedrive"
++	default:
++		if strings.HasSuffix(host, ".googleusercontent.com") {
++			target = "content"
++		}
++	}
++	switch req.Method {
++	case http.MethodGet, http.MethodHead:
++		return "read", target
++	case http.MethodPost, http.MethodPut, http.MethodPatch:
++		return "write", target
++	case http.MethodDelete:
++		return "delete", target
++	case "PROPFIND":
++		return "list", target
++	}
++	return "other", target
++}
++
++// Attach after configuring Resty, including its proxy and TLS settings.
++func ObserveResty(client *resty.Client) {
++	if os.Getenv("FILER_GATEWAY_DIAGNOSTICS") != "1" {
++		return
++	}
++	if tr, err := client.Transport(); err == nil {
++		observeResty(client, tr, os.Stderr)
++	}
++}
++
++func observeResty(client *resty.Client, tr *http.Transport, writer io.Writer) {
++	client.SetTransport(observe(tr, tr, writer))
++	client.OnError(func(_ *resty.Request, err error) {
++		var re *resty.ResponseError
++		if !errors.As(err, &re) || re.Response == nil || re.Response.RawResponse == nil {
++			return // transport failures have already been recorded
++		}
++		var syntax *json.SyntaxError
++		var mismatch *json.UnmarshalTypeError
++		if errors.As(err, &syntax) || errors.As(err, &mismatch) {
++			recordResponse(re.Response, "driver", "decode")
++			return
++		}
++		_, failure := transportError("response", err)
++		recordResponse(re.Response, "response", failure)
++	})
++}
++
++func recordResponse(res *resty.Response, stage, failure string) {
++	if res == nil || res.RawResponse == nil || res.RawResponse.Request == nil {
++		return
++	}
++	if a, ok := res.RawResponse.Request.Context().Value(attemptKey{}).(*attempt); ok {
++		a.record(stage, failure, res.RawResponse.StatusCode)
++	}
++}
++
++// ProviderFailure reduces provider-specific business codes to a fixed enum.
++// Some providers use HTTP 200 to return an application-level failure.
++func ProviderFailure(res *resty.Response, reason string) {
++	failure := "provider"
++	switch reason {
++	case "authError", "invalid_grant", "InvalidAuthenticationToken", "AccessTokenInvalid", "AccessTokenExpired", "I400JD", "111", "-6", "20016", "20017":
++		failure = "auth"
++	case "forbidden", "insufficientPermissions", "insufficientFilePermissions", "accessDenied", "Forbidden":
++		failure = "permission"
++	case "storageQuotaExceeded", "dailyLimitExceeded", "quotaExceeded", "quotaLimitReached":
++		failure = "quota"
++	case "userRateLimitExceeded", "rateLimitExceeded", "tooManyRequests", "activityLimitReached":
++		failure = "ratelimit"
++	case "notFound", "itemNotFound":
++		failure = "notfound"
++	}
++	recordResponse(res, "driver", failure)
++}
+diff --git a/internal/filerproxy/diagnostics_test.go b/internal/filerproxy/diagnostics_test.go
+new file mode 100644
+index 0000000..13b6883
+--- /dev/null
++++ b/internal/filerproxy/diagnostics_test.go
+@@ -0,0 +1,226 @@
++package filerproxy
++
++import (
++	"bytes"
++	"context"
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"github.com/go-resty/resty/v2"
++)
++
++func checkLine(t *testing.T, line, want string) string {
++	t.Helper()
++	fields := strings.Fields(line)
++	if len(fields) != 9 || strings.Join(fields[:7], " ") != "FILER_GATEWAY_V1 "+want || len(line) > 128 {
++		t.Fatalf("unexpected gateway record: %q, want %q", line, want)
++	}
++	ms, err := strconv.ParseUint(fields[7], 10, 32)
++	if err != nil || ms > 600000 {
++		t.Fatalf("bad duration: %q", fields[7])
++	}
++	id, err := strconv.ParseUint(fields[8], 10, 31)
++	if err != nil || id == 0 {
++		t.Fatalf("bad id: %q", fields[8])
++	}
++	return fields[8]
++}
++
++func TestDisabledDiagnosticsDoNotWrapOrChangeProxy(t *testing.T) {
++	t.Setenv("FILER_GATEWAY_DIAGNOSTICS", "0")
++	tr := &http.Transport{}
++	if Observe(tr, tr) != tr || tr.Proxy != nil || tr.OnProxyConnectResponse != nil {
++		t.Fatal("unexpected transport changes")
++	}
++	client := resty.New().SetTransport(tr)
++	ObserveResty(client)
++	if got, err := client.Transport(); got != tr || err != nil {
++		t.Fatal("disabled Resty transport was wrapped")
++	}
++}
++
++func TestClassifyFixedTargets(t *testing.T) {
++	for _, tc := range []struct{ method, address, op, target string }{
++		{"GET", "https://www.googleapis.com/drive/v3/files?q=secret", "list", "api"},
++		{"GET", "https://www.googleapis.com.example.test/drive/v3/files", "read", "cloud"},
++		{"GET", "https://secret.googleusercontent.com/private", "read", "content"},
++		{"GET", "https://drive.google.com/private", "read", "drive"},
++		{"POST", "https://oauth2.googleapis.com/token", "refresh", "oauth"},
++		{"GET", "http://127.0.0.1:51234/oauth/google/renew/SECRET?refresh_ui=secret", "refresh", "broker"},
++		{"GET", "https://api.oplist.org/alicloud/renewapi", "refresh", "aliyun"},
++		{"GET", "https://pan.baidu.com/rest/2.0/xpan/file?method=list&dir=secret", "list", "baidu"},
++		{"POST", "https://openapi.alipan.com/adrive/v1.0/openFile/list", "list", "aliyun"},
++		{"GET", "https://graph.microsoft.com/v1.0/me/drive/root:/secret:/children", "list", "onedrive"},
++		{"SECRET", "https://private.example.test/private", "other", "cloud"},
++	} {
++		req, _ := http.NewRequest(tc.method, tc.address, nil)
++		if op, target := classify(req); op != tc.op || target != tc.target {
++			t.Fatalf("got %s,%s; want %s,%s", op, target, tc.op, tc.target)
++		}
++	}
++}
++
++func TestProxyFailureNoFallbackNoSecrets(t *testing.T) {
++	var out bytes.Buffer
++	wantErr := errors.New("secret proxy host, token and file name")
++	tr := &http.Transport{
++		Proxy: forGoogle(nil, func(context.Context, string) (*url.URL, error) { return nil, wantErr }),
++		DialContext: func(context.Context, string, string) (net.Conn, error) {
++			t.Error("must not dial after proxy lookup failure")
++			return nil, wantErr
++		},
++	}
++	req, _ := http.NewRequest("GET", "https://www.googleapis.com/drive/v3/files?q=secret", nil)
++	req.Header.Set("Authorization", "Bearer SECRET")
++	if _, err := observe(tr, tr, &out).RoundTrip(req); !errors.Is(err, wantErr) {
++		t.Fatalf("error was not preserved: %v", err)
++	}
++	checkLine(t, out.String(), "proxy list api unknown resolve 0")
++}
++
++func TestProxyConnectRejectionIsNotAnOriginStatus(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
++		if req.Method != "CONNECT" {
++			t.Error("expected proxy tunnel")
++		}
++		http.Error(w, "private", 407)
++	}))
++	defer srv.Close()
++	selected, _ := url.Parse(srv.URL)
++	selected.User = url.UserPassword("secret", "password")
++	var calls atomic.Int32
++	tr := &http.Transport{Proxy: http.ProxyURL(selected), OnProxyConnectResponse: func(context.Context, *url.URL, *http.Request, *http.Response) error {
++		calls.Add(1)
++		return nil
++	}}
++	var out bytes.Buffer
++	req, _ := http.NewRequest("GET", "https://www.googleapis.com/drive/v3/files?key=secret", nil)
++	if _, err := observe(tr, tr, &out).RoundTrip(req); err == nil || calls.Load() != 1 {
++		t.Fatal("proxy failure not preserved")
++	}
++	checkLine(t, out.String(), "proxy list api proxy http 407")
++}
++
++func TestRejectUntrustedCertificate(t *testing.T) {
++	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { t.Error("TLS check was bypassed") }))
++	defer srv.Close()
++	var out bytes.Buffer
++	tr := &http.Transport{}
++	req, _ := http.NewRequest("GET", srv.URL, nil)
++	_, err := observe(tr, tr, &out).RoundTrip(req)
++	var cert *tls.CertificateVerificationError
++	if !errors.As(err, &cert) {
++		t.Fatal("expected untrusted certificate error")
++	}
++	checkLine(t, out.String(), "tls read cloud direct certificate 0")
++}
++
++func TestRestyCorrelationAndPrivacy(t *testing.T) {
++	for _, tc := range []struct {
++		code               int
++		body, reason, want string
++	}{
++		{403, `{"message":"secret"}`, "userRateLimitExceeded", "ratelimit"},
++		{200, `{"errno":-6}`, "-6", "auth"},
++		{200, `{"error":"private"}`, "secret\nFILER_GATEWAY_V1 payload", "provider"},
++		{200, `{"bad":`, "", "decode"},
++	} {
++		t.Run(tc.want, func(t *testing.T) {
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
++				if len(req.Header.Values("Authorization")) != 1 || req.Header.Get("Authorization") != "Bearer SECRET" {
++					t.Error("authorization changed")
++				}
++				w.Header().Set("Content-Type", "application/json")
++				w.WriteHeader(tc.code)
++				io.WriteString(w, tc.body)
++			}))
++			defer srv.Close()
++			var out bytes.Buffer
++			tr := &http.Transport{}
++			defer tr.CloseIdleConnections()
++			client := resty.New().SetTransport(tr)
++			observeResty(client, tr, &out)
++			result := make(map[string]any)
++			res, err := client.R().SetHeader("Authorization", "Bearer SECRET").SetResult(&result).Get(srv.URL + "/oauth/google/renew/private?refresh_ui=private")
++			if (err != nil) != (tc.want == "decode") {
++				t.Fatalf("unexpected request result: %v", err)
++			}
++			if tc.reason != "" {
++				ProviderFailure(res, tc.reason)
++			}
++			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
++			if len(lines) != 2 {
++				t.Fatalf("expected response and detail only, got %q", lines)
++			}
++			failure := "none"
++			if tc.code >= 400 {
++				failure = "http"
++			}
++			first := checkLine(t, lines[0], fmt.Sprintf("response refresh broker direct %s %d", failure, tc.code))
++			second := checkLine(t, lines[1], fmt.Sprintf("driver refresh broker direct %s %d", tc.want, tc.code))
++			if first != second {
++				t.Fatal("lost correlation")
++			}
++		})
++	}
++}
++
++func TestTransportErrors(t *testing.T) {
++	for _, tc := range []struct {
++		stage string
++		err   error
++		want  string
++	}{
++		{"dns", &net.DNSError{Err: "secret", Name: "secret"}, "dns"},
++		{"connect", errors.New("private endpoint"), "connect"},
++		{"tls", errors.New("private certificate"), "tls"},
++		{"request", context.Canceled, "canceled"},
++		{"response", context.DeadlineExceeded, "timeout"},
++		{"response", io.ErrUnexpectedEOF, "transport"},
++	} {
++		if stage, failure := transportError(tc.stage, tc.err); stage != tc.stage || failure != tc.want {
++			t.Fatalf("stage %s, failure %s", stage, failure)
++		}
++	}
++}
++
++func TestStreamingErrorIsPreservedAndReportedOnce(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
++		w.Header().Set("Content-Length", "90")
++		io.WriteString(w, "secret")
++	}))
++	defer srv.Close()
++	var out bytes.Buffer
++	tr := &http.Transport{}
++	defer tr.CloseIdleConnections()
++	transport := observe(tr, tr, &out)
++	transport.streaming = true
++	req, _ := http.NewRequest("GET", srv.URL+"/private", nil)
++	res, err := transport.RoundTrip(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer res.Body.Close()
++	data, err := io.ReadAll(res.Body)
++	if string(data) != "secret" || !errors.Is(err, io.ErrUnexpectedEOF) {
++		t.Fatalf("changed streamed data or error: %v", err)
++	}
++	_, _ = res.Body.Read(make([]byte, 16))
++	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
++	if len(lines) != 2 {
++		t.Fatalf("unexpected event count: %q", lines)
++	}
++	if checkLine(t, lines[0], "response read cloud direct none 200") != checkLine(t, lines[1], "response read cloud direct transport 200") {
++		t.Fatal("lost stream correlation")
++	}
++}
 diff --git a/internal/filerproxy/proxy.go b/internal/filerproxy/proxy.go
 new file mode 100644
 index 0000000..59c9c60
@@ -322,8 +1030,29 @@ index 0000000..19947e4
 +	}
 +	return &url.URL{Scheme: scheme, Host: net.JoinHostPort(host, strconv.Itoa(int(first.port)))}, nil
 +}
+diff --git a/internal/net/serve.go b/internal/net/serve.go
+index 53604c3..dcc0b07 100644
+--- a/internal/net/serve.go
++++ b/internal/net/serve.go
+@@ -16,6 +16,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
++	"github.com/OpenListTeam/OpenList/v4/internal/filerproxy"
+ 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+ 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
+ 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+@@ -357,7 +358,7 @@ func NewHttpClient() *http.Client {
+ 
+ 	return &http.Client{
+ 		Timeout:   time.Hour * 48,
+-		Transport: &safeTransport{base: transport},
++		Transport: filerproxy.Observe(transport, &safeTransport{base: transport}),
+ 	}
+ }
+ 
 diff --git a/internal/net/util.go b/internal/net/util.go
-index 6bb3161..ecfc19d 100644
+index 6bb3161..e216901 100644
 --- a/internal/net/util.go
 +++ b/internal/net/util.go
 @@ -7,6 +7,7 @@ import (
@@ -334,7 +1063,7 @@ index 6bb3161..ecfc19d 100644
  	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
  	"github.com/rclone/rclone/lib/readers"
  
-@@ -72,8 +73,10 @@ func SetProxyIfConfigured(transport *http.Transport) {
+@@ -72,16 +73,23 @@ func SetProxyIfConfigured(transport *http.Transport) {
  	if conf.Conf != nil && conf.Conf.ProxyAddress != "" {
  		if proxyURL, err := url.Parse(conf.Conf.ProxyAddress); err == nil {
  			transport.Proxy = http.ProxyURL(proxyURL)
@@ -345,7 +1074,9 @@ index 6bb3161..ecfc19d 100644
  }
  
  // SetRestyProxyIfConfigured sets proxy for Resty client if configured
-@@ -82,6 +85,10 @@ func SetRestyProxyIfConfigured(client *resty.Client) {
+ func SetRestyProxyIfConfigured(client *resty.Client) {
++	defer filerproxy.ObserveResty(client)
+ 	// If proxy address is configured, override environment variable settings
  	if conf.Conf != nil && conf.Conf.ProxyAddress != "" {
  		if proxyURL, err := url.Parse(conf.Conf.ProxyAddress); err == nil {
  			client.SetProxy(proxyURL.String())

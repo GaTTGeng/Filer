@@ -14,6 +14,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="../../../services/feedback/worker/src/diagnostic-fields.json" LogicalName="Filer.DiagnosticFields.json" />
     <None Update="Notices/*.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <InternalsVisibleTo Include="Filer.Host.Tests" />
     <InternalsVisibleTo Include="Filer.MachineUpdater" />

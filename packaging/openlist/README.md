@@ -15,3 +15,31 @@ Windows lookup doesn't receive the request path, file IDs or OAuth query data.
 An explicit gateway proxy or inherited HTTPS/ALL proxy remains authoritative.
 Other destinations keep the existing OpenList proxy selection and certificate
 validation. Installed third-party OpenList binaries do not have this hook.
+
+## Safe gateway diagnostics
+
+With `FILER_GATEWAY_DIAGNOSTICS=1` on the managed child process, the shared
+Resty and HTTP transports emit a one-line diagnostic on stderr. It uses
+only fixed labels and bounded integers. The host must discard unknown lines
+and validate every field; ordinary gateway output must never be attached.
+
+```text
+FILER_GATEWAY_V1 <stage> <operation> <target> <route> <failure> <status> <elapsedMs> <sequence>
+```
+
+For example, `response list api proxy http 403 184 12` means a Google
+Drive file listing reached the HTTP response stage via a proxy. In contrast,
+`proxy list api proxy http 407 21 12` indicates a failed proxy CONNECT.
+A driver rejection or a read error can follow even HTTP 200, sharing the
+original request sequence. This number belongs to one gateway process;
+it is not an account or device ID and is never transmitted upstream.
+A zero status means there was no HTTP status. Durations are capped at
+600,000 ms. Regular successful transfer records are sampled (8/second,
+burst 16 per transport); errors, listings and refreshes are not sampled.
+
+The four managed presets (Google Drive, OneDrive, Baidu and Aliyun) report
+allowlisted provider failure categories. Other shared-client destinations
+use a generic label; drivers using their own HTTP stacks may have no
+transport events. The gateway never emits URLs, paths, query strings,
+proxy addresses, headers, bodies, provider messages or raw errors in this
+diagnostic format. No TLS or routing policy is changed.

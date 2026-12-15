@@ -20,6 +20,7 @@ public sealed record ClientErrorReportDto
     public string? ComponentStack { get; init; }
     public string? Url { get; init; }
     public string? Severity { get; init; }
+    public string? ErrorKind { get; init; }
     public string? Extra { get; init; }
 }
 
@@ -91,7 +92,8 @@ public sealed class FilerLogHost : IDisposable
         };
     }
 
-    internal IReadOnlyList<FeedbackExceptionContext.Entry> GetFeedbackContext() => _fileProvider?.GetFeedbackContext() ?? [];
+    internal FeedbackExceptionContext.Capture GetFeedbackCapture() => _fileProvider?.GetFeedbackCapture() ?? new([], "unavailable");
+    internal IReadOnlyList<FeedbackExceptionContext.Entry> GetFeedbackContext() => GetFeedbackCapture().Entries;
 
     public void Flush()
     {

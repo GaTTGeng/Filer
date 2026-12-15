@@ -1,10 +1,11 @@
+import fields from './diagnostic-fields.json' with { type: 'json' };
 import { base64ToBytes, bytesToBase64 } from './crypto.mjs';
 
 export const MiB = 1024 * 1024;
 export const MAX_REQUEST_BYTES = 3 * MiB;
 export const CATEGORIES = ['bug', 'feature', 'performance', 'other'];
 export const STATUSES = ['open', 'in_progress', 'resolved', 'ignored'];
-export const AREAS = ['Desktop', 'Frontend', 'Bridge', 'Storage', 'Transfer', 'Updates', 'Server', 'Config'];
+export const AREAS = fields.area;
 export const UUID_RE = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 
 const CONTACT_RE = /^(?:@?[A-Za-z0-9-]{1,39}|[^\s@:/=]+@[^\s@:/=]+\.[^\s@:/=]+)$/;
@@ -46,7 +47,7 @@ function isValidPng(bytes) {
 
 export function validateFeedbackForm(form) {
   if (
-    !shape(form, ['category', 'body', 'contact', 'attachments', 'diagnostics', 'errorMessage', 'environment', 'exceptionContext']) ||
+    !shape(form, ['category', 'body', 'contact', 'attachments', 'diagnostics', 'errorMessage', 'environment', 'exceptionContext', 'capture']) ||
     !CATEGORIES.includes(form.category) ||
     typeof form.body !== 'string' ||
     !form.body.trim() ||
@@ -89,28 +90,39 @@ export function validateFeedbackForm(form) {
     environment = info;
   }
 
+  const capture = form.capture;
+  if (capture !== undefined) {
+    const states = ['notRequested', 'empty', 'captured', 'partial', 'unavailable'];
+    if (!shape(capture, ['version', 'context', 'history']) || capture.version !== 2 ||
+        !states.includes(capture.context) || !states.includes(capture.history)) return null;
+  }
+
   let exceptionContext;
   if (form.exceptionContext != null) {
     const entries = form.exceptionContext;
-    if (!Array.isArray(entries) || !entries.length || entries.length > 21) return null;
-    const events = ['google_authorized', 'google_registered', 'google_auth_failed', 'google_registration_failed',
-      'google_mount_failed', 'rpc_failed', 'storage_failed', 'rpc_unhandled'];
-    const errors = ['BridgeException', 'StorageException', 'HttpRequestException', 'TimeoutException',
-      'TaskCanceledException', 'OperationCanceledException', 'JsonException', 'UnauthorizedAccessException',
-      'IOException', 'InvalidOperationException', 'Unknown', 'InvalidPath', 'VolumeNotFound',
-      'VolumeAlreadyRegistered', 'VolumeNotMounted', 'PathNotFound', 'PermissionDenied', 'ReadOnlyVolume',
-      'AlreadyExists', 'NotADirectory', 'IsADirectory', 'DirectoryNotEmpty', 'InvalidOperation',
-      'UnsupportedOperation', 'InsufficientSpace', 'NetworkTimeout', 'NetworkUnreachable', 'Cancelled', 'IoError'];
-    if (entries.some(item => !shape(item, ['time', 'area', 'level', 'event', 'error', 'anchor']) ||
-        typeof item.time !== 'string' || item.time.length !== 20 ||
-        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(item.time) ||
-        !Number.isFinite(Date.parse(item.time)) || !AREAS.includes(item.area) ||
-        !['INF', 'WRN', 'ERR', 'CRT'].includes(item.level) || typeof item.anchor !== 'boolean' ||
-        (item.event !== undefined && !events.includes(item.event)) ||
-        (item.error !== undefined && !errors.includes(item.error)))) return null;
+    if (!Array.isArray(entries) || !entries.length || entries.length > (capture ? 64 : 21)) return null;
+    const allowed = ['time', 'area', 'level', 'event', 'error', 'anchor'];
+    if (capture) allowed.push('operation', 'provider', 'stage', 'outcome', 'httpStatus', 'elapsedMs', 'route', 'target', 'trace', 'previousRun');
+    const within = (value, min, max) => value === undefined ||
+      (Number.isSafeInteger(value) && value >= min && value <= max);
+    if (entries.some((item, index) => !shape(item, allowed) ||
+        (item.previousRun !== undefined && (item.previousRun !== true || index !== 0 || item.trace !== undefined ||
+          item.level === 'INF' || !['Desktop', 'Frontend'].includes(item.area) ||
+          !['desktop_crash', 'desktop_startup', 'desktop_renderer', 'frontend_failure'].includes(item.event))) ||
+        typeof item.time !== 'string' || ![20, 24].includes(item.time.length) ||
+        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(item.time) ||
+        !Number.isFinite(Date.parse(item.time)) ||
+        new Date(item.time).toISOString() !== (item.time.length === 20 ? item.time.slice(0, -1) + '.000Z' : item.time) ||
+        !AREAS.includes(item.area) || !['INF', 'WRN', 'ERR', 'CRT'].includes(item.level) ||
+        typeof item.anchor !== 'boolean' || (item.anchor && item.level === 'INF') ||
+        Object.entries(fields).some(([key, values]) => item[key] !== undefined && !values.includes(item[key])) ||
+        !within(item.httpStatus, 100, 599) || !within(item.elapsedMs, 0, 600000) || !within(item.trace, 1, 64))) return null;
+
     const anchors = entries.map((item, index) => item.anchor ? index : -1).filter(index => index !== -1);
-    if (anchors.length !== 1 || anchors[0] > 10 || entries.length - 1 - anchors[0] > 10 ||
-        entries[anchors[0]].level === 'INF') return null;
+    // An all-information timeline is useful for silent failures and performance reports.
+    if (capture) {
+      if (anchors.length !== (entries.some(item => item.level !== 'INF') ? 1 : 0)) return null;
+    } else if (anchors.length !== 1 || anchors[0] > 10 || entries.length - 1 - anchors[0] > 10) return null;
     exceptionContext = entries;
   }
 
@@ -134,6 +146,14 @@ export function validateFeedbackForm(form) {
       return null;
     }
     diagnostics = form.diagnostics;
+  }
+
+  if (capture) {
+    const hasContext = Boolean(exceptionContext?.length);
+    const hasHistory = Boolean(diagnostics?.length);
+    if (hasContext !== ['captured', 'partial'].includes(capture.context) ||
+        (hasHistory && !['captured', 'partial'].includes(capture.history)) ||
+        (!hasHistory && capture.history === 'captured')) return null;
   }
 
   const decodedAttachments = [];
@@ -170,6 +190,7 @@ export function validateFeedbackForm(form) {
     errorMessage,
     environment,
     exceptionContext,
+    capture,
     diagnostics,
     attachments: decodedAttachments,
   };

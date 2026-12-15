@@ -6,6 +6,9 @@ export interface FeedbackReceipt {
   id: string;
   diagnosticsIncluded: boolean;
   contentRedacted?: boolean;
+  eventCount?: number;
+  summaryCount?: number;
+  capture?: { context: string; history: string };
 }
 
 export const MAX_ATTACHMENTS = 5;
@@ -85,6 +88,7 @@ export async function submitFeedback(form: {
       errorMessage: form.errorMessage?.trim() || undefined,
       includeEnvironment: form.includeEnvironment,
       includeExceptionContext: form.includeExceptionContext,
+      includeLogs: true,
       contact: form.contact.trim() || undefined,
       attachments,
     }, 30_000, controller.signal);

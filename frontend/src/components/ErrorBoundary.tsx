@@ -1,7 +1,7 @@
 import React from 'react';
 import { AlertTriangle, ChevronDown, ChevronRight, MessageSquareText, RefreshCw, RotateCcw } from 'lucide-react';
 import { filerApi } from '../services/filerApi';
-import { reportFrontendError } from '../diagnostics/globalErrorHandlers';
+import { classifyClientError, reportFrontendError } from '../diagnostics/globalErrorHandlers';
 import { capturePageScreenshot } from '../utils/pageScreenshot';
 import { FeedbackModal } from './FeedbackModal';
 
@@ -51,6 +51,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     console.error('[Filer] React ErrorBoundary caught an error:', error, errorInfo);
     reportFrontendError({
       source: 'react.ErrorBoundary',
+      errorKind: classifyClientError(error),
       message: error.message || error.name || 'React render error',
       stack: error.stack,
       componentStack: componentStack ?? undefined,

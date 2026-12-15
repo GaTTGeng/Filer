@@ -59,6 +59,22 @@ jobs:
           path: frontend/dist
           if-no-files-found: error
 
+  feedback:
+    name: Feedback validation and privacy tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Verify feedback client and Worker contracts
+        run: |
+          node --check services/feedback/pages/public/app.js
+          node --check 'services/feedback/pages/functions/api/[[path]].js'
+          node --test services/feedback/worker/test/worker.test.mjs
+
   backend:
     name: Backend build and unit tests
     runs-on: ubuntu-latest

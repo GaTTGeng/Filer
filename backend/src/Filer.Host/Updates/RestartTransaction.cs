@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 
 namespace Filer.Host.Updates;
@@ -17,10 +18,12 @@ public sealed class RestartTransaction : IDisposable
     private readonly FileStream? _lease;
     private readonly string? _machineVersion;
     private readonly FileStream _package;
+    private readonly ILogger? _logger;
 
-    internal RestartTransaction(RestartLayout layout, string package, string version, bool machine = false)
+    internal RestartTransaction(RestartLayout layout, string package, string version, bool machine = false, ILogger? logger = null)
     {
         _layout = layout;
+        _logger = logger;
         _package = File.Open(package, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (machine)
         {
@@ -48,7 +51,7 @@ public sealed class RestartTransaction : IDisposable
     }
 
     private void RunMachine(string version, bool reopen) => RunMachine(version,
-        () => new MachineUpdateClient().CallAsync(new("prepare", version), _package).GetAwaiter().GetResult(),
+        () => new MachineUpdateClient(_logger).CallAsync(new("prepare", version), _package).GetAwaiter().GetResult(),
         LaunchMachineTrial, start =>
         {
             using var recovery = Start(start);

@@ -96,14 +96,150 @@ public sealed class FeedbackSubmissionTests : IDisposable
         Assert.Contains(payload.GetProperty("environment").GetProperty("installScope").GetString(),
             new[] { "machine", "user", "portable", "unknown" });
         var events = payload.GetProperty("exceptionContext");
-        Assert.Equal(21, events.GetArrayLength());
-        Assert.Equal("google_authorized", events[9].GetProperty("event").GetString());
-        Assert.True(events[10].GetProperty("anchor").GetBoolean());
+        Assert.Equal(33, events.GetArrayLength());
+        Assert.Equal("google_authorized", events[16].GetProperty("event").GetString());
+        Assert.True(events[17].GetProperty("anchor").GetBoolean());
         Assert.Single(events.EnumerateArray(), x => x.GetProperty("anchor").GetBoolean());
-        Assert.Equal("google_registration_failed", events[10].GetProperty("event").GetString());
-        Assert.Equal("HttpRequestException", events[10].GetProperty("error").GetString());
+        Assert.Equal("google_registration_failed", events[17].GetProperty("event").GetString());
+        Assert.Equal("HttpRequestException", events[17].GetProperty("error").GetString());
         Assert.False(payload.TryGetProperty("diagnostics", out _));
         Assert.DoesNotContain("secret", transport.Payload);
+    }
+
+    private static object FullReport => new
+    {
+        category = "bug", body = "diagnostic test", attachments = Array.Empty<object>(),
+        includeEnvironment = true, includeExceptionContext = true, includeLogs = true,
+    };
+
+    [Fact]
+    public async Task SendsAllowlistedFailureChainWithPerReportCorrelationAndDailyCounts()
+    {
+        using var host = FilerLogHost.CreateRollingFile(new RollingFileLoggerOptions { LogDirectory = _directory });
+        var gateway = host.CreateLogger("Filer.Host.Storage.Cloud");
+        var bridge = host.CreateLogger("Filer.Host.Bridge");
+        const string trace = "1234567890abcdef1234567890abcdef";
+        OperationLog.Write(gateway, "gateway_request", "list", "response", "failure", "google", "quota",
+            403, 125, "proxy", trace, "api");
+        OperationLog.Write(bridge, "storage_failed", "storage.listDirectory", "dispatch", "failure", "cloud",
+            "IoError", elapsedMs: 150, correlationId: trace);
+        for (var i = 0; i < 100; i++)
+            OperationLog.Write(bridge, "rpc", "config.get", "dispatch", "success", elapsedMs: 0);
+
+        var transport = new Transport();
+        var response = await Submit(transport, FullReport, suppliedHost: host);
+        Assert.Equal(64, response.GetProperty("result").GetProperty("eventCount").GetInt32());
+        using var doc = JsonDocument.Parse(transport.Payload!);
+        var payload = doc.RootElement;
+        Assert.Equal("partial", payload.GetProperty("capture").GetProperty("context").GetString());
+        Assert.Equal("captured", payload.GetProperty("capture").GetProperty("history").GetString());
+        Assert.Contains(payload.GetProperty("diagnostics").EnumerateArray(), x => x.GetProperty("area").GetString() == "Storage");
+        var events = payload.GetProperty("exceptionContext");
+        Assert.Equal(64, events.GetArrayLength());
+        var cause = events[0];
+        Assert.True(cause.GetProperty("anchor").GetBoolean());
+        Assert.Equal("gateway_request", cause.GetProperty("event").GetString());
+        Assert.Equal("response", cause.GetProperty("stage").GetString());
+        Assert.Equal("quota", cause.GetProperty("error").GetString());
+        Assert.Equal(403, cause.GetProperty("httpStatus").GetInt32());
+        Assert.Equal(125, cause.GetProperty("elapsedMs").GetInt32());
+        Assert.Equal("proxy", cause.GetProperty("route").GetString());
+        Assert.Equal("api", cause.GetProperty("target").GetString());
+        Assert.Equal(1, cause.GetProperty("trace").GetInt32());
+        Assert.Equal(1, events[1].GetProperty("trace").GetInt32());
+        Assert.Equal("storage.listDirectory", events[1].GetProperty("operation").GetString());
+        Assert.DoesNotContain(trace, transport.Payload);
+    }
+
+    [Fact]
+    public async Task ReportsRecentOperationsEvenWithoutAWarningAndDropsUnknownFields()
+    {
+        using var host = FilerLogHost.CreateRollingFile(new RollingFileLoggerOptions { LogDirectory = _directory });
+        var log = host.CreateLogger("Filer.Host.Transfer");
+        OperationLog.Write(log, "transfer", "transfer.updated", "transfer", "success", "nfs", elapsedMs: 10);
+        log.LogInformation(OperationLog.Template,
+            "secret", "C:\\private\\file.txt", "person@example.invalid", "https://private.invalid", "secret",
+            "secret", 99, -1, "private:1234", "secret", "secret");
+        var transport = new Transport();
+        await Submit(transport, FullReport, suppliedHost: host);
+        using var doc = JsonDocument.Parse(transport.Payload!);
+        var payload = doc.RootElement;
+        Assert.Equal("captured", payload.GetProperty("capture").GetProperty("context").GetString());
+        var events = payload.GetProperty("exceptionContext");
+        Assert.Equal("transfer.updated", events[0].GetProperty("operation").GetString());
+        Assert.Equal("nfs", events[0].GetProperty("provider").GetString());
+        Assert.False(events[0].GetProperty("anchor").GetBoolean());
+        Assert.Equal(4, events[1].EnumerateObject().Count());
+        Assert.DoesNotContain("secret", transport.Payload);
+        Assert.DoesNotContain("private", transport.Payload);
+        Assert.DoesNotContain("example.invalid", transport.Payload);
+    }
+
+    [Fact]
+    public async Task MissingHistoryAndDisabledLoggingDoNotPreventSubmission()
+    {
+        using var host = FilerLogHost.CreateNull(Path.Combine(_directory, "absent"));
+        var transport = new Transport();
+        var response = await Submit(transport, FullReport, suppliedHost: host);
+        Assert.Equal(Id, response.GetProperty("result").GetProperty("id").GetString());
+        using var doc = JsonDocument.Parse(transport.Payload!);
+        var capture = doc.RootElement.GetProperty("capture");
+        Assert.Equal(2, capture.GetProperty("version").GetInt32());
+        Assert.Equal("unavailable", capture.GetProperty("context").GetString());
+        Assert.Equal("unavailable", capture.GetProperty("history").GetString());
+        Assert.True(doc.RootElement.TryGetProperty("environment", out _));
+    }
+
+    [Fact]
+    public async Task HistoryMarksTruncatedSlicesWithoutForwardingLogContents()
+    {
+        using var host = FilerLogHost.CreateNull(_directory);
+        var now = DateTime.Today;
+        var log = Path.Combine(_directory, $"filer-{now:yyyyMMdd}.log");
+        await File.WriteAllTextAsync(log, new string('x', 1024 * 1024) +
+            $"\n{now:yyyy-MM-dd} 10:21:00.000 +08:00 [ERR] Filer.Host.Search - private");
+        var history = await FeedbackDiagnostics.CollectAsync(host, now, default);
+        Assert.Equal("partial", history.State);
+        Assert.Equal("Search", Assert.Single(history.Entries).Area);
+    }
+
+    [Fact]
+    public void RestartRecoversOneCodedDesktopFailureAndExpiresIt()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var options = new RollingFileLoggerOptions { LogDirectory = _directory };
+        using (var first = FilerLogHost.CreateRollingFile(options, () => now))
+        {
+            var desktop = first.CreateLogger("Filer.Desktop");
+            desktop.LogCritical(new IOException("private details"), "private");
+            desktop.LogWarning(
+                "Diagnostic {Event} operation={Operation} stage={Stage} outcome={Outcome} error={ErrorType} elapsed={ElapsedMs} trace={CorrelationId}",
+                "desktop_renderer", "desktop.render", "webview_process", "failure", "ProcessExited", null, "0123456789abcdef");
+            desktop.LogCritical(
+                "WebView2 process failed: Kind={ProcessFailedKind}, Reason={Reason}, ExitCode={ExitCode}, Source={Source}",
+                "private", "private", 123, "private");
+        }
+
+        var path = Path.Combine(_directory, FeedbackCheckpoint.FileName);
+        var saved = File.ReadAllText(path);
+        Assert.DoesNotContain("private", saved);
+        Assert.DoesNotContain("0123456789abcdef", saved);
+        using var next = FilerLogHost.CreateRollingFile(options, () => now);
+        var previous = Assert.Single(next.GetFeedbackContext());
+        Assert.True(previous.PreviousRun);
+        Assert.Equal("ProcessExited", previous.Error);
+        Assert.Equal("webview_process", previous.Stage);
+        Assert.Null(previous.Trace);
+        Assert.True(previous.Anchor);
+
+        File.WriteAllText(path, saved.Replace("ProcessExited", "private.invalid"));
+        using var modified = FilerLogHost.CreateRollingFile(options, () => now);
+        Assert.Null(Assert.Single(modified.GetFeedbackContext()).Error);
+        File.WriteAllText(path, new string('a', 2049));
+        using var oversized = FilerLogHost.CreateRollingFile(options, () => now);
+        Assert.Empty(oversized.GetFeedbackContext());
+        now = now.AddMinutes(31);
+        Assert.Empty(next.GetFeedbackContext());
     }
 
     [Fact]
@@ -159,7 +295,7 @@ public sealed class FeedbackSubmissionTests : IDisposable
                 $"{date:yyyy-MM-dd} 01:02:03.000 +08:00 [ERR] Filer.Unknown - user@example.invalid\n");
         }
         using var host = FilerLogHost.CreateNull(_directory);
-        var logs = await FeedbackDiagnostics.CollectAsync(host, today, default);
+        var logs = (await FeedbackDiagnostics.CollectAsync(host, today, default)).Entries;
         Assert.Equal(6, logs.Count);
         Assert.All(logs, entry =>
         {
