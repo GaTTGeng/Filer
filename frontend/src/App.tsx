@@ -2178,8 +2178,7 @@ export const App: React.FC = () => {
       list = files.filter((f) => f.parentId === folderKey && !f.trashed);
     }
 
-    const foldersFirst = loc.type !== 'recents' || sortField !== 'modifiedAt';
-    return list.filter(isVisibleNode).sort(compareFiles(sortField, sortDirection, foldersFirst));
+    return list.filter(isVisibleNode).sort(compareFiles(sortField, sortDirection));
   }, [
     activeTab.location,
     isSearching,

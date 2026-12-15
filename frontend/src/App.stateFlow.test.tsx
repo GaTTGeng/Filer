@@ -610,6 +610,32 @@ describe('App core state flows', () => {
     });
   });
 
+  it('sorts by modification date within each level and keeps expanded children with their parent', async () => {
+    const nested = {
+      ...rootEntries[0], id: 'vol-local-c:/Projects/Docs', parentId: rootEntries[0].id,
+      path: '/Projects/Docs', parentPath: '/Projects', name: 'Docs', modifiedAt: '2026-12-04T10:00:00Z',
+    };
+    listDirectoryMock.mockImplementation(async (address) => ({
+      address,
+      listedAtUtc: new Date().toISOString(),
+      entries: address.path === '/' ? rootEntries : [nested, projectsEntries[0]],
+    }));
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '展开 Projects' }));
+    await screen.findByText('filer-spec.txt');
+    const rowIds = () => Array.from(document.querySelectorAll('tr[data-file-id]'), (row) => row.getAttribute('data-file-id'));
+    const [parent, file] = rootEntries;
+    const child = projectsEntries[0];
+    const date = screen.getByRole('columnheader', { name: '修改日期' });
+
+    fireEvent.click(date);
+    expect(rowIds()).toEqual([parent.id, child.id, nested.id, file.id]);
+    fireEvent.click(date);
+    expect(rowIds()).toEqual([file.id, parent.id, nested.id, child.id]);
+    fireEvent.click(screen.getByRole('columnheader', { name: '名称' }));
+    expect(rowIds()).toEqual([parent.id, nested.id, child.id, file.id]);
+  });
+
   describe('storage controls', () => {
     const newFile = () => screen.getByRole<HTMLButtonElement>('button', { name: '新建文件' });
     const checkNfs = () => screen.getByRole<HTMLButtonElement>('button', {
@@ -3098,10 +3124,10 @@ describe('App core state flows', () => {
       }
     });
 
-    function renderColumns(path = '/') {
+    function renderColumns(path = '/', sortField: 'size' | 'modifiedAt' = 'size') {
       vi.mocked(filerApi.config.get).mockResolvedValueOnce({
         ...defaultConfig,
-        ui: { ...defaultConfig.ui, viewMode: 'columns', sortField: 'size', sortDirection: 'desc' },
+        ui: { ...defaultConfig.ui, viewMode: 'columns', sortField, sortDirection: 'desc' },
         session: { ...defaultConfig.session, tabs: [{ type: 'folder', volumeId: mockLocalVolume.id, path }] },
       });
       render(<App />);
@@ -3166,7 +3192,10 @@ describe('App core state flows', () => {
       expect(screen.queryByText('空文件夹')).toBeNull();
     });
 
-    it('sorts restored ancestors, current items and selected children by size, folders first', async () => {
+    it.each([
+      { field: 'size', expected: ['Projects', 'z', 'a', 'Docs', 'z', 'a', 'Notes', 'z', 'a'] },
+      { field: 'modifiedAt', expected: ['a', 'z', 'Projects', 'a', 'z', 'Docs', 'a', 'z', 'Notes'] },
+    ] as const)('sorts restored ancestors, current items and selected children by $field', async ({ field, expected }) => {
       const makeNode = (parent: string, name: string, sizeBytes: number, folder = false): FileNode => {
         const path = `${parent === '/' ? '' : parent}/${name}`;
         return {
@@ -3179,12 +3208,10 @@ describe('App core state flows', () => {
         const folder = path === '/' ? 'Projects' : path === '/Projects' ? 'Docs' : 'Notes';
         return listing(path, [makeNode(path, 'a', 4), makeNode(path, 'z', 42), makeNode(path, folder, 0, true)]);
       });
-      renderColumns('/Projects');
+      renderColumns('/Projects', field);
       fireEvent.click(await screen.findByText('Docs'));
       await screen.findByText('Notes');
-      expect(Array.from(document.querySelectorAll('[data-file-id]'), (el) => el.textContent)).toEqual([
-        'Projects', 'z', 'a', 'Docs', 'z', 'a', 'Notes', 'z', 'a',
-      ]);
+      expect(Array.from(document.querySelectorAll('[data-file-id]'), (el) => el.textContent)).toEqual(expected);
       fireEvent.click(screen.getByText('Notes'));
       await screen.findByText('空文件夹');
       expect(document.querySelector('[data-file-id="vol-local-c:/Projects/Docs/Notes"]')).toBeTruthy();

@@ -1,8 +1,8 @@
 import type { FileNode, SortDirection, SortField } from '../types';
 
-export function compareFiles(field: SortField, direction: SortDirection, foldersFirst = true) {
+export function compareFiles(field: SortField, direction: SortDirection) {
   return (a: FileNode, b: FileNode): number => {
-    if (foldersFirst) {
+    if (field !== 'modifiedAt') {
       if (a.kind === 'folder' && b.kind !== 'folder') return -1;
       if (a.kind !== 'folder' && b.kind === 'folder') return 1;
     }
@@ -12,10 +12,10 @@ export function compareFiles(field: SortField, direction: SortDirection, folders
     } else if (field === 'modifiedAt') {
       const ta = Date.parse(a.modifiedAt);
       const tb = Date.parse(b.modifiedAt);
-      cmp =
-        Number.isNaN(ta) || Number.isNaN(tb)
-          ? a.modifiedAt.localeCompare(b.modifiedAt)
-          : ta - tb;
+      // Unknown dates stay last in both directions; ties keep their listing order.
+      if (Number.isNaN(ta)) return Number.isNaN(tb) ? 0 : 1;
+      if (Number.isNaN(tb)) return -1;
+      cmp = ta - tb;
     } else if (field === 'size') {
       cmp = a.sizeBytes - b.sizeBytes;
     } else if (field === 'kind') {

@@ -931,6 +931,11 @@ export const FileViews: React.FC<FileViewsProps> = ({
       );
     };
 
+    // Expanded siblings follow date sorting, otherwise keep their existing name order.
+    const compareChildren = sortField === 'modifiedAt'
+      ? compareFiles(sortField, sortDirection)
+      : compareFiles('name', 'asc');
+
     const renderListRow = (node: FileNode, depth = 0) => {
       const selected = selectedSet.has(node.id);
       const isExpanded = !!expandedFolderIds[node.id];
@@ -944,11 +949,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
         node.kind === 'folder' && isExpanded && !isTrashView
           ? allFiles
               .filter((f) => f.parentId === node.id && !f.trashed)
-              .sort((a, b) => {
-                if (a.kind === 'folder' && b.kind !== 'folder') return -1;
-                if (a.kind !== 'folder' && b.kind === 'folder') return 1;
-                return a.name.localeCompare(b.name, 'zh-CN');
-              })
+              .sort(compareChildren)
           : [];
 
       const isDragOver = dragOverFolderId === node.id;
