@@ -67,6 +67,12 @@ npx wrangler secret put GOOGLE_CLIENT_SECRET
 
 ### 已部署服务升级
 
-仓库已配置 GitHub Actions 工作流（`.github/workflows/deploy-cloudflare.yml`），使用仅限 `main` 分支的 `cloudflare-deploy` Environment（不含 D1/R2 数据权限）。普通代码改动合入 `main` 会自动跑单测并部署 Worker；若提交包含 `migrations/` 变更，工作流会自动跳过，需先手动应用远程 D1 迁移后再通过 `workflow_dispatch` 手动触发部署。
+仓库使用 `.github/workflows/deploy-cloudflare.yml` 和仅限 `main` 分支的 `cloudflare-deploy` Environment 自动部署。部署令牌仍不需要 D1/R2 数据权限。自动推送和手动触发都会在部署前校验该服务整套已提交 D1 迁移的指纹，而不是只看本次改动；未登记或指纹不匹配时始终阻止部署。
+
+首次启用或迁移变化时：
+
+1. 按上文的数据库迁移命令处理生产库；在对应 Wrangler 配置目录执行 `npx wrangler d1 migrations list filer-google-oauth-db --remote`，确认没有未应用的迁移。已应用的迁移文件不要就地改写，需要变更时添加新的迁移文件。
+2. 在要部署的 **main 提交** 的仓库根目录运行 `python3 scripts/cloudflare_migration_gate.py google-oauth`。确认远端迁移完成后，将输出登记为 GitHub `cloudflare-deploy` Environment 的变量 `FILER_GOOGLE_OAUTH_D1_MIGRATIONS_SHA256`。不要提前登记待迁移版本。
+3. 在 Actions 手动触发该服务的部署，或等待下一次相关代码合入。工作流不会自动执行 D1 迁移。
 
 先暂停旧服务处理授权和刷新，应用 D1 迁移后再部署新 Worker。旧记录不含令牌指纹，无法安全回填，已有挂载需要重新授权；已批准的账号无需重新申请。

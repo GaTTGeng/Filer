@@ -64,21 +64,11 @@ jobs:
             non_doc="$(printf '%s\n' "$changed" | grep -Ev '\.md$' || true)"
 
             if printf '%s\n' "$non_doc" | grep -Eq '^services/feedback/(worker|pages)/'; then
-              if printf '%s\n' "$changed" | grep -Eq '^services/feedback/worker/migrations/'; then
-                echo "::warning::Skipped automatic feedback deploy because D1 migrations changed. Apply migrations manually first, then run this workflow via workflow_dispatch."
-                echo "- **feedback**: skipped auto-deploy (D1 migration detected; apply remote migration first, then run workflow manually)." >> "$GITHUB_STEP_SUMMARY"
-              else
-                feedback=true
-              fi
+              feedback=true
             fi
 
             if printf '%s\n' "$non_doc" | grep -Eq '^services/google-oauth/'; then
-              if printf '%s\n' "$changed" | grep -Eq '^services/google-oauth/migrations/'; then
-                echo "::warning::Skipped automatic google-oauth deploy because D1 migrations changed. Apply migrations manually first, then run this workflow via workflow_dispatch."
-                echo "- **google-oauth**: skipped auto-deploy (D1 migration detected; apply remote migration first, then run workflow manually)." >> "$GITHUB_STEP_SUMMARY"
-              else
-                google_oauth=true
-              fi
+              google_oauth=true
             fi
           fi
 
@@ -102,6 +92,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
+
+      - name: Check acknowledged D1 migrations
+        env:
+          ACKNOWLEDGED_D1_MIGRATIONS: ${{ vars.FILER_FEEDBACK_D1_MIGRATIONS_SHA256 }}
+        run: python3 scripts/cloudflare_migration_gate.py feedback --verify
 
       - name: Run feedback syntax checks and unit tests
         run: |
@@ -145,6 +140,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
+
+      - name: Check acknowledged D1 migrations
+        env:
+          ACKNOWLEDGED_D1_MIGRATIONS: ${{ vars.FILER_GOOGLE_OAUTH_D1_MIGRATIONS_SHA256 }}
+        run: python3 scripts/cloudflare_migration_gate.py google-oauth --verify
 
       - name: Run Google OAuth unit tests
         run: node --test services/google-oauth/test/worker.test.mjs services/google-oauth/test/bootstrap-admin.test.mjs
