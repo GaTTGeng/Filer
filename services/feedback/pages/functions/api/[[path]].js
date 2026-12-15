@@ -20,7 +20,7 @@ export async function onRequest(context) {
     headers,
     redirect: 'manual',
   };
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
+  if (request.method !== 'GET' && request.method !== 'HEAD' && request.body !== null) {
     init.body = request.body;
   }
 

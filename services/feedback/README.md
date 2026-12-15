@@ -6,7 +6,9 @@
 
 - Worker (`filer-feedback-api`): `https://api.filer.dpdns.org`（默认子域 `https://filer-feedback-api.gatt-filer.workers.dev`）
   - 客户端提交接口：`POST /filer/feedback`
-  - Agent 只读接口：`GET /filer/inbox/api/recent`、`GET /filer/inbox/api/recent/<UUID>`（`Authorization: Bearer <token>`）
+  - Agent API 接口（`Authorization: Bearer <token>`，同样适用于管理员网页会话）：
+    - 读取：`GET /filer/inbox/api/recent`、`GET /filer/inbox/api/recent/<UUID>`、`GET /filer/inbox/api/recent/<UUID>/attachments/<序号>`（与管理后台视图一致）
+    - 删除：`DELETE /filer/inbox/api/recent/<UUID>`（删除反馈及全部关联 R2 附件）、`DELETE /filer/inbox/api/recent/<UUID>/attachments/<序号>`（仅删除单个 R2 附件并更新附件计数）
   - 健康检查：`GET /health`
 - D1 (`filer-feedback-db`): 加密存储反馈正文、联系方式、诊断摘要、管理员备注、附件索引、管理员认证与 Agent 凭据摘要。
 - R2 (`filer-feedback-storage`): 私有存储桶，AES-256-GCM 加密存放 PNG 截图与 TXT 附件。
@@ -18,7 +20,7 @@
 - 仅接受类型、正文（最多 2,000 字符）、可选联系方式、最多 5 个合计 2 MiB 的附件（UTF-8 TXT 单个 ≤ 64 KiB；PNG 截图单个 ≤ 1 MiB、≤ 1,600 万像素）以及用户填写的可选错误提示。新版客户端提交时另外发送基础环境与近期异常事件摘要；旧版仍可上传原来的可选诊断计数。事件摘要不含原始日志正文、堆栈或任意属性。不接收原始文件名或图片元数据。桌面端只在发送副本中遮盖检测到的敏感文本，原文和原文件不改动；截图仍需提交人自行打码。
 - 反馈正文、联系方式、基础环境、错误提示、诊断摘要、管理员备注和附件均使用 Workers Secret `FEEDBACK_ENC_KEY`（32 字节随机密钥）通过 AES-256-GCM 加密存储，并用记录 UUID 及附件序号作为 AAD。
 - 管理员密码采用随机盐 + PBKDF2-HMAC-SHA256（100,000 次迭代）；修改密码会立即清除全部登录会话。
-- Agent 只读凭据（`fi_...`）仅可读取反馈列表、正文、基础环境、错误提示与诊断摘要，无法读取 `contact`、内部备注、附件内容或管理 API 凭据。
+- API 凭据（`fi_...`）可读取与线上管理后台一致的完整反馈内容（含正文、联系方式、基础环境、错误提示、诊断摘要、管理员备注、附件元数据及附件文件下载），并可调用 `DELETE` 删除反馈或单个附件（同步清理 R2 存储）；但不可修改管理员密码、管理 API 凭据或触发其他仅限后台的管理接口。
 
 ## 域名自动续期（Cron Trigger）
 
