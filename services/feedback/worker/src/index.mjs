@@ -421,6 +421,65 @@ async function handleInbox(request, env, url) {
     return jsonResponse(200, {}, { 'Set-Cookie': buildSessionCookie(sessionToken, SESSION_LIFETIME_SEC) });
   }
 
+  if (request.method === 'DELETE') {
+    if (!human) return jsonResponse(401);
+    if (!checkOrigin(request, env)) return jsonResponse(403);
+
+    const attMatch = /^recent\/([a-f0-9-]{36})\/attachments\/(\d+)$/.exec(path);
+    if (attMatch && UUID_RE.test(attMatch[1])) {
+      const feedbackId = attMatch[1];
+      const idx = Number(attMatch[2]);
+      if (!Number.isSafeInteger(idx) || idx < 0 || idx >= 5) return jsonResponse(404);
+      const attRow = await env.DB.prepare(
+        'SELECT r2_key FROM attachments WHERE feedback_id = ?1 AND idx = ?2'
+      )
+        .bind(feedbackId, idx)
+        .first();
+      if (!attRow) return jsonResponse(404);
+
+      await env.BUCKET.delete(attRow.r2_key);
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM attachments WHERE feedback_id = ?1 AND idx = ?2').bind(feedbackId, idx),
+        env.DB.prepare(
+          'UPDATE feedback SET attachment_count = (SELECT COUNT(*) FROM attachments WHERE feedback_id = ?1) WHERE id = ?1'
+        ).bind(feedbackId),
+      ]);
+      const countRow = await env.DB.prepare('SELECT attachment_count FROM feedback WHERE id = ?1')
+        .bind(feedbackId)
+        .first();
+      return jsonResponse(200, {
+        id: feedbackId,
+        idx,
+        deleted: true,
+        attachmentCount: countRow?.attachment_count ?? 0,
+      });
+    }
+
+    if (path.startsWith('recent/')) {
+      const id = path.slice('recent/'.length);
+      if (!UUID_RE.test(id)) return jsonResponse(404);
+      const existing = await env.DB.prepare('SELECT id FROM feedback WHERE id = ?1').bind(id).first();
+      if (!existing) return jsonResponse(404);
+
+      const { results: atts } = await env.DB.prepare(
+        'SELECT r2_key FROM attachments WHERE feedback_id = ?1'
+      )
+        .bind(id)
+        .all();
+
+      if (atts.length > 0) {
+        await Promise.all(atts.map(a => env.BUCKET.delete(a.r2_key)));
+      }
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM attachments WHERE feedback_id = ?1').bind(id),
+        env.DB.prepare('DELETE FROM feedback WHERE id = ?1').bind(id),
+      ]);
+      return jsonResponse(200, { id, deleted: true, deletedAttachments: atts.length });
+    }
+
+    return jsonResponse(404);
+  }
+
   if (request.method !== 'GET') return jsonResponse(405);
 
   if (path === 'keys') {
@@ -441,9 +500,14 @@ async function handleInbox(request, env, url) {
     return jsonResponse(200, { domains: results });
   }
 
+  if (!human && !(await verifyBearerToken(request, env))) {
+    return jsonResponse(401);
+  }
+
+  const aesKey = await importAesKey(env.FEEDBACK_ENC_KEY);
+
   const attMatch = /^recent\/([a-f0-9-]{36})\/attachments\/(\d+)$/.exec(path);
   if (attMatch && UUID_RE.test(attMatch[1])) {
-    if (!human) return jsonResponse(401);
     const feedbackId = attMatch[1];
     const idx = Number(attMatch[2]);
     if (!Number.isSafeInteger(idx) || idx < 0 || idx >= 5) return jsonResponse(404);
@@ -455,7 +519,6 @@ async function handleInbox(request, env, url) {
     if (!attRow) return jsonResponse(404);
     const obj = await env.BUCKET.get(attRow.r2_key);
     if (!obj) return jsonResponse(404);
-    const aesKey = await importAesKey(env.FEEDBACK_ENC_KEY);
     const plain = await decryptBytes(aesKey, `${feedbackId}:att:${idx}`, await obj.arrayBuffer());
     const ext = attRow.mime_type === 'image/png' ? 'png' : 'txt';
     const contentType = attRow.mime_type === 'text/plain' ? 'text/plain; charset=utf-8' : 'image/png';
@@ -471,12 +534,6 @@ async function handleInbox(request, env, url) {
       },
     });
   }
-
-  if (!human && !(await verifyBearerToken(request, env))) {
-    return jsonResponse(401);
-  }
-
-  const aesKey = await importAesKey(env.FEEDBACK_ENC_KEY);
 
   if (path === 'recent') {
     const limitRaw = url.searchParams.get('limit') ?? '20';
@@ -563,29 +620,26 @@ async function handleInbox(request, env, url) {
     if (payload.environment !== undefined) result.environment = payload.environment;
     if (payload.errorMessage !== undefined) result.errorMessage = payload.errorMessage;
     if (payload.exceptionContext !== undefined) result.exceptionContext = payload.exceptionContext;
-
-    if (human) {
-      if (payload.contact !== undefined) result.contact = payload.contact;
-      if (row.notes_enc) {
-        try {
-          result.notes = (await decryptJson(aesKey, `${row.id}:notes`, row.notes_enc)).notes ?? null;
-        } catch {
-          result.notes = null;
-        }
-      } else {
+    if (payload.contact !== undefined) result.contact = payload.contact;
+    if (row.notes_enc) {
+      try {
+        result.notes = (await decryptJson(aesKey, `${row.id}:notes`, row.notes_enc)).notes ?? null;
+      } catch {
         result.notes = null;
       }
-      const { results: atts } = await env.DB.prepare(
-        'SELECT idx, mime_type, size_bytes FROM attachments WHERE feedback_id = ?1 ORDER BY idx ASC'
-      )
-        .bind(row.id)
-        .all();
-      result.attachments = atts.map(a => ({
-        idx: a.idx,
-        mimeType: a.mime_type,
-        sizeBytes: a.size_bytes,
-      }));
+    } else {
+      result.notes = null;
     }
+    const { results: atts } = await env.DB.prepare(
+      'SELECT idx, mime_type, size_bytes FROM attachments WHERE feedback_id = ?1 ORDER BY idx ASC'
+    )
+      .bind(row.id)
+      .all();
+    result.attachments = atts.map(a => ({
+      idx: a.idx,
+      mimeType: a.mime_type,
+      sizeBytes: a.size_bytes,
+    }));
     return jsonResponse(200, result);
   }
 

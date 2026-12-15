@@ -49,6 +49,16 @@ async function api(path, body) {
   return res.json();
 }
 
+async function apiDelete(path) {
+  const res = await fetch(`./api/${path}`, {
+    method: 'DELETE',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw new Error(res.statusText, { cause: res.status });
+  return res.json();
+}
+
 function failure(error, fallback) {
   return error.cause === 429 ? '请求过于频繁，请稍后重试。' : fallback;
 }
@@ -228,8 +238,40 @@ async function openDetail(id, explicit = false) {
         copy.textContent = '请手动复制';
       }
     });
+    const deleteBtn = action('删除反馈', async () => {
+      const attHint = row.attachmentCount ? `及其 ${row.attachmentCount} 个附件（含 R2 存储文件）` : '';
+      if (!window.confirm(`确认永久删除这条反馈${attHint}？删除后无法恢复。`)) return;
+      deleteBtn.disabled = true;
+      deleteBtn.textContent = '正在删除…';
+      get('notice').textContent = '';
+      try {
+        await apiDelete(`recent/${encodeURIComponent(row.id)}`);
+        if (request !== revision) return;
+        items = items.filter(x => x.id !== row.id);
+        selected = null;
+        get('inbox').classList.remove('reading');
+        get('notice').textContent = '反馈及关联附件已删除。';
+        renderList();
+      } catch (err) {
+        if (request !== revision) return;
+        if (err.cause === 401) return showLogin('登录已过期，请重新登录。');
+        if (err.cause === 404) {
+          items = items.filter(x => x.id !== row.id);
+          selected = null;
+          get('inbox').classList.remove('reading');
+          renderList();
+          return;
+        }
+        deleteBtn.disabled = false;
+        deleteBtn.textContent = '删除反馈';
+        get('notice').textContent = failure(err, '删除反馈失败，请重试。');
+      }
+    });
+    deleteBtn.className = 'danger-btn';
+    const stubActions = element('div', '', 'att-actions');
+    stubActions.append(copy, deleteBtn);
     const stub = element('div', '', 'receipt');
-    stub.append(receipt, copy);
+    stub.append(receipt, stubActions);
     const title = element('h2', labels[row.category] ?? row.category);
     title.append(element('span', statusLabels[row.status] ?? row.status, 'badge'));
     detail.replaceChildren(title, element('time', timestamp(row.receivedAt)), element('p', row.body, 'body'), stub);
@@ -259,7 +301,7 @@ async function openDetail(id, explicit = false) {
       statusSelect.append(opt);
     }
     const notesInput = element('textarea');
-    notesInput.placeholder = '管理员内部备注（仅后台可见，加密保存）';
+    notesInput.placeholder = '管理员内部备注（加密保存）';
     notesInput.maxLength = 2000;
     notesInput.value = row.notes ?? '';
     const saveStatus = element('span', '', 'triage-status');
@@ -290,13 +332,15 @@ async function openDetail(id, explicit = false) {
     if (row.contact) detail.append(element('h3', '联系方式'), element('p', row.contact));
 
     if (row.attachments?.length) {
-      detail.append(element('h3', `附件（${row.attachments.length}）`));
+      const attHeading = element('h3', `附件（${row.attachments.length}）`);
+      detail.append(attHeading);
       const wrap = element('div', '', 'attachments');
       for (const att of row.attachments) {
         const card = element('div', '', 'attachment-card');
         const head = element('div', '', 'setting-row');
         const label = `${att.mimeType === 'image/png' ? '截图 PNG' : '文本 TXT'} #${att.idx + 1} · ${formatBytes(att.sizeBytes)}`;
         const url = `./api/recent/${encodeURIComponent(row.id)}/attachments/${att.idx}`;
+        let blobUrl = null;
         const previewBtn = action('加载预览', async () => {
           previewBtn.disabled = true;
           previewBtn.textContent = '加载中…';
@@ -305,9 +349,10 @@ async function openDetail(id, explicit = false) {
             if (!res.ok) throw new Error(res.statusText, { cause: res.status });
             if (att.mimeType === 'image/png') {
               const blob = await res.blob();
+              blobUrl = URL.createObjectURL(blob);
               const img = document.createElement('img');
               img.alt = label;
-              img.src = URL.createObjectURL(blob);
+              img.src = blobUrl;
               card.append(img);
             } else {
               const text = await res.text();
@@ -320,7 +365,50 @@ async function openDetail(id, explicit = false) {
             previewBtn.textContent = '加载失败，重试';
           }
         });
-        head.append(element('span', label), previewBtn);
+        const deleteAttBtn = action('删除附件', async () => {
+          if (!window.confirm(`确认永久删除「${label}」？将同时从 R2 存储删除该文件，操作无法恢复。`)) return;
+          deleteAttBtn.disabled = true;
+          previewBtn.disabled = true;
+          deleteAttBtn.textContent = '删除中…';
+          get('notice').textContent = '';
+          try {
+            const res = await apiDelete(`recent/${encodeURIComponent(row.id)}/attachments/${att.idx}`);
+            if (request !== revision) return;
+            if (blobUrl) URL.revokeObjectURL(blobUrl);
+            card.remove();
+            const nextCount = typeof res.attachmentCount === 'number' ? res.attachmentCount : Math.max(0, wrap.children.length);
+            row.attachmentCount = nextCount;
+            const item = items.find(x => x.id === row.id);
+            if (item) item.attachmentCount = nextCount;
+            if (nextCount > 0) attHeading.textContent = `附件（${nextCount}）`;
+            else { attHeading.remove(); wrap.remove(); }
+            get('notice').textContent = '附件已从存储中删除。';
+            renderList();
+          } catch (err) {
+            if (request !== revision) return;
+            if (err.cause === 401) return showLogin('登录已过期，请重新登录。');
+            if (err.cause === 404) {
+              if (blobUrl) URL.revokeObjectURL(blobUrl);
+              card.remove();
+              const nextCount = wrap.children.length;
+              row.attachmentCount = nextCount;
+              const item = items.find(x => x.id === row.id);
+              if (item) item.attachmentCount = nextCount;
+              if (nextCount > 0) attHeading.textContent = `附件（${nextCount}）`;
+              else { attHeading.remove(); wrap.remove(); }
+              renderList();
+              return;
+            }
+            deleteAttBtn.disabled = false;
+            previewBtn.disabled = false;
+            deleteAttBtn.textContent = '删除附件';
+            get('notice').textContent = failure(err, '删除附件失败，请重试。');
+          }
+        });
+        deleteAttBtn.className = 'danger-btn';
+        const actions = element('div', '', 'att-actions');
+        actions.append(previewBtn, deleteAttBtn);
+        head.append(element('span', label), actions);
         card.append(head);
         wrap.append(card);
       }

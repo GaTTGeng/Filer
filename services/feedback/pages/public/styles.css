@@ -88,6 +88,9 @@ header button:hover { background: var(--selected); }
 code { font: 14px var(--font-code); user-select: all; color: var(--muted); }
 .receipt button, .empty button, .triage button { color: var(--deep); background: var(--tint); }
 .receipt button:hover, .empty button:hover, .triage button:hover { background: var(--selected); }
+.att-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.receipt .danger-btn, .setting-row .danger-btn { color: var(--danger); background: oklch(95% .025 25); }
+.receipt .danger-btn:hover, .setting-row .danger-btn:hover { color: var(--danger); background: oklch(91% .045 25); }
 .triage { margin-top: 24px; padding: 16px; background: var(--paper); border-radius: 12px; display: grid; gap: 12px; }
 .triage-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .triage-row select { width: auto; min-width: 150px; height: 40px; }

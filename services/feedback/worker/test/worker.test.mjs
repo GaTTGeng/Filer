@@ -96,6 +96,7 @@ class MockD1Database {
 class MockR2Bucket {
   constructor() {
     this.objects = new Map();
+    this.failNextDelete = false;
   }
   async put(key, value) {
     const bytes = value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(value);
@@ -107,6 +108,10 @@ class MockR2Bucket {
     return { arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
   }
   async delete(key) {
+    if (this.failNextDelete) {
+      this.failNextDelete = false;
+      throw new Error('Simulated R2 delete failure');
+    }
     this.objects.delete(key);
   }
 }
@@ -359,46 +364,89 @@ test('admin login, status/notes, attachment decrypt, API keys isolation, passwor
   const { token, key } = await keyRes.json();
   assert.match(token, /^fi_[A-Za-z0-9_-]{43}$/);
 
-  // Agent reads list & detail -> NO contact, NO notes, NO attachments endpoint
+  // Agent reads list, detail & attachment -> matches admin view exactly
+  const adminList = await (
+    await worker.fetch(makeRequest('/filer/inbox/api/recent?limit=10', { headers: { cookie } }), env)
+  ).json();
   const agentList = await (
     await worker.fetch(
       makeRequest('/filer/inbox/api/recent?limit=10', { headers: { authorization: `Bearer ${token}` } }),
       env
     )
   ).json();
+  assert.deepEqual(agentList, adminList);
   assert.equal(agentList.items.length, 1);
   assert.equal(agentList.items[0].status, 'in_progress');
-  assert.equal('contact' in agentList.items[0], false);
   assert.deepEqual(agentList.items[0].environment, ENVIRONMENT);
   assert.equal(agentList.items[0].exceptionContextCount, 2);
-  assert.equal('exceptionContext' in agentList.items[0], false);
-  assert.equal('errorMessage' in agentList.items[0], false);
 
+  const adminDetailAfterUpdate = await (
+    await worker.fetch(makeRequest(`/filer/inbox/api/recent/${id}`, { headers: { cookie } }), env)
+  ).json();
   const agentDetail = await (
     await worker.fetch(
       makeRequest(`/filer/inbox/api/recent/${id}`, { headers: { authorization: `Bearer ${token}` } }),
       env
     )
   ).json();
-  assert.equal('contact' in agentDetail, false);
+  assert.deepEqual(agentDetail, adminDetailAfterUpdate);
+  assert.equal(agentDetail.contact, 'user@example.invalid');
   assert.equal(agentDetail.errorMessage, 'GATEWAY-403');
   assert.deepEqual(agentDetail.exceptionContext, CONTEXT);
-  assert.equal('notes' in agentDetail, false);
-  assert.equal('attachments' in agentDetail, false);
+  assert.equal(agentDetail.notes, 'investigating renderer');
+  assert.equal(agentDetail.attachments.length, 1);
+  assert.equal(agentDetail.attachments[0].mimeType, 'image/png');
 
-  // Agent cannot download attachments or list keys
+  // Agent can download decrypted attachments
+  const agentAttRes = await worker.fetch(
+    makeRequest(`/filer/inbox/api/recent/${id}/attachments/0`, { headers: { authorization: `Bearer ${token}` } }),
+    env
+  );
+  assert.equal(agentAttRes.status, 200);
+  assert.equal(agentAttRes.headers.get('content-type'), 'image/png');
+  assert.deepEqual(new Uint8Array(await agentAttRes.arrayBuffer()), VALID_PNG);
+
+  // Agent remains read-only: cannot list keys, modify status, or delete feedback/attachments
+  assert.equal(
+    (await worker.fetch(makeRequest('/filer/inbox/api/keys', { headers: { authorization: `Bearer ${token}` } }), env))
+      .status,
+    401
+  );
   assert.equal(
     (
       await worker.fetch(
-        makeRequest(`/filer/inbox/api/recent/${id}/attachments/0`, { headers: { authorization: `Bearer ${token}` } }),
+        makeRequest(`/filer/inbox/api/recent/${id}/status`, {
+          method: 'POST',
+          headers: { origin: ORIGIN, authorization: `Bearer ${token}` },
+          body: { status: 'resolved' },
+        }),
         env
       )
     ).status,
     401
   );
   assert.equal(
-    (await worker.fetch(makeRequest('/filer/inbox/api/keys', { headers: { authorization: `Bearer ${token}` } }), env))
-      .status,
+    (
+      await worker.fetch(
+        makeRequest(`/filer/inbox/api/recent/${id}/attachments/0`, {
+          method: 'DELETE',
+          headers: { origin: ORIGIN, authorization: `Bearer ${token}` },
+        }),
+        env
+      )
+    ).status,
+    401
+  );
+  assert.equal(
+    (
+      await worker.fetch(
+        makeRequest(`/filer/inbox/api/recent/${id}`, {
+          method: 'DELETE',
+          headers: { origin: ORIGIN, authorization: `Bearer ${token}` },
+        }),
+        env
+      )
+    ).status,
     401
   );
 
@@ -442,6 +490,117 @@ test('admin login, status/notes, attachment decrypt, API keys isolation, passwor
     200
   );
   assert.equal((await worker.fetch(makeRequest('/filer/inbox/api/recent', { headers: { cookie } }), env)).status, 401);
+});
+
+test('admin can delete individual attachments and full feedback records with R2 cleanup', async () => {
+  const { env, db, bucket, adminPassword } = await createEnv();
+  const { id } = await (
+    await worker.fetch(
+      makeRequest('/filer/feedback', {
+        method: 'POST',
+        body: {
+          category: 'bug',
+          body: 'cleanup storage test',
+          attachments: [
+            { type: 'image/png', data: bytesToBase64(VALID_PNG) },
+            { type: 'text/plain', data: Buffer.from('diagnostic text').toString('base64') },
+          ],
+        },
+      }),
+      env
+    )
+  ).json();
+  assert.equal(bucket.objects.size, 2);
+
+  const loginRes = await worker.fetch(
+    makeRequest('/filer/inbox/api/login', {
+      method: 'POST',
+      headers: { origin: ORIGIN },
+      body: { username: 'admin', password: adminPassword },
+    }),
+    env
+  );
+  const cookie = extractCookie(loginRes);
+
+  // Missing Origin rejected with 403
+  assert.equal(
+    (await worker.fetch(makeRequest(`/filer/inbox/api/recent/${id}`, { method: 'DELETE', headers: { cookie } }), env))
+      .status,
+    403
+  );
+
+  // R2 delete failure keeps D1 intact so admin can retry without leaking R2 objects
+  bucket.failNextDelete = true;
+  assert.equal(
+    (
+      await worker.fetch(
+        makeRequest(`/filer/inbox/api/recent/${id}/attachments/0`, {
+          method: 'DELETE',
+          headers: { origin: ORIGIN, cookie },
+        }),
+        env
+      )
+    ).status,
+    503
+  );
+  assert.equal(bucket.objects.size, 2);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS cnt FROM attachments WHERE feedback_id = ?1').bind(id).first()).cnt, 2);
+
+  // Delete single attachment 0 -> R2 object removed, attachment 1 preserved, count updated to 1
+  const delAttRes = await worker.fetch(
+    makeRequest(`/filer/inbox/api/recent/${id}/attachments/0`, {
+      method: 'DELETE',
+      headers: { origin: ORIGIN, cookie },
+    }),
+    env
+  );
+  assert.equal(delAttRes.status, 200);
+  assert.deepEqual(await delAttRes.json(), { id, idx: 0, deleted: true, attachmentCount: 1 });
+  assert.equal(bucket.objects.size, 1);
+  assert.equal(
+    (await worker.fetch(makeRequest(`/filer/inbox/api/recent/${id}/attachments/0`, { headers: { cookie } }), env))
+      .status,
+    404
+  );
+  const remainingAtt = await worker.fetch(
+    makeRequest(`/filer/inbox/api/recent/${id}/attachments/1`, { headers: { cookie } }),
+    env
+  );
+  assert.equal(remainingAtt.status, 200);
+  assert.equal(await remainingAtt.text(), 'diagnostic text');
+
+  const detailAfterAttDel = await (
+    await worker.fetch(makeRequest(`/filer/inbox/api/recent/${id}`, { headers: { cookie } }), env)
+  ).json();
+  assert.equal(detailAfterAttDel.attachmentCount, 1);
+  assert.deepEqual(detailAfterAttDel.attachments.map(a => a.idx), [1]);
+
+  // Delete entire feedback -> remaining R2 object and D1 rows removed
+  const delFeedbackRes = await worker.fetch(
+    makeRequest(`/filer/inbox/api/recent/${id}`, {
+      method: 'DELETE',
+      headers: { origin: ORIGIN, cookie },
+    }),
+    env
+  );
+  assert.equal(delFeedbackRes.status, 200);
+  assert.deepEqual(await delFeedbackRes.json(), { id, deleted: true, deletedAttachments: 1 });
+  assert.equal(bucket.objects.size, 0);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS cnt FROM feedback WHERE id = ?1').bind(id).first()).cnt, 0);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS cnt FROM attachments WHERE feedback_id = ?1').bind(id).first()).cnt, 0);
+  assert.equal(
+    (await worker.fetch(makeRequest(`/filer/inbox/api/recent/${id}`, { headers: { cookie } }), env)).status,
+    404
+  );
+  assert.equal(
+    (
+      await worker.fetch(
+        makeRequest(`/filer/inbox/api/recent/${id}`, { method: 'DELETE', headers: { origin: ORIGIN, cookie } }),
+        env
+      )
+    ).status,
+    404
+  );
 });
 
 test('runDomainAutoRenew checks expiry and only renews free domains within 115-day window', async () => {
