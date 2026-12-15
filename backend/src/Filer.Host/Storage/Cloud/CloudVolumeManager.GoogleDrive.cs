@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Filer.Host.Config;
+using Filer.Host.Diagnostics;
 
 namespace Filer.Host.Storage.Cloud;
 
@@ -19,7 +20,7 @@ public sealed partial class CloudVolumeManager
         lock (_googleBrokerLock)
         {
             ThrowIfDisposed();
-            _googleTokenBroker ??= new GoogleDriveTokenBroker(_configStore, relayOrigin, _httpClientFactory?.Invoke());
+            _googleTokenBroker ??= new GoogleDriveTokenBroker(_configStore, relayOrigin, _httpClientFactory?.Invoke(), _logger);
             return _googleTokenBroker;
         }
     }
@@ -84,11 +85,20 @@ public sealed partial class CloudVolumeManager
         try
         {
             await SyncGoogleDriveBrokerIfNeededAsync(volumeId, cancellationToken).ConfigureAwait(false);
-            return await _gatewayService!.GoogleDriveOperationAsync(mount, probe, null, mount.HandleId, null, cancellationToken)
+            var status = await _gatewayService!.GoogleDriveOperationAsync(mount, probe, null, mount.HandleId, null, cancellationToken)
                 .ConfigureAwait(false);
+            if (status == "NeedsSignIn" || (probe && status == "Retry"))
+                OperationLog.Write(_logger, "connection", "cloud.googleDriveStatus", "connection", "failure",
+                    "google", status == "NeedsSignIn" ? "auth" : "provider");
+            return status;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (Exception) { return "Retry"; }
+        catch (Exception ex)
+        {
+            OperationLog.Write(_logger, "connection", "cloud.googleDriveStatus", "connection", "failure",
+                "google", ex is OperationCanceledException ? "timeout" : OperationLog.Failure(ex));
+            return "Retry";
+        }
     }
 
     internal static void PublishReauthorizedGoogleDriveCredential(AppConfigStore store,

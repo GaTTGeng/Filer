@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -5,6 +6,9 @@ using System.Text;
 using System.Text.Json;
 using System.Web;
 using Filer.Host.Config;
+using Filer.Host.Diagnostics;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Filer.Host.Storage.Cloud;
 
@@ -34,6 +38,7 @@ internal sealed class GoogleDriveTokenBroker : IDisposable
 
     private readonly AppConfigStore _configStore;
     private readonly string _relayOrigin;
+    private readonly ILogger _logger;
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
     private readonly TcpListener _listener;
@@ -43,8 +48,10 @@ internal sealed class GoogleDriveTokenBroker : IDisposable
     private readonly Task _acceptLoop;
     private bool _disposed;
 
-    internal GoogleDriveTokenBroker(AppConfigStore configStore, string relayOrigin, HttpClient? httpClient = null)
+    internal GoogleDriveTokenBroker(AppConfigStore configStore, string relayOrigin, HttpClient? httpClient = null,
+        ILogger? logger = null)
     {
+        _logger = logger ?? NullLogger.Instance;
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _relayOrigin = relayOrigin.TrimEnd('/');
         _ownsHttp = httpClient is null;
@@ -196,12 +203,21 @@ internal sealed class GoogleDriveTokenBroker : IDisposable
 
     private async Task<string> ResolveTokenJsonAsync(string handleId, string rawHandle, CancellationToken ct)
     {
+        // A long-lived listener must not inherit the trace of the RPC that started it.
+        using var trace = OperationLog.Begin();
+        var started = Stopwatch.GetTimestamp();
+        int? status = null;
+        void Report(string stage, string? error = null) =>
+            OperationLog.Write(_logger, "token_refresh", "refresh", stage, error is null ? "success" : "failure",
+                "google", error, status, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds, target: "broker");
+
         // OpenList calls this renewal endpoint when Drive rejects its current access token.
         // Returning a cached token could return the exact rejected token again.
         var cred = TryLoadCredential(_configStore, handleId);
         if (cred is null || string.IsNullOrWhiteSpace(cred.RefreshToken) ||
             string.IsNullOrWhiteSpace(cred.DeviceId) || string.IsNullOrWhiteSpace(cred.DevicePrivateKeyPkcs8Base64))
         {
+            Report("request", "auth");
             return """{"text":"invalid_grant"}""";
         }
 
@@ -218,6 +234,7 @@ internal sealed class GoogleDriveTokenBroker : IDisposable
             req.Headers.TryAddWithoutValidation("X-Filer-Signature", sig);
 
             using var res = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            status = (int)res.StatusCode;
             var payloadText = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(payloadText) ? "{}" : payloadText);
             var root = doc.RootElement;
@@ -227,19 +244,27 @@ internal sealed class GoogleDriveTokenBroker : IDisposable
                 atProp.GetString() is { Length: > 0 } accessToken)
             {
                 if (TryLoadCredential(_configStore, handleId) != cred)
+                {
+                    Report("response", "auth");
                     return """{"text":"invalid_grant"}""";
+                }
+                Report("response");
                 return JsonSerializer.Serialize(new { access_token = accessToken, refresh_token = rawHandle });
             }
 
             if (res.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             {
+                Report("response", "auth");
                 return """{"text":"invalid_grant"}""";
             }
 
+            Report("response", res.IsSuccessStatusCode ? "decode" : "http");
             return """{"text":"temporary_refresh_error"}""";
         }
-        catch
+        catch (Exception ex)
         {
+            var failure = ex is OperationCanceledException ? "timeout" : OperationLog.Failure(ex);
+            Report(OperationLog.NetworkStage(failure), failure);
             return """{"text":"temporary_refresh_error"}""";
         }
     }

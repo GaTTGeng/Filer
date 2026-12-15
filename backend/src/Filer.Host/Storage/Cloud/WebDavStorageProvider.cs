@@ -992,7 +992,8 @@ public sealed class WebDavProviderFactory : ICloudProviderFactory
             string.IsNullOrWhiteSpace(context.VolumeId) ? "cloud-webdav-test" : context.VolumeId,
             normalizedConfig,
             context.Credentials,
-            context.HttpClient);
+            context.HttpClient,
+            _loggerFactory.CreateLogger<WebDavClient>());
 
         var (self, serverBanner) = await client.ProbeRootAsync(normalizedConfig.BucketOrRoot, cancellationToken)
             .ConfigureAwait(false);
@@ -1024,7 +1025,8 @@ public sealed class WebDavProviderFactory : ICloudProviderFactory
             context.VolumeId,
             normalizedConfig,
             context.Credentials,
-            context.HttpClient);
+            context.HttpClient,
+            _loggerFactory.CreateLogger<WebDavClient>());
 
         try
         {

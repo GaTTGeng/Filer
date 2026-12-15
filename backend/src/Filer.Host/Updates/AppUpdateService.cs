@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Security.Cryptography;
@@ -5,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Filer.Host.Config;
+using Filer.Host.Diagnostics;
 using Filer.Host.Host;
 using Filer.Host.Transfer;
 using Microsoft.Extensions.Logging;
@@ -861,8 +863,18 @@ public sealed partial class AppUpdateService : IDisposable
         DateTimeOffset? stableCutoff = null,
         string? authorizedVersion = null)
     {
+        var probeClock = Stopwatch.StartNew();
+        var probeTrace = OperationLog.CurrentId ?? Guid.NewGuid().ToString("N");
+        var probeStage = "endpoint_validate";
+        int? probeStatus = null;
+        void ReportProbe(string outcome, string? error = null) =>
+            OperationLog.Write(_logger, "update_probe", "app.checkForUpdates", probeStage, outcome,
+                errorType: error, httpStatus: probeStatus, elapsedMs: probeClock.ElapsedMilliseconds,
+                correlationId: probeTrace);
+
         if (!IsHttpsUri(endpointUrl, out var reqUri))
         {
+            ReportProbe("failure", "InsecureEndpoint");
             _logger.LogWarning("Rejected non-HTTPS update endpoint {Endpoint}.", endpointUrl);
             return EndpointProbeResult.Failed("已拒绝不安全的非 HTTPS 更新端点。");
         }
@@ -885,15 +897,19 @@ public sealed partial class AppUpdateService : IDisposable
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(_latestReleaseUrls.Count > 1 ? PerEndpointCheckTimeout : TimeSpan.FromSeconds(15));
 
+            probeStage = "http_response";
             using var response = await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
+            probeStatus = (int)response.StatusCode;
             if (response.RequestMessage?.RequestUri is { } finalMetadataUri &&
                 !string.Equals(finalMetadataUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             {
+                ReportProbe("failure", "RedirectRejected");
                 return EndpointProbeResult.Failed("已拒绝重定向至非 HTTPS 的更新端点。");
             }
 
             if (!response.IsSuccessStatusCode)
             {
+                ReportProbe("failure", "HttpError");
                 var statusError = $"检查更新失败（端点返回 HTTP {(int)response.StatusCode}）。";
                 _logger.LogWarning(
                     "Update check against {Endpoint} failed with HTTP {StatusCode}.",
@@ -902,11 +918,13 @@ public sealed partial class AppUpdateService : IDisposable
                 return EndpointProbeResult.Failed(statusError);
             }
 
+            probeStage = "metadata_parse";
             await using var stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
             if (preview || stableCutoff.HasValue)
             {
                 if (response.RequestMessage?.RequestUri is { } final && final != reqUri)
                 {
+                    ReportProbe("failure", "RedirectRejected");
                     return EndpointProbeResult.Failed("已拒绝通道元数据重定向。");
                 }
 
@@ -915,13 +933,16 @@ public sealed partial class AppUpdateService : IDisposable
                 if (stableCutoff is { } cutoff)
                 {
                     var first = SelectFirstStable(json.RootElement, cutoff, currentVersion, authorizedVersion);
+                    ReportProbe(first.Error is null ? "success" : "failure", first.Error is null ? null : "InvalidMetadata");
                     return first with
                     {
                         HasNextPage = response.Headers.TryGetValues("Link", out var links) &&
                             links.Any(value => value.Contains("rel=\"next\"", StringComparison.Ordinal)),
                     };
                 }
-                return SelectPreview(json.RootElement, reqUri, currentVersion);
+                var selected = SelectPreview(json.RootElement, reqUri, currentVersion);
+                ReportProbe(selected.Error is null ? "success" : "failure", selected.Error is null ? null : "InvalidMetadata");
+                return selected;
             }
 
             var releaseDto = await JsonSerializer
@@ -930,34 +951,49 @@ public sealed partial class AppUpdateService : IDisposable
 
             if (releaseDto is null || string.IsNullOrWhiteSpace(releaseDto.TagName))
             {
+                ReportProbe("failure", "InvalidMetadata");
                 _logger.LogWarning("Update endpoint {Endpoint} returned empty or invalid release metadata.", endpointUrl);
                 return EndpointProbeResult.Failed("无法解析 Release 元数据。");
             }
 
             if (releaseDto.Draft || releaseDto.Prerelease)
             {
+                ReportProbe("success");
                 return EndpointProbeResult.DraftOrPrerelease();
             }
 
             if (!SemanticVersion.TryParse(releaseDto.TagName, out var latestVersion))
             {
+                ReportProbe("failure", "InvalidMetadata");
                 return EndpointProbeResult.Failed($"最新 Release 标签「{releaseDto.TagName}」不是有效的语义化版本号。");
             }
 
             if (latestVersion.IsPrerelease)
             {
+                ReportProbe("success");
                 return EndpointProbeResult.DraftOrPrerelease();
             }
 
             var releaseInfo = BuildReleaseInfo(releaseDto, latestVersion);
+            ReportProbe("success");
             return EndpointProbeResult.Succeeded(releaseInfo, latestVersion);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            ReportProbe("canceled");
             throw;
         }
         catch (Exception ex)
         {
+            ReportProbe("failure", ex switch
+            {
+                OperationCanceledException or TimeoutException => "Timeout",
+                JsonException => "InvalidMetadata",
+                HttpRequestException { HttpRequestError: HttpRequestError.NameResolutionError } => "DnsFailure",
+                HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } => "TlsFailure",
+                HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError } => "ConnectFailure",
+                _ => "NetworkFailure",
+            });
             _logger.LogWarning(
                 ex,
                 "Update check against {Endpoint} failed due to network or timeout error: {Message}",

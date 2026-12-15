@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -21,6 +22,8 @@ public delegate Task<object?> RpcMethodHandler(JsonElement? parameters, Cancella
 public sealed class BridgeDispatcher : IDisposable
 {
     private readonly ConcurrentDictionary<string, RpcMethodHandler> _handlers = new(StringComparer.Ordinal);
+    internal IReadOnlySet<string> BuiltInMethods { get; }
+    private readonly ConcurrentDictionary<string, long> _lastSample = new(StringComparer.Ordinal);
     private readonly IWindowController _windowController;
     private readonly StorageRegistry _storageRegistry;
     private readonly LocalVolumeManager? _localVolumeManager;
@@ -115,7 +118,7 @@ public sealed class BridgeDispatcher : IDisposable
         _ownsUpdateService = updateService is null;
         _updateService = updateService ?? new AppUpdateService(
             _appConfigStore,
-            new DefaultUpdateEnvironment(_windowController),
+            new DefaultUpdateEnvironment(_windowController, logger: _logHost.CreateLogger<DefaultUpdateEnvironment>()),
             logger: _logHost.CreateLogger<AppUpdateService>(),
             transfers: _transferManager);
         _windowController.StateChanged += OnWindowStateChanged;
@@ -129,6 +132,8 @@ public sealed class BridgeDispatcher : IDisposable
         _updateService.ProgressChanged += OnUpdateProgressChanged;
 
         RegisterBuiltInHandlers();
+        // Register is public. Never log arbitrary caller-supplied method names, even if a plugin registered them.
+        BuiltInMethods = _handlers.Keys.ToFrozenSet(StringComparer.Ordinal);
     }
 
     public void Register(string method, RpcMethodHandler handler)
@@ -162,12 +167,13 @@ public sealed class BridgeDispatcher : IDisposable
         }
         catch (JsonException ex)
         {
-            _logger.LogWarning(ex, "Failed to parse incoming JSON-RPC payload.");
+            OperationLog.Write(_logger, "rpc_failed", "unknown", "parse", "failure", errorType: "JsonException");
             return SerializeResponse(RpcResponse.Fail(null, RpcErrorCodes.ParseError, "Invalid JSON payload.", ex.Message));
         }
 
         if (request is null || string.IsNullOrWhiteSpace(request.Method))
         {
+            OperationLog.Write(_logger, "rpc_failed", "unknown", "parse", "failure", errorType: "invalid_request");
             return SerializeResponse(RpcResponse.Fail(request?.Id, RpcErrorCodes.InvalidRequest, "Missing JSON-RPC method."));
         }
 
@@ -179,71 +185,111 @@ public sealed class BridgeDispatcher : IDisposable
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        if (!_handlers.TryGetValue(request.Method, out var handler))
+        using var trace = OperationLog.Begin();
+        if (string.IsNullOrWhiteSpace(request.Method) || !_handlers.TryGetValue(request.Method, out var handler))
         {
-            _logger.LogWarning("RPC method {Method} was not found.", request.Method);
+            OperationLog.Write(_logger, "rpc_failed", "unknown", "dispatch", "failure", errorType: "not_found");
             return RpcResponse.Fail(
                 request.Id,
                 RpcErrorCodes.MethodNotFound,
                 $"RPC method '{request.Method}' was not found.");
         }
 
+        var operation = BuiltInMethods.Contains(request.Method) ? request.Method : "unknown";
         var stopwatch = Stopwatch.StartNew();
+        string? provider = null;
+        try { provider = GetProviderLabel(operation, request.Params); }
+        catch (Exception) { /* Malformed metadata must not affect dispatch. */ }
+
+        void Failed(string name, Exception ex)
+        {
+            var error = OperationLog.Failure(ex);
+            var canceled = error is "canceled" or "Cancelled";
+            OperationLog.Write(_logger, name, operation, "dispatch", canceled ? "canceled" : "failure",
+                provider, error, (int?)(ex as HttpRequestException)?.StatusCode, stopwatch.ElapsedMilliseconds);
+        }
+
         try
         {
             var result = await handler(request.Params, cancellationToken).ConfigureAwait(false);
-            if (stopwatch.ElapsedMilliseconds >= 5_000)
-            {
-                _logger.LogWarning(
-                    "RPC method {Method} completed slowly in {ElapsedMs}ms.",
-                    request.Method,
-                    stopwatch.ElapsedMilliseconds);
-            }
-
+            // Some operations deliberately return a failure as a result rather than throwing.
+            var failed = result is UpdateCheckResult { Error.Length: > 0 } or CloudTestConnectionResult { Reachable: false };
+            var slow = stopwatch.ElapsedMilliseconds >= 5_000;
+            if (failed || slow || ShouldRecordSuccess(operation))
+                OperationLog.Write(_logger, failed ? "rpc_failed" : slow ? "rpc_slow" : "rpc",
+                    operation, "dispatch", failed ? "failure" : "success", provider,
+                    failed ? "unknown" : null, elapsedMs: stopwatch.ElapsedMilliseconds);
             return RpcResponse.Ok(request.Id, result);
         }
         catch (BridgeException ex)
         {
-            _logger.LogWarning(
-                ex,
-                "RPC method {Method} failed with BridgeException code={RpcCode} in {ElapsedMs}ms: {Message}",
-                request.Method,
-                ex.Code,
-                stopwatch.ElapsedMilliseconds,
-                ex.Message);
+            Failed("rpc_failed", ex);
             return RpcResponse.Fail(request.Id, ex.Code, ex.Message, ex.ErrorData);
         }
         catch (StorageException ex)
         {
-            if (ex.ErrorCode != StorageErrorCode.Cancelled)
-            {
-                _logger.LogWarning(
-                    ex,
-                    "RPC method {Method} failed with StorageException [{ErrorCode}] volumeId={VolumeId} path={Path} in {ElapsedMs}ms: {Message}",
-                    request.Method,
-                    ex.ErrorCode,
-                    ex.VolumeId ?? "-",
-                    ex.Path ?? "-",
-                    stopwatch.ElapsedMilliseconds,
-                    ex.Message);
-            }
-
+            Failed("storage_failed", ex);
             return RpcResponse.Fail(request.Id, ex.RpcCode, ex.Message, ex.ToErrorPayload());
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
+            Failed("rpc", ex);
             return RpcResponse.Fail(request.Id, RpcErrorCodes.Cancelled, "The RPC request was canceled.");
         }
         catch (Exception ex)
         {
-            _logger.LogError(
-                ex,
-                "Unhandled exception in RPC method {Method} after {ElapsedMs}ms: {Message}",
-                request.Method,
-                stopwatch.ElapsedMilliseconds,
-                ex.Message);
+            Failed("rpc_unhandled", ex);
             return RpcResponse.Fail(request.Id, RpcErrorCodes.InternalError, ex.Message);
         }
+    }
+
+    private bool ShouldRecordSuccess(string operation)
+    {
+        // Avoid evicting the useful failure window with identical background polls and thumbnail bursts.
+        if (operation is not ("system.ping" or "window.getState" or "storage.getThumbnail" or "storage.releasePreview"
+            or "storage.cancelPreview" or "storage.getNode" or "storage.listVolumes" or "transfer.list" or "transfer.get"
+            or "config.updateWindowBounds" or "config.updateSession" or "cloud.gateway.status" or "app.getUpdateStatus"
+            or "nfs.checkHealth" or "nfs.getVolumeStat")) return true;
+        var now = Environment.TickCount64;
+        if (!_lastSample.TryGetValue(operation, out var last)) return _lastSample.TryAdd(operation, now);
+        return now - last >= 10_000 && _lastSample.TryUpdate(operation, now, last);
+    }
+
+    private string? GetProviderLabel(string operation, JsonElement? parameters)
+    {
+        if (operation.StartsWith("nfs.", StringComparison.Ordinal)) return "nfs";
+        if (operation.StartsWith("shell.", StringComparison.Ordinal) || operation is "storage.refreshLocalVolumes"
+            or "storage.listSystemFolders" or "storage.getRecycleBinInfo" or "storage.openRecycleBin"
+            or "storage.emptyRecycleBin") return "local";
+        if (operation.StartsWith("cloud.gateway.", StringComparison.Ordinal)) return "gateway";
+        if (operation is "cloud.googleDriveStatus" or "cloud.signInAgain") return "google";
+        if (operation.StartsWith("cloud.", StringComparison.Ordinal))
+            return ReadString(parameters, "presetId") == GoogleDriveAuthorization.PresetId ? "google" : "cloud";
+        if (!operation.StartsWith("storage.", StringComparison.Ordinal) &&
+            !operation.StartsWith("transfer.", StringComparison.Ordinal)) return null;
+
+        var volume = ReadString(parameters, "volumeId");
+        if (volume is null && parameters is { ValueKind: JsonValueKind.Object } args &&
+            args.TryGetProperty("source", out var source)) volume = ReadString(source, "volumeId");
+        return ProviderOf(volume);
+
+        static string? ReadString(JsonElement? args, string name) =>
+            args is { ValueKind: JsonValueKind.Object } obj && obj.TryGetProperty(name, out var value) &&
+            value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+    }
+
+    private string? ProviderOf(string? volumeId)
+    {
+        if (volumeId is null || !_storageRegistry.TryGetProvider(volumeId, out var provider)) return null;
+        return provider switch
+        {
+            WebDavStorageProvider { CredentialKey: CloudWebDavGatewayService.ManagedCredentialKey } => "gateway",
+            WebDavStorageProvider => "webdav",
+            NfsStorageProvider => "nfs",
+            ICloudStorageProvider => "cloud",
+            LocalStorageProvider => "local",
+            _ => null,
+        };
     }
 
     private void RegisterBuiltInHandlers()
@@ -1130,6 +1176,17 @@ public sealed class BridgeDispatcher : IDisposable
                 string.IsNullOrWhiteSpace(report.ComponentStack) ? "-" : report.ComponentStack,
                 string.IsNullOrWhiteSpace(report.Extra) ? "-" : report.Extra);
 
+            var target = source switch
+            {
+                "window.onerror" => "window",
+                "window.unhandledrejection" => "promise",
+                "react.ErrorBoundary" => "react",
+                _ => "frontend",
+            };
+            var kind = report.ErrorKind is "TypeError" or "SyntaxError" or "RangeError" or "ReferenceError" or "AbortError"
+                ? report.ErrorKind : "Other";
+            OperationLog.Write(_clientErrorLogger, "frontend_failure", "diagnostics.reportClientError", "frontend_runtime",
+                "failure", errorType: kind, target: target);
             _logHost.Flush();
             return Task.FromResult<object?>(new { logged = true });
         });
@@ -1273,16 +1330,30 @@ public sealed class BridgeDispatcher : IDisposable
 
     private void OnNfsConnectionStateChanged(object? sender, NfsConnectionStateChangedEventDto e)
     {
+        LogConnection("nfs.connectionStateChanged", "nfs", e.State, e.ErrorCode);
         PublishEvent("nfs.connectionStateChanged", e);
     }
 
     private void OnCloudConnectionStateChanged(object? sender, CloudConnectionStateChangedEventDto e)
     {
+        LogConnection("cloud.connectionStateChanged", "cloud", e.State, e.ErrorCode);
         PublishEvent("cloud.connectionStateChanged", e);
+    }
+
+    private void LogConnection(string operation, string provider, VolumeConnectionState state, string? code)
+    {
+        if (state == VolumeConnectionState.Reconnecting) return;
+        var failed = state == VolumeConnectionState.Disconnected;
+        var error = Enum.TryParse<StorageErrorCode>(code, out var known) && Enum.GetName(known) == code ? code : "unknown";
+        OperationLog.Write(_logger, "connection", operation, "connection",
+            failed ? "failure" : "success", provider, failed ? error : null);
     }
 
     private void OnCloudGatewayStateChanged(object? sender, CloudGatewayStatusDto e)
     {
+        if (e.State is "running" or "error")
+            OperationLog.Write(_logger, "connection", "cloud.gateway.stateChanged", "connection",
+                e.Running ? "success" : "failure", "gateway", e.Running ? null : "unknown");
         PublishEvent("cloud.gateway.stateChanged", e);
     }
 
@@ -1298,11 +1369,34 @@ public sealed class BridgeDispatcher : IDisposable
 
     private void OnTransferTaskUpdated(object? sender, TransferTaskDto e)
     {
+        if (e.Status is TransferTaskStatus.Completed or TransferTaskStatus.Failed or TransferTaskStatus.Cancelled)
+        {
+            var outcome = e.Status switch
+            {
+                TransferTaskStatus.Failed => "failure",
+                TransferTaskStatus.Cancelled => "canceled",
+                _ => "success",
+            };
+            OperationLog.Write(_logger, "transfer", "transfer.updated", "transfer", outcome,
+                ProviderOf(e.Error?.VolumeId ?? e.Source?.VolumeId),
+                e.Error is null ? null : Enum.GetName(e.Error.ErrorCode),
+                elapsedMs: (long?)(e.CompletedAtUtc - e.CreatedAtUtc)?.TotalMilliseconds);
+        }
         PublishEvent("transfer.updated", e);
     }
 
     private void OnUpdateProgressChanged(object? sender, UpdateDownloadProgressEvent e)
     {
+        var outcome = e.Phase switch
+        {
+            UpdateProgressPhases.Ready => "success",
+            UpdateProgressPhases.Error => "failure",
+            UpdateProgressPhases.Cancelled => "canceled",
+            _ => null,
+        };
+        if (outcome is not null)
+            OperationLog.Write(_logger, "update", "app.updateProgress", e.Sha256Verified ? "verify" : "download",
+                outcome, errorType: outcome == "failure" ? "unknown" : null);
         PublishEvent("app.updateProgress", e);
     }
 

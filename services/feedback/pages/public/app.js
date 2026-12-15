@@ -201,7 +201,7 @@ function renderList() {
     head.append(element('span', statusLabels[row.status] ?? row.status, 'badge'));
     button.append(head, element('time', timestamp(row.receivedAt, true)), element('span', row.body));
     if (row.environment?.appVersion) button.append(element('small', `Filer v${row.environment.appVersion}`));
-    if (row.exceptionContextCount) button.append(element('small', `近期异常上下文 · ${row.exceptionContextCount} 条`));
+    if (row.exceptionContextCount) button.append(element('small', `近期操作记录 · ${row.exceptionContextCount} 条`));
     if (row.attachmentCount || row.diagnosticCount) {
       button.append(element('small', [row.attachmentCount && `${row.attachmentCount} 个附件`, row.diagnosticCount && '含诊断摘要'].filter(Boolean).join('，')));
     }
@@ -415,6 +415,11 @@ async function openDetail(id, explicit = false) {
       detail.append(wrap);
     }
 
+    if (row.capture) {
+      const states = { captured: '已采集', empty: '无符合条件的记录', unavailable: '不可用', partial: '部分缺失或截断', notRequested: '未请求' };
+      detail.append(element('h3', '诊断采集情况'), element('p',
+        `近 30 分钟操作：${states[row.capture.context]} · 近 3 天告警计数：${states[row.capture.history]}`));
+    }
     if (row.exceptionContext?.length) {
       const labels = {
         google_authorized: 'Google Drive 授权完成',
@@ -425,19 +430,34 @@ async function openDetail(id, explicit = false) {
         rpc_failed: '客户端调用失败',
         storage_failed: '存储调用失败',
         rpc_unhandled: '客户端调用出现未知异常',
+        rpc: '客户端调用', rpc_slow: '慢调用', webdav: 'WebDAV', gateway_request: '网关请求',
+        transfer: '传输', connection: '连接状态', update: '更新', update_probe: '检查更新',
+        desktop_startup: '启动', desktop_renderer: '渲染', machine_update_rpc: '系统更新服务',
+        frontend_failure: '前端异常', desktop_crash: '桌面端严重异常', token_refresh: '刷新授权',
       };
-      const table = element('table');
+      const table = element('table', undefined, 'timeline');
       const header = table.createTHead().insertRow();
       for (const label of ['时间', '模块', '级别', '事件或错误']) header.append(element('th', label));
       const body = table.createTBody();
       for (const entry of row.exceptionContext) {
         const tr = body.insertRow();
-        const summary = [entry.anchor && '定位事件', labels[entry.event], entry.error].filter(Boolean).join(' · ');
-        for (const value of [timestamp(entry.time), entry.area, entry.level, summary || '仅保留日志元数据']) {
+        const summary = [
+          entry.anchor && '定位事件', entry.previousRun && '此前运行', entry.trace && `关联 #${entry.trace}`, labels[entry.event] || entry.event,
+          entry.operation, entry.provider, entry.target, entry.stage, entry.outcome, entry.error,
+          entry.route && `路由 ${entry.route}`, entry.httpStatus && `HTTP ${entry.httpStatus}`,
+          entry.elapsedMs !== undefined && `${entry.elapsedMs} ms`,
+        ].filter(Boolean).join(' · ');
+        if (entry.anchor) tr.className = 'anchor';
+        const time = new Date(entry.time).toLocaleString('zh-CN', {
+          month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+          fractionalSecondDigits: 3, hour12: false,
+        });
+        for (const value of [time, entry.area, entry.level, summary || '仅保留日志元数据']) {
           tr.append(element('td', value));
         }
       }
-      detail.append(element('h3', '近期异常上下文'), table);
+      detail.append(element('h3', '近期操作记录'), element('p',
+        '时间为本地时间。相同关联号仅代表本次反馈中的同一操作；定位事件不一定是根因。'), table);
     }
 
     if (row.diagnostics?.length) {

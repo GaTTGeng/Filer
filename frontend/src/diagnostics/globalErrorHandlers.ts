@@ -1,4 +1,5 @@
 import { filerApi } from '../services/filerApi';
+import type { ClientErrorKind } from '../types';
 
 let installed = false;
 const recentFingerprints = new Map<string, number>();
@@ -23,10 +24,27 @@ function shouldReport(fingerprint: string): boolean {
   return true;
 }
 
+export function classifyClientError(error: unknown): ClientErrorKind {
+  const name = error instanceof Error || (typeof DOMException !== 'undefined' && error instanceof DOMException)
+    ? error.name
+    : undefined;
+  switch (name) {
+    case 'TypeError':
+    case 'SyntaxError':
+    case 'RangeError':
+    case 'ReferenceError':
+    case 'AbortError':
+      return name;
+    default:
+      return 'Other';
+  }
+}
+
 export function reportFrontendError(params: {
   source: string;
   message: string;
   stack?: string;
+  errorKind?: ClientErrorKind;
   componentStack?: string;
   severity?: 'warning' | 'error' | 'critical';
   extra?: string;
@@ -40,6 +58,7 @@ export function reportFrontendError(params: {
   void filerApi.diagnostics
     .reportClientError({
       source: params.source,
+      errorKind: params.errorKind,
       message,
       stack: params.stack,
       componentStack: params.componentStack,
@@ -68,6 +87,7 @@ export function installGlobalErrorHandlers(): void {
     console.error('[Filer] Uncaught window error:', event.error ?? event.message);
     reportFrontendError({
       source: 'window.onerror',
+      errorKind: classifyClientError(event.error),
       message,
       stack,
       severity: 'error',
@@ -88,6 +108,7 @@ export function installGlobalErrorHandlers(): void {
     console.error('[Filer] Unhandled promise rejection:', reason);
     reportFrontendError({
       source: 'window.unhandledrejection',
+      errorKind: classifyClientError(reason),
       message,
       stack,
       severity: 'error',

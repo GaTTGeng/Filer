@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.ComponentModel;
 using System.IO;
 using System.Text.Json;
@@ -311,12 +312,29 @@ public partial class MainWindow : Window
     private void OnStartupTrialConfirmed(object? sender, EventArgs e) =>
         Dispatcher.BeginInvoke(new Action(Close));
 
+    private readonly string _startupTrace = Guid.NewGuid().ToString("N");
+    private readonly Stopwatch _startupClock = Stopwatch.StartNew();
+
+    private void LogDesktopDiagnostic(string eventName, string operation, string stage, string? failure = null)
+    {
+        _logger.Log(failure is null ? LogLevel.Information : LogLevel.Warning,
+            "Diagnostic {Event} operation={Operation} stage={Stage} outcome={Outcome} error={ErrorType} elapsed={ElapsedMs} trace={CorrelationId}",
+            eventName, operation, stage, failure is null ? "success" : "failure", failure,
+            eventName == "desktop_startup" ? _startupClock.ElapsedMilliseconds : (long?)null, _startupTrace);
+    }
+
+    private void LogStartupStage(string stage, string? failure = null) =>
+        LogDesktopDiagnostic("desktop_startup", "desktop.start", stage, failure);
+
     private async void OnLoadedAsync(object sender, RoutedEventArgs e)
     {
+        var stage = "loopback_start";
         try
         {
             _loopbackServer.Start();
+            LogStartupStage(stage);
 
+            stage = "frontend_resolve";
             var options = FrontendTargetResolver.ParseOptions(_launchArgs);
 #if DEBUG
             const bool isDebugBuild = true;
@@ -329,7 +347,9 @@ public partial class MainWindow : Window
                 _frontendTarget.ResolvedMode,
                 _frontendTarget.EntryUri,
                 _frontendTarget.UseVirtualHostMapping);
+            LogStartupStage(stage);
 
+            stage = "webview_initialize";
             var userDataFolder = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Filer",
@@ -340,7 +360,9 @@ public partial class MainWindow : Window
                 userDataFolder: userDataFolder);
 
             await WebView.EnsureCoreWebView2Async(environment);
+            LogStartupStage(stage);
 
+            stage = "webview_configure";
             var core = WebView.CoreWebView2;
             ConfigureWebViewSettings(core, isDebugBuild);
 
@@ -362,6 +384,8 @@ public partial class MainWindow : Window
             await core.AddScriptToExecuteOnDocumentCreatedAsync(
                 $"window.__FILER_HOST__ = Object.freeze({bootstrapPayload});");
 
+            LogStartupStage(stage);
+            stage = "frontend_assets";
             if (_frontendTarget.UseVirtualHostMapping)
             {
                 if (string.IsNullOrWhiteSpace(_frontendTarget.DistDirectory) ||
@@ -370,6 +394,7 @@ public partial class MainWindow : Window
                     _logger.LogError(
                         "Frontend production dist directory was not found: {DistDirectory}",
                         _frontendTarget.DistDirectory ?? "<null>");
+                    LogStartupStage(stage, "AssetsMissing");
                     RenderStartupError(
                         "未找到前端打包产物（dist/index.html）",
                         "开发环境请先在 frontend/ 运行 npm run build，或使用 --dev 连接开发服务器。");
@@ -382,10 +407,14 @@ public partial class MainWindow : Window
                     CoreWebView2HostResourceAccessKind.Allow);
             }
 
+            LogStartupStage(stage);
+            stage = "webview_navigate";
             core.Navigate(_frontendTarget.EntryUri.ToString());
+            LogStartupStage(stage);
         }
         catch (WebView2RuntimeNotFoundException ex)
         {
+            LogStartupStage(stage, "RuntimeMissing");
             _logger.LogCritical(ex, "Microsoft Edge WebView2 Runtime is not installed.");
             _logHost.Flush();
             if (!_backgroundUpdateTrial) App.PromptInstallWebView2Runtime(ex.Message, _logger);
@@ -393,6 +422,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            LogStartupStage(stage, "StartupFailed");
             _logger.LogCritical(ex, "Failed to initialize Filer desktop host / WebView2.");
             _logHost.Flush();
             if (_backgroundUpdateTrial)
@@ -471,6 +501,9 @@ public partial class MainWindow : Window
 
     private void OnWebViewProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
     {
+        LogDesktopDiagnostic("desktop_renderer", "desktop.render", "webview_process",
+            e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive
+                ? "RendererUnresponsive" : "ProcessExited");
         _logger.LogCritical(
             "WebView2 process failed: Kind={ProcessFailedKind}, Reason={Reason}, ExitCode={ExitCode}, Source={Source}",
             e.ProcessFailedKind,
@@ -504,6 +537,7 @@ public partial class MainWindow : Window
                 Uri.Compare(loaded, _frontendTarget.EntryUri, UriComponents.SchemeAndServer | UriComponents.Path,
                     UriFormat.SafeUnescaped, StringComparison.OrdinalIgnoreCase) == 0)
             {
+                LogStartupStage("webview_ready");
                 RecoveryHost.Content = null;
                 RecoveryHost.Visibility = Visibility.Collapsed;
                 WebView.Visibility = Visibility.Visible;
@@ -518,6 +552,7 @@ public partial class MainWindow : Window
             _frontendTarget.ResolvedMode,
             _frontendTarget.EntryUri,
             e.WebErrorStatus);
+        LogStartupStage("webview_ready", "NavigationFailed");
         var isDevelopment = _frontendTarget.ResolvedMode == FrontendMode.Development;
         RenderStartupError(
             isDevelopment ? "无法连接到 Vite 开发服务器" : "无法加载 Filer 界面",

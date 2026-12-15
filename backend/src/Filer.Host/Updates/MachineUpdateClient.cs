@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using Filer.Host.Diagnostics;
+using Microsoft.Extensions.Logging;
 using System.Buffers.Binary;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -56,26 +59,81 @@ internal static class MachineUpdateProtocol
     }
 }
 
-internal sealed class MachineUpdateClient
+internal sealed class MachineUpdateClient(ILogger? logger = null)
 {
     internal async Task<MachineUpdateReply> CallAsync(MachineUpdateRequest request, Stream? package = null,
         CancellationToken ct = default)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromMinutes(6));
-        using var pipe = await ConnectAsync(timeout.Token).ConfigureAwait(false);
-        await MachineUpdateProtocol.SendAsync(pipe, request, timeout.Token).ConfigureAwait(false);
-        if (package is not null)
+        var operation = request.Operation switch
         {
-            var ready = await MachineUpdateProtocol.ReadAsync<MachineUpdateReply>(pipe, timeout.Token)
-                .ConfigureAwait(false);
-            if (ready.Result != "send") return ready;
-            package.Position = 0;
-            await package.CopyToAsync(pipe, timeout.Token).ConfigureAwait(false);
-            await pipe.FlushAsync(timeout.Token).ConfigureAwait(false);
+            "status" => "update.machine.status",
+            "prepare" => "update.machine.prepare",
+            "confirm" => "update.machine.confirm",
+            "ping" => "update.machine.ping",
+            _ => "update.machine.other",
+        };
+        var trace = OperationLog.CurrentId ?? Guid.NewGuid().ToString("N");
+        var clock = Stopwatch.StartNew();
+        var stage = "pipe_connect";
+
+        void Record(string outcome, string? error = null)
+        {
+            if (logger is not null)
+                OperationLog.Write(logger, "machine_update_rpc", operation, stage, outcome,
+                    errorType: error, elapsedMs: clock.ElapsedMilliseconds, correlationId: trace);
         }
-        return await MachineUpdateProtocol.ReadAsync<MachineUpdateReply>(pipe, timeout.Token).ConfigureAwait(false);
+
+        MachineUpdateReply RecordReply(MachineUpdateReply reply)
+        {
+            var error = reply.Result switch
+            {
+                "ok" or "ready" or "staged" or "confirmed" => null,
+                "unenrolled" => "NotEnrolled",
+                "not-authorized" => "NotAuthorized",
+                "failed" => "StageFailed",
+                _ => "UpdateRejected",
+            };
+            Record(error is null ? "success" : "failure", error);
+            return reply;
+        }
+
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMinutes(6));
+            using var pipe = await ConnectAsync(timeout.Token).ConfigureAwait(false);
+            stage = "pipe_request";
+            await MachineUpdateProtocol.SendAsync(pipe, request, timeout.Token).ConfigureAwait(false);
+            if (package is not null)
+            {
+                stage = "pipe_reply";
+                var ready = await MachineUpdateProtocol.ReadAsync<MachineUpdateReply>(pipe, timeout.Token)
+                    .ConfigureAwait(false);
+                if (ready.Result != "send") return RecordReply(ready);
+                stage = "pipe_transfer";
+                package.Position = 0;
+                await package.CopyToAsync(pipe, timeout.Token).ConfigureAwait(false);
+                await pipe.FlushAsync(timeout.Token).ConfigureAwait(false);
+            }
+            stage = "pipe_reply";
+            return RecordReply(await MachineUpdateProtocol.ReadAsync<MachineUpdateReply>(pipe, timeout.Token)
+                .ConfigureAwait(false));
+        }
+        catch (Exception error)
+        {
+            var kind = error switch
+            {
+                OperationCanceledException when ct.IsCancellationRequested => null,
+                OperationCanceledException or TimeoutException => "Timeout",
+                UnauthorizedAccessException => "AccessDenied",
+                InvalidDataException or JsonException => "InvalidReply",
+                IOException => "IoError",
+                _ => "Unexpected",
+            };
+            Record(kind is null ? "canceled" : "failure", kind);
+            throw;
+        }
     }
 
     private static async Task<NamedPipeClientStream> ConnectAsync(CancellationToken ct)

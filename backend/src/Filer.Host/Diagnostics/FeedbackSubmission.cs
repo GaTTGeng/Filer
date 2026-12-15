@@ -62,11 +62,21 @@ internal static class FeedbackSubmission
                     return item with { Data = Encoding.UTF8.GetBytes(safeText) };
                 }).ToArray();
 
-                var logs = form.IncludeLogs
+                // Take the in-memory snapshot before file I/O so rotation or background
+                // activity while submitting cannot shift the failure window.
+                var timeline = form.IncludeExceptionContext ? dispatcher.LogHost.GetFeedbackCapture() : null;
+                var history = form.IncludeLogs
                     ? await FeedbackDiagnostics.CollectAsync(dispatcher.LogHost, DateTime.Today, ct).ConfigureAwait(false)
                     : null;
 
-                var events = form.IncludeExceptionContext ? dispatcher.LogHost.GetFeedbackContext() : null;
+                var events = timeline?.Entries;
+                var logs = history?.Entries;
+                var capture = timeline is null && history is null ? null : new
+                {
+                    Version = 2,
+                    Context = timeline?.State ?? "notRequested",
+                    History = history?.State ?? "notRequested",
+                };
 
                 using var response = await (client ?? Client).PostAsJsonAsync(uri, new
                 {
@@ -76,7 +86,8 @@ internal static class FeedbackSubmission
                     ErrorMessage = errorMessage,
                     Environment = form.IncludeEnvironment ? GetEnvironment(dispatcher.UpdateService) : null,
                     Attachments = attachments,
-                    Diagnostics = logs,
+                    Capture = capture,
+                    Diagnostics = logs is { Count: > 0 } ? logs : null,
                     ExceptionContext = events is { Count: > 0 } ? events : null,
                 }, BridgeJsonOptions.Default, ct).ConfigureAwait(false);
 
@@ -90,7 +101,15 @@ internal static class FeedbackSubmission
 
                 var receipt = await response.Content.ReadFromJsonAsync<Receipt>(ct).ConfigureAwait(false);
                 if (receipt is null || receipt.Id == Guid.Empty) throw NotConfirmed();
-                return new { id = receipt.Id, diagnosticsIncluded = logs is { Count: > 0 } || events is { Count: > 0 }, contentRedacted = changed };
+                return new
+                {
+                    id = receipt.Id,
+                    diagnosticsIncluded = logs is { Count: > 0 } || events is { Count: > 0 },
+                    eventCount = events?.Count ?? 0,
+                    summaryCount = logs?.Count ?? 0,
+                    capture,
+                    contentRedacted = changed,
+                };
             }
             catch (BridgeException) { throw; }
             catch (DecoderFallbackException) { throw InvalidForm(); }

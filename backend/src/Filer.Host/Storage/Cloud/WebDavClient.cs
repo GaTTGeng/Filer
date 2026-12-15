@@ -1,8 +1,12 @@
+using System.Diagnostics;
 using System.Globalization;
-using System.Net;
 using System.Net.Http.Headers;
+using System.Net;
 using System.Text;
 using System.Xml.Linq;
+using Filer.Host.Diagnostics;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Logging;
 
 namespace Filer.Host.Storage.Cloud;
 
@@ -56,6 +60,8 @@ internal sealed class WebDavClient : IDisposable
     private static readonly TimeSpan DefaultMetadataTimeout = TimeSpan.FromSeconds(60);
 
     private readonly HttpClient _httpClient;
+    private readonly ILogger _logger;
+    private readonly string _provider;
     private readonly bool _ownsHttpClient;
     private readonly Uri _baseUri;
     private readonly string _basePathPrefix;
@@ -70,11 +76,14 @@ internal sealed class WebDavClient : IDisposable
         string volumeId,
         CloudMountConfigDto config,
         CloudCredentialPayload credentials,
-        HttpClient? httpClient = null)
+        HttpClient? httpClient = null,
+        ILogger<WebDavClient>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(credentials);
 
+        _logger = logger ?? NullLogger<WebDavClient>.Instance;
+        _provider = credentials.PresetId == "builtin-gateway" ? "gateway" : "webdav";
         _volumeId = volumeId;
         _baseUri = ValidateAndNormalizeEndpoint(config.Endpoint, volumeId);
         _basePathPrefix = NormalizeUriPath(Uri.UnescapeDataString(_baseUri.AbsolutePath));
@@ -179,9 +188,12 @@ internal sealed class WebDavClient : IDisposable
             serverBanner = $"DAV {string.Join(", ", davValues)}";
         }
 
+        var decodeStarted = Stopwatch.GetTimestamp();
         var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!TryParseMultistatus(xml, _basePathPrefix, out var entries))
         {
+            OperationLog.Write(_logger, "webdav", "propfind", "decode", "failure", _provider, "decode", 207,
+                (long)Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds);
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
                 "WebDAV 服务端返回了无效的目录响应（非标准 DAV multistatus XML），请检查服务地址与认证状态。",
@@ -236,7 +248,7 @@ internal sealed class WebDavClient : IDisposable
         using var response = await SendAsync(
             () => CreatePropfindRequest(requestUri, depth: "0"),
             normalized,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken, allowMissing: true).ConfigureAwait(false);
 
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
@@ -258,9 +270,12 @@ internal sealed class WebDavClient : IDisposable
                 retryable: false);
         }
 
+        var decodeStarted = Stopwatch.GetTimestamp();
         var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!TryParseMultistatus(xml, _basePathPrefix, out var entries))
         {
+            OperationLog.Write(_logger, "webdav", "propfind", "decode", "failure", _provider, "decode", 207,
+                (long)Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds);
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
                 "无法解析 WebDAV 属性响应（非标准 DAV multistatus XML）。",
@@ -305,9 +320,12 @@ internal sealed class WebDavClient : IDisposable
                 retryable: false);
         }
 
+        var decodeStarted = Stopwatch.GetTimestamp();
         var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!TryParseMultistatus(xml, _basePathPrefix, out var entries, out var failedResources))
         {
+            OperationLog.Write(_logger, "webdav", "propfind", "decode", "failure", _provider, "decode", 207,
+                (long)Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds);
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
                 $"列出 WebDAV 目录 '{normalizedDir}' 时返回了无效的 DAV multistatus XML。",
@@ -319,6 +337,8 @@ internal sealed class WebDavClient : IDisposable
         if (strict && failedResources.Count > 0)
         {
             var firstFailure = failedResources[0];
+            OperationLog.Write(_logger, "webdav", "propfind", "decode", "failure",
+                _provider, "http", (int)firstFailure.StatusCode, (long)Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds);
             if (firstFailure.ErrorCodeOverride.HasValue)
             {
                 throw new StorageException(
@@ -437,7 +457,7 @@ internal sealed class WebDavClient : IDisposable
         HttpResponseMessage response;
         try
         {
-            response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            response = await SendObservedAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -496,8 +516,8 @@ internal sealed class WebDavClient : IDisposable
         HttpResponseMessage response;
         try
         {
-            response = await _httpClient
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            response = await SendObservedAsync(request, HttpCompletionOption.ResponseHeadersRead,
+                    cancellationToken, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -790,17 +810,52 @@ internal sealed class WebDavClient : IDisposable
         return request;
     }
 
+    // Preserve the original cancellation, redirect, buffering and streaming semantics. A
+    // gateway HTTP status is distinct from the provider status emitted by the child process.
+    private async Task<HttpResponseMessage> SendObservedAsync(
+        HttpRequestMessage request, HttpCompletionOption completion, CancellationToken timeoutToken,
+        CancellationToken callerToken, bool allowMissing = false)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var operation = request.Method.Method switch
+        {
+            "GET" => "get", "PUT" => "put", "MKCOL" => "mkcol", "PROPFIND" => "propfind",
+            "MOVE" => "move", "COPY" => "copy", "DELETE" => "delete", _ => "other",
+        };
+
+        try
+        {
+            var response = await _httpClient.SendAsync(request, completion, timeoutToken).ConfigureAwait(false);
+            var expected = (allowMissing && response.StatusCode == HttpStatusCode.NotFound) ||
+                (request.Method == PropfindMethod ? response.StatusCode == HttpStatusCode.MultiStatus : response.IsSuccessStatusCode);
+            OperationLog.Write(_logger, "webdav", operation, "response", expected ? "success" : "failure",
+                _provider, expected ? null : "http", (int)response.StatusCode, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            return response;
+        }
+        catch (Exception ex)
+        {
+            var failure = ex is OperationCanceledException && !callerToken.IsCancellationRequested
+                ? "timeout" : OperationLog.Failure(ex);
+            OperationLog.Write(_logger, "webdav", operation, OperationLog.NetworkStage(failure),
+                failure == "canceled" ? "canceled" : "failure", _provider, failure,
+                (int?)(ex as HttpRequestException)?.StatusCode, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            throw;
+        }
+    }
+
     private async Task<HttpResponseMessage> SendAsync(
         Func<HttpRequestMessage> requestFactory,
         string? contextPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowMissing = false)
     {
         using var request = requestFactory();
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(DefaultMetadataTimeout);
         try
         {
-            return await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
+            return await SendObservedAsync(request, HttpCompletionOption.ResponseContentRead,
+                timeoutCts.Token, cancellationToken, allowMissing).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

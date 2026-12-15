@@ -352,7 +352,7 @@ public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDispo
                 // Child diagnostics can contain provider responses. Do not copy them into
                 // Filer logs or the gateway status exposed to the renderer.
                 _ => { },
-                _ => _logger.LogDebug("Built-in gateway reported a diagnostic."));
+                new GatewayDiagnostics(_logger).Observe);
 
             process.Exited += OnGatewayProcessExited;
             lock (_stateGate)

@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import worker from '../src/index.mjs';
+import { AREAS, MAX_REQUEST_BYTES, MiB } from '../src/validate.mjs';
 import { runDomainAutoRenew } from '../src/renew.mjs';
 import {
   PBKDF2_ITERATIONS,
@@ -216,6 +217,80 @@ test('POST /filer/feedback encrypts payload in D1 and attachments in R2', async 
   assert.equal((await worker.fetch(makeRequest(`/filer/feedback/${id}`), env)).status, 404);
 });
 
+const CAPTURE = { version: 2, context: 'captured', history: 'empty' };
+const TRACE = {
+  time: '2026-12-15T08:37:42.305Z', area: 'Storage', event: 'gateway_request', level: 'WRN', anchor: true,
+  operation: 'list', stage: 'response', outcome: 'failure', provider: 'google', route: 'proxy',
+  target: 'api', error: 'quota', httpStatus: 403, elapsedMs: 125, trace: 1,
+};
+
+test('v2 preserves informational timelines and distinguishes missing diagnostics from truncated data', async () => {
+  const { env, db, encKey } = await createEnv();
+  const aesKey = await importAesKey(encKey);
+  const info = { ...CONTEXT[0], area: 'Transfer', operation: 'transfer.updated',
+    event: 'transfer', provider: 'nfs', stage: 'transfer', outcome: 'success', elapsedMs: 0 };
+  for (const form of [
+    { capture: CAPTURE, exceptionContext: [info] },
+    { capture: CAPTURE, exceptionContext: [{ ...CONTEXT[1], area: 'Desktop', event: 'desktop_renderer',
+      error: 'ProcessExited', previousRun: true }, info] },
+    { capture: { version: 2, context: 'empty', history: 'unavailable' } },
+    { capture: { version: 2, context: 'partial', history: 'partial' },
+      exceptionContext: [TRACE, ...Array(63).fill(info)] },
+  ]) {
+    const res = await worker.fetch(makeRequest('/filer/feedback', {
+      method: 'POST', body: { category: 'performance', body: 'test', attachments: [], ...form },
+    }), env);
+    assert.equal(res.status, 201);
+    const { id } = await res.json();
+    const row = await db.prepare('SELECT payload_enc FROM feedback WHERE id = ?1').bind(id).first();
+    const decrypted = await decryptJson(aesKey, id, row.payload_enc);
+    assert.deepEqual(decrypted.capture, form.capture);
+    assert.deepEqual(decrypted.exceptionContext, form.exceptionContext);
+  }
+});
+
+test('v2 rejects injected text, unbounded metrics and invalid capture states', async () => {
+  const { env } = await createEnv();
+  const base = { category: 'bug', body: 'test', attachments: [], capture: CAPTURE, exceptionContext: [TRACE] };
+  const invalidEvents = [
+    { previousRun: true }, { path: 'C:\\private' }, { operation: 'local-file.txt' }, { target: 'https://private.invalid' },
+    { route: '127.0.0.1' }, { provider: 'example@invalid' }, { error: 'Bearer synthetic' },
+    { stage: 'unknownStage' }, { outcome: 'raw message' }, { area: 'other' }, { trace: '0123456789abcdef' },
+    { trace: 65 }, { httpStatus: 600 }, { elapsedMs: -1 }, { elapsedMs: 600001 }, { httpStatus: 100.5 },
+    { time: '2026-02-30T08:37:42.305Z' }, { anchor: false }, { level: 'INF' },
+  ];
+  for (const bad of [
+    ...invalidEvents.map(value => ({ exceptionContext: [{ ...TRACE, ...value }] })),
+    { exceptionContext: [TRACE, ...Array(64).fill(CONTEXT[0])] },
+    { capture: { ...CAPTURE, context: 'empty' } }, { capture: { ...CAPTURE, history: 'captured' } },
+    { capture: { ...CAPTURE, version: 3 } }, { capture: { ...CAPTURE, device: 'private' } },
+  ]) {
+    const res = await worker.fetch(makeRequest('/filer/feedback', { method: 'POST', body: { ...base, ...bad } }), env);
+    assert.equal(res.status, 400, JSON.stringify(bad));
+  }
+});
+
+test('full timeline plus 3 days of counters and the 2 MiB attachment budget still fit', async () => {
+  const { env } = await createEnv();
+  const bytes = new Uint8Array(MiB);
+  bytes.set(VALID_PNG);
+  const attachment = { type: 'image/png', data: bytesToBase64(bytes) };
+  const body = {
+    category: 'bug', body: '例'.repeat(2000), errorMessage: '错'.repeat(500), environment: ENVIRONMENT,
+    capture: { ...CAPTURE, history: 'captured' }, attachments: [attachment, attachment],
+    exceptionContext: Array.from({ length: 64 }, (_, i) => ({
+      ...TRACE, operation: 'cloud.gateway.updatePreferences', error: 'UnauthorizedAccessException',
+      elapsedMs: 600000, trace: i + 1, anchor: i === 63,
+    })),
+    diagnostics: AREAS.flatMap(area => ['WRN', 'ERR', 'CRT'].flatMap(level =>
+      ['2026-12-13', '2026-12-14', '2026-12-15'].map(day => ({ day, area, level, count: 10000 })))),
+  };
+  const serialized = JSON.stringify(body).replace(/[^\x00-\x7F]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  assert.ok(Buffer.byteLength(serialized) < MAX_REQUEST_BYTES);
+  const res = await worker.fetch(makeRequest('/filer/feedback', { method: 'POST', body: serialized }), env);
+  assert.equal(res.status, 201);
+});
+
 test('validation rejects malformed inputs and rolls back R2 objects on D1 failure', async () => {
   const { env, db, bucket } = await createEnv();
   const basic = { category: 'feature', body: 'ok', attachments: [] };
@@ -281,7 +356,7 @@ test('admin login, status/notes, attachment decrypt, API keys isolation, passwor
       body: {
         category: 'performance',
         body: 'scrolling slows down',
-        errorMessage: 'GATEWAY-403', environment: ENVIRONMENT, exceptionContext: CONTEXT,
+        errorMessage: 'GATEWAY-403', environment: ENVIRONMENT, capture: CAPTURE, exceptionContext: [CONTEXT[0], TRACE],
         contact: 'user@example.invalid',
         attachments: [{ type: 'image/png', data: bytesToBase64(VALID_PNG) }],
       },
@@ -392,7 +467,8 @@ test('admin login, status/notes, attachment decrypt, API keys isolation, passwor
   assert.deepEqual(agentDetail, adminDetailAfterUpdate);
   assert.equal(agentDetail.contact, 'user@example.invalid');
   assert.equal(agentDetail.errorMessage, 'GATEWAY-403');
-  assert.deepEqual(agentDetail.exceptionContext, CONTEXT);
+  assert.deepEqual(agentDetail.exceptionContext, [CONTEXT[0], TRACE]);
+  assert.deepEqual(agentDetail.capture, CAPTURE);
   assert.equal(agentDetail.notes, 'investigating renderer');
   assert.equal(agentDetail.attachments.length, 1);
   assert.equal(agentDetail.attachments[0].mimeType, 'image/png');

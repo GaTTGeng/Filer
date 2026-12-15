@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -38,13 +39,15 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
     private readonly string _updatesCacheDirectory;
     private readonly string _currentVersion;
     private readonly Func<string, string?>? _registryScopeResolver;
+    private readonly ILogger? _logger;
 
     public DefaultUpdateEnvironment(
         IWindowController? windowController = null,
         string? currentVersion = null,
         string? installDirectory = null,
         string? updatesCacheDirectory = null,
-        Func<string, string?>? registryScopeResolver = null)
+        Func<string, string?>? registryScopeResolver = null,
+        ILogger? logger = null)
     {
         _windowController = windowController;
         _runningDirectory = string.IsNullOrWhiteSpace(installDirectory)
@@ -58,6 +61,7 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
             ? NormalizeVersionString(currentVersion)
             : ResolveCurrentAssemblyVersion();
         _registryScopeResolver = registryScopeResolver;
+        _logger = logger;
     }
 
     public string CurrentVersion => _currentVersion;
@@ -141,7 +145,7 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
 
     internal async Task<MachineUpdateReply> MachineStatusAsync(bool preview, CancellationToken ct)
     {
-        try { return await new MachineUpdateClient().CallAsync(new("status", Channel: preview ? "preview" : "stable"), ct: ct).ConfigureAwait(false); }
+        try { return await new MachineUpdateClient(_logger).CallAsync(new("status", Channel: preview ? "preview" : "stable"), ct: ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception) { return new("unavailable"); }
     }
@@ -201,7 +205,7 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
     {
         if (ManualUpdateReason(version, installerPath) is { } reason)
             throw new InvalidOperationException(reason);
-        var transaction = new RestartTransaction(new RestartLayout(_installDirectory), installerPath, version, machine: HasMachineUpdater);
+        var transaction = new RestartTransaction(new RestartLayout(_installDirectory), installerPath, version, machine: HasMachineUpdater, logger: _logger);
         try
         {
             ((IRestartUpdateHost)_windowController!).PrepareRestart(transaction);
@@ -225,7 +229,7 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
             if (slot is null || slot.Id != _trial || slot.Version != _currentVersion ||
                 !string.Equals(machineLayout.SlotDirectory(slot),
                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(_runningDirectory)), StringComparison.OrdinalIgnoreCase) ||
-                new MachineUpdateClient().CallAsync(new("confirm", _currentVersion, slot.Id))
+                new MachineUpdateClient(_logger).CallAsync(new("confirm", _currentVersion, slot.Id))
                     .GetAwaiter().GetResult().Result != "confirmed")
                 throw new InvalidOperationException("系统级更新未能确认，原安装仍可使用。");
         }

@@ -102,6 +102,9 @@ code { font: 14px var(--font-code); user-select: all; color: var(--muted); }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; font-variant-numeric: tabular-nums; }
 th, td { border-bottom: 1px solid var(--line); padding: 8px 0; }
 th { color: var(--muted); font-weight: 500; }
+.timeline td { overflow-wrap: anywhere; padding-right: 8px; vertical-align: top; }
+.timeline th:last-child, .timeline td:last-child { text-align: left; width: 48%; }
+.timeline .anchor { background: var(--line); font-weight: 600; }
 th:last-child, td:last-child { text-align: right; }
 .empty { text-align: center; display: grid; justify-items: center; align-content: center; gap: 12px; min-height: 90%; padding: 20px; }
 .empty .mark { width: 82px; margin-bottom: 12px; }
