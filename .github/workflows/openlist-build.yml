@@ -41,7 +41,7 @@ jobs:
           targets: windows-amd64
           flags: '-ldflags=-w -s'
           tags: jsoniter
-          out-dir: filer-build
+          out-dir: ${{ github.workspace }}/filer-build
           output: openlist.exe
           x-flags: |
             github.com/OpenListTeam/OpenList/v4/internal/conf.Version=v4.2.10
@@ -50,10 +50,8 @@ jobs:
       - name: Stage gateway and corresponding source information
         run: |
           mkdir -p filer-gateway-artifact
-          binary="$(find openlist-src filer-build -type f -path '*/filer-build/*' -name openlist.exe -print 2>/dev/null || true)"
-          test -n "$binary"
-          test "$(printf '%s\n' "$binary" | wc -l)" -eq 1
-          cp "$binary" filer-gateway-artifact/
+          test -s filer-build/openlist.exe
+          cp filer-build/openlist.exe filer-gateway-artifact/
           cp openlist-src/LICENSE filer-gateway-artifact/OPENLIST-LICENSE.txt
           cp packaging/openlist/README.md filer-gateway-artifact/OPENLIST-SOURCE.md
           cp packaging/openlist/{windows-google-proxy.patch,prepare.sh} filer-gateway-artifact/
