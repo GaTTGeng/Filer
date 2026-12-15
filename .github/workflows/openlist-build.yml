@@ -1,0 +1,63 @@
+name: Build patched OpenList gateway
+
+on:
+  workflow_call:
+    inputs:
+      source-ref:
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - '.github/workflows/openlist-build.yml'
+      - '.github/workflows/windows-package.yml'
+      - 'packaging/openlist/**'
+
+permissions:
+  contents: read
+
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source-ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - name: Prepare verified OpenList source and web files
+        run: bash packaging/openlist/prepare.sh openlist-src
+      - name: Test Google routing and compile WinHTTP code
+        working-directory: openlist-src
+        run: |
+          go test ./internal/filerproxy
+          GOOS=windows GOARCH=amd64 go test -c ./internal/filerproxy -o "$RUNNER_TEMP/filerproxy.test.exe"
+      - name: Compile Windows gateway
+        uses: OpenListTeam/cgo-actions@d760a8ec1a6be1f8ec181229e11cb2671797f9e0
+        with:
+          dir: openlist-src
+          targets: windows-amd64
+          flags: '-ldflags=-w -s'
+          tags: jsoniter
+          out-dir: ${{ github.workspace }}/filer-build
+          output: openlist.exe
+          x-flags: |
+            github.com/OpenListTeam/OpenList/v4/internal/conf.Version=v4.2.10
+            github.com/OpenListTeam/OpenList/v4/internal/conf.GitCommit=7c26f1012c2951441233dce4ef309753fc76165d
+            github.com/OpenListTeam/OpenList/v4/internal/conf.WebVersion=v4.2.10
+      - name: Stage gateway and corresponding source information
+        run: |
+          mkdir -p filer-gateway-artifact
+          test -s filer-build/openlist.exe
+          cp filer-build/openlist.exe filer-gateway-artifact/
+          cp openlist-src/LICENSE filer-gateway-artifact/OPENLIST-LICENSE.txt
+          cp packaging/openlist/README.md filer-gateway-artifact/OPENLIST-SOURCE.md
+          cp packaging/openlist/{windows-google-proxy.patch,prepare.sh} filer-gateway-artifact/
+      - name: Upload gateway
+        uses: actions/upload-artifact@v7
+        with:
+          name: filer-openlist-win-x64
+          path: filer-gateway-artifact/
+          if-no-files-found: error

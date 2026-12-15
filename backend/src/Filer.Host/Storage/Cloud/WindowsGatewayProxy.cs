@@ -11,6 +11,24 @@ namespace Filer.Host.Storage.Cloud;
 /// </summary>
 internal static class WindowsGatewayProxy
 {
+    internal static void ConfigureGoogleRouting(IDictionary<string, string?> environment)
+    {
+        // Mark this before importing fallback variables for other providers.
+        // The patched bundled OpenList honors this only for Google HTTPS hosts.
+        var explicitHttps = environment.Any(entry =>
+            (entry.Key.Equals("HTTPS_PROXY", StringComparison.OrdinalIgnoreCase) ||
+             entry.Key.Equals("ALL_PROXY", StringComparison.OrdinalIgnoreCase)) &&
+            !string.IsNullOrWhiteSpace(entry.Value));
+        environment["FILER_GOOGLE_WINDOWS_PROXY"] = explicitHttps ? "0" : "1";
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static void ApplyForOpenList(IDictionary<string, string?> environment)
+    {
+        ConfigureGoogleRouting(environment);
+        Apply(environment);
+    }
+
     [SupportedOSPlatform("windows")]
     internal static void Apply(IDictionary<string, string?> environment)
     {

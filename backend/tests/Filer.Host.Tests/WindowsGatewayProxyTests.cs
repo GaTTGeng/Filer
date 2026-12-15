@@ -5,6 +5,22 @@ namespace Filer.Host.Tests;
 
 public sealed class WindowsGatewayProxyTests
 {
+    [Theory]
+    [InlineData(null, "1")]
+    [InlineData("HTTP_PROXY", "1")]
+    [InlineData("https_proxy", "0")]
+    [InlineData("ALL_PROXY", "0")]
+    public void EnablesPerTargetGoogleRoutingUnlessAnExplicitHttpsProxyIsPresent(string? key, string expected)
+    {
+        var environment = new Dictionary<string, string?>();
+        if (key is not null) environment[key] = "http://127.0.0.1:7890";
+
+        WindowsGatewayProxy.ConfigureGoogleRouting(environment);
+
+        Assert.Equal(expected, environment["FILER_GOOGLE_WINDOWS_PROXY"]);
+        if (key is not null) Assert.Equal("http://127.0.0.1:7890", environment[key]);
+    }
+
     [Fact]
     public void UsesWindowsHttpsProxyAndPreservesLocalBypasses()
     {

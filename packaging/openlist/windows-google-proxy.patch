@@ -1,0 +1,358 @@
+diff --git a/internal/filerproxy/proxy.go b/internal/filerproxy/proxy.go
+new file mode 100644
+index 0000000..59c9c60
+--- /dev/null
++++ b/internal/filerproxy/proxy.go
+@@ -0,0 +1,41 @@
++// Package filerproxy selects a Windows system route for Google HTTPS traffic.
++package filerproxy
++
++import (
++	"context"
++	"net/http"
++	"net/url"
++	"strings"
++)
++
++type ProxyFunc func(*http.Request) (*url.URL, error)
++type resolver func(context.Context, string) (*url.URL, error)
++
++func googleHTTPS(u *url.URL) bool {
++	if u == nil || u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
++		return false
++	}
++	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
++	switch host {
++	case "www.googleapis.com", "drive.googleapis.com", "content.googleapis.com",
++		"oauth2.googleapis.com", "drive.google.com", "googleusercontent.com":
++		return true
++	default:
++		return strings.HasSuffix(host, ".googleusercontent.com")
++	}
++}
++
++func forGoogle(next ProxyFunc, lookup resolver) ProxyFunc {
++	return func(req *http.Request) (*url.URL, error) {
++		if !googleHTTPS(req.URL) {
++			if next == nil {
++				return nil, nil
++			}
++			return next(req)
++		}
++		// As in browsers, don't pass HTTPS path/query (which may contain file
++		// identifiers or upload credentials) to proxy discovery or PAC scripts.
++		origin := (&url.URL{Scheme: "https", Host: req.URL.Host}).String() + "/"
++		return lookup(req.Context(), origin)
++	}
++}
+diff --git a/internal/filerproxy/proxy_test.go b/internal/filerproxy/proxy_test.go
+new file mode 100644
+index 0000000..8b83d52
+--- /dev/null
++++ b/internal/filerproxy/proxy_test.go
+@@ -0,0 +1,44 @@
++package filerproxy
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/url"
++	"testing"
++)
++
++func TestForGoogleRoutesByOriginAndKeepsOtherTrafficUnchanged(t *testing.T) {
++	existing, _ := url.Parse("http://existing.invalid:8080")
++	selected, _ := url.Parse("http://127.0.0.1:7890")
++	failure := errors.New("proxy lookup failed")
++
++	cases := []struct {
++		request, origin string
++		lookup, want    *url.URL
++		lookupErr       error
++	}{
++		{"https://www.googleapis.com/drive/v3/files?secret=discard", "https://www.googleapis.com/", selected, selected, nil},
++		{"https://files.googleusercontent.com/a", "https://files.googleusercontent.com/", nil, nil, nil},
++		{"https://oauth2.googleapis.com/token", "https://oauth2.googleapis.com/", nil, nil, failure},
++		{"https://www.googleapis.com.example.invalid/", "", nil, existing, nil},
++		{"http://www.googleapis.com/", "", nil, existing, nil},
++		{"https://www.googleapis.com:444/", "", nil, existing, nil},
++		{"https://other-storage.invalid/", "", nil, existing, nil},
++	}
++	for _, c := range cases {
++		t.Run(c.request, func(t *testing.T) {
++			var gotOrigin string
++			fn := forGoogle(func(*http.Request) (*url.URL, error) { return existing, nil },
++				func(_ context.Context, origin string) (*url.URL, error) {
++					gotOrigin = origin
++					return c.lookup, c.lookupErr
++				})
++			req, _ := http.NewRequest(http.MethodGet, c.request, nil)
++			got, err := fn(req)
++			if gotOrigin != c.origin || got != c.want || err != c.lookupErr {
++				t.Fatalf("route = (%v, %v, %v), want (%v, %v, %v)", gotOrigin, got, err, c.origin, c.want, c.lookupErr)
++			}
++		})
++	}
++}
+diff --git a/internal/filerproxy/system_other.go b/internal/filerproxy/system_other.go
+new file mode 100644
+index 0000000..1822c81
+--- /dev/null
++++ b/internal/filerproxy/system_other.go
+@@ -0,0 +1,5 @@
++//go:build !windows
++
++package filerproxy
++
++func Wrap(next ProxyFunc) ProxyFunc { return next }
+diff --git a/internal/filerproxy/system_windows.go b/internal/filerproxy/system_windows.go
+new file mode 100644
+index 0000000..19947e4
+--- /dev/null
++++ b/internal/filerproxy/system_windows.go
+@@ -0,0 +1,210 @@
++package filerproxy
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/url"
++	"os"
++	"runtime"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"time"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++const (
++	asyncFlag              = 0x10000000
++	requestError           = 0x00200000
++	proxyComplete          = 0x01000000
++	allowStatic            = 0x00000200
++	allowConnectionManager = 0x00000400
++	autoDetect             = 1
++	configURL              = 2
++	dhcpAndDNS             = 3
++	noProxyAccessType      = 1
++)
++
++var (
++	winHTTP        = windows.NewLazySystemDLL("winhttp.dll")
++	open           = winHTTP.NewProc("WinHttpOpen")
++	setTimeouts    = winHTTP.NewProc("WinHttpSetTimeouts")
++	closeHandle    = winHTTP.NewProc("WinHttpCloseHandle")
++	setCallback    = winHTTP.NewProc("WinHttpSetStatusCallback")
++	getConfig      = winHTTP.NewProc("WinHttpGetIEProxyConfigForCurrentUser")
++	createResolver = winHTTP.NewProc("WinHttpCreateProxyResolver")
++	resolve        = winHTTP.NewProc("WinHttpGetProxyForUrlEx")
++	getResult      = winHTTP.NewProc("WinHttpGetProxyResult")
++	freeResult     = winHTTP.NewProc("WinHttpFreeProxyResult")
++	globalFree     = windows.NewLazySystemDLL("kernel32.dll").NewProc("GlobalFree")
++	pending        sync.Map
++	counter        atomic.Uintptr
++	sessionOnce    sync.Once
++	session        uintptr
++	sessionErr     error
++)
++
++type userConfig struct {
++	autoDetect         uint32
++	pac, proxy, bypass *uint16
++}
++
++type options struct {
++	flags, detectFlags       uint32
++	pac                      *uint16
++	reserved                 uintptr
++	reservedFlags, autoLogon uint32
++}
++
++type resultEntry struct {
++	isProxy, bypass, scheme uint32
++	host                    *uint16
++	port                    uint16
++}
++
++type proxyResult struct {
++	count   uint32
++	entries *resultEntry
++}
++
++func callback(_ uintptr, requestID uintptr, status uint32, _ uintptr, _ uint32) uintptr {
++	if ch, ok := pending.Load(requestID); ok {
++		select {
++		case ch.(chan uint32) <- status:
++		default:
++		}
++	}
++	return 0
++}
++
++func setup() {
++	for _, proc := range []*windows.LazyProc{open, setTimeouts, closeHandle, setCallback, getConfig, createResolver, resolve, getResult, freeResult, globalFree} {
++		if err := proc.Find(); err != nil {
++			sessionErr = fmt.Errorf("Windows system proxy API unavailable: %w", err)
++			return
++		}
++	}
++	h, _, err := open.Call(0, noProxyAccessType, 0, 0, asyncFlag)
++	if h == 0 {
++		sessionErr = fmt.Errorf("open Windows proxy session: %w", err)
++		return
++	}
++	if ok, _, err := setTimeouts.Call(h, 5000, 5000, 5000, 5000); ok == 0 {
++		closeHandle.Call(h)
++		sessionErr = fmt.Errorf("set Windows proxy timeouts: %w", err)
++		return
++	}
++	if prior, _, err := setCallback.Call(h, windows.NewCallback(callback), requestError|proxyComplete, 0); prior == ^uintptr(0) {
++		closeHandle.Call(h)
++		sessionErr = fmt.Errorf("set Windows proxy callback: %w", err)
++		return
++	}
++	session = h
++}
++
++func Wrap(next ProxyFunc) ProxyFunc {
++	if os.Getenv("FILER_GOOGLE_WINDOWS_PROXY") != "1" {
++		return next
++	}
++	return forGoogle(next, windowsProxy)
++}
++
++func windowsProxy(ctx context.Context, origin string) (*url.URL, error) {
++	sessionOnce.Do(setup)
++	if sessionErr != nil {
++		return nil, sessionErr
++	}
++	var cfg userConfig
++	ok, _, err := getConfig.Call(uintptr(unsafe.Pointer(&cfg)))
++	for _, value := range []*uint16{cfg.pac, cfg.proxy, cfg.bypass} {
++		if value != nil {
++			defer globalFree.Call(uintptr(unsafe.Pointer(value)))
++		}
++	}
++	if ok == 0 {
++		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
++			return nil, nil // No configured Windows proxy for this user.
++		}
++		return nil, fmt.Errorf("read current Windows proxy configuration: %w", err)
++	}
++
++	if cfg.autoDetect == 0 && (cfg.pac == nil || *cfg.pac == 0) && (cfg.proxy == nil || *cfg.proxy == 0) {
++		return nil, nil
++	}
++
++	var handle uintptr
++	if code, _, _ := createResolver.Call(session, uintptr(unsafe.Pointer(&handle))); code != 0 {
++		return nil, fmt.Errorf("create Windows proxy resolver: %w", windows.Errno(code))
++	}
++	defer closeHandle.Call(handle)
++
++	opts := options{flags: allowStatic | allowConnectionManager}
++	if cfg.pac != nil && *cfg.pac != 0 {
++		opts.flags |= configURL
++		opts.pac = cfg.pac
++	}
++	if cfg.autoDetect != 0 {
++		opts.flags |= autoDetect
++		opts.detectFlags = dhcpAndDNS
++	}
++
++	wide, err := windows.UTF16PtrFromString(origin)
++	if err != nil {
++		return nil, err
++	}
++	id := counter.Add(1)
++	result := make(chan uint32, 1)
++	pending.Store(id, result)
++	defer pending.Delete(id)
++	code, _, _ := resolve.Call(handle, uintptr(unsafe.Pointer(wide)), uintptr(unsafe.Pointer(&opts)), id)
++	runtime.KeepAlive(wide)
++	runtime.KeepAlive(opts)
++	if code != 0 && code != uintptr(windows.ERROR_IO_PENDING) {
++		return nil, fmt.Errorf("resolve Windows proxy: %w", windows.Errno(code))
++	}
++	if code != 0 {
++		wait, cancel := context.WithTimeout(ctx, 12*time.Second)
++		defer cancel()
++		select {
++		case <-wait.Done():
++			return nil, fmt.Errorf("resolve Windows proxy: %w", wait.Err())
++		case status := <-result:
++			if status != proxyComplete {
++				return nil, errors.New("Windows proxy lookup failed")
++			}
++		}
++	}
++
++	var picked proxyResult
++	if code, _, _ := getResult.Call(handle, uintptr(unsafe.Pointer(&picked))); code != 0 {
++		return nil, fmt.Errorf("get Windows proxy result: %w", windows.Errno(code))
++	}
++	defer freeResult.Call(uintptr(unsafe.Pointer(&picked)))
++	if picked.count == 0 || picked.entries == nil {
++		return nil, errors.New("Windows returned no proxy decision")
++	}
++	first := picked.entries
++	if first.isProxy == 0 {
++		return nil, nil
++	}
++	var scheme string
++	switch first.scheme {
++	case 1:
++		scheme = "http"
++	case 2:
++		scheme = "https"
++	case 4:
++		scheme = "socks5"
++	default:
++		return nil, errors.New("Windows selected an unsupported proxy scheme")
++	}
++	host := windows.UTF16PtrToString(first.host)
++	if host == "" || first.port == 0 {
++		return nil, errors.New("Windows returned an invalid proxy endpoint")
++	}
++	return &url.URL{Scheme: scheme, Host: net.JoinHostPort(host, strconv.Itoa(int(first.port)))}, nil
++}
+diff --git a/internal/net/util.go b/internal/net/util.go
+index 6bb3161..ecfc19d 100644
+--- a/internal/net/util.go
++++ b/internal/net/util.go
+@@ -7,6 +7,7 @@ import (
+ 	"net/url"
+ 
+ 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
++	"github.com/OpenListTeam/OpenList/v4/internal/filerproxy"
+ 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+ 	"github.com/rclone/rclone/lib/readers"
+ 
+@@ -72,8 +73,10 @@ func SetProxyIfConfigured(transport *http.Transport) {
+ 	if conf.Conf != nil && conf.Conf.ProxyAddress != "" {
+ 		if proxyURL, err := url.Parse(conf.Conf.ProxyAddress); err == nil {
+ 			transport.Proxy = http.ProxyURL(proxyURL)
++			return
+ 		}
+ 	}
++	transport.Proxy = filerproxy.Wrap(transport.Proxy)
+ }
+ 
+ // SetRestyProxyIfConfigured sets proxy for Resty client if configured
+@@ -82,6 +85,10 @@ func SetRestyProxyIfConfigured(client *resty.Client) {
+ 	if conf.Conf != nil && conf.Conf.ProxyAddress != "" {
+ 		if proxyURL, err := url.Parse(conf.Conf.ProxyAddress); err == nil {
+ 			client.SetProxy(proxyURL.String())
++			return
+ 		}
+ 	}
++	if transport, err := client.Transport(); err == nil {
++		transport.Proxy = filerproxy.Wrap(transport.Proxy)
++	}
+ }
