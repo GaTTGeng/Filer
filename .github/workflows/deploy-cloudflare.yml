@@ -1,0 +1,160 @@
+name: Deploy Cloudflare services
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'services/feedback/worker/**'
+      - 'services/feedback/pages/**'
+      - 'services/google-oauth/**'
+      - '!services/**/*.md'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Service to deploy
+        type: choice
+        options:
+          - all
+          - feedback
+          - google-oauth
+        default: all
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Detect Cloudflare deploy targets
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      feedback: ${{ steps.detect.outputs.feedback }}
+      google_oauth: ${{ steps.detect.outputs.google_oauth }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine targets
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TARGET: ${{ inputs.target }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          feedback=false
+          google_oauth=false
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            [[ "$DISPATCH_TARGET" == "all" || "$DISPATCH_TARGET" == "feedback" ]] && feedback=true
+            [[ "$DISPATCH_TARGET" == "all" || "$DISPATCH_TARGET" == "google-oauth" ]] && google_oauth=true
+          else
+            if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              changed="$(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA")"
+            else
+              changed="$(git diff-tree --no-commit-id --name-only -r "$AFTER_SHA")"
+            fi
+
+            non_doc="$(printf '%s\n' "$changed" | grep -Ev '\.md$' || true)"
+
+            if printf '%s\n' "$non_doc" | grep -Eq '^services/feedback/(worker|pages)/'; then
+              feedback=true
+            fi
+
+            if printf '%s\n' "$non_doc" | grep -Eq '^services/google-oauth/'; then
+              google_oauth=true
+            fi
+          fi
+
+          echo "feedback=$feedback" >> "$GITHUB_OUTPUT"
+          echo "google_oauth=$google_oauth" >> "$GITHUB_OUTPUT"
+
+  deploy-feedback:
+    name: Deploy feedback Worker and Pages
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.feedback == 'true'
+    runs-on: ubuntu-latest
+    environment: cloudflare-deploy
+    concurrency:
+      group: cloudflare-deploy-feedback
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Check acknowledged D1 migrations
+        env:
+          ACKNOWLEDGED_D1_MIGRATIONS: ${{ vars.FILER_FEEDBACK_D1_MIGRATIONS_SHA256 }}
+        run: python3 scripts/cloudflare_migration_gate.py feedback --verify
+
+      - name: Run feedback syntax checks and unit tests
+        run: |
+          node --check services/feedback/pages/public/app.js
+          node --check 'services/feedback/pages/functions/api/[[path]].js'
+          node --test services/feedback/worker/test/worker.test.mjs
+
+      - name: Deploy feedback Worker (filer-feedback-api)
+        working-directory: services/feedback/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.173.1 deploy
+
+      - name: Deploy feedback Pages (filer-feedback-admin)
+        working-directory: services/feedback/pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.173.1 pages deploy public --project-name filer-feedback-admin --branch main
+
+      - name: Verify feedback endpoints
+        run: |
+          curl -fsS https://api.filer.dpdns.org/health | grep -q '"ok":true'
+          curl -fsS -o /dev/null https://inbox.filer.dpdns.org/
+
+  deploy-google-oauth:
+    name: Deploy Google OAuth Worker
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.google_oauth == 'true'
+    runs-on: ubuntu-latest
+    environment: cloudflare-deploy
+    concurrency:
+      group: cloudflare-deploy-google-oauth
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Check acknowledged D1 migrations
+        env:
+          ACKNOWLEDGED_D1_MIGRATIONS: ${{ vars.FILER_GOOGLE_OAUTH_D1_MIGRATIONS_SHA256 }}
+        run: python3 scripts/cloudflare_migration_gate.py google-oauth --verify
+
+      - name: Run Google OAuth unit tests
+        run: node --test services/google-oauth/test/worker.test.mjs services/google-oauth/test/bootstrap-admin.test.mjs
+
+      - name: Deploy Google OAuth Worker (filer-google-oauth)
+        working-directory: services/google-oauth
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.173.1 deploy
+
+      - name: Verify Google OAuth endpoint
+        run: curl -fsS https://oauth.filer.dpdns.org/health | grep -q '"ok":true'
