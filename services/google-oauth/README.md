@@ -67,4 +67,6 @@ npx wrangler secret put GOOGLE_CLIENT_SECRET
 
 ### 已部署服务升级
 
+仓库已配置 GitHub Actions 工作流（`.github/workflows/deploy-cloudflare.yml`），使用仅限 `main` 分支的 `cloudflare-deploy` Environment（不含 D1/R2 数据权限）。普通代码改动合入 `main` 会自动跑单测并部署 Worker；若提交包含 `migrations/` 变更，工作流会自动跳过，需先手动应用远程 D1 迁移后再通过 `workflow_dispatch` 手动触发部署。
+
 先暂停旧服务处理授权和刷新，应用 D1 迁移后再部署新 Worker。旧记录不含令牌指纹，无法安全回填，已有挂载需要重新授权；已批准的账号无需重新申请。

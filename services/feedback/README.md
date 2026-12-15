@@ -61,9 +61,11 @@ npx wrangler d1 migrations apply filer-feedback-db --remote
 
 ### 部署 Worker 和 Pages
 
+仓库已配置 GitHub Actions 工作流（`.github/workflows/deploy-cloudflare.yml`），使用仅限 `main` 分支的 `cloudflare-deploy` Environment（含受限部署令牌 `CLOUDFLARE_API_TOKEN` 与变量 `CLOUDFLARE_ACCOUNT_ID`，不含 D1/R2 数据权限）。合入 `main` 且改动 `services/feedback/{worker,pages}/` 时会自动跑单测并按“先 Worker 后 Pages”顺序部署；若包含新的 D1 迁移，自动部署会跳过，需先手动执行远程 D1 迁移后再在 Actions 手动触发部署。
+
 升级现有服务以接收新版诊断时，请先看[诊断上下文部署与验收](deploy-diagnostic-context.md)。
 
-在 `services/feedback/worker` 中执行：
+如需手动在本地 `services/feedback/worker` 中执行：
 
 ```bash
 npx wrangler deploy
