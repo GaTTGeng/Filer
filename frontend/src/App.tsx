@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import {
   BreadcrumbItem,
   ClipboardState,
@@ -4300,8 +4300,8 @@ export const App: React.FC = () => {
     return true;
   });
 
-  // Global keyboard shortcuts
-  useEffect(() => {
+  // Global keyboard shortcuts must track the committed selection before input resumes.
+  useLayoutEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Leave native selection, clipboard and player shortcuts to the preview.
       if (e.defaultPrevented || e.isComposing || quickLookNode || mountModalOpen ||
