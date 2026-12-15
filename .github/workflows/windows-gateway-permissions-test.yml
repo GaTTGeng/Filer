@@ -1,0 +1,23 @@
+name: Test Windows gateway permissions
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'backend/src/Filer.Host/Storage/Cloud/GoogleDriveDeployment.cs'
+      - 'backend/tests/Filer.Host.Tests/GoogleDriveGatewayPermissionsTests.cs'
+      - '.github/workflows/windows-gateway-permissions-test.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  gateway-acl:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+      - name: Test gateway permission migration on Windows
+        run: dotnet test backend/tests/Filer.Host.Tests/Filer.Host.Tests.csproj --filter FullyQualifiedName~GoogleDriveGatewayPermissionsTests

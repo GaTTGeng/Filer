@@ -116,7 +116,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                     StorageErrorCode.UnsupportedOperation, GoogleDriveAuthorization.Unavailable);
                 driver = GoogleDriveAuthorization.Driver;
                 await _gatewayService.EnsureRunningAsync(autoInstall: true, cancellationToken).ConfigureAwait(false);
-                GoogleDriveDeployment.CheckStorage(_gatewayService.DataDirectory);
+                GoogleDriveDeployment.CheckStorage(_gatewayService.DataDirectory, repairInheritedPermissions: true);
                 var grant = await google.SignInAsync(cancellationToken).ConfigureAwait(false);
                 if (grant is null)
                 {
