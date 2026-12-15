@@ -82,8 +82,8 @@
     </div>
     <section id="overview">
       <div class="setting-row"><strong>管理员 admin</strong><button id="changePassword" type="button">修改密码</button></div>
-      <div class="setting-row"><h3>只读 API 凭据</h3><button id="createKey" class="primary" type="button">创建凭据</button></div>
-      <p>每个 Agent 可使用独立令牌读取与后台一致的反馈列表、详情、联系方式、内部备注、诊断摘要和附件内容；凭据仅限只读，不可删除记录或管理账户。</p>
+      <div class="setting-row"><h3>API 凭据</h3><button id="createKey" class="primary" type="button">创建凭据</button></div>
+      <p>每个 Agent 可使用独立令牌读取与后台一致的反馈列表、详情、联系方式、内部备注、诊断摘要和附件内容，并可调用 DELETE 删除反馈或附件；不可管理账户密码或 API 凭据。</p>
       <p class="api-base">API 基址 <code id="apiBase"></code></p>
       <div id="keyList" aria-live="polite"></div>
     </section>

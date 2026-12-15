@@ -422,8 +422,11 @@ async function handleInbox(request, env, url) {
   }
 
   if (request.method === 'DELETE') {
-    if (!human) return jsonResponse(401);
-    if (!checkOrigin(request, env)) return jsonResponse(403);
+    if (human) {
+      if (!checkOrigin(request, env)) return jsonResponse(403);
+    } else if (!(await verifyBearerToken(request, env))) {
+      return jsonResponse(401);
+    }
 
     const attMatch = /^recent\/([a-f0-9-]{36})\/attachments\/(\d+)$/.exec(path);
     if (attMatch && UUID_RE.test(attMatch[1])) {

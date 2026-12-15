@@ -406,7 +406,7 @@ test('admin login, status/notes, attachment decrypt, API keys isolation, passwor
   assert.equal(agentAttRes.headers.get('content-type'), 'image/png');
   assert.deepEqual(new Uint8Array(await agentAttRes.arrayBuffer()), VALID_PNG);
 
-  // Agent remains read-only: cannot list keys, modify status, or delete feedback/attachments
+  // Agent cannot list keys or modify status/notes
   assert.equal(
     (await worker.fetch(makeRequest('/filer/inbox/api/keys', { headers: { authorization: `Bearer ${token}` } }), env))
       .status,
@@ -425,32 +425,8 @@ test('admin login, status/notes, attachment decrypt, API keys isolation, passwor
     ).status,
     401
   );
-  assert.equal(
-    (
-      await worker.fetch(
-        makeRequest(`/filer/inbox/api/recent/${id}/attachments/0`, {
-          method: 'DELETE',
-          headers: { origin: ORIGIN, authorization: `Bearer ${token}` },
-        }),
-        env
-      )
-    ).status,
-    401
-  );
-  assert.equal(
-    (
-      await worker.fetch(
-        makeRequest(`/filer/inbox/api/recent/${id}`, {
-          method: 'DELETE',
-          headers: { origin: ORIGIN, authorization: `Bearer ${token}` },
-        }),
-        env
-      )
-    ).status,
-    401
-  );
 
-  // Revoke Agent key -> immediately 401
+  // Revoke Agent key -> immediately 401 for both GET and DELETE
   assert.equal(
     (
       await worker.fetch(
@@ -468,6 +444,18 @@ test('admin login, status/notes, attachment decrypt, API keys isolation, passwor
     (
       await worker.fetch(
         makeRequest('/filer/inbox/api/recent', { headers: { authorization: `Bearer ${token}` } }),
+        env
+      )
+    ).status,
+    401
+  );
+  assert.equal(
+    (
+      await worker.fetch(
+        makeRequest(`/filer/inbox/api/recent/${id}`, {
+          method: 'DELETE',
+          headers: { authorization: `Bearer ${token}` },
+        }),
         env
       )
     ).status,
@@ -601,6 +589,67 @@ test('admin can delete individual attachments and full feedback records with R2 
     ).status,
     404
   );
+
+  // API Bearer token can also delete individual attachments and full feedback without Origin header
+  const { token } = await (
+    await worker.fetch(
+      makeRequest('/filer/inbox/api/keys', {
+        method: 'POST',
+        headers: { origin: ORIGIN, cookie },
+        body: { name: 'Cleanup Agent', password: adminPassword },
+      }),
+      env
+    )
+  ).json();
+
+  const { id: id2 } = await (
+    await worker.fetch(
+      makeRequest('/filer/feedback', {
+        method: 'POST',
+        body: {
+          category: 'other',
+          body: 'bearer delete test',
+          attachments: [
+            { type: 'image/png', data: bytesToBase64(VALID_PNG) },
+            { type: 'text/plain', data: Buffer.from('second attachment').toString('base64') },
+          ],
+        },
+      }),
+      env
+    )
+  ).json();
+  assert.equal(bucket.objects.size, 2);
+
+  // Unauthenticated DELETE returns 401
+  assert.equal(
+    (await worker.fetch(makeRequest(`/filer/inbox/api/recent/${id2}`, { method: 'DELETE' }), env)).status,
+    401
+  );
+
+  // Bearer token deletes attachment 0
+  const bearerAttDel = await worker.fetch(
+    makeRequest(`/filer/inbox/api/recent/${id2}/attachments/0`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${token}` },
+    }),
+    env
+  );
+  assert.equal(bearerAttDel.status, 200);
+  assert.deepEqual(await bearerAttDel.json(), { id: id2, idx: 0, deleted: true, attachmentCount: 1 });
+  assert.equal(bucket.objects.size, 1);
+
+  // Bearer token deletes entire feedback and remaining R2 object
+  const bearerDel = await worker.fetch(
+    makeRequest(`/filer/inbox/api/recent/${id2}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${token}` },
+    }),
+    env
+  );
+  assert.equal(bearerDel.status, 200);
+  assert.deepEqual(await bearerDel.json(), { id: id2, deleted: true, deletedAttachments: 1 });
+  assert.equal(bucket.objects.size, 0);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS cnt FROM feedback WHERE id = ?1').bind(id2).first()).cnt, 0);
 });
 
 test('runDomainAutoRenew checks expiry and only renews free domains within 115-day window', async () => {
