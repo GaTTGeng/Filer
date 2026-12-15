@@ -47,6 +47,7 @@ import { ConfirmDialog } from './components/ConfirmDialog';
 import { ConflictDialog } from './components/ConflictDialog';
 import { UpdateModal } from './components/UpdateModal';
 import { canRestartUpdate, formatUpdateVersionForDisplay, withVerifiedDownload } from './utils/updates';
+import { capturePageScreenshot } from './utils/pageScreenshot';
 import { FeedbackModal } from './components/FeedbackModal';
 import {
   BridgeRpcError,
@@ -370,6 +371,9 @@ export const App: React.FC = () => {
   const [appVersion, setAppVersion] = useState('1.0.1');
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
+  const [feedbackInitialAttachments, setFeedbackInitialAttachments] = useState<File[]>([]);
+  const [feedbackInitialError, setFeedbackInitialError] = useState('');
+  const capturingFeedbackScreenshotRef = useRef(false);
   const [checkingForUpdates, setCheckingForUpdates] = useState(false);
   const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgressEvent | null>(null);
@@ -3753,19 +3757,20 @@ export const App: React.FC = () => {
     [navigateTo, refreshDirectory, showToast, syncAllVolumes]
   );
 
-  const handleOpenLogDirectory = useCallback(() => {
+  const handleOpenFeedbackFromError = useCallback((errorText?: string) => {
+    if (capturingFeedbackScreenshotRef.current) return;
+    capturingFeedbackScreenshotRef.current = true;
     void (async () => {
       try {
-        const res = await filerApi.diagnostics.openLogDirectory();
-        if (res.logDirectory) {
-          setLogDirectoryPath(res.logDirectory);
-        }
-        showToast(`已打开日志目录：${res.logDirectory}`);
-      } catch (err: unknown) {
-        showToast(err instanceof Error ? err.message : '打开日志目录失败');
+        const screenshot = await capturePageScreenshot({ filename: '当前页面截图.png' });
+        setFeedbackInitialAttachments(screenshot ? [screenshot] : []);
+        setFeedbackInitialError(errorText ?? '');
+        setFeedbackModalOpen(true);
+      } finally {
+        capturingFeedbackScreenshotRef.current = false;
       }
     })();
-  }, [showToast]);
+  }, []);
 
   // Subscribe to update progress events and fetch initial updater status.
   useEffect(() => {
@@ -4710,7 +4715,11 @@ export const App: React.FC = () => {
             onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
             onTogglePreviewUpdates={handleTogglePreviewUpdates}
             onCheckForUpdates={handleCheckForUpdates}
-            onOpenFeedback={() => setFeedbackModalOpen(true)}
+            onOpenFeedback={() => {
+              setFeedbackInitialAttachments([]);
+              setFeedbackInitialError('');
+              setFeedbackModalOpen(true);
+            }}
             onMinimizeWindow={handleMinimizeWindow}
             onToggleMaximize={handleToggleMaximize}
             onCloseWindow={handleCloseWindow}
@@ -4750,7 +4759,9 @@ export const App: React.FC = () => {
                   ? () => handleReconnectNfs(activeNfsVolume.id)
                   : undefined
               }
-              onOpenLogDirectory={isDesktopHost ? handleOpenLogDirectory : undefined}
+              onOpenFeedback={() =>
+                handleOpenFeedbackFromError(activeError?.message ?? '')
+              }
               onGoParent={() => {
                 if (activeParentAddress) {
                   navigateTo({ type: 'folder', address: activeParentAddress });
@@ -5023,7 +5034,13 @@ export const App: React.FC = () => {
         open={feedbackModalOpen}
         appVersion={appVersion}
         logDirectoryPath={logDirectoryPath}
-        onClose={() => setFeedbackModalOpen(false)}
+        initialAttachments={feedbackInitialAttachments}
+        initialErrorMessage={feedbackInitialError}
+        onClose={() => {
+          setFeedbackModalOpen(false);
+          setFeedbackInitialAttachments([]);
+          setFeedbackInitialError('');
+        }}
         onSubmitted={() => showToast('反馈已收到')}
       />
 

@@ -1,7 +1,9 @@
 import React from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, FolderOpen, RefreshCw, RotateCcw } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, MessageSquareText, RefreshCw, RotateCcw } from 'lucide-react';
 import { filerApi } from '../services/filerApi';
 import { reportFrontendError } from '../diagnostics/globalErrorHandlers';
+import { capturePageScreenshot } from '../utils/pageScreenshot';
+import { FeedbackModal } from './FeedbackModal';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -12,10 +14,15 @@ interface ErrorBoundaryState {
   error: Error | null;
   componentStack: string | null;
   detailsOpen: boolean;
-  logActionMessage: string | null;
+  feedbackOpen: boolean;
+  feedbackAttachments: File[];
+  appVersion: string;
+  logDirectoryPath?: string;
 }
 
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  private capturingFeedback = false;
+
   constructor(props: ErrorBoundaryProps) {
     super(props);
     this.state = {
@@ -23,7 +30,10 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       error: null,
       componentStack: null,
       detailsOpen: false,
-      logActionMessage: null,
+      feedbackOpen: false,
+      feedbackAttachments: [],
+      appVersion: '1.2.0',
+      logDirectoryPath: undefined,
     };
   }
 
@@ -46,6 +56,29 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       componentStack: componentStack ?? undefined,
       severity: 'critical',
     });
+
+    if (filerApi.isDesktopHost) {
+      void filerApi.diagnostics
+        .getLogInfo()
+        .then((info) => {
+          if (info.logDirectory) {
+            this.setState({ logDirectoryPath: info.logDirectory });
+          }
+        })
+        .catch(() => {
+          // Ignore diagnostics info failures when rendering the crash fallback.
+        });
+      void filerApi.updates
+        .getStatus()
+        .then((status) => {
+          if (status.currentVersion) {
+            this.setState({ appVersion: status.currentVersion });
+          }
+        })
+        .catch(() => {
+          // Ignore updater status failures when rendering the crash fallback.
+        });
+    }
   }
 
   private readonly handleReset = () => {
@@ -54,7 +87,8 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       error: null,
       componentStack: null,
       detailsOpen: false,
-      logActionMessage: null,
+      feedbackOpen: false,
+      feedbackAttachments: [],
     });
   };
 
@@ -62,14 +96,18 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     window.location.reload();
   };
 
-  private readonly handleOpenLogDirectory = () => {
+  private readonly handleOpenFeedback = () => {
+    if (this.capturingFeedback) return;
+    this.capturingFeedback = true;
     void (async () => {
       try {
-        const res = await filerApi.diagnostics.openLogDirectory();
-        this.setState({ logActionMessage: `已打开日志目录：${res.logDirectory}` });
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : '打开日志目录失败';
-        this.setState({ logActionMessage: msg });
+        const screenshot = await capturePageScreenshot({ filename: '当前页面截图.png' });
+        this.setState({
+          feedbackAttachments: screenshot ? [screenshot] : [],
+          feedbackOpen: true,
+        });
+      } finally {
+        this.capturingFeedback = false;
       }
     })();
   };
@@ -79,8 +117,15 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       return this.props.children;
     }
 
-    const { error, componentStack, detailsOpen, logActionMessage } = this.state;
-    const isDesktopHost = filerApi.isDesktopHost;
+    const {
+      error,
+      componentStack,
+      detailsOpen,
+      feedbackOpen,
+      feedbackAttachments,
+      appVersion,
+      logDirectoryPath,
+    } = this.state;
 
     return (
       <div className="h-screen w-screen flex items-center justify-center p-6 bg-[#F5F6F8] dark:bg-[#141517] text-neutral-900 dark:text-neutral-100 select-none">
@@ -121,23 +166,15 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               <RefreshCw className="w-3.5 h-3.5" />
               <span>重新加载页面</span>
             </button>
-            {isDesktopHost && (
-              <button
-                type="button"
-                onClick={this.handleOpenLogDirectory}
-                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
-              >
-                <FolderOpen className="w-3.5 h-3.5" />
-                <span>打开日志目录</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={this.handleOpenFeedback}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+            >
+              <MessageSquareText className="w-3.5 h-3.5" />
+              <span>打开反馈</span>
+            </button>
           </div>
-
-          {logActionMessage && (
-            <p className="mt-2.5 text-[11.5px] text-neutral-500 dark:text-neutral-400">
-              {logActionMessage}
-            </p>
-          )}
 
           {(error?.stack || componentStack) && (
             <div className="mt-4 pt-3 border-t border-neutral-200/80 dark:border-white/[0.08]">
@@ -161,6 +198,15 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             </div>
           )}
         </div>
+
+        <FeedbackModal
+          open={feedbackOpen}
+          appVersion={appVersion}
+          logDirectoryPath={logDirectoryPath}
+          initialAttachments={feedbackAttachments}
+          initialErrorMessage={error?.message ?? ''}
+          onClose={() => this.setState({ feedbackOpen: false, feedbackAttachments: [] })}
+        />
       </div>
     );
   }

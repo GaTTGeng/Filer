@@ -73,4 +73,27 @@ describe('FeedbackModal', () => {
     expect(rpc.mock.calls[0][1]).toMatchObject({ attachments: [{ type: 'text/plain', data: 'aGVsbG8=' }] });
     expect(JSON.stringify(rpc.mock.calls[0][1])).not.toContain(file.name);
   });
+
+  it('pre-attaches an initial screenshot and error message while requiring privacy confirmation before submit', () => {
+    const screenshot = new File([new Uint8Array([137, 80, 78, 71])], '当前页面截图.png', { type: 'image/png' });
+    render(
+      <FeedbackModal
+        open
+        appVersion="1.2.0"
+        initialAttachments={[screenshot]}
+        initialErrorMessage="RPC call 'storage.listDirectory' timed out after 15000ms."
+        onClose={vi.fn()}
+      />
+    );
+    expect(screen.getByText('当前页面截图.png')).toBeTruthy();
+    expect(screen.getByText('1 / 5')).toBeTruthy();
+    const errorInput = screen.getByLabelText('错误提示或错误码（选填）') as HTMLTextAreaElement;
+    expect(errorInput.value).toBe("RPC call 'storage.listDirectory' timed out after 15000ms.");
+    const body = screen.getByLabelText(/反馈正文/) as HTMLTextAreaElement;
+    fireEvent.change(body, { target: { value: '打开 Google Drive 超时' } });
+    const submit = screen.getByRole('button', { name: '提交反馈' }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: /我已检查/ }));
+    expect(submit.disabled).toBe(false);
+  });
 });

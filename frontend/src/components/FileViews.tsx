@@ -18,7 +18,7 @@ import {
   Loader2,
   Search,
   ArrowUpLeft,
-  FolderOpen,
+  MessageSquareText,
 } from 'lucide-react';
 import { Checkbox } from './Checkbox';
 import {
@@ -73,7 +73,7 @@ interface FileViewsProps {
   reconnectingNfs?: boolean;
   onRetry?: () => void;
   onReconnectNfs?: () => void;
-  onOpenLogDirectory?: () => void;
+  onOpenFeedback?: () => void;
   onGoParent?: () => void;
   onClearSearch?: () => void;
   onEnterDemoMode?: () => void;
@@ -141,7 +141,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   reconnectingNfs = false,
   onRetry,
   onReconnectNfs,
-  onOpenLogDirectory,
+  onOpenFeedback,
   onGoParent,
   onClearSearch,
   onEnterDemoMode,
@@ -698,14 +698,14 @@ export const FileViews: React.FC<FileViewsProps> = ({
               <span>返回上一级</span>
             </button>
           )}
-          {onOpenLogDirectory && (
+          {onOpenFeedback && (
             <button
               type="button"
-              onClick={onOpenLogDirectory}
+              onClick={onOpenFeedback}
               className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
             >
-              <FolderOpen className="w-3.5 h-3.5" />
-              <span>打开日志目录</span>
+              <MessageSquareText className="w-3.5 h-3.5" />
+              <span>打开反馈</span>
             </button>
           )}
           {isSearching && onClearSearch && (

@@ -32,6 +32,8 @@ interface FeedbackModalProps {
   open: boolean;
   appVersion: string;
   logDirectoryPath?: string;
+  initialAttachments?: File[];
+  initialErrorMessage?: string;
   onClose: () => void;
   onSubmitted?: (receipt: FeedbackReceipt) => void;
 }
@@ -49,6 +51,8 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   open,
   appVersion,
   logDirectoryPath,
+  initialAttachments,
+  initialErrorMessage,
   onClose,
   onSubmitted,
 }) => {
@@ -69,6 +73,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const attachmentsRef = useRef<FeedbackAttachment[]>([]);
   attachmentsRef.current = attachments;
+  const wasOpenRef = useRef(false);
 
   const clearAttachments = () => {
     for (const item of attachmentsRef.current) {
@@ -97,8 +102,42 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     onClose();
   };
 
+  const createPreviewUrl = (file: File): string | undefined => {
+    if (!['image/png', 'image/jpeg'].includes(file.type)) return undefined;
+    try {
+      return URL.createObjectURL(file);
+    } catch {
+      return undefined;
+    }
+  };
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      if (initialErrorMessage) {
+        setErrorMessage(initialErrorMessage.slice(0, 500));
+      }
+      if (initialAttachments && initialAttachments.length > 0) {
+        const issue = checkAttachments(initialAttachments);
+        if (!issue) {
+          for (const item of attachmentsRef.current) {
+            if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+          }
+          const seeded: FeedbackAttachment[] = initialAttachments.map((file, idx) => ({
+            id: `init-${Date.now()}-${idx}-${file.name}`,
+            file,
+            previewUrl: createPreviewUrl(file),
+          }));
+          setAttachments(seeded);
+          setReviewed(false);
+          setAttachmentNotice(null);
+        }
+      }
+    }
     const focusTimer = window.setTimeout(() => textareaRef.current?.focus(), 30);
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !submitting) {
@@ -112,7 +151,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
       window.clearTimeout(focusTimer);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [open, submitting, onClose]);
+  }, [open, submitting, onClose, initialAttachments, initialErrorMessage]);
 
   useEffect(() => {
     return () => {
@@ -138,7 +177,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
     const nextItems: FeedbackAttachment[] = list.map((file, idx) => ({
       id: `${Date.now()}-${idx}-${file.name}`,
       file,
-      previewUrl: ['image/png', 'image/jpeg'].includes(file.type) ? URL.createObjectURL(file) : undefined,
+      previewUrl: createPreviewUrl(file),
     }));
 
     setAttachments((prev) => [...prev, ...nextItems]);
