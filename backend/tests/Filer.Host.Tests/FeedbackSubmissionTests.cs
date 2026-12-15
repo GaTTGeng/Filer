@@ -107,6 +107,30 @@ public sealed class FeedbackSubmissionTests : IDisposable
     }
 
     [Fact]
+    public async Task AcceptsErrorPageScreenshotAndRedactsPrefilledErrorBeforeUpload()
+    {
+        const string png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3eQAAAAASUVORK5CYII=";
+        var transport = new Transport();
+        var reply = await Submit(transport, new
+        {
+            category = "bug", body = "recovering from a renderer crash",
+            errorMessage = "Error 0x37 at C:\\Users\\Private\\secret.txt",
+            includeEnvironment = true, includeExceptionContext = true,
+            attachments = new[] { new { type = "image/png", data = png, name = "local-filename.png" } },
+        });
+
+        Assert.Equal(Id, reply.GetProperty("result").GetProperty("id").GetString());
+        Assert.True(reply.GetProperty("result").GetProperty("contentRedacted").GetBoolean());
+        using var payload = JsonDocument.Parse(transport.Payload!);
+        var root = payload.RootElement;
+        Assert.Contains("0x37", root.GetProperty("errorMessage").GetString());
+        Assert.Equal(png, root.GetProperty("attachments")[0].GetProperty("data").GetString());
+        Assert.DoesNotContain("secret.txt", transport.Payload);
+        Assert.DoesNotContain("local-filename.png", transport.Payload);
+        Assert.False(root.TryGetProperty("diagnostics", out _));
+    }
+
+    [Fact]
     public async Task RedactsUrlsInErrorTextWithoutLosingNearbyErrorCode()
     {
         var transport = new Transport();

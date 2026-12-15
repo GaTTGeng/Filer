@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.IO;
-using System.Net;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Media;
@@ -373,7 +372,7 @@ public partial class MainWindow : Window
                         _frontendTarget.DistDirectory ?? "<null>");
                     RenderStartupError(
                         "未找到前端打包产物（dist/index.html）",
-                        "请先进入 <code>frontend/</code> 目录，执行 <code>npm run build</code>，或使用 <code>--dev</code> 启动参数连接 Vite 开发服务器。");
+                        "开发环境请先在 frontend/ 运行 npm run build，或使用 --dev 连接开发服务器。");
                     return;
                 }
 
@@ -401,12 +400,10 @@ public partial class MainWindow : Window
                 Close();
                 return;
             }
-            MessageBox.Show(
-                this,
-                $"初始化 Filer 桌面宿主失败：\n{ex.Message}\n\n诊断日志目录：{_logHost.LogDirectory}",
-                "Filer 启动错误",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
+            RenderStartupError(
+                "初始化 Filer 界面失败",
+                "可以打开反馈提交问题；也可以关闭 Filer 后重新启动。",
+                allowRetry: false);
         }
     }
 
@@ -489,7 +486,7 @@ public partial class MainWindow : Window
             {
                 RenderStartupError(
                     "界面渲染进程意外中断",
-                    $"WebView2 渲染进程已异常退出（原因：{WebUtility.HtmlEncode(e.Reason.ToString())}，日志目录：<code>{WebUtility.HtmlEncode(_logHost.LogDirectory)}</code>）。<br/>点击下方按钮即可重新加载界面，您的后台挂载与配置不受影响。");
+                    $"WebView2 渲染进程已异常退出（原因：{e.Reason}）。可以尝试重新加载界面，也可以打开反馈。");
             }
             catch (Exception renderEx)
             {
@@ -500,66 +497,55 @@ public partial class MainWindow : Window
 
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
-        if (e.IsSuccess || _frontendTarget is null)
+        if (e.IsSuccess)
         {
+            if (_frontendTarget is not null &&
+                Uri.TryCreate(WebView.CoreWebView2?.Source, UriKind.Absolute, out var loaded) &&
+                Uri.Compare(loaded, _frontendTarget.EntryUri, UriComponents.SchemeAndServer | UriComponents.Path,
+                    UriFormat.SafeUnescaped, StringComparison.OrdinalIgnoreCase) == 0)
+            {
+                RecoveryHost.Content = null;
+                RecoveryHost.Visibility = Visibility.Collapsed;
+                WebView.Visibility = Visibility.Visible;
+            }
             return;
         }
+        if (_frontendTarget is null || e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled)
+            return;
 
         _logger.LogWarning(
             "WebView2 navigation failed: Mode={Mode}, Uri={Uri}, Status={WebErrorStatus}",
             _frontendTarget.ResolvedMode,
             _frontendTarget.EntryUri,
             e.WebErrorStatus);
-
-        if (_frontendTarget.ResolvedMode == FrontendMode.Development)
-        {
-            var encodedUrl = WebUtility.HtmlEncode(_frontendTarget.EntryUri.ToString());
-            RenderStartupError(
-                "无法连接到 Vite 开发服务器",
-                $"当前目标地址：<code>{encodedUrl}</code>（错误状态：{e.WebErrorStatus}）。<br/>请先进入 <code>frontend/</code> 目录，运行 <code>npm run dev</code>，然后点击下方重试按钮。");
-        }
+        var isDevelopment = _frontendTarget.ResolvedMode == FrontendMode.Development;
+        RenderStartupError(
+            isDevelopment ? "无法连接到 Vite 开发服务器" : "无法加载 Filer 界面",
+            isDevelopment
+                ? $"错误状态：{e.WebErrorStatus}。请先在 frontend/ 运行 npm run dev，再重新加载。"
+                : $"错误状态：{e.WebErrorStatus}。可以重新加载界面，也可以打开反馈。");
     }
 
-    private void RenderStartupError(string title, string detailHtml)
+    private void RenderStartupError(string title, string detail, bool allowRetry = true)
     {
         if (_backgroundUpdateTrial)
         {
             Close();
             return;
         }
-        var retryUrl = _frontendTarget?.EntryUri.ToString() ?? FrontendTargetResolver.DefaultDevServerUrl;
-        var safeRetryUrl = JsonSerializer.Serialize(retryUrl);
-        var html = $$"""
-            <!doctype html>
-            <html lang="zh-CN">
-            <head>
-              <meta charset="utf-8" />
-              <style>
-                body { font-family: "Segoe UI", system-ui, sans-serif; margin: 0; background: #f8f9fa; color: #1f2328; display: flex; align-items: center; justify-content: center; height: 100vh; }
-                .card { max-width: 520px; background: #fff; border: 1px solid #d0d7de; border-radius: 12px; padding: 28px; box-shadow: 0 10px 30px rgba(0,0,0,0.08); }
-                h1 { margin: 0 0 12px; font-size: 18px; }
-                p { margin: 0 0 20px; font-size: 13.5px; line-height: 1.6; color: #57606a; }
-                code { background: #f3f4f6; padding: 2px 6px; border-radius: 4px; font-family: Consolas, monospace; font-size: 12.5px; }
-                button { background: #007aff; color: #fff; border: 0; border-radius: 8px; padding: 8px 16px; font-size: 13px; cursor: pointer; }
-                button:hover { background: #0066d6; }
-              </style>
-            </head>
-            <body>
-              <div class="card">
-                <h1>{{WebUtility.HtmlEncode(title)}}</h1>
-                <p>{{detailHtml}}</p>
-                <button id="retry-btn" type="button">重新连接</button>
-              </div>
-              <script>
-                document.getElementById('retry-btn').addEventListener('click', function () {
-                  window.location.href = {{safeRetryUrl}};
-                });
-              </script>
-            </body>
-            </html>
-            """;
 
-        WebView.NavigateToString(html);
+        var core = WebView.CoreWebView2;
+        var retryUri = _frontendTarget?.EntryUri;
+        WebView.Visibility = Visibility.Collapsed;
+        RecoveryHost.Content = new NativeRecoveryView(
+            owner: this,
+            title,
+            detail,
+            retry: allowRetry && core is not null && retryUri is not null
+                ? () => core.Navigate(retryUri.AbsoluteUri)
+                : null,
+            submitFeedback: _dispatcher.DispatchJsonAsync);
+        RecoveryHost.Visibility = Visibility.Visible;
     }
 
     private void OnClosed(object? sender, EventArgs e)
