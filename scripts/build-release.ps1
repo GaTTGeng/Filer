@@ -160,6 +160,12 @@ if (Test-Path $stagedGatewayExe) {
     $publishedGatewayDir = Join-Path $PublishDir "gateway"
     New-Item -ItemType Directory -Path $publishedGatewayDir -Force | Out-Null
     Copy-Item -Path $stagedGatewayExe -Destination (Join-Path $publishedGatewayDir "openlist.exe") -Force
+    foreach ($name in @("OPENLIST-LICENSE.txt", "OPENLIST-SOURCE.md", "windows-google-proxy.patch", "prepare.sh")) {
+        $doc = Join-Path $ArtifactsRoot "gateway\$name"
+        if (Test-Path $doc) {
+            Copy-Item -Path $doc -Destination (Join-Path $publishedGatewayDir $name) -Force
+        }
+    }
     Write-Host "Bundled built-in WebDAV gateway binary: gateway\openlist.exe" -ForegroundColor Green
 }
 

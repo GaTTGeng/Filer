@@ -18,9 +18,9 @@
 
 中转只处理登录和令牌刷新。读取目录和文件由客户端内置 OpenList 访问 Google Drive API（`www.googleapis.com`），不经过 OAuth Worker。浏览器显示授权成功不代表该 API 的网络线路可用。
 
-Windows 上，内置网关可继承用户手动配置、且跳过规则可以完整转换的静态 HTTPS 代理。已有 `HTTPS_PROXY` 或 `ALL_PROXY` 不会被覆盖；不自动转换 PAC、自动检测或无法等价保留的跳过规则（例如 `<local>`）。若已配置 `HTTP_PROXY`，且继承 HTTPS 代理需要修改共享的 `NO_PROXY`，则不自动继承。本地回环连接仍不走代理。调整网络设置后，完全退出 Filer（包括托盘）并重新打开，使后台网关重新启动，再试挂载。
+Windows 安装包内置的 OpenList 会对 Google Drive HTTPS 请求按目的地址查询 Windows 的代理决定：系统选直连就直连，选代理就走代理。无需修改 Clash 的绕过表，也不需要填代理地址。查询失败不会静默改为直连。已有显式 `HTTPS_PROXY`、`ALL_PROXY` 或 OpenList 全局代理设置保持优先；其他网盘不使用这条 Google 专用路径。第三方或未包含该补丁的 OpenList 不会启用按目的地址查询。
 
-若系统使用不支持自动继承的设置，可按自己信任的网络配置，在启动 Filer 的同一终端设置 `HTTPS_PROXY`，按需保留已有的 `NO_PROXY` 规则。不要把代理凭据写入工单或日志。此客户端修改不需要重新部署 OAuth Worker、迁移 D1 或修改腾讯云。
+这项修复无需重新部署 OAuth Worker、迁移 D1 或修改腾讯云。
 
 ## Google Cloud 配置参数
 
