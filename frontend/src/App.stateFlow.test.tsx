@@ -801,10 +801,22 @@ describe('App core state flows', () => {
       fireEvent.click(newFile());
       const editor = await screen.findByDisplayValue(blank.name);
       fireEvent.change(editor, { target: { value: hidden.name } });
-      fireEvent.keyDown(editor, { key: 'Enter' });
-      await screen.findByText('已重命名为「.settings」');
+      // Dispatch when the rename first reaches the DOM, without waiting for passive effects.
+      let delivered = false;
+      const observer = new MutationObserver(() => {
+        if (!screen.queryByText('已重命名为「.settings」')) return;
+        observer.disconnect();
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+        delivered = true;
+      });
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      try {
+        fireEvent.keyDown(editor, { key: 'Enter' });
+        await waitFor(() => expect(delivered).toBe(true));
+      } finally {
+        observer.disconnect();
+      }
       expect(screen.queryByText(hidden.name)).toBeNull();
-      fireEvent.keyDown(window, { key: 'Delete' });
       expect(filerApi.storage.delete).not.toHaveBeenCalled();
       expect(screen.queryByRole('alertdialog')).toBeNull();
     });
