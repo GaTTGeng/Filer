@@ -481,7 +481,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
 
             if (isBuiltInGatewayMount)
             {
-                await SyncGoogleDriveBrokerIfNeededAsync(volumeId, cancellationToken).ConfigureAwait(false);
+                await EnsureGoogleDriveBrokerReadyAsync(volumeId, cancellationToken).ConfigureAwait(false);
             }
 
             var mountContext = new CloudProviderMountContext
@@ -641,7 +641,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
 
                 if (gatewayStatus.Running)
                 {
-                    await SyncGoogleDriveBrokerIfNeededAsync(validVolumeId, cancellationToken).ConfigureAwait(false);
+                    await EnsureGoogleDriveBrokerReadyAsync(validVolumeId, cancellationToken).ConfigureAwait(false);
                     var expectedEndpoint = _gatewayService.RewriteEndpointToActivePort(active.Config.Endpoint);
                     if (!string.Equals(active.Config.Endpoint, expectedEndpoint, StringComparison.OrdinalIgnoreCase))
                     {
@@ -713,24 +713,23 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 return;
             }
 
-            await SyncGoogleDriveBrokerIfNeededAsync(provider.VolumeId, cancellationToken).ConfigureAwait(false);
-            var expectedEndpoint = _gatewayService.RewriteEndpointToActivePort(provider.Config.Endpoint);
-            if (string.Equals(provider.Config.Endpoint, expectedEndpoint, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
             try
             {
+                await EnsureGoogleDriveBrokerReadyAsync(provider.VolumeId, cancellationToken).ConfigureAwait(false);
+                var expectedEndpoint = _gatewayService.RewriteEndpointToActivePort(provider.Config.Endpoint);
+                if (string.Equals(provider.Config.Endpoint, expectedEndpoint, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 await RebindGatewayProviderAsync(provider, expectedEndpoint, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(
                     ex,
-                    "Failed to rebind managed cloud volume {VolumeId} to new gateway endpoint {Endpoint}.",
-                    provider.VolumeId,
-                    expectedEndpoint);
+                    "Failed to reconnect managed cloud volume {VolumeId} after gateway restart.",
+                    provider.VolumeId);
             }
         }
     }
