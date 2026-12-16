@@ -47,7 +47,8 @@ public interface ICloudGatewayEnvironment
         IReadOnlyList<string> arguments,
         string workingDirectory,
         Action<string> onOutputLine,
-        Action<string> onErrorLine);
+        Action<string> onErrorLine,
+        string? googleBrokerRenewUrl = null);
 
     void MarkExecutable(string filePath);
 }
@@ -137,10 +138,16 @@ public sealed class DefaultCloudGatewayEnvironment : ICloudGatewayEnvironment
         IReadOnlyList<string> arguments,
         string workingDirectory,
         Action<string> onOutputLine,
-        Action<string> onErrorLine)
+        Action<string> onErrorLine,
+        string? googleBrokerRenewUrl = null)
     {
         var startInfo = CreateStartInfo(filePath, arguments, workingDirectory);
         startInfo.Environment["FILER_GATEWAY_DIAGNOSTICS"] = "1";
+        // Do not inherit an override from the desktop's environment.
+        const string brokerVariable = "FILER_GOOGLE_BROKER_RENEW_URL";
+        startInfo.Environment.Remove(brokerVariable);
+        if (googleBrokerRenewUrl is not null)
+            startInfo.Environment[brokerVariable] = googleBrokerRenewUrl;
         if (OperatingSystem.IsWindows()) WindowsGatewayProxy.ApplyForOpenList(startInfo.Environment);
         var process = new Process
         {

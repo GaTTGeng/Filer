@@ -1087,3 +1087,189 @@ index 6bb3161..e216901 100644
 +		transport.Proxy = filerproxy.Wrap(transport.Proxy)
 +	}
  }
+diff --git a/drivers/google_drive/driver.go b/drivers/google_drive/driver.go
+index 94ef854..da9d0f8 100644
+--- a/drivers/google_drive/driver.go
++++ b/drivers/google_drive/driver.go
+@@ -34,6 +34,7 @@ func (d *GoogleDrive) Init(ctx context.Context) error {
+ 	if d.ChunkSize == 0 {
+ 		d.ChunkSize = 5
+ 	}
++	d.bindManagedBroker()
+ 	return d.refreshToken()
+ }
+ 
+diff --git a/drivers/google_drive/filer_broker.go b/drivers/google_drive/filer_broker.go
+new file mode 100644
+index 0000000..ebca36f
+--- /dev/null
++++ b/drivers/google_drive/filer_broker.go
+@@ -0,0 +1,39 @@
++package google_drive
++
++import (
++	"net/url"
++	"os"
++	"regexp"
++	"strconv"
++)
++
++const filerBrokerVariable = "FILER_GOOGLE_BROKER_RENEW_URL"
++
++var (
++	filerMountPath = regexp.MustCompile(`^/filer-[0-9a-f]{32}$`)
++	filerHandle    = regexp.MustCompile(`^filer-gd:[0-9a-f]{32}$`)
++	filerRenewPath = regexp.MustCompile(`^/oauth/google/renew/[0-9a-f]{48}$`)
++)
++
++func validFilerBroker(raw string) bool {
++	u, err := url.Parse(raw)
++	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" ||
++		u.User != nil || !filerRenewPath.MatchString(u.EscapedPath()) {
++		return false
++	}
++	port, err := strconv.Atoi(u.Port())
++	return err == nil && port >= 1024 && port <= 65535 && raw == "http://"+u.Host+u.EscapedPath()
++}
++
++// The desktop owns the listener and supplies its current address before
++// OpenList loads persisted storages. Keep non-Filer Google mounts untouched.
++func (d *GoogleDrive) bindManagedBroker() {
++	if !d.UseOnlineAPI || !filerMountPath.MatchString(d.GetStorage().MountPath) ||
++		d.RootFolderID != "root" || d.ClientID != "" || d.ClientSecret != "" ||
++		!filerHandle.MatchString(d.RefreshToken) || !validFilerBroker(d.APIAddress) {
++		return
++	}
++	if current := os.Getenv(filerBrokerVariable); validFilerBroker(current) {
++		d.APIAddress = current
++	}
++}
+diff --git a/drivers/google_drive/filer_broker_test.go b/drivers/google_drive/filer_broker_test.go
+new file mode 100644
+index 0000000..e1d804d
+--- /dev/null
++++ b/drivers/google_drive/filer_broker_test.go
+@@ -0,0 +1,123 @@
++package google_drive
++
++import (
++	"context"
++	"encoding/json"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/OpenListTeam/OpenList/v4/drivers/base"
++	"github.com/OpenListTeam/OpenList/v4/internal/conf"
++	"github.com/OpenListTeam/OpenList/v4/internal/db"
++	"github.com/OpenListTeam/OpenList/v4/internal/driver"
++	"github.com/OpenListTeam/OpenList/v4/internal/model"
++	"github.com/OpenListTeam/OpenList/v4/internal/op"
++	"github.com/glebarez/sqlite"
++	"github.com/go-resty/resty/v2"
++	"gorm.io/gorm"
++)
++
++const (
++	fixturePath   = "/filer-0123456789abcdef0123456789abcdef"
++	fixtureHandle = "filer-gd:0123456789abcdef0123456789abcdef"
++	fixtureRenew  = "/oauth/google/renew/"
++)
++
++func TestFilerBrokerRestoresPersistedMountOnColdStart(t *testing.T) {
++	root := t.TempDir()
++	originalConf := conf.Conf
++	conf.Conf = conf.DefaultConfig(root)
++	t.Cleanup(func() { conf.Conf = originalConf })
++	database, err := gorm.Open(sqlite.Open(filepath.Join(root, "data.db")), &gorm.Config{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	sqlDB, err := database.DB()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = sqlDB.Close() })
++	db.Init(database)
++
++	closed, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	oldURL := "http://" + closed.Addr().String() + fixtureRenew + strings.Repeat("a", 48)
++	t.Cleanup(func() { _ = closed.Close() }) // Reserve the old port without ever serving HTTP.
++	var calls atomic.Int32
++	newPath := fixtureRenew + strings.Repeat("b", 48)
++	current := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		if r.Method != http.MethodGet || r.URL.Path != newPath || r.URL.Query().Get("refresh_ui") != fixtureHandle {
++			t.Error("wrong broker request")
++			http.Error(w, "wrong request", http.StatusBadRequest)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "fixture-access", "refresh_token": fixtureHandle})
++	}))
++	defer current.Close()
++	t.Setenv(filerBrokerVariable, current.URL+newPath)
++	previous := base.RestyClient
++	base.RestyClient = resty.NewWithClient(current.Client()).SetTimeout(2 * time.Second)
++	t.Cleanup(func() { base.RestyClient = previous })
++
++	addition, err := json.Marshal(Addition{
++		RootID: driver.RootID{RootFolderID: "root"}, UseOnlineAPI: true, APIAddress: oldURL, RefreshToken: fixtureHandle,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	mount := model.Storage{MountPath: fixturePath, Driver: "GoogleDrive", Addition: string(addition)}
++	if err := db.CreateStorage(&mount); err != nil {
++		t.Fatal(err)
++	}
++	if err := op.LoadStorage(context.Background(), mount); err != nil {
++		t.Fatal(err)
++	}
++	persisted, err := db.GetStorageById(mount.ID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var config Addition
++	if err := json.Unmarshal([]byte(persisted.Addition), &config); err != nil {
++		t.Fatal(err)
++	}
++	if calls.Load() != 1 || persisted.Status != op.WORK || config.APIAddress != current.URL+newPath ||
++		config.RefreshToken != fixtureHandle || persisted.MountPath != fixturePath {
++		t.Fatal("mount did not initialize on the current broker with its original binding")
++	}
++}
++
++func TestFilerBrokerDoesNotRedirectUnmanagedMounts(t *testing.T) {
++	old := "http://127.0.0.1:51000" + fixtureRenew + strings.Repeat("a", 48)
++	current := "http://127.0.0.1:52000" + fixtureRenew + strings.Repeat("b", 48)
++	for _, scenario := range []struct{ name, root, handle, url, override, want string }{
++		{"managed", fixturePath, fixtureHandle, old, current, current},
++		{"unmanaged path", "/personal-drive", fixtureHandle, old, current, old},
++		{"unmanaged token", fixturePath, "external-token", old, current, old},
++		{"external original", fixturePath, fixtureHandle, "https://example.com/renew", current, "https://example.com/renew"},
++		{"external override", fixturePath, fixtureHandle, old, "http://example.com:52000" + fixtureRenew + strings.Repeat("b", 48), old},
++		{"override with query", fixturePath, fixtureHandle, old, current + "?extra=1", old},
++		{"override absent", fixturePath, fixtureHandle, old, "", old},
++	} {
++		t.Run(scenario.name, func(t *testing.T) {
++			t.Setenv(filerBrokerVariable, scenario.override)
++			d := &GoogleDrive{Addition: Addition{
++				RootID: driver.RootID{RootFolderID: "root"}, UseOnlineAPI: true, APIAddress: scenario.url, RefreshToken: scenario.handle,
++			}}
++			d.SetStorage(model.Storage{MountPath: scenario.root})
++			d.bindManagedBroker()
++			if d.APIAddress != scenario.want {
++				t.Fatal("unexpected broker routing")
++			}
++		})
++	}
++}

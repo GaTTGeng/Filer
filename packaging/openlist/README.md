@@ -16,6 +16,17 @@ An explicit gateway proxy or inherited HTTPS/ALL proxy remains authoritative.
 Other destinations keep the existing OpenList proxy selection and certificate
 validation. Installed third-party OpenList binaries do not have this hook.
 
+## Google Drive cold-start recovery
+
+For existing managed Google Drive mounts, the desktop starts its loopback
+token broker before it launches the bundled gateway. The gateway uses the
+current address while loading a saved Filer-managed mount, and persists it
+through normal driver initialization without changing the account or handle.
+The address is passed only to the bundled child process, never inherited from
+the parent environment and never written to feedback. Both addresses must be
+loopback broker URLs, and the managed mount and handle must match Filer's
+format; externally configured Google Drive mounts are left alone.
+
 ## Safe gateway diagnostics
 
 With `FILER_GATEWAY_DIAGNOSTICS=1` on the managed child process, the shared

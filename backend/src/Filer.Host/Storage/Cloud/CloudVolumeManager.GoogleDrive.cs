@@ -25,6 +25,33 @@ public sealed partial class CloudVolumeManager
         }
     }
 
+    private string? PrepareGoogleBrokerForStartup()
+    {
+        if (_disposed || _gatewayService is null) return null;
+        var stage = "endpoint_validate";
+        try
+        {
+            var google = GoogleClient;
+            if (google is null || !_configStore.GetSnapshot().SavedCloudMounts.Any(saved =>
+                FindGoogleDrive(saved.VolumeId)?.HandleId is { } handle &&
+                _configStore.HasCredential(GoogleDriveTokenBroker.CredentialKey(handle))))
+                return null;
+
+            GoogleDriveDeployment.CheckStorage(_gatewayService.DataDirectory);
+            stage = "loopback_start";
+            var renewUrl = EnsureGoogleTokenBroker(google.RelayOrigin).RenewUrl;
+            OperationLog.Write(_logger, "connection", "cloud.reconnect", stage, "success", "google", target: "broker");
+            return renewUrl;
+        }
+        catch (Exception ex)
+        {
+            // Keep other cloud drives available if this Google-specific check fails.
+            OperationLog.Write(_logger, "connection", "cloud.reconnect", stage, "failure", "google",
+                OperationLog.Failure(ex), target: "broker");
+            return null;
+        }
+    }
+
     private void DisposeGoogleTokenBroker()
     {
         GoogleDriveTokenBroker? broker;
