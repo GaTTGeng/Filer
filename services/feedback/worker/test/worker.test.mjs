@@ -556,6 +556,30 @@ test('admin login, status/notes, attachment decrypt, API keys isolation, passwor
   assert.equal((await worker.fetch(makeRequest('/filer/inbox/api/recent', { headers: { cookie } }), env)).status, 401);
 });
 
+test('inbox saves 2000 Chinese note characters and enforces bounded status requests', async () => {
+  const { env, adminPassword } = await createEnv();
+  const { id } = await (await worker.fetch(makeRequest('/filer/feedback', {
+    method: 'POST', body: { category: 'bug', body: 'example', attachments: [] },
+  }), env)).json();
+  const cookie = extractCookie(await worker.fetch(makeRequest('/filer/inbox/api/login', {
+    method: 'POST', headers: { origin: ORIGIN }, body: { username: 'admin', password: adminPassword },
+  }), env));
+  const path = `/filer/inbox/api/recent/${id}`;
+  const save = body => worker.fetch(makeRequest(`${path}/status`, {
+    method: 'POST', headers: { origin: ORIGIN, cookie }, body,
+  }), env);
+  const notes = '已复现。'.repeat(500);
+  const payload = JSON.stringify({ status: 'in_progress', notes });
+  assert.equal((await save(payload)).status, 200);
+  const escaped = payload.replace(/[^\x00-\x7f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  assert.equal((await save(escaped)).status, 200);
+  assert.equal((await save({ notes: notes + '。' })).status, 400);
+  assert.equal((await save({ notes: ' '.repeat(16000) })).status, 413);
+  const detail = await (await worker.fetch(makeRequest(path, { headers: { cookie } }), env)).json();
+  assert.equal(detail.notes, notes);
+  assert.equal(detail.status, 'in_progress');
+});
+
 test('admin can delete individual attachments and full feedback records with R2 cleanup', async () => {
   const { env, db, bucket, adminPassword } = await createEnv();
   const { id } = await (

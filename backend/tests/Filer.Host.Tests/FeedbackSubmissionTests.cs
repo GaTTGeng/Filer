@@ -368,6 +368,34 @@ public sealed class FeedbackSubmissionTests : IDisposable
     }
 
     [Fact]
+    public async Task RedactingShortCredentialLinesDoesNotOverflowTheUploadLimits()
+    {
+        static string AtLimit(int length) =>
+            "token: |\n q\n q\n q\n q\n q\n q\n q\nGATEWAY-403".PadRight(length, '.');
+
+        var transport = new Transport();
+        var result = await Submit(transport, new
+        {
+            category = "bug", body = AtLimit(2000), errorMessage = AtLimit(500),
+            attachments = new[] { new { type = "text/plain", data = Convert.ToBase64String(Encoding.UTF8.GetBytes(AtLimit(65536))) } },
+        });
+
+        Assert.True(result.GetProperty("result").GetProperty("contentRedacted").GetBoolean());
+        using var doc = JsonDocument.Parse(transport.Payload!);
+        var body = doc.RootElement.GetProperty("body").GetString()!;
+        var error = doc.RootElement.GetProperty("errorMessage").GetString()!;
+        var bytes = doc.RootElement.GetProperty("attachments")[0].GetProperty("data").GetBytesFromBase64();
+        Assert.True(body.Length <= 2000);
+        Assert.True(error.Length <= 500);
+        Assert.True(bytes.Length <= 65536);
+        foreach (var text in new[] { body, error, Encoding.UTF8.GetString(bytes) })
+        {
+            Assert.Contains("GATEWAY-403", text);
+            Assert.DoesNotContain("q", text);
+        }
+    }
+
+    [Fact]
     public async Task RejectsInvalidDestinationAndTooManyOrTooLargeAttachments()
     {
         var transport = new Transport();
