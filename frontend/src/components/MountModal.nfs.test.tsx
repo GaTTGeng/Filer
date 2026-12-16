@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { filerApi, FilerApiService } from '../services/filerApi';
 import { MountModal } from './MountModal';
@@ -49,6 +49,28 @@ describe('NFSv4.1 pseudo-filesystem picker', () => {
     click('挂载 NFS');
     await waitFor(() => expect(mount).toHaveBeenCalledWith('nas.invalid:/srv/datasets',
       expect.objectContaining({ exportPath: '/srv/datasets', port: 3049, readOnly: true }), undefined));
+  });
+
+  it('keeps direct TCP and Portmap ports separate through both protocol controls', async () => {
+    const { discover, mount } = openPicker();
+    click('切换回 NFSv3');
+    const tcp = screen.getByLabelText('TCP 端口') as HTMLInputElement;
+    expect(tcp.value).toBe('2049');
+    expect(tcp.readOnly).toBe(true);
+    fill('Portmap 端口', '2111');
+    click('NFSv3 (TCP) · 推荐');
+    fireEvent.click(within(screen.getByRole('listbox')).getByRole('option', { name: 'NFSv4.1 (实验)' }));
+    expect(tcp.value).toBe('3049');
+    click('NFSv4.1 (实验)');
+    fireEvent.click(within(screen.getByRole('listbox')).getByRole('option', { name: 'NFSv3 (TCP) · 推荐' }));
+    click('探测导出目录');
+    const expected = { protocol: 'NFSv3 (TCP)', port: 2049, portmapPort: 2111 };
+    expect(discover).toHaveBeenCalledWith(expect.objectContaining(expected));
+    await waitFor(() => expect(pathInput().value).not.toBe(''));
+    const path = pathInput().value;
+    click('挂载 NFS');
+    await waitFor(() => expect(mount).toHaveBeenCalledWith('nas.invalid:' + path,
+      expect.objectContaining({ ...expected, exportPath: path }), undefined));
   });
 
   it('can browse a known directory without listing its parent or changing a typed path', async () => {

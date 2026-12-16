@@ -90,6 +90,19 @@ public sealed class WebDavCloudStorageTests : IDisposable
             new CreateDirectoryOptions { CreateParents = true });
         Assert.Equal(FileKind.Folder, createdDir.Kind);
 
+        // Templates are uploaded with their exact content length, not a zero-length placeholder.
+        var templatePath = StorageAddress.Create(volume.Id, "/项目/2026/报告/新建数据.json");
+        var template = new CreateFileOptions { TemplateId = "json" };
+        var node = await registry.CreateFileAsync(templatePath, template);
+        Assert.Equal(3, node.SizeBytes);
+        await using (var readTemplate = await registry.OpenReadAsync(templatePath))
+        using (var reader = new StreamReader(readTemplate))
+        {
+            Assert.Equal("{}\n", await reader.ReadToEndAsync());
+        }
+        var conflict = await Assert.ThrowsAsync<StorageException>(() => registry.CreateFileAsync(templatePath, template));
+        Assert.Equal(StorageErrorCode.AlreadyExists, conflict.ErrorCode);
+
         // Create file & write via OpenWriteAsync
         await using (var writeStream = await registry.OpenWriteAsync(
             StorageAddress.Create(volume.Id, "/项目/2026/报告/summary.md"),

@@ -450,6 +450,7 @@ public sealed class BridgeDispatcher : IDisposable
             var address = CreateAddressForVolume(request.VolumeId, request.Path);
             var options = new CreateFileOptions
             {
+                TemplateId = request.TemplateId,
                 Overwrite = request.Overwrite ?? false,
                 PosixMode = request.PosixMode,
             };
@@ -1501,7 +1502,7 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record ListDirectoryParams(
         string VolumeId, string? Path, bool? IncludeHidden, bool? ResolveSymlinks, bool? BypassCache);
     private sealed record CreateDirectoryParams(string VolumeId, string? Path, bool? CreateParents, int? PosixMode);
-    private sealed record CreateFileParams(string VolumeId, string? Path, bool? Overwrite, int? PosixMode);
+    private sealed record CreateFileParams(string VolumeId, string? Path, bool? Overwrite, int? PosixMode, string? TemplateId);
     private sealed record MoveParams(StorageAddress? Source, StorageAddress? Destination, ConflictResolution? ConflictResolution);
     private sealed record RecycleBinSelectionParams(string[]? Ids, bool Confirmed);
 

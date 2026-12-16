@@ -1747,9 +1747,13 @@ export class FilerApiService {
     updateUi: async (patch: UiPreferencesPatch): Promise<UiPreferences> => {
       if (this.isDemoMode) {
         const current = this.getDemoConfig();
+        const appearanceTheme = patch.appearanceTheme ??
+          (patch.darkMode === undefined ? current.ui.appearanceTheme : patch.darkMode ? 'dark' : 'light');
         const nextUi: UiPreferences = {
           ...current.ui,
           ...patch,
+          appearanceTheme,
+          darkMode: appearanceTheme ? appearanceTheme === 'dark' : current.ui.darkMode,
           sidebarSections: {
             ...current.ui.sidebarSections,
             ...(patch.sidebarSections ?? {}),

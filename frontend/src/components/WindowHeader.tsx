@@ -397,6 +397,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                 aria-selected={isActive}
                 tabIndex={0}
                 onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     onSelectTab(tab.id);
@@ -413,6 +414,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
                   <Tooltip label="关闭标签页" shortcut="Ctrl+W">
                     <button
                       type="button"
+                      aria-label="关闭标签页"
                       onClick={(e) => {
                         e.stopPropagation();
                         onCloseTab(tab.id);
@@ -430,6 +432,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
           <Tooltip label="新建标签页" shortcut="Ctrl+T">
             <button
               type="button"
+              aria-label="新建标签页"
               onClick={onNewTab}
               className="w-7 h-[28px] shrink-0 flex items-center justify-center rounded-[7px] text-neutral-500 dark:text-neutral-400 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] glass:hover:bg-slate-900/[0.06] hover:text-neutral-900 dark:hover:text-white transition-colors cursor-pointer"
             >

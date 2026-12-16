@@ -341,8 +341,9 @@ public sealed class WebDavStorageProvider
             }
         }
 
-        using var emptyStream = new MemoryStream(Array.Empty<byte>(), writable: false);
-        await _client.PutStreamAsync(ToRemotePath(normalizedVirtual), emptyStream, overwrite, expectedLength: 0, cancellationToken)
+        var content = NewFileTemplates.GetContent(options, VolumeId, normalizedVirtual);
+        using var stream = new MemoryStream(content, writable: false);
+        await _client.PutStreamAsync(ToRemotePath(normalizedVirtual), stream, overwrite, expectedLength: content.Length, cancellationToken)
             .ConfigureAwait(false);
 
         return await GetNodeAsync(normalizedVirtual, cancellationToken).ConfigureAwait(false);

@@ -158,6 +158,28 @@ public sealed class NfsMutationsAndQuickLookTests
     }
 
     [Fact]
+    public async Task CreateFile_TemplateUsesNfsWriterAndPreservesExistingFilesAndMode()
+    {
+        var session = new MutableInMemoryNfsSession { WriteLimit = 2, Unstable = true };
+        await using var provider = await MountProviderAsync(session, readOnly: false);
+        var options = new CreateFileOptions { TemplateId = "json", PosixMode = 0x180 };
+        var created = await provider.CreateFileAsync("/notes.json", options);
+        Assert.Equal(3, created.SizeBytes);
+        Assert.Equal(2, session.WriteCalls);
+        Assert.Equal(2, session.CommitCalls);
+        Assert.Equal("{}\n"u8.ToArray(), session.GetFileBytes("notes.json"));
+        Assert.Contains(("notes.json", 0x180u), session.ChmodCalls);
+        session.AddFile("existing.json", "42"u8.ToArray());
+        var conflict = await Assert.ThrowsAsync<StorageException>(() => provider.CreateFileAsync("/existing.json", options));
+        Assert.Equal(StorageErrorCode.AlreadyExists, conflict.ErrorCode);
+        Assert.Equal("42"u8.ToArray(), session.GetFileBytes("existing.json"));
+
+        session.ChangeVerifier = true;
+        var failed = await Assert.ThrowsAsync<StorageException>(() => provider.CreateFileAsync("/unconfirmed.json", options));
+        Assert.Equal(StorageErrorCode.IoError, failed.ErrorCode);
+    }
+
+    [Fact]
     public async Task StorageRegistry_AllowsPosixBackslashEntryNames_WithoutMisclassifyingAsRoot()
     {
         var session = new MutableInMemoryNfsSession();
