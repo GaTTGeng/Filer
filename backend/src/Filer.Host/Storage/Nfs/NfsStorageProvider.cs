@@ -1627,17 +1627,16 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                 return;
             }
 
+            // WriteSafely may consume part or all of the stream before reporting NotSupp.
+            // Only fall back if the original payload can be replayed from its starting offset.
+            long? start = source.CanSeek ? source.Position : null;
             try
             {
                 await _session.WriteSafelyAsync(nfsPath, source, cancellationToken).ConfigureAwait(false);
             }
-            catch (NfsException nfsEx) when (nfsEx.Status == NfsV3Status.NotSupp)
+            catch (NfsException nfsEx) when (nfsEx.Status == NfsV3Status.NotSupp && start.HasValue)
             {
-                if (source.CanSeek)
-                {
-                    source.Position = 0;
-                }
-
+                source.Position = start.Value;
                 await _session.WriteAsync(nfsPath, source, cancellationToken).ConfigureAwait(false);
             }
 

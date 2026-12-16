@@ -129,6 +129,97 @@ public sealed class TransferEngineTests : IDisposable
     }
 
     [Fact]
+    public async Task NfsToLocalMove_ShortRead_PreservesBothFilesAndRemovesStagingFile()
+    {
+        var root = CreateSubdir("short-read");
+        var target = Path.Combine(root, "report.txt");
+        await File.WriteAllTextAsync(target, "previous");
+        var session = new TransferFakeNfsSession
+        {
+            CustomReadAsyncHandler = async (_, output, ct) =>
+                await output.WriteAsync("short"u8.ToArray(), ct),
+        };
+        session.SeedFile("report.txt", "short but complete"u8.ToArray());
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local", root));
+        registry.Register(CreateNfsProvider("nfs", session));
+        using var manager = new TransferManager(registry);
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs", "/report.txt"),
+            Destination = StorageAddress.Create("local", "/report.txt"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.Overwrite,
+        });
+
+        var result = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Failed, result.Status);
+        Assert.Equal(StorageErrorCode.IoError, result.Error?.ErrorCode);
+        Assert.Equal("previous", await File.ReadAllTextAsync(target));
+        Assert.Empty(Directory.EnumerateFiles(root, ".filer-part-*"));
+        Assert.Equal("short but complete"u8.ToArray(), session.GetFileBytes("report.txt"));
+    }
+
+    [Fact]
+    public async Task NfsToNfsMove_EarlyRangeEof_DoesNotPublishOrDeleteSource()
+    {
+        var source = new TransferFakeNfsSession { ReadLimit = 3 };
+        source.SeedFile("a", "complete"u8.ToArray());
+        var target = new TransferFakeNfsSession();
+        target.SeedFile("b", "previous"u8.ToArray());
+        var registry = new StorageRegistry();
+        registry.Register(CreateNfsProvider("src", source));
+        registry.Register(CreateNfsProvider("dst", target));
+        using var manager = new TransferManager(registry);
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("src", "/a"),
+            Destination = StorageAddress.CreatePosix("dst", "/b"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.Overwrite,
+        });
+
+        var result = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Failed, result.Status);
+        Assert.Equal(StorageErrorCode.IoError, result.Error?.ErrorCode);
+        Assert.Equal("previous"u8.ToArray(), target.GetFileBytes("b"));
+        Assert.Equal("complete"u8.ToArray(), source.GetFileBytes("a"));
+    }
+
+    [Fact]
+    public async Task NfsWriteFallback_DoesNotPublishTheRemainingSuffixOfANonSeekableStream()
+    {
+        var session = new TransferFakeNfsSession { RejectFirstWriteAfterRead = true };
+        session.SeedFile("a", "previous"u8.ToArray());
+        await using var provider = CreateNfsProvider("dst", session);
+        await using var input = new NonSeekableStream("payload"u8.ToArray());
+
+        await Assert.ThrowsAsync<StorageException>(() => provider.WriteFromStreamAsync("/a", input));
+
+        Assert.Equal(0, session.WriteAsyncCallCount);
+        Assert.Equal("previous"u8.ToArray(), session.GetFileBytes("a"));
+    }
+
+    [Fact]
+    public async Task NfsWriteFallback_RewindsToTheOriginalStartingPosition()
+    {
+        var session = new TransferFakeNfsSession { RejectFirstWriteAfterRead = true };
+        await using var provider = CreateNfsProvider("dst", session);
+        await using var input = new MemoryStream("xxpayload"u8.ToArray()) { Position = 2 };
+
+        await provider.WriteFromStreamAsync("/a", input);
+
+        Assert.Equal(1, session.WriteAsyncCallCount);
+        Assert.Equal("payload"u8.ToArray(), session.GetFileBytes("a"));
+    }
+
+    private sealed class NonSeekableStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override bool CanSeek => false;
+    }
+
+    [Fact]
     public async Task NfsToNfs_SameVolumeMoveUsesMetadataRename_CrossVolumeStreamsBridge()
     {
         var registry = new StorageRegistry();
@@ -544,8 +635,11 @@ public sealed class TransferEngineTests : IDisposable
         Assert.Equal("SECOND-PAYLOAD", await File.ReadAllTextAsync(Path.Combine(localRoot, "shared (2).bin")));
     }
 
-    [Fact]
-    public async Task RetryFailedDirectoryTransfer_WithDefaultFailPolicy_ReusesPartialDestinationAndCompletes()
+    [Theory]
+    [InlineData(TransferOperationKind.Copy, 65536)]
+    [InlineData(TransferOperationKind.Move, 3)]
+    public async Task RetryFailedDirectoryTransfer_WithDefaultFailPolicy_ReusesPartialDestinationAndCompletes(
+        TransferOperationKind operation, int readChunkSize)
     {
         var localRoot = CreateSubdir("local-dir-retry");
         var registry = new StorageRegistry();
@@ -554,6 +648,8 @@ public sealed class TransferEngineTests : IDisposable
         var failSecondFileOnce = true;
         var nfsSession = new TransferFakeNfsSession
         {
+            // The range reader may return shorter chunks than the local file during retry.
+            ReadChunkSize = readChunkSize,
             CustomReadAsyncHandler = async (path, destination, ct) =>
             {
                 if (path == "pkg/b.txt" && failSecondFileOnce)
@@ -578,7 +674,7 @@ public sealed class TransferEngineTests : IDisposable
         {
             Source = StorageAddress.CreatePosix("nfs-src", "/pkg"),
             Destination = StorageAddress.Create("local-dest", "/pkg"),
-            Operation = TransferOperationKind.Copy,
+            Operation = operation,
             ConflictResolution = ConflictResolution.Fail,
         });
 
@@ -593,6 +689,59 @@ public sealed class TransferEngineTests : IDisposable
         Assert.Equal(TransferTaskStatus.Completed, retried.Status);
         Assert.Equal("content:pkg/a.txt", await File.ReadAllTextAsync(Path.Combine(localRoot, "pkg", "a.txt")));
         Assert.Equal("content:pkg/b.txt", await File.ReadAllTextAsync(Path.Combine(localRoot, "pkg", "b.txt")));
+        Assert.Equal(operation == TransferOperationKind.Copy, nfsSession.Exists("pkg/a.txt"));
+        Assert.Equal(operation == TransferOperationKind.Copy, nfsSession.Exists("pkg/b.txt"));
+        Assert.True(nfsSession.ReadAtCallCount >= "content:pkg/a.txt".Length / readChunkSize);
+    }
+
+    [Theory]
+    [InlineData("a.txt")] // A completed file was edited between attempts.
+    [InlineData("b.txt")] // A new file appeared at a destination the task never wrote.
+    public async Task RetryDirectoryMove_DefaultFailPolicy_DoesNotReplaceUserFiles(string changedName)
+    {
+        var root = CreateSubdir("retry-conflict");
+        var session = new TransferFakeNfsSession();
+        session.SeedDirectory("pkg");
+        session.SeedFile("pkg/a.txt", "initial"u8.ToArray());
+        session.SeedFile("pkg/b.txt", "another"u8.ToArray());
+        session.CustomReadAsyncHandler = async (path, output, ct) =>
+        {
+            if (path == "pkg/b.txt")
+                throw new IOException("Interrupted transfer.");
+            await output.WriteAsync(session.GetFileBytes(path), ct);
+        };
+
+        var registry = new StorageRegistry();
+        registry.Register(CreateLocalProvider("local", root));
+        registry.Register(CreateNfsProvider("nfs", session));
+        using var manager = new TransferManager(registry);
+        var task = await manager.EnqueueAsync(new TransferEnqueueRequest
+        {
+            Source = StorageAddress.CreatePosix("nfs", "/pkg"),
+            Destination = StorageAddress.Create("local", "/pkg"),
+            Operation = TransferOperationKind.Move,
+            ConflictResolution = ConflictResolution.Fail,
+        });
+        Assert.Equal(TransferTaskStatus.Failed, (await WaitForTerminalStateAsync(manager, task.Id)).Status);
+        Assert.Equal("initial", await File.ReadAllTextAsync(Path.Combine(root, "pkg", "a.txt")));
+
+        session.CustomReadAsyncHandler = null;
+        var changed = Path.Combine(root, "pkg", changedName);
+        await File.WriteAllTextAsync(changed, "edited!");
+        await manager.RetryAsync(task.Id);
+
+        var failed = await WaitForTerminalStateAsync(manager, task.Id);
+        Assert.Equal(TransferTaskStatus.Failed, failed.Status);
+        Assert.Equal(StorageErrorCode.AlreadyExists, failed.Error?.ErrorCode);
+        Assert.Equal("edited!", await File.ReadAllTextAsync(changed));
+        Assert.True(session.Exists("pkg/a.txt"));
+        Assert.True(session.Exists("pkg/b.txt"));
+
+        await manager.RetryAsync(task.Id, ConflictResolution.Overwrite);
+        Assert.Equal(TransferTaskStatus.Completed, (await WaitForTerminalStateAsync(manager, task.Id)).Status);
+        Assert.Equal("initial", await File.ReadAllTextAsync(Path.Combine(root, "pkg", "a.txt")));
+        Assert.Equal("another", await File.ReadAllTextAsync(Path.Combine(root, "pkg", "b.txt")));
+        Assert.False(session.Exists("pkg"));
     }
 
     [Fact]
@@ -1112,6 +1261,9 @@ public sealed class TransferEngineTests : IDisposable
         public bool IsConnected { get; private set; } = true;
         public bool IsMounted { get; private set; } = true;
         public int ChunkDelayMs { get; set; }
+        public int? ReadLimit { get; init; }
+        public int ReadChunkSize { get; init; } = int.MaxValue;
+        public bool RejectFirstWriteAfterRead { get; init; }
         public int FailNextWriteCount { get; set; }
         public bool EnforceParentWritePermissions { get; set; }
         public HashSet<string> OmitAttrInReadDirPlusForPaths { get; init; } = new(StringComparer.Ordinal);
@@ -1387,14 +1539,15 @@ public sealed class TransferEngineTests : IDisposable
                     throw new NfsException($"File '{key}' not found.", NfsV3Status.NoEnt);
                 }
 
-                if ((long)offset >= node.Content.Length)
+                var length = Math.Min(ReadLimit ?? int.MaxValue, node.Content.Length);
+                if ((long)offset >= length)
                 {
                     return Task.FromResult((0, true));
                 }
 
-                var toCopy = (int)Math.Min(count, node.Content.Length - (long)offset);
+                var toCopy = (int)Math.Min(Math.Min(count, ReadChunkSize), length - (long)offset);
                 Buffer.BlockCopy(node.Content, (int)offset, buffer, bufferOffset, toCopy);
-                var eof = (long)offset + toCopy >= node.Content.Length;
+                var eof = (long)offset + toCopy >= length;
                 return Task.FromResult((toCopy, eof));
             }
         }
@@ -1449,6 +1602,12 @@ public sealed class TransferEngineTests : IDisposable
                     FailNextWriteCount--;
                     throw new IOException("Simulated transient NFS write failure.");
                 }
+            }
+
+            if (RejectFirstWriteAfterRead && WriteSafelyCallCount == 1)
+            {
+                await source.ReadAsync(new byte[1], cancellationToken);
+                throw new NfsException("Safe write unavailable", NfsV3Status.NotSupp);
             }
 
             using var ms = new MemoryStream();
