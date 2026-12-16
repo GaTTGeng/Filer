@@ -145,7 +145,7 @@ internal sealed class NfsRangeReadStream : Stream
         var toRead = (int)Math.Min(Math.Min(count, _chunkSize), _length - _position);
         try
         {
-            var (bytesRead, _) = await _session.ReadAtAsync(
+            var (bytesRead, eof) = await _session.ReadAtAsync(
                 _fileHandle,
                 (ulong)_position,
                 buffer,
@@ -153,11 +153,15 @@ internal sealed class NfsRangeReadStream : Stream
                 toRead,
                 cancellationToken).ConfigureAwait(false);
 
-            if (bytesRead > 0)
+            // The consumer may publish the stream and delete the source on a normal EOF.
+            // A short chunk is valid, but premature EOF or no progress is not.
+            if (bytesRead <= 0 || bytesRead > toRead || (eof && bytesRead < _length - _position))
             {
-                _position += bytesRead;
+                throw new StorageException(StorageErrorCode.IoError,
+                    "NFS 读取未达到预期文件长度，已中止传输。", _volumeId, _virtualPath);
             }
 
+            _position += bytesRead;
             return bytesRead;
         }
         catch (OperationCanceledException)

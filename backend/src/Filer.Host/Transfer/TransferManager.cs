@@ -478,9 +478,6 @@ public sealed class TransferManager : IDisposable
             // Preserve source tree if planning skipped any symlinks/junctions or if any child was skipped.
             var hadSkippedChild = plan.HasSkippedEntries;
             var copiedSourceFiles = new List<CopiedSourceFingerprint>(plan.Files.Count);
-            var effectiveChildConflict = reusingPartialRetryDir
-                ? ConflictResolution.Overwrite
-                : conflictResolution;
 
             // Stream each file with bounded memory and real-time progress reporting.
             foreach (var file in plan.Files)
@@ -490,13 +487,21 @@ public sealed class TransferManager : IDisposable
                 task.SetCurrentItem(itemName);
 
                 var targetFilePath = file.DestPath;
+                var verifyPreviousCopy = false;
                 if (destAlreadyExistsAsDir)
                 {
                     var existingChild = await TryGetNodeAsync(destProvider, targetFilePath, ct).ConfigureAwait(false);
                     if (existingChild is not null)
                     {
-                        switch (effectiveChildConflict)
+                        switch (conflictResolution)
                         {
+                            case ConflictResolution.Fail when reusingPartialRetryDir &&
+                                existingChild.Kind != FileKind.Folder && !IsSymlinkOrJunction(existingChild) &&
+                                task.HasCommittedFile(targetFilePath):
+                                // Reusing the directory does not grant permission to replace its contents.
+                                verifyPreviousCopy = true;
+                                break;
+
                             case ConflictResolution.Fail:
                                 throw new StorageException(
                                     StorageErrorCode.AlreadyExists,
@@ -545,31 +550,47 @@ public sealed class TransferManager : IDisposable
                         preCopyNode.Etag);
                 }
 
-                var allowOverwriteOnCommit = effectiveChildConflict == ConflictResolution.Overwrite;
-
-                await StreamSingleFileAsync(
-                    sourceProvider,
-                    destProvider,
-                    file.SourcePath,
-                    targetFilePath,
-                    file.SizeBytes,
-                    file.PosixMode,
-                    allowOverwriteOnCommit,
-                    delta =>
+                var expectedLength = sourceFingerprint?.SizeBytes ?? file.SizeBytes;
+                if (verifyPreviousCopy)
+                {
+                    if (!await MatchesPreviousCopyAsync(sourceProvider, file.SourcePath, destProvider, targetFilePath,
+                        expectedLength, ct).ConfigureAwait(false))
                     {
-                        if (task.AddTransferredBytes(delta, _progressInterval, out var snapshot) && snapshot is not null)
+                        throw new StorageException(
+                            StorageErrorCode.AlreadyExists,
+                            $"重试时发现目标文件 '{targetFilePath}' 与源文件内容不同，已保留两份文件。",
+                            destProvider.VolumeId,
+                            targetFilePath);
+                    }
+
+                    task.AddTransferredBytes(expectedLength, _progressInterval, out _);
+                }
+                else
+                {
+                    await StreamSingleFileAsync(
+                        sourceProvider,
+                        destProvider,
+                        file.SourcePath,
+                        targetFilePath,
+                        expectedLength,
+                        file.PosixMode,
+                        conflictResolution == ConflictResolution.Overwrite,
+                        delta =>
                         {
-                            EmitTaskUpdated(snapshot);
-                        }
-                    },
-                    ct).ConfigureAwait(false);
+                            if (task.AddTransferredBytes(delta, _progressInterval, out var snapshot) && snapshot is not null)
+                            {
+                                EmitTaskUpdated(snapshot);
+                            }
+                        },
+                        ct).ConfigureAwait(false);
+                }
 
                 if (sourceFingerprint is not null)
                 {
                     copiedSourceFiles.Add(sourceFingerprint);
                 }
 
-                task.RecordItemCompleted();
+                task.RecordItemCompleted(sourceIsDir ? targetFilePath : null);
             }
 
             // Apply deferred restrictive POSIX directory permissions deepest-first so parent directories
@@ -652,6 +673,44 @@ public sealed class TransferManager : IDisposable
             {
                 ReleaseDestinationReservation(resolution.ReservationKey);
             }
+        }
+    }
+
+    // WebDAV can report zero for an unknown size; local and NFS sizes include empty files.
+    private static bool MatchesTransferLength(IStorageProvider source, long expected, long actual) =>
+        expected == actual || (expected == 0 && source is not LocalStorageProvider and not NfsStorageProvider);
+
+    private static async Task<bool> MatchesPreviousCopyAsync(
+        IStorageProvider sourceProvider, string sourcePath,
+        IStorageProvider destProvider, string destPath,
+        long expectedLength, CancellationToken ct)
+    {
+        // Only retries read the destination. Equal sizes and timestamps alone cannot prove that
+        // a file is unchanged, especially when a move will delete the source afterwards.
+        await using var source = await sourceProvider.OpenReadAsync(sourcePath, ct).ConfigureAwait(false);
+        await using var destination = await destProvider.OpenReadAsync(destPath, ct).ConfigureAwait(false);
+        const int chunkSize = 64 * 1024;
+        var buffer = ArrayPool<byte>.Shared.Rent(chunkSize * 2);
+        try
+        {
+            long compared = 0;
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var count = await source.ReadAsync(buffer.AsMemory(0, chunkSize), ct).ConfigureAwait(false);
+                var requested = Math.Max(count, 1); // At source EOF, check for a trailing destination byte.
+                var other = await destination.ReadAtLeastAsync(buffer.AsMemory(chunkSize, requested),
+                    requested, throwOnEndOfStream: false, cancellationToken: ct).ConfigureAwait(false);
+                if (count != other || !buffer.AsSpan(0, count).SequenceEqual(buffer.AsSpan(chunkSize, other)))
+                    return false;
+                if (count == 0)
+                    return MatchesTransferLength(sourceProvider, expectedLength, compared);
+                compared += count;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
@@ -759,6 +818,14 @@ public sealed class TransferManager : IDisposable
                     }
 
                     await tempFileStream.FlushAsync(ct).ConfigureAwait(false);
+                    if (!MatchesTransferLength(sourceProvider, expectedLength, tempFileStream.Length))
+                    {
+                        throw new StorageException(
+                            StorageErrorCode.IoError,
+                            $"传输长度不匹配（预期 {expectedLength} 字节，实际 {tempFileStream.Length} 字节），未替换目标文件。",
+                            sourceProvider.VolumeId,
+                            sourcePath);
+                    }
                 }
 
                 ct.ThrowIfCancellationRequested();
@@ -1625,6 +1692,7 @@ public sealed class TransferManager : IDisposable
         private StorageAddress _target;
         private ConflictResolution _conflictResolution;
         private string? _createdDestinationDirKey;
+        private HashSet<string>? _committedFiles;
         private long _totalBytes;
         private long _transferredBytes;
         private double? _bytesPerSecond;
@@ -1783,10 +1851,22 @@ public sealed class TransferManager : IDisposable
             }
         }
 
-        public void RecordItemCompleted()
+        public bool HasCommittedFile(string path)
         {
             lock (_sync)
             {
+                return _committedFiles?.Contains(path) == true;
+            }
+        }
+
+        public void RecordItemCompleted(string? committedPath = null)
+        {
+            lock (_sync)
+            {
+                if (committedPath is not null && _createdDestinationDirKey is not null)
+                {
+                    (_committedFiles ??= new(StringComparer.Ordinal)).Add(committedPath);
+                }
                 _completedItems = (_completedItems ?? 0) + 1;
             }
         }
@@ -1880,6 +1960,7 @@ public sealed class TransferManager : IDisposable
                 }
 
                 _status = TransferTaskStatus.Completed;
+                _committedFiles = null;
                 _error = null;
                 _completedAtUtc = DateTimeOffset.UtcNow;
                 return CreateSnapshotNoLock();
