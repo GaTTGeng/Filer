@@ -2180,6 +2180,8 @@ export const App: React.FC = () => {
   );
 
   const isSearching = searchQuery.trim().length > 0;
+  // A search opened from Trash lists live files, not Shell recycle-bin items.
+  const isTrashView = !isSearching && activeTab.location.type === 'trash';
 
   // Also filter cached rows and explicit indexes while live listings refresh.
   const isVisibleNode = useCallback(
@@ -2811,15 +2813,33 @@ export const App: React.FC = () => {
     [allKnownNodesMap, isNfsVolume, reconcileMovedSubtree, activeTab.id, showToast]
   );
 
+  // A range may include a folder and its expanded descendants. Recursive
+  // operations must not process children separately, even if a root is skipped.
+  const recursiveRoots = useCallback((nodes: FileNode[]) => {
+    const folders = new Set(nodes.filter((node) => node.kind === 'folder').map((node) => node.id));
+    if (!folders.size || nodes.length < 2) return nodes;
+    return nodes.filter((node) => {
+      const addr = getNodeAddress(node);
+      const posix = isNfsVolume(addr.volumeId);
+      let parent = getParentStoragePath(addr.path, posix);
+      while (parent !== null) {
+        if (folders.has(getStorageAddressKey({ ...addr, path: parent }, posix))) return false;
+        parent = getParentStoragePath(parent, posix);
+      }
+      return true;
+    });
+  }, [isNfsVolume]);
+
   const handleCopy = useCallback(() => {
     if (selectedNodes.length === 0 || selectedNodes.some((node) => node.trashed)) return;
+    const roots = recursiveRoots(selectedNodes);
     setClipboard({
       mode: 'copy',
-      items: selectedNodes.map(getNodeAddress),
-      sourceVolumeId: selectedNodes[0].volumeId,
+      items: roots.map(getNodeAddress),
+      sourceVolumeId: roots[0].volumeId,
     });
-    showToast(`已复制 ${selectedNodes.length} 个项目`);
-  }, [selectedNodes, showToast]);
+    showToast(`已复制 ${roots.length} 个项目`);
+  }, [recursiveRoots, selectedNodes, showToast]);
 
   const handleCut = useCallback(() => {
     if (selectedNodes.length === 0 || selectedNodes.some((node) => node.trashed)) return;
@@ -2827,13 +2847,14 @@ export const App: React.FC = () => {
       showToast(`存储卷「${selectedReadOnlyVolume.name}」为只读挂载，无法剪切移动`);
       return;
     }
+    const roots = recursiveRoots(selectedNodes);
     setClipboard({
       mode: 'cut',
-      items: selectedNodes.map(getNodeAddress),
-      sourceVolumeId: selectedNodes[0].volumeId,
+      items: roots.map(getNodeAddress),
+      sourceVolumeId: roots[0].volumeId,
     });
-    showToast(`已剪切 ${selectedNodes.length} 个项目`);
-  }, [selectedNodes, selectedReadOnlyVolume, showToast]);
+    showToast(`已剪切 ${roots.length} 个项目`);
+  }, [recursiveRoots, selectedNodes, selectedReadOnlyVolume, showToast]);
 
   // Unified transfer handler (drag-drop & paste) routed through filerApi.transfer.enqueue
   const performTransferToFolder = useCallback(
@@ -2855,11 +2876,11 @@ export const App: React.FC = () => {
       if (sourceIds.length === 0) return;
 
       void (async () => {
-        const itemsToTransfer: FileNode[] = [];
+        const resolvedSources: FileNode[] = [];
         for (const id of sourceIds) {
           const cached = allKnownNodesMap.get(id);
           if (cached) {
-            if (!cached.trashed) itemsToTransfer.push(cached);
+            if (!cached.trashed) resolvedSources.push(cached);
             continue;
           }
           const parsedAddr = parseStorageNodeId(id);
@@ -2867,7 +2888,7 @@ export const App: React.FC = () => {
           try {
             const resolved = await filerApi.storage.getNode(parsedAddr);
             if (!resolved.trashed) {
-              itemsToTransfer.push(resolved);
+              resolvedSources.push(resolved);
             }
           } catch (err: unknown) {
             const fallbackName =
@@ -2877,6 +2898,7 @@ export const App: React.FC = () => {
           }
         }
 
+        const itemsToTransfer = recursiveRoots(resolvedSources);
         if (itemsToTransfer.length === 0) return;
         const readOnlySource = mode === 'cut' && findReadOnlySource(volumes, itemsToTransfer);
         if (readOnlySource) {
@@ -3023,6 +3045,7 @@ export const App: React.FC = () => {
       volumes,
       allKnownNodesMap,
       isNfsVolume,
+      recursiveRoots,
       upsertTransferTask,
       askConflictResolution,
       refreshDirectory,
@@ -3085,7 +3108,7 @@ export const App: React.FC = () => {
     [trashNodes, trashLoading, showToast, refreshRecycleBinInfo]
   );
 
-  const systemTrashView = !isDemoMode && !isSearching && activeTab.location.type === 'trash';
+  const systemTrashView = !isDemoMode && isTrashView;
 
   const executeDeleteNodes = useCallback(
     async (nodes: FileNode[], permanent: boolean) => {
@@ -3095,17 +3118,8 @@ export const App: React.FC = () => {
       // A refresh during a batch must not turn a recycle request into an
       // unconfirmed permanent delete. The provider rejects stale requests.
       const useRecycleBin = !permanent;
-      // A visible range can include an expanded folder and its descendants.
-      // Submit each recursive root only once, even if the parent request fails.
-      const folders = new Set(nodes.filter((node) => node.kind === 'folder').map((node) => node.id));
-      for (const node of nodes) {
+      for (const node of recursiveRoots(nodes)) {
         const addr = getNodeAddress(node);
-        const posix = isNfsVolume(addr.volumeId);
-        let parent = getParentStoragePath(addr.path, posix);
-        while (parent !== null && !folders.has(getStorageAddressKey({ ...addr, path: parent }, posix))) {
-          parent = getParentStoragePath(parent, posix);
-        }
-        if (parent !== null) continue;
         try {
           await filerApi.storage.delete(addr, {
             recursive: true,
@@ -3247,7 +3261,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [isNfsVolume, refreshRecycleBinInfo, refreshDirectory, showToast]
+    [isNfsVolume, recursiveRoots, refreshRecycleBinInfo, refreshDirectory, showToast]
   );
 
   const handleShortcutDrop = (target: SystemFolder | 'trash', mode: 'cut' | 'copy' = 'cut') => {
@@ -3317,7 +3331,7 @@ export const App: React.FC = () => {
     }
 
     const allSupportRecycleBin = selectedNodes.every((n) => volumeSupportsRecycleBin(n.volumeId));
-    if (allSupportRecycleBin && activeTab.location.type !== 'trash') {
+    if (allSupportRecycleBin && !isTrashView) {
       void executeDeleteNodes(selectedNodes, false);
       return;
     }
@@ -3343,7 +3357,7 @@ export const App: React.FC = () => {
     selectedReadOnlyVolume,
     volumeSupportsRecycleBin,
     isNfsVolume,
-    activeTab.location.type,
+    isTrashView,
     executeDeleteNodes,
     showToast,
   ]);
@@ -4425,7 +4439,7 @@ export const App: React.FC = () => {
           handleOpenNode(targetNode);
         }
       } else if (e.key === ' ') {
-        if (selectedIds.length > 0 && activeTab.location.type !== 'trash') {
+        if (selectedIds.length > 0 && !isTrashView) {
           const first = allKnownNodesMap.get(selectedIds[0]);
           if (first?.recycleBinItem || first?.trashed) return;
           e.preventDefault();
@@ -4486,7 +4500,7 @@ export const App: React.FC = () => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    activeTab.location.type,
+    isTrashView,
     selectedIds,
     allKnownNodesMap,
     quickLookNode,
@@ -4756,7 +4770,7 @@ export const App: React.FC = () => {
             isDemoMode={isDemoMode}
             isMaximized={isMaximized}
             hasSelection={
-              activeTab.location.type !== 'trash' &&
+              !isTrashView &&
               selectedIds.length > 0 &&
               (() => {
                 const first = allKnownNodesMap.get(selectedIds[0]);
@@ -4797,7 +4811,7 @@ export const App: React.FC = () => {
             onNewFolder={handleNewFolder}
             onNewFile={handleNewFile}
             onQuickLook={() => {
-              if (activeTab.location.type === 'trash') return;
+              if (isTrashView) return;
               if (selectedIds[0]) {
                 const first = allKnownNodesMap.get(selectedIds[0]);
                 if (first?.recycleBinItem || first?.trashed) return;
@@ -4832,7 +4846,7 @@ export const App: React.FC = () => {
               renamingId={renamingId}
               sortField={sortField}
               sortDirection={sortDirection}
-              isTrashView={!isSearching && activeTab.location.type === 'trash'}
+              isTrashView={isTrashView}
               loading={activeLoading}
               isSearching={isSearching}
               searchQuery={searchQuery}
@@ -4886,7 +4900,7 @@ export const App: React.FC = () => {
               recycleBinInfo={recycleBinInfo}
               onEmptySystemRecycleBin={handleEmptyTrash}
               onQuickLook={(node) => {
-                if (activeTab.location.type === 'trash' || node.recycleBinItem || node.trashed) return;
+                if (isTrashView || node.recycleBinItem || node.trashed) return;
                 recordRecentNode(node);
                 setQuickLookId(node.id);
               }}
@@ -4910,7 +4924,7 @@ export const App: React.FC = () => {
                 onToggleStar={handleToggleStar}
                 onUpdatePosixBit={handleUpdatePosixBit}
                 onQuickLook={(node) => {
-                  if (activeTab.location.type === 'trash' || node.recycleBinItem || node.trashed) return;
+                  if (isTrashView || node.recycleBinItem || node.trashed) return;
                   recordRecentNode(node);
                   setQuickLookId(node.id);
                 }}
@@ -5020,7 +5034,7 @@ export const App: React.FC = () => {
           !selectedReadOnlyVolume &&
           (!contextMenuTargetNode || !findReadOnlySource(volumes, [contextMenuTargetNode]))
         }
-        isTrashView={!isSearching && activeTab.location.type === 'trash'}
+        isTrashView={isTrashView}
         canCreateFolder={canCreateFolderInActiveDir}
         canRevealInExplorer={Boolean(
           isDesktopHost &&
@@ -5041,7 +5055,7 @@ export const App: React.FC = () => {
         onOpen={handleOpenNode}
         onOpenInNewTab={(address) => handleNewTab({ type: 'folder', address })}
         onQuickLook={(node) => {
-          if (activeTab.location.type === 'trash' || node.recycleBinItem || node.trashed) return;
+          if (isTrashView || node.recycleBinItem || node.trashed) return;
           recordRecentNode(node);
           setQuickLookId(node.id);
         }}
