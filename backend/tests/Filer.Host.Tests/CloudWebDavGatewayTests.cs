@@ -186,6 +186,35 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         Assert.False(File.Exists(service.ManagedBinaryPath));
     }
 
+    [Theory]
+    [InlineData("{\"jwt_secret\":\"keep-me-secret\",")]
+    [InlineData("[\"keep-me-secret\"]")]
+    [InlineData("null")]
+    [InlineData("{\"scheme\":\"keep-me-secret\"}")]
+    public async Task StartAsync_InvalidExistingConfigPreservesFileAndDoesNotLaunchGateway(string original)
+    {
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        var bundledDir = Directory.CreateDirectory(Path.Combine(env.AppBaseDirectory, "gateway"));
+        await File.WriteAllTextAsync(Path.Combine(bundledDir.FullName, env.BinaryFileName), "bundled-openlist");
+        var store = AppConfigStore.CreateInMemory();
+        using var http = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)));
+        using var service = new CloudWebDavGatewayService(store, env, http);
+        Directory.CreateDirectory(service.DataDirectory);
+        var path = Path.Combine(service.DataDirectory, "config.json");
+        var bytes = Encoding.UTF8.GetBytes(original);
+        await File.WriteAllBytesAsync(path, bytes);
+
+        var error = await Assert.ThrowsAsync<StorageException>(() => service.StartAsync());
+
+        Assert.Equal(StorageErrorCode.IoError, error.ErrorCode);
+        Assert.DoesNotContain("keep-me-secret", error.Message);
+        Assert.Equal("error", service.GetStatus().State);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(path));
+        Assert.False(store.HasCredential(CloudWebDavGatewayService.ManagedCredentialKey));
+        Assert.Empty(env.ExecutedCommands);
+        Assert.Null(env.LastStartedProcess);
+    }
+
     [Fact]
     public async Task StartStop_ConfiguresLoopbackPortManagedCredentialsAndStopsCleanly()
     {

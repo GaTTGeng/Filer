@@ -809,21 +809,25 @@ public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDispo
         var configPath = Path.Combine(DataDirectory, "config.json");
         JsonObject root;
 
-        if (File.Exists(configPath))
+        try
         {
-            try
+            var raw = await File.ReadAllTextAsync(configPath, cancellationToken).ConfigureAwait(false);
+            root = JsonNode.Parse(raw) as JsonObject ?? throw new JsonException();
+            if (root["scheme"] is not (null or JsonObject))
             {
-                var raw = await File.ReadAllTextAsync(configPath, cancellationToken).ConfigureAwait(false);
-                root = JsonNode.Parse(raw) as JsonObject ?? new JsonObject();
-            }
-            catch
-            {
-                root = new JsonObject();
+                throw new JsonException();
             }
         }
-        else
+        catch (FileNotFoundException)
         {
+            // Only a first launch may initialize an empty configuration.
             root = new JsonObject();
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            throw new StorageException(StorageErrorCode.IoError,
+                "无法读取内置 WebDAV 服务的 config.json，已保留原文件。请检查文件内容和访问权限后重试。",
+                innerException: ex);
         }
 
         var scheme = root["scheme"] as JsonObject ?? new JsonObject();
