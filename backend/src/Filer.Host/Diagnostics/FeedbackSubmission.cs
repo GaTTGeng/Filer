@@ -200,11 +200,14 @@ internal static class FeedbackSubmission
         var safe = Regex.Replace(value, @"[^\r\n]+", reported =>
         {
             var original = reported.Value;
+            // A short continuation line can be smaller than the usual marker.
+            // Keep both the validated character count and the UTF-8 byte budget.
+            var marker = original.Length < Hidden.Length ? "*" : Hidden;
             var normalized = original.Normalize(NormalizationForm.FormKC);
             if (keyBlock || PemStart.IsMatch(normalized))
             {
                 keyBlock = !PemEnd.IsMatch(normalized);
-                return Hidden;
+                return marker;
             }
 
             var indent = normalized.Length - normalized.TrimStart(' ', '\t').Length;
@@ -216,7 +219,7 @@ internal static class FeedbackSubmission
                 if (indent > parentIndent)
                 {
                     skipValue = false;
-                    return Hidden;
+                    return marker;
                 }
 
                 credentialIndent = null;
@@ -229,7 +232,7 @@ internal static class FeedbackSubmission
                 skipValue = trimmed.EndsWith(':') || trimmed.EndsWith('=') ||
                     trimmed.EndsWith("Bearer", StringComparison.OrdinalIgnoreCase) ||
                     trimmed.EndsWith("Basic", StringComparison.OrdinalIgnoreCase);
-                return Hidden;
+                return marker;
             }
 
             if (skipValue)
@@ -237,7 +240,7 @@ internal static class FeedbackSubmission
                 if (string.IsNullOrWhiteSpace(normalized)) return original;
                 skipValue = false;
                 credentialIndent = indent;
-                return Hidden;
+                return marker;
             }
 
             if (!PrivateInfo.IsMatch(normalized)) return original;

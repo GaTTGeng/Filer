@@ -24,6 +24,9 @@ const COOKIE_NAME = '__Secure-FilerInbox';
 const SESSION_LIFETIME_SEC = 8 * 3600;
 const INBOX_PREFIX = '/filer/inbox/api/';
 const MAX_ADMIN_BODY = 4096;
+const MAX_NOTES_LENGTH = 2000;
+// Each UTF-16 code unit can occupy six bytes in escaped JSON, plus the status and envelope.
+const MAX_STATUS_BODY = MAX_NOTES_LENGTH * 6 + 256;
 const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
 
 function jsonResponse(status, data = {}, extraHeaders = {}) {
@@ -281,7 +284,7 @@ async function handleInbox(request, env, url) {
     const statusMatch = /^recent\/([a-f0-9-]{36})\/status$/.exec(path);
     if (statusMatch && UUID_RE.test(statusMatch[1])) {
       if (!human) return jsonResponse(401);
-      const bodyRead = await readBoundedBytes(request, MAX_ADMIN_BODY);
+      const bodyRead = await readBoundedBytes(request, MAX_STATUS_BODY);
       if (bodyRead.error) return jsonResponse(bodyRead.error);
       let input;
       try {
@@ -303,7 +306,7 @@ async function handleInbox(request, env, url) {
       let nextNotes = null;
       const aesKey = await importAesKey(env.FEEDBACK_ENC_KEY);
       if ('notes' in input) {
-        if (typeof input.notes !== 'string' || input.notes.length > 2000 || input.notes.includes('\0')) {
+        if (typeof input.notes !== 'string' || input.notes.length > MAX_NOTES_LENGTH || input.notes.includes('\0')) {
           return jsonResponse(400);
         }
         const trimmed = input.notes.trim();
