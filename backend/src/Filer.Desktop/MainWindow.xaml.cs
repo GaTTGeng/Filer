@@ -39,7 +39,9 @@ public partial class MainWindow : Window
     private FrontendTarget? _frontendTarget;
     private bool _restoreMaximizedOnInit;
     private bool _isDarkMode;
+    private bool _isGlassMode;
     private bool _nativeBorderColorApplied;
+    private bool _nativeBackdropApplied;
     private readonly bool _backgroundUpdateTrial;
     private readonly DispatcherTimer? _trialDeadline;
     private bool _preparingUpdateOnExit;
@@ -131,7 +133,7 @@ public partial class MainWindow : Window
                 snapshot.WarningMessage ?? "-");
         }
 
-        ApplyWindowThemeBrushes(snapshot.Ui.DarkMode);
+        ApplyWindowThemeBrushes(snapshot.Ui.DarkMode, snapshot.Ui.AppearanceTheme);
 
         // A hidden trial must not schedule maximization after App places it off-screen.
         if (_backgroundUpdateTrial || !snapshot.Ui.RememberWindowBounds ||
@@ -157,15 +159,22 @@ public partial class MainWindow : Window
         _restoreMaximizedOnInit = bounds.IsMaximized;
     }
 
-    private void ApplyWindowThemeBrushes(bool darkMode)
+    private void ApplyWindowThemeBrushes(bool darkMode, string? appearanceTheme = null)
     {
-        _isDarkMode = darkMode;
-        Background = darkMode
-            ? new SolidColorBrush(Color.FromRgb(0x14, 0x15, 0x17))
-            : new SolidColorBrush(Color.FromRgb(0xF8, 0xF9, 0xFA));
+        _isGlassMode = string.Equals(appearanceTheme, "glass", StringComparison.OrdinalIgnoreCase);
+        _isDarkMode = !_isGlassMode && darkMode;
+        UpdateWindowChromeFrame();
+    }
 
-        ApplyNativeFrameAppearance();
-        UpdateRootFrameBorderBrush();
+    private void UpdateWindowBackgroundBrush()
+    {
+        Background = _isGlassMode
+            ? (_nativeBackdropApplied
+                ? Brushes.Transparent
+                : new SolidColorBrush(Color.FromRgb(0xDC, 0xE6, 0xF5)))
+            : _isDarkMode
+                ? new SolidColorBrush(Color.FromRgb(0x14, 0x15, 0x17))
+                : new SolidColorBrush(Color.FromRgb(0xF8, 0xF9, 0xFA));
     }
 
     private void ApplyNativeFrameAppearance()
@@ -173,12 +182,22 @@ public partial class MainWindow : Window
         var result = Win32WindowInterop.ApplyWindowFrameAppearance(
             this,
             _isDarkMode,
-            WindowState == WindowState.Maximized);
+            WindowState == WindowState.Maximized,
+            _isGlassMode);
         _nativeBorderColorApplied = result.NativeBorderColorApplied;
+        _nativeBackdropApplied = result.NativeBackdropApplied;
     }
 
     private void UpdateRootFrameBorderBrush()
     {
+        if (_isGlassMode)
+        {
+            RootFrameBorder.BorderBrush = _nativeBorderColorApplied
+                ? Brushes.Transparent
+                : new SolidColorBrush(Color.FromArgb(0x28, 0x0F, 0x17, 0x2A));
+            return;
+        }
+
         if (_nativeBorderColorApplied)
         {
             // Windows 11 DWM renders the outer crisp 1px rounded border via DWMWA_BORDER_COLOR;
@@ -203,9 +222,12 @@ public partial class MainWindow : Window
         RootFrameBorder.CornerRadius = new CornerRadius(metrics.CornerRadius);
         MainWindowChrome.ResizeBorderThickness = new Thickness(metrics.ResizeBorderThickness);
         MainWindowChrome.CornerRadius = new CornerRadius(metrics.CornerRadius);
-        MainWindowChrome.GlassFrameThickness = new Thickness(metrics.GlassFrameThickness);
+        MainWindowChrome.GlassFrameThickness = _isGlassMode
+            ? new Thickness(-1)
+            : new Thickness(metrics.GlassFrameThickness);
 
         ApplyNativeFrameAppearance();
+        UpdateWindowBackgroundBrush();
         UpdateRootFrameBorderBrush();
     }
 
@@ -221,7 +243,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        _ = Dispatcher.BeginInvoke(() => ApplyWindowThemeBrushes(preferences.DarkMode));
+        _ = Dispatcher.BeginInvoke(() => ApplyWindowThemeBrushes(preferences.DarkMode, preferences.AppearanceTheme));
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)

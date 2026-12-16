@@ -16,10 +16,22 @@ internal static class Win32WindowInterop
     private const int DwmwaUseImmersiveDarkMode = 20;
     private const int DwmwaWindowCornerPreference = 33;
     private const int DwmwaBorderColor = 34;
+    private const int DwmwaSystemBackdropType = 38;
 
     private const int DwmwcpDoNotRound = 1;
     private const int DwmwcpRound = 2;
     private const uint DwmwaColorNone = 0xFFFFFFFEu;
+    private const uint DwmwaColorDefault = 0xFFFFFFFFu;
+
+    private const int DwmsbtNone = 1;
+    private const int DwmsbtTransientWindow = 3; // Desktop Acrylic (blurs actual Windows desktop & windows behind)
+
+    private const int WcaAccentPolicy = 19;
+    private const int AccentDisabled = 0;
+    private const int AccentEnableBlurBehind = 3;
+    private const int AccentEnableAcrylicBlurBehind = 4;
+    private const int AccentFlagGradient = 2;
+    private const uint LegacyGlassAcrylicTintColor = 0x26FFFFFFu; // AABBGGRR (~15% translucent white)
 
     // COLORREF format: 0x00BBGGRR
     private const uint LightModeBorderColorRef = 0x00D4CBC5u; // #C5CBD4
@@ -27,22 +39,24 @@ internal static class Win32WindowInterop
 
     public readonly record struct NativeFrameAppearanceResult(
         bool NativeRoundedCornersApplied,
-        bool NativeBorderColorApplied);
+        bool NativeBorderColorApplied,
+        bool NativeBackdropApplied = false);
 
     public static NativeFrameAppearanceResult ApplyWindowFrameAppearance(
         Window window,
         bool darkMode,
-        bool isMaximized)
+        bool isMaximized,
+        bool isGlassMode = false)
     {
         var hwnd = new WindowInteropHelper(window).Handle;
         if (hwnd == IntPtr.Zero)
         {
-            return new NativeFrameAppearanceResult(false, false);
+            return new NativeFrameAppearanceResult(false, false, false);
         }
 
         try
         {
-            var useDarkMode = darkMode ? 1 : 0;
+            var useDarkMode = !isGlassMode && darkMode ? 1 : 0;
             _ = DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref useDarkMode, sizeof(int));
 
             var cornerPreference = isMaximized ? DwmwcpDoNotRound : DwmwcpRound;
@@ -51,19 +65,102 @@ internal static class Win32WindowInterop
 
             var borderColor = isMaximized
                 ? DwmwaColorNone
-                : (darkMode ? DarkModeBorderColorRef : LightModeBorderColorRef);
+                : isGlassMode
+                    ? DwmwaColorDefault
+                    : (darkMode ? DarkModeBorderColorRef : LightModeBorderColorRef);
             var borderApplied =
                 DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref borderColor, sizeof(uint)) == 0;
 
-            return new NativeFrameAppearanceResult(cornersApplied, borderApplied);
+            var backdropApplied = ApplyWindowBackdrop(hwnd, isGlassMode, isMaximized);
+
+            if (HwndSource.FromHwnd(hwnd)?.CompositionTarget is { } compositionTarget)
+            {
+                compositionTarget.BackgroundColor = isGlassMode && backdropApplied
+                    ? Colors.Transparent
+                    : (!isGlassMode && darkMode
+                        ? Color.FromRgb(0x14, 0x15, 0x17)
+                        : Color.FromRgb(0xF8, 0xF9, 0xFA));
+            }
+
+            return new NativeFrameAppearanceResult(cornersApplied, borderApplied, backdropApplied);
         }
         catch (DllNotFoundException)
         {
-            return new NativeFrameAppearanceResult(false, false);
+            return new NativeFrameAppearanceResult(false, false, false);
         }
         catch (EntryPointNotFoundException)
         {
-            return new NativeFrameAppearanceResult(false, false);
+            return new NativeFrameAppearanceResult(false, false, false);
+        }
+    }
+
+    private static bool ApplyWindowBackdrop(IntPtr hwnd, bool isGlassMode, bool isMaximized)
+    {
+        if (isGlassMode)
+        {
+            var fullGlass = new DwmMargins { LeftWidth = -1, RightWidth = -1, TopHeight = -1, BottomHeight = -1 };
+            _ = DwmExtendFrameIntoClientArea(hwnd, ref fullGlass);
+
+            var acrylicBackdrop = DwmsbtTransientWindow;
+            if (DwmSetWindowAttribute(hwnd, DwmwaSystemBackdropType, ref acrylicBackdrop, sizeof(int)) == 0)
+            {
+                return true;
+            }
+
+            if (TryApplyLegacyAccent(hwnd, AccentEnableAcrylicBlurBehind, AccentFlagGradient, LegacyGlassAcrylicTintColor))
+            {
+                return true;
+            }
+
+            return TryApplyLegacyAccent(hwnd, AccentEnableBlurBehind, 0, 0);
+        }
+
+        var noBackdrop = DwmsbtNone;
+        if (DwmSetWindowAttribute(hwnd, DwmwaSystemBackdropType, ref noBackdrop, sizeof(int)) != 0)
+        {
+            _ = TryApplyLegacyAccent(hwnd, AccentDisabled, 0, 0);
+        }
+
+        var edge = isMaximized ? 0 : 1;
+        var frameMargins = new DwmMargins { LeftWidth = edge, RightWidth = edge, TopHeight = edge, BottomHeight = edge };
+        _ = DwmExtendFrameIntoClientArea(hwnd, ref frameMargins);
+        return false;
+    }
+
+    private static bool TryApplyLegacyAccent(IntPtr hwnd, int accentState, int accentFlags, uint gradientColor)
+    {
+        var policy = new AccentPolicy
+        {
+            AccentState = accentState,
+            AccentFlags = accentFlags,
+            GradientColor = gradientColor,
+            AnimationId = 0,
+        };
+
+        var size = Marshal.SizeOf<AccentPolicy>();
+        var buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.StructureToPtr(policy, buffer, fDeleteOld: false);
+            var data = new WindowCompositionAttributeData
+            {
+                Attribute = WcaAccentPolicy,
+                Data = buffer,
+                SizeOfData = size,
+            };
+            return SetWindowCompositionAttribute(hwnd, ref data) != 0;
+        }
+        catch (DllNotFoundException)
+        {
+            return false;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return false;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
         }
     }
 
@@ -144,6 +241,12 @@ internal static class Win32WindowInterop
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref uint pvAttribute, int cbAttribute);
 
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref DwmMargins pMarInset);
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
+
     [DllImport("user32.dll")]
     private static extern bool ReleaseCapture();
 
@@ -155,6 +258,32 @@ internal static class Win32WindowInterop
 
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfo lpmi);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DwmMargins
+    {
+        public int LeftWidth;
+        public int RightWidth;
+        public int TopHeight;
+        public int BottomHeight;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AccentPolicy
+    {
+        public int AccentState;
+        public int AccentFlags;
+        public uint GradientColor;
+        public int AnimationId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowCompositionAttributeData
+    {
+        public int Attribute;
+        public IntPtr Data;
+        public int SizeOfData;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PointStruct

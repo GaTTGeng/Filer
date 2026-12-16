@@ -57,6 +57,15 @@
     linear-gradient(145deg, #c9dff5 0%, #dce6f5 48%, #c7ddef 100%) !important;
 }
 
+/* On the real Windows WebView2 desktop host, expose the native DWM Acrylic window backdrop
+   directly instead of painting the browser-preview ambient gradient wallpaper. */
+html.glass.desktop-host,
+html.glass.desktop-host body,
+html.glass.desktop-host #root,
+html.glass.desktop-host .glass-canvas {
+  background: transparent !important;
+}
+
 .glass .glass-modal-card {
   background: linear-gradient(
     135deg,
