@@ -233,12 +233,14 @@ public sealed partial class AppUpdateService
                 .OrderBy(x => x.probe.Release!.PublishedAtUtc).ThenBy(x => x.probe.Release!.ReleaseId).FirstOrDefault();
 
         var release = selected.probe.Release;
-        var skipped = preview && !includeSkipped && release is not null && preferences.SkippedVersion == release.Version;
-        var newer = release is not null && release.Version != current.ToString() &&
-                    (!preview || !current.IsPrerelease || preferences.PreviewPublishedAtUtc is null ||
-                     release.PublishedAtUtc > preferences.PreviewPublishedAtUtc ||
-                     (release.PublishedAtUtc == preferences.PreviewPublishedAtUtc &&
-                      release.ReleaseId >= preferences.PreviewReleaseId));
+        var installedVersion = current.ToString();
+        // One feed may still describe the running preview while another offers an update.
+        // Record only trusted candidates for the running version, not what we may install.
+        var runningPreview = preview && current.IsPrerelease
+            ? candidates.Where(x => x.probe.Release!.Version == installedVersion)
+                .Select(x => x.probe.Release!)
+                .OrderByDescending(r => r.PublishedAtUtc).ThenByDescending(r => r.ReleaseId).FirstOrDefault()
+            : null;
         string? error = null;
         if (release is null)
         {
@@ -256,13 +258,22 @@ public sealed partial class AppUpdateService
         lock (_stateGate)
         {
             RequireCurrentChannel(channel);
+            // Another check may have observed the installed preview while our probes were in flight.
+            var latest = preferences;
             if (error is null)
             {
-                RecordLastChecked(now);
+                latest = RecordLastChecked(now, runningPreview) ?? preferences;
             }
+
+            var skipped = preview && !includeSkipped && release is not null && latest.SkippedVersion == release.Version;
+            var newer = release is not null && release.Version != installedVersion &&
+                        (!preview || !current.IsPrerelease || latest.PreviewPublishedAtUtc is null ||
+                         release.PublishedAtUtc > latest.PreviewPublishedAtUtc ||
+                         (release.PublishedAtUtc == latest.PreviewPublishedAtUtc &&
+                          release.ReleaseId >= latest.PreviewReleaseId));
             return StoreCheckResult(channel, new UpdateCheckResult
             {
-                CurrentVersion = current.ToString(),
+                CurrentVersion = installedVersion,
                 InstallKind = installation.InstallKind,
                 InstallScope = installation.InstallScope,
                 UpdateAvailable = newer && !skipped,
