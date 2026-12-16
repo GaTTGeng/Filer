@@ -36,6 +36,7 @@ public partial class MainWindow : Window
     private readonly StreamContentRegistry _streamRegistry;
     private readonly LoopbackBridgeServer _loopbackServer;
 
+    private readonly WebViewRecoveryState _webViewRecovery = new();
     private FrontendTarget? _frontendTarget;
     private bool _restoreMaximizedOnInit;
     private bool _isDarkMode;
@@ -406,6 +407,7 @@ public partial class MainWindow : Window
             await core.AddScriptToExecuteOnDocumentCreatedAsync(
                 $"window.__FILER_HOST__ = Object.freeze({bootstrapPayload});");
 
+            if (_webViewRecovery.BrowserExited) return;
             LogStartupStage(stage);
             stage = "frontend_assets";
             if (_frontendTarget.UseVirtualHostMapping)
@@ -444,6 +446,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            if (_webViewRecovery.BrowserExited) return;
             LogStartupStage(stage, "StartupFailed");
             _logger.LogCritical(ex, "Failed to initialize Filer desktop host / WebView2.");
             _logHost.Flush();
@@ -489,7 +492,7 @@ public partial class MainWindow : Window
             var responseJson = await _dispatcher.DispatchJsonAsync(rawMessage);
             await Dispatcher.InvokeAsync(() =>
             {
-                WebView.CoreWebView2?.PostWebMessageAsJson(responseJson);
+                if (!_webViewRecovery.BrowserExited) WebView.CoreWebView2?.PostWebMessageAsJson(responseJson);
             });
         }
         catch (Exception ex)
@@ -512,7 +515,7 @@ public partial class MainWindow : Window
         {
             try
             {
-                WebView.CoreWebView2?.PostWebMessageAsJson(eventJson);
+                if (!_webViewRecovery.BrowserExited) WebView.CoreWebView2?.PostWebMessageAsJson(eventJson);
             }
             catch
             {
@@ -534,24 +537,21 @@ public partial class MainWindow : Window
             e.ProcessDescription ?? "-");
         _logHost.Flush();
 
-        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited ||
-            e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+        var page = _webViewRecovery.OnProcessFailed(e.ProcessFailedKind.ToString(), e.Reason.ToString());
+        if (page is null) return;
+        try
         {
-            try
-            {
-                RenderStartupError(
-                    "界面渲染进程意外中断",
-                    $"WebView2 渲染进程已异常退出（原因：{e.Reason}）。可以尝试重新加载界面，也可以打开反馈。");
-            }
-            catch (Exception renderEx)
-            {
-                _logger.LogError(renderEx, "Failed to render WebView2 recovery page after RenderProcessExited.");
-            }
+            RenderStartupError(page.Title, page.Detail, page.AllowRetry);
+        }
+        catch (Exception renderEx)
+        {
+            _logger.LogError(renderEx, "Failed to display the native WebView2 recovery page.");
         }
     }
 
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
+        if (_webViewRecovery.BrowserExited) return;
         if (e.IsSuccess)
         {
             if (_frontendTarget is not null &&
@@ -591,14 +591,14 @@ public partial class MainWindow : Window
             return;
         }
 
-        var core = WebView.CoreWebView2;
+        var core = allowRetry ? WebView.CoreWebView2 : null;
         var retryUri = _frontendTarget?.EntryUri;
         WebView.Visibility = Visibility.Collapsed;
         RecoveryHost.Content = new NativeRecoveryView(
             owner: this,
             title,
             detail,
-            retry: allowRetry && core is not null && retryUri is not null
+            retry: core is not null && retryUri is not null
                 ? () => core.Navigate(retryUri.AbsoluteUri)
                 : null,
             submitFeedback: _dispatcher.DispatchJsonAsync);
@@ -617,7 +617,7 @@ public partial class MainWindow : Window
         StateChanged -= OnWindowStateChanged;
         _appConfigStore.UiPreferencesUpdated -= OnUiPreferencesUpdated;
         _dispatcher.EventPublished -= OnBridgeEventPublished;
-        if (WebView.CoreWebView2 is not null)
+        if (!_webViewRecovery.BrowserExited && WebView.CoreWebView2 is not null)
         {
             WebView.CoreWebView2.WebMessageReceived -= OnWebMessageReceivedAsync;
             WebView.CoreWebView2.NavigationCompleted -= OnNavigationCompleted;
