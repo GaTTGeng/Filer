@@ -54,15 +54,26 @@ public sealed partial class CloudVolumeManager
         return new GoogleDriveBinding(id, root, subject, string.IsNullOrWhiteSpace(handleId) ? null : handleId);
     }
 
-    private async Task SyncGoogleDriveBrokerIfNeededAsync(string volumeId, CancellationToken cancellationToken)
+    private async Task<GoogleDriveBrokerState> GetGoogleDriveBrokerStateAsync(string volumeId, CancellationToken cancellationToken)
     {
         var mount = FindGoogleDrive(volumeId);
-        if (mount?.HandleId is null || _gatewayService is null) return;
+        if (mount?.HandleId is null || _gatewayService is null) return GoogleDriveBrokerState.Ready;
         var google = GoogleClient;
-        if (google is null) return;
+        if (google is null) return GoogleDriveBrokerState.Retry;
         var broker = EnsureGoogleTokenBroker(google.RelayOrigin);
-        await _gatewayService.SyncGoogleDriveBrokerUrlAsync(mount, broker.RenewUrl, cancellationToken)
+        return await _gatewayService.SyncGoogleDriveBrokerUrlAsync(mount, broker.RenewUrl, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    private async Task EnsureGoogleDriveBrokerReadyAsync(string volumeId, CancellationToken cancellationToken)
+    {
+        switch (await GetGoogleDriveBrokerStateAsync(volumeId, cancellationToken).ConfigureAwait(false))
+        {
+            case GoogleDriveBrokerState.NeedsSignIn:
+                throw new StorageException(StorageErrorCode.PermissionDenied, "Google Drive 授权已失效，请重新登录。");
+            case GoogleDriveBrokerState.Retry:
+                throw new StorageException(StorageErrorCode.IoError, "本机网关未能为 Google Drive 刷新令牌，请重试。");
+        }
     }
 
     private void DeleteGoogleDriveCredentials(long storageId, string root)
@@ -84,9 +95,14 @@ public sealed partial class CloudVolumeManager
         if (mount is null) return null;
         try
         {
-            await SyncGoogleDriveBrokerIfNeededAsync(volumeId, cancellationToken).ConfigureAwait(false);
-            var status = await _gatewayService!.GoogleDriveOperationAsync(mount, probe, null, mount.HandleId, null, cancellationToken)
-                .ConfigureAwait(false);
+            var brokerState = await GetGoogleDriveBrokerStateAsync(volumeId, cancellationToken).ConfigureAwait(false);
+            var status = brokerState switch
+            {
+                GoogleDriveBrokerState.NeedsSignIn => "NeedsSignIn",
+                GoogleDriveBrokerState.Retry => "Retry",
+                _ => await _gatewayService!.GoogleDriveOperationAsync(mount, probe, null, mount.HandleId, null, cancellationToken)
+                    .ConfigureAwait(false),
+            };
             if (status == "NeedsSignIn" || (probe && status == "Retry"))
                 OperationLog.Write(_logger, "connection", "cloud.googleDriveStatus", "connection", "failure",
                     "google", status == "NeedsSignIn" ? "auth" : "provider");

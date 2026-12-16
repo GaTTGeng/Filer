@@ -109,6 +109,49 @@ public sealed class GoogleDriveRecoveryTests
         }
     }
 
+    [Theory]
+    [InlineData(false, "connection refused", null, "Ready", 1)]
+    [InlineData(true, "connection refused", null, "Ready", 1)]
+    [InlineData(true, "work", null, "Ready", 0)]
+    [InlineData(false, "work", "rejected", "Retry", 1)]
+    [InlineData(false, "work", "ignored", "Retry", 1)]
+    [InlineData(false, "work", "init-network-failure", "Retry", 1)]
+    [InlineData(false, "work", "init-failure", "NeedsSignIn", 1)]
+    [InlineData(true, "invalid_grant", null, "NeedsSignIn", 0)]
+    public async Task RestartSync_RequiresCurrentAddressAndInitializedDriver(
+        bool currentAddress, string status, string? scenario, string expected, int writes)
+    {
+        var gateway = new Gateway { Scenario = scenario };
+        gateway.Storage["status"] = status;
+        if (currentAddress)
+        {
+            var settings = gateway.Settings;
+            settings["api_url_address"] = RenewUrl;
+            gateway.Storage["addition"] = settings.ToJsonString();
+        }
+        using var client = gateway.Client();
+        var state = await CloudWebDavGatewayService.SyncGoogleDriveBrokerUrlAsync(
+            client, "admin-fixture", Mount, RenewUrl, CancellationToken.None);
+        Assert.Equal(expected, state.ToString());
+        Assert.Equal(writes, gateway.Writes);
+        Assert.Equal("filer-gd:oldhandle", gateway.Settings["refresh_token"]!.GetValue<string>());
+        if (state == GoogleDriveBrokerState.Ready)
+            Assert.Equal(RenewUrl, gateway.Settings["api_url_address"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task RestartSync_DoesNotChangeAnotherCredential()
+    {
+        var gateway = new Gateway();
+        var settings = gateway.Settings;
+        settings["refresh_token"] = "filer-gd:another";
+        gateway.Storage["addition"] = settings.ToJsonString();
+        using var client = gateway.Client();
+        Assert.Equal(GoogleDriveBrokerState.Retry, await CloudWebDavGatewayService.SyncGoogleDriveBrokerUrlAsync(
+            client, "admin-fixture", Mount, RenewUrl, CancellationToken.None));
+        Assert.Equal(0, gateway.Writes);
+    }
+
     private sealed class Gateway : HttpMessageHandler
     {
         public string? Scenario { get; init; }
@@ -160,8 +203,15 @@ public sealed class GoogleDriveRecoveryTests
                 Storage["remark"] = "edited-elsewhere";
                 return Response(500, "conflict", null);
             }
+            if (Scenario == "rejected") return Response(500, "update rejected", null);
+            if (Scenario == "ignored") return Response(200, "", null);
             Storage = incoming;
-            Storage["status"] = Scenario == "init-failure" && Writes == 1 ? "failed to refresh token: invalid_grant" : "work";
+            Storage["status"] = Scenario switch
+            {
+                "init-failure" when Writes == 1 => "failed to refresh token: invalid_grant",
+                "init-network-failure" => "connection refused",
+                _ => "work",
+            };
             if (Scenario == "read-failure" && Writes == 1) throw new HttpRequestException("lost after write");
             return Response(200, "", null);
         }
