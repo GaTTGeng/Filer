@@ -113,14 +113,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       <aside
         data-testid="inspector-panel"
         data-layout-mode={overlay ? 'overlay' : 'docked'}
-        className={`w-[292px] max-w-[calc(100%-16px)] shrink-0 h-full bg-[#FAFAFB] dark:bg-[#1A1B1F] border-l border-neutral-200/90 dark:border-white/[0.08] flex flex-col overflow-hidden select-none ${
+        className={`w-[292px] max-w-[calc(100%-16px)] shrink-0 h-full bg-[#FAFAFB] dark:bg-[#1A1B1F] glass:bg-white/[0.14] glass:backdrop-blur-2xl glass:backdrop-saturate-200 border-l border-neutral-200/90 dark:border-white/[0.08] glass:border-slate-900/[0.09] flex flex-col overflow-hidden select-none ${
           overlay
             ? 'absolute inset-y-0 right-0 z-30 shadow-[-12px_0_32px_rgba(0,0,0,0.14)] dark:shadow-[-12px_0_32px_rgba(0,0,0,0.45)]'
             : ''
         }`}
       >
       {/* Header */}
-      <div className="h-[42px] px-4 border-b border-neutral-200/80 dark:border-white/[0.07] flex items-center justify-between">
+      <div className="h-[42px] px-4 border-b border-neutral-200/80 dark:border-white/[0.07] glass:border-slate-900/[0.08] flex items-center justify-between">
         <span className="text-[12.5px] font-semibold text-neutral-800 dark:text-neutral-100">
           {singleNode
             ? '项目简介'
@@ -152,7 +152,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         ) : singleNode ? (
           <>
             {/* Preview & Title */}
-            <div className="flex flex-col items-center text-center pb-4 border-b border-neutral-200/80 dark:border-white/[0.07]">
+            <div className="flex flex-col items-center text-center pb-4 border-b border-neutral-200/80 dark:border-white/[0.07] glass:border-slate-900/[0.08]">
               <InlinePreview node={singleNode} volume={nodeVolume} />
 
               <h3 className="mt-1 text-[13.5px] font-semibold text-neutral-900 dark:text-white break-all">
@@ -168,7 +168,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => onQuickLook(singleNode)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium bg-white dark:bg-white/[0.07] border border-neutral-200 dark:border-white/[0.12] text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-white/[0.12] transition-colors cursor-pointer"
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium bg-white dark:bg-white/[0.07] glass-surface-control border border-neutral-200 dark:border-white/[0.12] text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-white/[0.12] transition-colors cursor-pointer"
                   >
                     <Eye className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
                     <span>快速预览</span>
@@ -180,7 +180,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium border transition-colors cursor-pointer ${
                     singleNode.starred
                       ? 'bg-amber-500/12 border-amber-500/30 text-amber-700 dark:text-amber-300'
-                      : 'bg-white dark:bg-white/[0.07] border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.12]'
+                      : 'bg-white dark:bg-white/[0.07] glass-surface-control border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.12]'
                   }`}
                 >
                   <Star
@@ -349,7 +349,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   )}
 
                   {/* Interactive POSIX Permission Matrix */}
-                  <div className="rounded-lg bg-white dark:bg-[#131417] border border-neutral-200/85 dark:border-white/[0.08] p-2.5">
+                  <div className="rounded-lg bg-white dark:bg-[#131417] glass-surface-control border border-neutral-200/85 dark:border-white/[0.08] p-2.5">
                     <div className="flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400 mb-2">
                       <span className="flex items-center gap-1">
                         <ShieldCheck className="w-3 h-3 text-[#007AFF] dark:text-[#409CFF]" />
@@ -470,8 +470,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         ) : currentVolume ? (
           /* Volume Overview when nothing selected */
           <div className="space-y-4">
-            <div className="flex items-center gap-3 pb-4 border-b border-neutral-200/80 dark:border-white/[0.07]">
-              <div className="w-11 h-11 rounded-xl bg-white dark:bg-white/[0.07] border border-neutral-200/90 dark:border-white/[0.1] flex items-center justify-center text-[#007AFF] dark:text-[#409CFF]">
+            <div className="flex items-center gap-3 pb-4 border-b border-neutral-200/80 dark:border-white/[0.07] glass:border-slate-900/[0.08]">
+              <div className="w-11 h-11 rounded-xl bg-white dark:bg-white/[0.07] glass-surface-control border border-neutral-200/90 dark:border-white/[0.1] flex items-center justify-center text-[#007AFF] dark:text-[#409CFF]">
                 {currentVolume.category === 'nfs' ? (
                   <Server className="w-5 h-5" />
                 ) : currentVolume.category === 'cloud' ? (

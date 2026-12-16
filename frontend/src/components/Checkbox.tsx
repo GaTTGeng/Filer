@@ -48,7 +48,7 @@ export const Checkbox: React.FC<CheckboxProps> = ({
           'peer-active:scale-[0.92] peer-disabled:opacity-45 peer-disabled:scale-100',
           active
             ? 'bg-gradient-to-b from-[#1A88FF] to-[#007AFF] dark:from-[#1A8CFF] dark:to-[#0A84FF] border-[#006FE6] dark:border-[#2E96FF]/85 text-white shadow-[0_1px_2px_rgba(0,122,255,0.28),inset_0_0.5px_0_rgba(255,255,255,0.3)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.35),inset_0_0.5px_0_rgba(255,255,255,0.24)] peer-hover:brightness-[1.05]'
-            : 'bg-white/95 dark:bg-white/[0.06] border-black/[0.22] dark:border-white/[0.24] shadow-[inset_0_1px_1px_rgba(0,0,0,0.04)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] peer-hover:border-black/[0.38] dark:peer-hover:border-white/[0.42] peer-hover:bg-neutral-50 dark:peer-hover:bg-white/[0.11]',
+            : 'bg-white/95 dark:bg-white/[0.06] glass:bg-white/22 border-black/[0.22] dark:border-white/[0.24] glass:border-slate-900/[0.18] shadow-[inset_0_1px_1px_rgba(0,0,0,0.04)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] glass:shadow-[inset_1px_1px_2px_rgba(255,255,255,0.26)] peer-hover:border-black/[0.38] dark:peer-hover:border-white/[0.42] glass:peer-hover:border-slate-900/[0.30] peer-hover:bg-neutral-50 dark:peer-hover:bg-white/[0.11] glass:peer-hover:bg-white/34',
         ].join(' ')}
       >
         {indeterminate ? (

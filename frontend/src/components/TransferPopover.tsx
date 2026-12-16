@@ -63,9 +63,9 @@ export const TransferPopover: React.FC<TransferPopoverProps> = ({
     <div
       ref={panelRef}
       id="transfer-queue"
-      className="absolute top-1 right-2 z-40 flex flex-col w-[372px] max-w-[calc(100%-1rem)] max-h-[calc(100%-0.5rem)] rounded-[12px] bg-white/96 dark:bg-[#23252A]/96 backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-2xl overflow-hidden select-none"
+      className="absolute top-1 right-2 z-40 flex flex-col w-[372px] max-w-[calc(100%-1rem)] max-h-[calc(100%-0.5rem)] rounded-[12px] bg-white/96 dark:bg-[#23252A]/96 glass-popover backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-2xl overflow-hidden select-none"
     >
-      <div className="shrink-0 px-3.5 py-2.5 border-b border-neutral-200/80 dark:border-white/[0.08] flex items-center justify-between">
+      <div className="shrink-0 px-3.5 py-2.5 border-b border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09] flex items-center justify-between">
         <span className="text-[12.5px] font-semibold text-neutral-900 dark:text-white">
           跨存储传输队列
         </span>
@@ -92,7 +92,7 @@ export const TransferPopover: React.FC<TransferPopoverProps> = ({
         </div>
       </div>
 
-      <div className="max-h-[340px] overflow-y-auto divide-y divide-neutral-200/70 dark:divide-white/[0.07]">
+      <div className="max-h-[340px] overflow-y-auto divide-y divide-neutral-200/70 dark:divide-white/[0.07] glass:divide-slate-900/[0.08]">
         {tasks.length === 0 ? (
           <div className="p-6 text-center text-[12px] text-neutral-500 dark:text-neutral-400">
             暂无正在进行的传输任务。在本地磁盘与 NFS 共享盘之间拖拽或复制粘贴文件即可触发流式传输。

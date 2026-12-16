@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import {
+  AppearanceTheme,
   BreadcrumbItem,
   ClipboardState,
   CloudMountRequest,
@@ -23,6 +24,7 @@ import {
   StorageVolume,
   SystemFolder,
   TransferTask,
+  UiDensity,
   UpdateCheckResult,
   UpdateDownloadProgressEvent,
   ViewMode,
@@ -49,6 +51,7 @@ import { UpdateModal } from './components/UpdateModal';
 import { canRestartUpdate, formatUpdateVersionForDisplay, withVerifiedDownload } from './utils/updates';
 import { capturePageScreenshot } from './utils/pageScreenshot';
 import { FeedbackModal } from './components/FeedbackModal';
+import { SettingsModal } from './components/SettingsModal';
 import {
   BridgeRpcError,
   DirectoryChangedEvent,
@@ -359,7 +362,26 @@ export const App: React.FC = () => {
   const [isCompactInspectorViewport, setIsCompactInspectorViewport] = useState(
     () => typeof window !== 'undefined' && window.innerWidth < 1080
   );
-  const [darkMode, setDarkMode] = useState(false);
+  const [appearanceTheme, setAppearanceTheme] = useState<AppearanceTheme>(() => {
+    try {
+      const saved = window.localStorage.getItem('filer:appearance-theme');
+      if (saved === 'light' || saved === 'dark' || saved === 'glass') return saved;
+    } catch {
+      // Ignore storage access restrictions
+    }
+    return 'light';
+  });
+  const darkMode = appearanceTheme === 'dark';
+  const [uiDensity, setUiDensity] = useState<UiDensity>(() => {
+    try {
+      const saved = window.localStorage.getItem('filer:ui-density');
+      if (saved === 'comfortable' || saved === 'compact') return saved;
+    } catch {
+      // Ignore storage access restrictions
+    }
+    return 'comfortable';
+  });
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [restoreTabsOnStartup, setRestoreTabsOnStartup] = useState(true);
   const [rememberWindowBounds, setRememberWindowBounds] = useState(true);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
@@ -541,8 +563,22 @@ export const App: React.FC = () => {
   }, [toastMessage]);
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', darkMode);
-  }, [darkMode]);
+    document.documentElement.classList.toggle('dark', appearanceTheme === 'dark');
+    document.documentElement.classList.toggle('glass', appearanceTheme === 'glass');
+    try {
+      window.localStorage.setItem('filer:appearance-theme', appearanceTheme);
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }, [appearanceTheme]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('filer:ui-density', uiDensity);
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }, [uiDensity]);
 
   const resolvePersistedIndexes = useCallback(
     async (notifyPruned: boolean) => {
@@ -657,7 +693,7 @@ export const App: React.FC = () => {
           const ui = loadedConfig.ui;
           setViewMode(ui.viewMode);
           setSortConfig({ field: ui.sortField, direction: ui.sortDirection });
-          setDarkMode(ui.darkMode);
+          setAppearanceTheme((prev) => (ui.darkMode ? 'dark' : prev === 'glass' ? 'glass' : 'light'));
           setSidebarCollapsed(ui.sidebarCollapsed);
           setSidebarSections(ui.sidebarSections);
           setInspectorOpen(ui.inspectorOpen);
@@ -2628,7 +2664,10 @@ export const App: React.FC = () => {
   const creationTabRef = useRef<string | null>(null);
   creationTabRef.current = writableFolder ? activeTab.id : null;
 
-  const handleNewEntry = async (folder: boolean) => {
+  const handleNewEntry = async (
+    folder: boolean,
+    template?: { baseName: string; extension: string }
+  ) => {
     if (!writableFolder || creatingEntry || activeTab.location.type !== 'folder') return;
     const targetDir = activeTab.location.address;
     const isNfs = isNfsVolume(targetDir.volumeId);
@@ -2636,8 +2675,8 @@ export const App: React.FC = () => {
     const existingNames = new Set(
       files.filter((f) => f.parentId === folderKey && !f.trashed).map((f) => f.name)
     );
-    const baseName = folder ? '新建文件夹' : '新建文件';
-    const extension = folder ? '' : '.txt';
+    const baseName = folder ? '新建文件夹' : (template?.baseName ?? '新建文件');
+    const extension = folder ? '' : (template?.extension ?? '.txt');
     let candidate = baseName + extension;
     let counter = 2;
     while (existingNames.has(candidate)) {
@@ -2667,7 +2706,8 @@ export const App: React.FC = () => {
   };
 
   const handleNewFolder = () => void handleNewEntry(true);
-  const handleNewFile = () => void handleNewEntry(false);
+  const handleNewFile = (template?: { baseName: string; extension: string }) =>
+    void handleNewEntry(false, template);
 
   const handleStartRename = useCallback(
     (nodeId: string) => {
@@ -4309,7 +4349,7 @@ export const App: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Leave native selection, clipboard and player shortcuts to the preview.
       if (e.defaultPrevented || e.isComposing || quickLookNode || mountModalOpen ||
-        confirmDialog || conflictPrompt || updateModalOpen || feedbackModalOpen || contextMenu || transferPopoverOpen) return;
+        confirmDialog || conflictPrompt || updateModalOpen || feedbackModalOpen || settingsModalOpen || contextMenu || transferPopoverOpen) return;
 
       const target = e.target instanceof Element ? e.target : document.activeElement;
       const inInput = target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], video, audio');
@@ -4393,6 +4433,9 @@ export const App: React.FC = () => {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') {
         e.preventDefault();
         handleNewTab();
+      } else if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        e.preventDefault();
+        setSettingsModalOpen(true);
       }
     };
 
@@ -4409,6 +4452,7 @@ export const App: React.FC = () => {
     addressEditing,
     updateModalOpen,
     feedbackModalOpen,
+    settingsModalOpen,
     renamingId,
     mountModalOpen,
     confirmDialog,
@@ -4550,9 +4594,25 @@ export const App: React.FC = () => {
   const useSimulatedBrowserFrame = !isDesktopHost && !isMaximized;
   const useDesktopInnerFrame = isDesktopHost && !isMaximized;
 
+  const handleResetPreferences = useCallback(() => {
+    setAppearanceTheme('light');
+    setUiDensity('comfortable');
+    setViewMode('list');
+    setSortConfig({ field: 'name', direction: 'asc' });
+    setSidebarCollapsed(false);
+    setInspectorOpen(true);
+    setSidebarSections({ favorites: false, local: false, cloud: false, nfs: false });
+    showToast('已恢复默认界面偏好');
+  }, [showToast]);
+
+  const updateAvailableVersion =
+    updateCheckResult?.updateAvailable && !updateCheckResult.isSkipped
+      ? (updateCheckResult.release?.version ?? null)
+      : null;
+
   return (
     <div
-      className={`h-screen w-screen overflow-hidden transition-colors duration-200 ${
+      className={`h-screen w-screen overflow-hidden transition-colors duration-200 glass-canvas ${
         useSimulatedBrowserFrame
           ? 'p-3 sm:p-5 bg-[#DCE3EC] dark:bg-[#0D0F13]'
           : useDesktopInnerFrame
@@ -4563,11 +4623,11 @@ export const App: React.FC = () => {
       {/* Main Desktop Application Window */}
       <div
         inert={Boolean(quickLookNode)}
-        className={`w-full h-full flex overflow-hidden bg-white dark:bg-[#141517] text-neutral-900 dark:text-neutral-100 transition-all duration-200 ${
+        className={`w-full h-full flex overflow-hidden bg-white dark:bg-[#141517] glass:bg-transparent text-neutral-900 dark:text-neutral-100 transition-all duration-200 ${
           useSimulatedBrowserFrame
-            ? 'rounded-[14px] border border-black/[0.13] dark:border-white/[0.15] shadow-[0_22px_60px_-12px_rgba(15,23,42,0.26),0_4px_16px_-2px_rgba(15,23,42,0.10)] dark:shadow-[0_26px_70px_-12px_rgba(0,0,0,0.72),0_4px_18px_-2px_rgba(0,0,0,0.45)]'
+            ? 'rounded-[14px] border border-black/[0.13] dark:border-white/[0.15] glass:border-slate-900/[0.13] shadow-[0_22px_60px_-12px_rgba(15,23,42,0.26),0_4px_16px_-2px_rgba(15,23,42,0.10)] dark:shadow-[0_26px_70px_-12px_rgba(0,0,0,0.72),0_4px_18px_-2px_rgba(0,0,0,0.45)] glass:shadow-[0_24px_64px_-12px_rgba(15,23,42,0.18),inset_0_1px_0_rgba(255,255,255,0.58)]'
             : useDesktopInnerFrame
-              ? 'rounded-[6px] ring-1 ring-black/[0.06] dark:ring-white/[0.08]'
+              ? 'rounded-[6px] ring-1 ring-black/[0.06] dark:ring-white/[0.08] glass:ring-slate-900/[0.11]'
               : ''
         }`}
       >
@@ -4644,21 +4704,8 @@ export const App: React.FC = () => {
             searchScope={searchScope}
             sidebarCollapsed={sidebarCollapsed}
             inspectorOpen={inspectorOpen}
-            darkMode={darkMode}
-            restoreTabsOnStartup={restoreTabsOnStartup}
-            rememberWindowBounds={rememberWindowBounds}
-            showJunctions={showJunctions}
-            showHiddenFiles={showHiddenFiles}
-            autoCheckUpdates={autoCheckUpdates}
-            previewUpdatesEnabled={previewUpdatesEnabled}
-            pendingStableReturn={pendingStableReturn}
-            appVersion={appVersion}
-            checkingForUpdates={checkingForUpdates}
-            updateAvailableVersion={
-              updateCheckResult?.updateAvailable && !updateCheckResult.isSkipped
-                ? (updateCheckResult.release?.version ?? null)
-                : null
-            }
+            settingsOpen={settingsModalOpen}
+            updateAvailableVersion={updateAvailableVersion}
             isDesktopHost={isDesktopHost}
             isDemoMode={isDemoMode}
             isMaximized={isMaximized}
@@ -4673,6 +4720,14 @@ export const App: React.FC = () => {
             canCreateFolder={canCreateFolderInActiveDir}
             refreshing={refreshing}
             explorerDisabledReason={explorerDisabledReason}
+            trashCount={trashCount}
+            recycleBinInfo={recycleBinInfo}
+            trashLoading={trashLoading}
+            trashError={trashError}
+            hasTrashSelection={selectedIds.length > 0}
+            onRestoreFromTrash={() => handleRestoreFromTrash(selectedIds)}
+            onDeleteFromTrash={handlePermanentDeleteSelected}
+            onEmptyTrash={handleEmptyTrash}
             tabs={tabs}
             activeTabId={activeTab.id}
             getTabTitle={getTabTitle}
@@ -4706,19 +4761,7 @@ export const App: React.FC = () => {
             }}
             onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
             onToggleInspector={() => setInspectorOpen((v) => !v)}
-            onToggleDarkMode={() => setDarkMode((d) => !d)}
-            onToggleRestoreTabs={() => setRestoreTabsOnStartup((v) => !v)}
-            onToggleRememberWindowBounds={() => setRememberWindowBounds((v) => !v)}
-            onToggleShowJunctions={handleToggleShowJunctions}
-            onToggleShowHiddenFiles={handleToggleHidden}
-            onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
-            onTogglePreviewUpdates={handleTogglePreviewUpdates}
-            onCheckForUpdates={handleCheckForUpdates}
-            onOpenFeedback={() => {
-              setFeedbackInitialAttachments([]);
-              setFeedbackInitialError('');
-              setFeedbackModalOpen(true);
-            }}
+            onOpenSettings={() => setSettingsModalOpen(true)}
             onMinimizeWindow={handleMinimizeWindow}
             onToggleMaximize={handleToggleMaximize}
             onCloseWindow={handleCloseWindow}
@@ -4733,6 +4776,7 @@ export const App: React.FC = () => {
           <div className="relative flex-1 min-h-0 flex overflow-hidden">
             <FileViews
               viewMode={viewMode}
+              density={uiDensity}
               items={displayedItems}
               allFiles={visibleFiles}
               volumes={volumes}
@@ -5007,6 +5051,56 @@ export const App: React.FC = () => {
         onCancel={() => {
           conflictPrompt?.resolve(null);
         }}
+      />
+
+      <SettingsModal
+        open={settingsModalOpen}
+        onClose={() => setSettingsModalOpen(false)}
+        appearanceTheme={appearanceTheme}
+        onChangeAppearanceTheme={setAppearanceTheme}
+        uiDensity={uiDensity}
+        onChangeUiDensity={setUiDensity}
+        sidebarCollapsed={sidebarCollapsed}
+        onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+        inspectorOpen={inspectorOpen}
+        onToggleInspector={() => setInspectorOpen((v) => !v)}
+        sidebarSections={sidebarSections}
+        onToggleSidebarSection={(key) =>
+          setSidebarSections((prev) => ({ ...prev, [key]: !prev[key] }))
+        }
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+        sortField={sortField}
+        sortDirection={sortDirection}
+        onSortFieldChange={(field) =>
+          setSortConfig((prev) => ({ ...prev, field }))
+        }
+        onSortDirectionChange={(direction) =>
+          setSortConfig((prev) => ({ ...prev, direction }))
+        }
+        restoreTabsOnStartup={restoreTabsOnStartup}
+        onToggleRestoreTabs={() => setRestoreTabsOnStartup((v) => !v)}
+        rememberWindowBounds={rememberWindowBounds}
+        onToggleRememberWindowBounds={() => setRememberWindowBounds((v) => !v)}
+        showHiddenFiles={showHiddenFiles}
+        onToggleShowHiddenFiles={handleToggleHidden}
+        showJunctions={showJunctions}
+        onToggleShowJunctions={handleToggleShowJunctions}
+        appVersion={appVersion}
+        autoCheckUpdates={autoCheckUpdates}
+        onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
+        previewUpdatesEnabled={previewUpdatesEnabled}
+        pendingStableReturn={pendingStableReturn}
+        onTogglePreviewUpdates={handleTogglePreviewUpdates}
+        checkingForUpdates={checkingForUpdates}
+        updateAvailableVersion={updateAvailableVersion}
+        onCheckForUpdates={handleCheckForUpdates}
+        onOpenFeedback={() => {
+          setFeedbackInitialAttachments([]);
+          setFeedbackInitialError('');
+          setFeedbackModalOpen(true);
+        }}
+        onResetPreferences={handleResetPreferences}
       />
 
       <UpdateModal

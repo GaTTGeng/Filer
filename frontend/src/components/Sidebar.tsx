@@ -131,8 +131,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       isDragOver
         ? 'bg-[#007AFF]/18 text-[#0051B3] dark:text-[#66B2FF] ring-1 ring-[#007AFF]/50'
         : active
-          ? 'bg-black/[0.08] dark:bg-white/[0.11] text-neutral-900 dark:text-white font-medium'
-          : 'text-neutral-700 dark:text-neutral-300 hover:bg-black/[0.045] dark:hover:bg-white/[0.06]'
+          ? 'bg-black/[0.08] dark:bg-white/[0.11] glass-active-pill text-neutral-900 dark:text-white font-medium'
+          : 'text-neutral-700 dark:text-neutral-300 hover:bg-black/[0.045] dark:hover:bg-white/[0.06] glass:hover:bg-slate-900/[0.06]'
     }`;
 
   const renderSectionHeader = (
@@ -488,7 +488,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   return (
-    <aside className="w-[254px] shrink-0 h-full flex flex-col bg-[#F3F4F6]/92 dark:bg-[#1C1D20]/95 backdrop-blur-xl border-r border-neutral-200/90 dark:border-white/[0.08] select-none">
+    <aside className="w-[254px] shrink-0 h-full flex flex-col bg-[#F3F4F6]/92 dark:bg-[#1C1D20]/95 glass:bg-white/[0.14] glass:backdrop-blur-2xl glass:backdrop-saturate-200 backdrop-blur-xl border-r border-neutral-200/90 dark:border-white/[0.08] glass:border-slate-900/[0.09] select-none">
       {/* Scrollable sidebar groups */}
       <div className="flex-1 overflow-y-auto px-2.5 pb-4 pt-1 space-y-0.5">
         {/* Favorites */}
@@ -601,11 +601,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Bottom Mount Action */}
-      <div className="p-2.5 border-t border-neutral-200/80 dark:border-white/[0.07]">
+      <div className="p-2.5 border-t border-neutral-200/80 dark:border-white/[0.07] glass:border-slate-900/[0.09]">
         <button
           type="button"
           onClick={() => onOpenMountModal('cloud')}
-          className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-[8px] text-[12.5px] font-medium bg-white dark:bg-white/[0.07] hover:bg-neutral-50 dark:hover:bg-white/[0.11] text-neutral-800 dark:text-neutral-100 border border-neutral-200/90 dark:border-white/[0.1] shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition-colors cursor-pointer whitespace-nowrap"
+          className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-[8px] text-[12.5px] font-medium bg-white dark:bg-white/[0.07] glass-surface-control hover:bg-neutral-50 dark:hover:bg-white/[0.11] text-neutral-800 dark:text-neutral-100 border border-neutral-200/90 dark:border-white/[0.1] shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition-colors cursor-pointer whitespace-nowrap"
         >
           <Plus className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
           <span>挂载云盘 / NFS</span>

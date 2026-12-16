@@ -30,7 +30,7 @@ function PreviewContent({ node, volume, gallery }: InlinePreviewProps) {
   }
   if (content?.kind === 'text') {
     return (
-      <div className={`w-full overflow-hidden rounded-lg text-left bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-white/10 ${gallery ? 'max-w-2xl' : 'mb-3'}`}>
+      <div className={`w-full overflow-hidden rounded-lg text-left bg-white dark:bg-neutral-900 glass-surface-control border border-neutral-200 dark:border-white/10 ${gallery ? 'max-w-2xl' : 'mb-3'}`}>
         <div className="px-3 py-1.5 text-xs text-neutral-500">内容摘要</div>
         <pre className={`px-3 pb-3 text-xs text-neutral-800 dark:text-neutral-200 font-mono overflow-auto whitespace-pre-wrap break-words select-text ${gallery ? 'max-h-[38vh]' : 'max-h-36'}`}>
           {content.textContent || '空文本文件'}

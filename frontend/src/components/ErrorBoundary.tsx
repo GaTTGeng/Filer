@@ -129,8 +129,8 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     } = this.state;
 
     return (
-      <div className="h-screen w-screen flex items-center justify-center p-6 bg-[#F5F6F8] dark:bg-[#141517] text-neutral-900 dark:text-neutral-100 select-none">
-        <div className="w-full max-w-lg rounded-[14px] bg-white dark:bg-[#1E1F23] border border-neutral-200/90 dark:border-white/[0.1] shadow-[0_18px_50px_rgba(0,0,0,0.12)] p-6">
+      <div className="h-screen w-screen flex items-center justify-center p-6 bg-[#F5F6F8] dark:bg-[#141517] glass-canvas text-neutral-900 dark:text-neutral-100 select-none">
+        <div className="w-full max-w-lg rounded-[14px] bg-white dark:bg-[#1E1F23] glass-modal-card border border-neutral-200/90 dark:border-white/[0.1] shadow-[0_18px_50px_rgba(0,0,0,0.12)] p-6">
           <div className="flex items-start gap-3.5">
             <div className="w-11 h-11 rounded-xl bg-rose-500/12 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
               <AlertTriangle className="w-5 h-5" strokeWidth={1.9} />
@@ -162,7 +162,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             <button
               type="button"
               onClick={this.handleReload}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] glass-surface-control border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>重新加载页面</span>
@@ -170,7 +170,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             <button
               type="button"
               onClick={this.handleOpenFeedback}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] glass-surface-control border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
             >
               <MessageSquareText className="w-3.5 h-3.5" />
               <span>打开反馈</span>

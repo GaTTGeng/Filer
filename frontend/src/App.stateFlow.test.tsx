@@ -637,7 +637,11 @@ describe('App core state flows', () => {
   });
 
   describe('storage controls', () => {
-    const newFile = () => screen.getByRole<HTMLButtonElement>('button', { name: '新建文件' });
+    const newEntryButton = () => screen.getByRole<HTMLButtonElement>('button', { name: '新建' });
+    const createNewTextFileFromToolbar = () => {
+      fireEvent.click(newEntryButton());
+      fireEvent.click(screen.getByRole('menuitem', { name: /文本文档/ }));
+    };
     const checkNfs = () => screen.getByRole<HTMLButtonElement>('button', {
       name: '检查连接 / 刷新容量：Lab NFS',
     });
@@ -677,6 +681,7 @@ describe('App core state flows', () => {
       await waitFor(() => expect(filerApi.config.updateUi).toHaveBeenCalledWith(
         expect.objectContaining({ showHiddenFiles: true })
       ));
+      fireEvent.click(screen.getByRole('button', { name: '关闭设置窗口' }));
       fireEvent.click(screen.getByText(hidden.name));
       fireEvent.keyDown(window, { key: '>', code: 'Period', ctrlKey: true, shiftKey: true });
       await screen.findByText('filer-spec.txt');
@@ -779,11 +784,12 @@ describe('App core state flows', () => {
       await screen.findByText('Projects');
       expect(filerApi.storage.listDirectory).toHaveBeenCalledWith(root, { includeHidden: true });
       fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
-      const search = screen.getByPlaceholderText(/异步搜索/);
+      const search = screen.getByRole('textbox', { name: '搜索文件' });
       fireEvent.keyDown(search, { key: 'h', ctrlKey: true });
       fireEvent.change(search, { target: { value: 'settings' } });
       await screen.findByText(hidden.name);
-      expect(newFile().disabled).toBe(true);
+      expect(screen.queryByRole('button', { name: '新建' })).toBeNull();
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: '新建', hidden: true }).disabled).toBe(true);
       expect(filerApi.storage.search).toHaveBeenCalledWith(
         expect.objectContaining({ query: 'settings', includeHidden: true }), expect.anything()
       );
@@ -806,7 +812,8 @@ describe('App core state flows', () => {
       });
       render(<App />);
       fireEvent.contextMenu((await screen.findByText('Projects')).closest('table')!);
-      fireEvent.click(screen.getByText('新建文件'));
+      fireEvent.click(screen.getByText('新建'));
+      fireEvent.click(screen.getByRole('menuitem', { name: /文本文档/ }));
       const editor = await screen.findByDisplayValue(second.name);
       expect(filerApi.storage.createFile).toHaveBeenCalledWith(
         { ...root, path: second.path }, { overwrite: false }
@@ -824,7 +831,7 @@ describe('App core state flows', () => {
       vi.mocked(filerApi.storage.move).mockResolvedValueOnce(hidden);
       render(<App />);
       await screen.findByText('Projects');
-      fireEvent.click(newFile());
+      createNewTextFileFromToolbar();
       const editor = await screen.findByDisplayValue(blank.name);
       fireEvent.change(editor, { target: { value: hidden.name } });
       // Dispatch when the rename first reaches the DOM, without waiting for passive effects.
@@ -852,14 +859,14 @@ describe('App core state flows', () => {
       vi.mocked(filerApi.storage.createFile).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
       render(<App />);
       const folder = await screen.findByText('Projects');
-      fireEvent.click(newFile());
-      expect(newFile().disabled).toBe(true);
+      createNewTextFileFromToolbar();
+      expect(newEntryButton().disabled).toBe(true);
       fireEvent.doubleClick(folder);
       await screen.findByText('filer-spec.txt');
       await act(async () => finish(blank));
       expect(screen.queryByDisplayValue(blank.name)).toBeNull();
       expect(screen.getByText('filer-spec.txt')).toBeTruthy();
-      expect(newFile().disabled).toBe(false);
+      expect(newEntryButton().disabled).toBe(false);
     });
 
     it('blocks new files on read-only mounts and virtual views', async () => {
@@ -868,14 +875,16 @@ describe('App core state flows', () => {
       ]);
       render(<App />);
       const folder = await screen.findByText('Projects');
-      expect(newFile().disabled).toBe(true);
+      expect(newEntryButton().disabled).toBe(true);
       fireEvent.contextMenu(folder.closest('table')!);
-      expect(screen.getByText('新建文件').closest('button')!.disabled).toBe(true);
+      expect(screen.getByText('新建').closest('button')!.disabled).toBe(true);
       fireEvent.keyDown(document, { key: 'Escape' });
-      for (const label of ['Lab NFS', '星标收藏', '最近使用', '废纸篓']) {
+      for (const label of ['Lab NFS', '星标收藏', '最近使用']) {
         fireEvent.click(screen.getByText(label));
-        expect(newFile().disabled).toBe(true);
+        expect(newEntryButton().disabled).toBe(true);
       }
+      fireEvent.click(screen.getByText('废纸篓'));
+      expect(screen.queryByRole('button', { name: '新建' })).toBeNull();
       expect(filerApi.storage.createFile).not.toHaveBeenCalled();
     });
 
@@ -1057,7 +1066,7 @@ describe('App core state flows', () => {
       render(<App />);
       await screen.findByText('readme.md');
       fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
-      fireEvent.change(screen.getByPlaceholderText(/异步搜索/), { target: { value: 'My' } });
+      fireEvent.change(screen.getByRole('textbox', { name: '搜索文件' }), { target: { value: 'My' } });
       await screen.findByText('My link');
       expect(screen.queryByText(childJunction.name)).toBeNull();
       expect(screen.getByText(/共 1 项匹配/)).toBeTruthy();
@@ -2216,7 +2225,7 @@ describe('App core state flows', () => {
 
   describe('volume and action boundaries', () => {
     const button = (label: string) => screen.getByText(label).closest('button')!;
-    const newFolder = () => screen.getByRole<HTMLButtonElement>('button', { name: '新建文件夹' });
+    const newFolder = () => screen.getByRole<HTMLButtonElement>('button', { name: '新建' });
 
     it.each([0, -1])('hides unknown capacity (%i) in the inspector and status bar', async (totalBytes) => {
       vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([
@@ -2396,7 +2405,7 @@ describe('App core state flows', () => {
       fireEvent.click(screen.getByText('最近使用'));
       expect(newFolder().disabled).toBe(true);
       fireEvent.click(screen.getByText('废纸篓'));
-      expect(newFolder().disabled).toBe(true);
+      expect(screen.queryByRole('button', { name: '新建' })).toBeNull();
     });
 
     it('dismisses transfers on Escape, outside presses and a second toolbar click only', async () => {
@@ -2582,7 +2591,8 @@ describe('App core state flows', () => {
       render(<App />);
       await screen.findByText('Projects');
       fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
-      fireEvent.click(screen.getByText('预览版更新'));
+      fireEvent.click(screen.getByRole('tab', { name: '软件更新' }));
+      fireEvent.click(screen.getByRole('switch', { name: '预览版更新' }));
     }
 
     it('persists the channel before checking and hands off only a verified preview', async () => {
@@ -2652,6 +2662,7 @@ describe('App core state flows', () => {
       await waitFor(() => expect(updateDownloadMock).toHaveBeenCalledWith('1.3.0'), { timeout: 4000 });
       expect(screen.queryByRole('button', { name: '重启更新' })).toBeNull();
       fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+      fireEvent.click(screen.getByRole('tab', { name: '软件更新' }));
       fireEvent.click(await screen.findByText('查看新版本 v1.3.0'));
       const restart = await screen.findByRole('button', { name: '重启更新' });
       expect(filerApi.updates.confirmStartup).toHaveBeenCalled();
@@ -2696,6 +2707,7 @@ describe('App core state flows', () => {
       render(<App />);
       await screen.findByText('Projects');
       fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+      fireEvent.click(screen.getByRole('tab', { name: '软件更新' }));
       fireEvent.click(screen.getByText('检查更新'));
       const download = await screen.findByRole('button', { name: '下载更新' });
       expect(updateDownloadMock).not.toHaveBeenCalled();
@@ -2830,8 +2842,9 @@ describe('App core state flows', () => {
       expect(screen.getByText('Projects')).toBeTruthy();
     });
 
-    // Open Settings popover and click "检查更新"
+    // Open Settings modal and click "检查更新"
     fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+    fireEvent.click(screen.getByRole('tab', { name: '软件更新' }));
     fireEvent.click(screen.getByText('检查更新'));
 
     await waitFor(() => {
@@ -2932,6 +2945,7 @@ describe('App core state flows', () => {
 
     // Check and download v1.1.0, then postpone installation
     fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+    fireEvent.click(screen.getByRole('tab', { name: '软件更新' }));
     fireEvent.click(screen.getByText('检查更新'));
     await waitFor(() => {
       expect(screen.getByText('发现新版本 v1.1.0')).toBeTruthy();
@@ -2946,6 +2960,7 @@ describe('App core state flows', () => {
 
     // Re-check later when v1.2.0 is published: must offer "下载更新", NOT "重启更新"
     fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+    fireEvent.click(screen.getByRole('tab', { name: '软件更新' }));
     fireEvent.click(screen.getByText('查看新版本 v1.1.0'));
 
     await waitFor(() => {
@@ -3025,6 +3040,7 @@ describe('App core state flows', () => {
 
     // 1. Check v1.1.0 and start downloading it
     fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+    fireEvent.click(screen.getByRole('tab', { name: '软件更新' }));
     fireEvent.click(screen.getByText('检查更新'));
     await waitFor(() => {
       expect(screen.getByText('发现新版本 v1.1.0')).toBeTruthy();
@@ -3034,6 +3050,7 @@ describe('App core state flows', () => {
     // 2. Close modal and re-check while v1.1.0 download is still in flight -> v1.2.0 is now latest
     fireEvent.click(screen.getByRole('button', { name: '关闭更新窗口' }));
     fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+    fireEvent.click(screen.getByRole('tab', { name: '软件更新' }));
     fireEvent.click(screen.getByText('查看新版本 v1.1.0'));
     await waitFor(() => {
       expect(screen.getByText('发现新版本 v1.2.0')).toBeTruthy();
@@ -3101,6 +3118,7 @@ describe('App core state flows', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+    fireEvent.click(screen.getByRole('tab', { name: '软件更新' }));
     fireEvent.click(screen.getByText('检查更新'));
 
     await waitFor(() => {
@@ -3260,7 +3278,7 @@ describe('App core state flows', () => {
         query: 'missing', entries: [], truncated: false, scannedDirectories: 1, durationMs: 1,
       });
       fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
-      fireEvent.change(screen.getByPlaceholderText(/异步搜索/), { target: { value: 'missing' } });
+      fireEvent.change(screen.getByRole('textbox', { name: '搜索文件' }), { target: { value: 'missing' } });
       await screen.findByText('未找到与「missing」匹配的项目');
       fireEvent.click(screen.getByRole('button', { name: '清除搜索条件' }));
       expect(screen.getByText('此文件夹为空')).toBeTruthy();
@@ -3330,7 +3348,8 @@ describe('App core state flows', () => {
       vi.mocked(filerApi.storage.move).mockResolvedValueOnce({
         ...rootEntries[0], id: 'vol-local-c:/Photos', path: '/Photos', name: 'Photos',
       });
-      fireEvent.click(document.querySelector('.lucide-folder-plus')!.closest('button')!);
+      fireEvent.click(screen.getByRole('button', { name: '新建' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: /新建文件夹/ }));
       const editor = await screen.findByDisplayValue('新建文件夹');
       fireEvent.change(editor, { target: { value: 'Photos' } });
       fireEvent.blur(editor);
@@ -3846,11 +3865,8 @@ describe('App core state flows', () => {
     });
 
     // Create a new folder at /Projects (mocked via createDirectory) and expand it
-    const newFolderBtn = Array.from(document.querySelectorAll('button')).find(
-      (btn) => btn.querySelector('.lucide-folder-plus') !== null
-    );
-    expect(newFolderBtn).toBeTruthy();
-    fireEvent.click(newFolderBtn!);
+    fireEvent.click(screen.getByRole('button', { name: '新建' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /新建文件夹/ }));
 
     // Cancel inline rename on newly created folder so its row renders normally
     const createdRenameInput = await waitFor(() => {
@@ -3995,7 +4011,7 @@ describe('App core state flows', () => {
       expect(screen.getByRole('alertdialog').textContent).toContain('永久删除 2 个项目');
       fireEvent.click(screen.getByRole('button', { name: '取消' }));
       expect(filerApi.storage.deleteRecycleBinItems).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByText('永久删除所选…'));
+      fireEvent.click(screen.getByRole('button', { name: '永久删除所选' }));
       fireEvent.click(screen.getByRole('button', { name: '永久删除' }));
       await screen.findByText('Windows 系统回收站是空的');
       expect(filerApi.storage.deleteRecycleBinItems).toHaveBeenCalledOnce();
@@ -4009,7 +4025,7 @@ describe('App core state flows', () => {
       await openTrash();
       fireEvent.click(screen.getByText(first.name));
       fireEvent.click(screen.getByText(second.name), { ctrlKey: true });
-      fireEvent.click(screen.getByText('还原所选'));
+      fireEvent.click(screen.getByRole('button', { name: '还原所选' }));
       vi.mocked(filerApi.storage.restoreRecycleBinItems).mockRejectedValueOnce(new Error('存在同名项目'));
       vi.mocked(filerApi.storage.listRecycleBinItems).mockResolvedValueOnce([second]);
       fireEvent.click(screen.getByRole('button', { name: '放回原处' }));

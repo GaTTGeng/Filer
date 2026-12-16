@@ -22,6 +22,9 @@ import { DriveLetterSelect } from './DriveControls';
 import { Checkbox } from './Checkbox';
 import { createCloudPresets } from '../data/cloudPresets';
 import { filerApi } from '../services/filerApi';
+import { ModalOverlay } from './ModalOverlay';
+import { HelpTip } from './HelpTip';
+import { Select } from './Select';
 
 const FALLBACK_PRESETS = createCloudPresets();
 
@@ -425,23 +428,22 @@ const MountForm: React.FC<MountModalProps> = ({
   };
 
   const inputClass =
-    'w-full px-3 py-1.5 text-[13px] rounded-[7px] bg-white dark:bg-[#141518] text-neutral-900 dark:text-neutral-100 border border-neutral-200 dark:border-white/[0.12] focus:border-[#007AFF] focus:outline-none transition-colors';
+    'w-full px-3 py-1.5 text-[13px] rounded-[7px] bg-white dark:bg-[#141518] glass-surface-control text-neutral-900 dark:text-neutral-100 border border-neutral-200 dark:border-white/[0.12] focus:border-[#007AFF] focus:outline-none transition-colors';
 
   const isBusy = mounting || webLoggingIn;
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
-      onClick={() => {
+    <ModalOverlay
+      onBackdropClick={() => {
         if (!isBusy) onClose();
       }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[560px] max-h-[90vh] rounded-[14px] bg-[#F8F9FA] dark:bg-[#1E1F23] border border-black/10 dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-[560px] max-h-[90vh] rounded-[14px] bg-[#F8F9FA] dark:bg-[#1E1F23] glass-modal-card border border-black/10 dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden"
       >
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-neutral-200/90 dark:border-white/[0.08] flex items-center justify-between">
+        <div className="px-5 py-3.5 border-b border-neutral-200/90 dark:border-white/[0.08] glass:border-slate-900/[0.09] flex items-center justify-between">
           <div className="flex items-center gap-2">
             {tab === 'cloud' ? (
               <Cloud className="w-4 h-4 text-[#007AFF] dark:text-[#409CFF]" />
@@ -465,13 +467,13 @@ const MountForm: React.FC<MountModalProps> = ({
 
         {/* Mode Switcher Tabs */}
         <div className="px-5 pt-3.5 pb-1" hidden={Boolean(editingNfs)}>
-          <div className="grid grid-cols-2 p-1 rounded-[9px] bg-black/[0.05] dark:bg-white/[0.06]">
+          <div className="grid grid-cols-2 p-1 rounded-[9px] bg-black/[0.05] dark:bg-white/[0.06] glass-segmented-track border border-transparent">
             <button
               type="button"
               onClick={() => setTab('cloud')}
-              className={`flex items-center justify-center gap-1.5 py-1.5 rounded-[7px] text-[12.5px] font-medium transition-colors cursor-pointer ${
+              className={`flex items-center justify-center gap-1.5 py-1.5 rounded-[7px] text-[12.5px] font-medium transition-all cursor-pointer ${
                 tab === 'cloud'
-                  ? 'bg-white dark:bg-[#2A2C32] text-neutral-900 dark:text-white shadow-xs'
+                  ? 'bg-white dark:bg-[#2A2C32] glass-active-pill text-neutral-900 dark:text-white shadow-xs'
                   : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200'
               }`}
             >
@@ -481,9 +483,9 @@ const MountForm: React.FC<MountModalProps> = ({
             <button
               type="button"
               onClick={() => setTab('nfs')}
-              className={`flex items-center justify-center gap-1.5 py-1.5 rounded-[7px] text-[12.5px] font-medium transition-colors cursor-pointer ${
+              className={`flex items-center justify-center gap-1.5 py-1.5 rounded-[7px] text-[12.5px] font-medium transition-all cursor-pointer ${
                 tab === 'nfs'
-                  ? 'bg-white dark:bg-[#2A2C32] text-neutral-900 dark:text-white shadow-xs'
+                  ? 'bg-white dark:bg-[#2A2C32] glass-active-pill text-neutral-900 dark:text-white shadow-xs'
                   : 'text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200'
               }`}
             >
@@ -510,10 +512,10 @@ const MountForm: React.FC<MountModalProps> = ({
                         key={preset.id}
                         type="button"
                         onClick={() => applyPreset(preset)}
-                        className={`flex flex-col items-start gap-0.5 px-3 py-2.5 rounded-[9px] text-left border transition-colors cursor-pointer ${
+                        className={`flex flex-col items-start gap-0.5 px-3 py-2.5 rounded-[9px] text-left border transition-all cursor-pointer ${
                           active
-                            ? 'bg-[#007AFF]/10 border-[#007AFF] text-[#007AFF] dark:text-[#409CFF]'
-                            : 'bg-white dark:bg-[#141518] border-neutral-200 dark:border-white/[0.1] text-neutral-800 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-white/[0.05]'
+                            ? 'bg-[#007AFF]/10 glass-active-card border-[#007AFF] text-[#007AFF] dark:text-[#409CFF]'
+                            : 'bg-white dark:bg-[#141518] glass-surface-control border-neutral-200 dark:border-white/[0.1] text-neutral-800 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-white/[0.05]'
                         }`}
                       >
                         <span className="text-[12.5px] font-semibold truncate w-full">
@@ -529,15 +531,15 @@ const MountForm: React.FC<MountModalProps> = ({
               </div>
 
               {/* Action Card */}
-              <div className="p-4 rounded-[10px] bg-white dark:bg-[#141518] border border-neutral-200/90 dark:border-white/[0.1] space-y-3">
+              <div className="p-4 rounded-[10px] bg-white dark:bg-[#141518] glass-surface-control border border-neutral-200/90 dark:border-white/[0.1] space-y-3">
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="text-[13.5px] font-semibold text-neutral-900 dark:text-white">
-                      {selectedPreset.name}
+                    <div className="flex items-center gap-1.5 text-[13.5px] font-semibold text-neutral-900 dark:text-white">
+                      <span>{selectedPreset.name}</span>
+                      {selectedPreset.description && (
+                        <HelpTip text={selectedPreset.description} />
+                      )}
                     </div>
-                    <p className="text-[12px] text-neutral-500 dark:text-neutral-400 mt-0.5">
-                      {selectedPreset.description}
-                    </p>
                     {selectedPreset.unavailableReason && (
                       <p role="status" className="text-[12px] text-amber-700 dark:text-amber-400 mt-1">
                         {selectedPreset.unavailableReason}
@@ -584,7 +586,7 @@ const MountForm: React.FC<MountModalProps> = ({
                             setCloudEndpoint(e.target.value);
                             setCloudError(null);
                           }}
-                          placeholder={selectedPreset.endpointPlaceholder || 'https://dav.example.com/dav'}
+                          placeholder="https://..."
                           className={`${inputClass} font-mono`}
                         />
                       </div>
@@ -594,9 +596,10 @@ const MountForm: React.FC<MountModalProps> = ({
                       <div>
                         <label
                           htmlFor="cloud-basic-username"
-                          className="block text-[11.5px] font-medium text-neutral-600 dark:text-neutral-300 mb-1"
+                          className="flex items-center gap-1 text-[11.5px] font-medium text-neutral-600 dark:text-neutral-300 mb-1"
                         >
-                          账号（可选）
+                          <span>账号（可选）</span>
+                          <HelpTip text="留空则使用网页登录" />
                         </label>
                         <input
                           id="cloud-basic-username"
@@ -606,16 +609,17 @@ const MountForm: React.FC<MountModalProps> = ({
                             setCloudUsername(e.target.value);
                             setCloudError(null);
                           }}
-                          placeholder="留空则使用网页登录"
+                          placeholder="选填"
                           className={inputClass}
                         />
                       </div>
                       <div>
                         <label
                           htmlFor="cloud-basic-password"
-                          className="block text-[11.5px] font-medium text-neutral-600 dark:text-neutral-300 mb-1"
+                          className="flex items-center gap-1 text-[11.5px] font-medium text-neutral-600 dark:text-neutral-300 mb-1"
                         >
-                          密码 / 应用密码（可选）
+                          <span>密码 / 应用密码（可选）</span>
+                          <HelpTip text="WebDAV Basic 认证密码或应用专用密码" />
                         </label>
                         <input
                           id="cloud-basic-password"
@@ -625,7 +629,7 @@ const MountForm: React.FC<MountModalProps> = ({
                             setCloudPassword(e.target.value);
                             setCloudError(null);
                           }}
-                          placeholder="Basic 认证密码"
+                          placeholder="选填"
                           className={inputClass}
                         />
                       </div>
@@ -692,7 +696,7 @@ const MountForm: React.FC<MountModalProps> = ({
                     id="nfs-host"
                     value={host}
                     onChange={(e) => setHost(e.target.value)}
-                    placeholder="例如 nas-prod.internal 或 192.168.10.24"
+                    placeholder="主机名或 IP"
                     className={`${inputClass} font-mono`}
                   />
                 </div>
@@ -800,7 +804,7 @@ const MountForm: React.FC<MountModalProps> = ({
                 )}
 
                 {(browsedPath || discoveredExports.length > 0) && (
-                  <div className="mt-2 p-2 rounded-lg bg-white dark:bg-[#141518] border border-neutral-200 dark:border-white/[0.1] space-y-1.5">
+                  <div className="mt-2 p-2 rounded-lg bg-white dark:bg-[#141518] glass-surface-control border border-neutral-200 dark:border-white/[0.1] space-y-1.5">
                     <div className="flex items-center gap-2 text-[11px] text-neutral-500 dark:text-neutral-400 px-1">
                       {browsedPath ? (
                         <>
@@ -848,14 +852,17 @@ const MountForm: React.FC<MountModalProps> = ({
               </div>
 
               <div>
-                <label htmlFor="nfs-displayName" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
-                  显示名称
-                </label>
+                <div className="flex items-center gap-1 mb-1">
+                  <label htmlFor="nfs-displayName" className="text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
+                    显示名称
+                  </label>
+                  <HelpTip text="留空时默认使用主机名和导出路径" />
+                </div>
                 <input
                   type="text"
                   id="nfs-displayName"
                   value={displayName}
-                  placeholder="可选，默认使用主机名和导出路径"
+                  placeholder="选填"
                   onChange={(e) => setDisplayName(e.target.value)}
                   className={inputClass}
                 />
@@ -867,21 +874,21 @@ const MountForm: React.FC<MountModalProps> = ({
                   <label htmlFor="nfs-protocol" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
                     协议版本
                   </label>
-                  <select
+                  <Select
                     id="nfs-protocol"
+                    fullWidth
                     value={protocol}
-                    onChange={(e) => {
-                      const next = e.target.value as 'NFSv3 (TCP)' | 'NFSv4.1 (实验)';
+                    options={[
+                      { value: 'NFSv3 (TCP)', label: 'NFSv3 (TCP) · 推荐' },
+                      { value: 'NFSv4.1 (实验)', label: 'NFSv4.1 (实验)' },
+                    ]}
+                    onChange={(next) => {
                       setProtocol(next);
                       if (next === 'NFSv4.1 (实验)') setReadOnly(true);
                       setMountError(null);
                       setDiscoverError(null);
                     }}
-                    className={inputClass}
-                  >
-                    <option value="NFSv3 (TCP)">NFSv3 (TCP) · 推荐</option>
-                    <option value="NFSv4.1 (实验)">NFSv4.1 (实验)</option>
-                  </select>
+                  />
                 </div>
                 <div>
                   <label htmlFor="nfs-uid" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300 mb-1">
@@ -916,21 +923,19 @@ const MountForm: React.FC<MountModalProps> = ({
               </div>
 
               {isExperimentalV4 && (
-                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 flex items-start gap-2.5 text-[12px] text-amber-800 dark:text-amber-200 leading-relaxed">
-                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                  <div className="flex-1 space-y-1.5">
-                    <p>
-                      NFSv4.1 通过 TCP 直连（默认 2049）。请填写相对伪根的路径，例如 /projects。
-                      仅支持 AUTH_SYS 非特权源端口，建议先以只读方式试用。
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => setProtocol('NFSv3 (TCP)')}
-                      className="text-[11.5px] font-medium text-[#007AFF] dark:text-[#409CFF] hover:underline cursor-pointer"
-                    >
-                      切换回 NFSv3 (TCP)
-                    </button>
+                <div className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 flex items-center justify-between gap-2 text-[12px] text-amber-800 dark:text-amber-200">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span className="truncate">NFSv4.1 实验模式</span>
+                    <HelpTip text="通过 TCP 直连（默认 2049），请填写相对伪根的路径。仅支持 AUTH_SYS 非特权源端口，建议先以只读方式试用。" />
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setProtocol('NFSv3 (TCP)')}
+                    className="text-[11.5px] font-medium text-[#007AFF] dark:text-[#409CFF] hover:underline cursor-pointer shrink-0"
+                  >
+                    切换回 NFSv3
+                  </button>
                 </div>
               )}
 
@@ -942,22 +947,28 @@ const MountForm: React.FC<MountModalProps> = ({
 
               {/* Mount Options */}
               <div className="pt-1 flex flex-wrap gap-x-5 gap-y-2 text-[12.5px] text-neutral-700 dark:text-neutral-300">
-                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
-                  <Checkbox
-                    disabled={isExperimentalV4 || writableDrive}
-                    checked={!isExperimentalV4 && !writableDrive && directoryCache}
-                    onChange={(e) => setDirectoryCache(e.target.checked)}
-                  />
-                  <span>启用目录缓存 (READDIRPLUS)</span>
-                </label>
-                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
-                  <Checkbox
-                    disabled={isExperimentalV4}
-                    checked={!isExperimentalV4 && privilegedSourcePort}
-                    onChange={(e) => setPrivilegedSourcePort(e.target.checked)}
-                  />
-                  <span>使用特权源端口</span>
-                </label>
+                <span className="inline-flex items-center gap-1">
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                    <Checkbox
+                      disabled={isExperimentalV4 || writableDrive}
+                      checked={!isExperimentalV4 && !writableDrive && directoryCache}
+                      onChange={(e) => setDirectoryCache(e.target.checked)}
+                    />
+                    <span>启用目录缓存 (READDIRPLUS)</span>
+                  </label>
+                  <HelpTip text="缓存目录列表以提升远程浏览速度" />
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                    <Checkbox
+                      disabled={isExperimentalV4}
+                      checked={!isExperimentalV4 && privilegedSourcePort}
+                      onChange={(e) => setPrivilegedSourcePort(e.target.checked)}
+                    />
+                    <span>使用特权源端口</span>
+                  </label>
+                  <HelpTip text="部分服务端要求来自 1024 以下的特权端口连接" />
+                </span>
                 <label className="inline-flex items-center gap-2 cursor-pointer select-none">
                   <Checkbox
                     checked={readOnly}
@@ -967,20 +978,24 @@ const MountForm: React.FC<MountModalProps> = ({
                 </label>
               </div>
               {offerDrive && !readOnly && (
-                <label className="flex items-start gap-2 text-xs text-neutral-600 dark:text-neutral-300 cursor-pointer select-none">
-                  <Checkbox
-                    className="mt-0.5"
-                    checked={allowWrite}
-                    disabled={mounting}
-                    onChange={(e) => setAllowWrite(e.target.checked)}
-                  />
-                  <span>允许读写盘符（实验性，关闭目录缓存）。映射后，当前会话的其他应用可修改或永久删除共享文件。</span>
-                </label>
+                <span className="inline-flex items-center gap-1.5 text-xs text-neutral-600 dark:text-neutral-300">
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                    <Checkbox
+                      checked={allowWrite}
+                      disabled={mounting}
+                      onChange={(e) => setAllowWrite(e.target.checked)}
+                    />
+                    <span>允许读写盘符（实验性）</span>
+                  </label>
+                  <HelpTip text="开启后将关闭目录缓存；映射期间其他应用可修改或永久删除共享文件。" />
+                </span>
               )}
               {canMap && (
-                <div className="flex items-center gap-3 text-xs text-neutral-600 dark:text-neutral-300">
+                <div className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
                   <DriveLetterSelect label="Windows 盘符" value={driveLetter} onChange={setDriveLetter} disabled={mounting} />
-                  <span>需另装 Dokany 2.x。{readOnly ? '当前会话的其他应用可读取该卷。' : '请仅使用独立测试共享。'}退出后不保留盘符。</span>
+                  <HelpTip
+                    text={`需安装 Dokany 2.x。${readOnly ? '当前会话的其他应用可读取该卷。' : '请仅使用独立测试共享。'}退出后不保留盘符。`}
+                  />
                 </div>
               )}
             </form>
@@ -988,7 +1003,7 @@ const MountForm: React.FC<MountModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 border-t border-neutral-200/90 dark:border-white/[0.08] flex items-center justify-end gap-2.5 bg-white/70 dark:bg-[#191A1E]">
+        <div className="px-5 py-3 border-t border-neutral-200/90 dark:border-white/[0.08] glass:border-slate-900/[0.09] flex items-center justify-end gap-2.5 bg-white/70 dark:bg-[#191A1E] glass:bg-slate-900/[0.03]">
           <button
             type="button"
             onClick={onClose}
@@ -1026,6 +1041,6 @@ const MountForm: React.FC<MountModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

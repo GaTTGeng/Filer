@@ -5,7 +5,6 @@ import {
   ArrowUp,
   ArrowDown,
   FolderPlus,
-  RotateCcw,
   Eye,
   CornerUpRight,
   Cloud,
@@ -30,6 +29,7 @@ import {
   SpecialLocation,
   StorageAddress,
   StorageVolume,
+  UiDensity,
   ViewMode,
 } from '../types';
 import {
@@ -52,6 +52,7 @@ import { compareFiles } from '../utils/fileSort';
 
 interface FileViewsProps {
   viewMode: ViewMode;
+  density?: UiDensity;
   items: FileNode[];
   allFiles: FileNode[];
   volumes: StorageVolume[];
@@ -91,11 +92,11 @@ interface FileViewsProps {
   onCommitRename: (id: string, newName: string) => void;
   onCancelRename: () => void;
   onNewFolder: () => void;
-  onRestoreFromTrash: (ids: string[]) => void;
+  onRestoreFromTrash?: (ids: string[]) => void;
   onDeleteFromTrash?: () => void;
   trashLoading?: boolean;
   trashError?: string | null;
-  onEmptyTrash: () => void;
+  onEmptyTrash?: () => void;
   recycleBinInfo?: RecycleBinInfo | null;
   onEmptySystemRecycleBin?: () => void;
   onQuickLook: (node: FileNode) => void;
@@ -120,6 +121,7 @@ function getNodeAddress(node: FileNode): StorageAddress {
 
 export const FileViews: React.FC<FileViewsProps> = ({
   viewMode,
+  density = 'comfortable',
   items,
   allFiles,
   volumes,
@@ -159,13 +161,9 @@ export const FileViews: React.FC<FileViewsProps> = ({
   onCommitRename,
   onCancelRename,
   onNewFolder,
-  onRestoreFromTrash,
-  onDeleteFromTrash,
   trashLoading,
   trashError,
-  onEmptyTrash,
   recycleBinInfo,
-  onEmptySystemRecycleBin,
   onQuickLook,
   onDropOnFolder,
   onDragStartIds,
@@ -488,7 +486,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
           onCancelRename();
         }
       }}
-      className="w-full min-w-0 max-w-[240px] px-1.5 py-0.5 text-[13px] rounded bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white border border-[#007AFF] outline-none shadow-xs"
+      className="w-full min-w-0 max-w-[240px] px-1.5 py-0.5 text-[13px] rounded bg-white dark:bg-neutral-900 glass-input-active text-neutral-900 dark:text-white border border-[#007AFF] outline-none shadow-xs"
     />
   );
 
@@ -507,26 +505,8 @@ export const FileViews: React.FC<FileViewsProps> = ({
   // Shell items are not browsable storage addresses. Never attach file-opening,
   // transfer or thumbnail handlers to these rows, regardless of directory view mode.
   if (isTrashView && !isDemoMode) {
-    const count = recycleBinInfo?.itemCount ?? 0;
-    const button = 'px-2.5 py-1.5 rounded-md hover:bg-black/[0.06] dark:hover:bg-white/10 disabled:opacity-40 disabled:pointer-events-none cursor-pointer';
-    const selectionDisabled = Boolean(trashLoading || trashError || !selectedSet.size);
     return (
-      <section className="flex-1 min-w-0 flex flex-col text-neutral-800 dark:text-neutral-100" aria-busy={trashLoading}>
-        <div className="flex flex-wrap gap-1 items-center px-3 py-2 bg-neutral-50 dark:bg-white/[0.03] border-b border-neutral-200 dark:border-white/10 text-[12px]">
-          <span className="mr-auto font-medium px-1">
-            {trashLoading ? '正在读取回收站…' : !recycleBinInfo?.supported ? '废纸篓'
-              : count ? `Windows 系统回收站中有 ${count} 个项目` : 'Windows 系统回收站是空的'}
-          </span>
-          {items.length > 0 && (
-            <>
-              <button type="button" className={button} disabled={selectionDisabled} onClick={() => onRestoreFromTrash(selectedIds)}>还原所选</button>
-              <button type="button" className={button + ' text-rose-600 dark:text-rose-400'} disabled={selectionDisabled} onClick={onDeleteFromTrash}>永久删除所选…</button>
-            </>
-          )}
-          {count > 0 && (
-            <button type="button" className={button + ' text-rose-600 dark:text-rose-400'} disabled={trashLoading} onClick={onEmptySystemRecycleBin}>清空系统回收站</button>
-          )}
-        </div>
+      <section className="flex-1 min-w-0 flex flex-col bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl text-neutral-800 dark:text-neutral-100" aria-busy={trashLoading}>
         {trashError ? (
           <p role="alert" className="m-auto p-6 text-sm text-amber-700 dark:text-amber-300">
             {trashError} 可在系统回收站中查看并管理项目。
@@ -538,7 +518,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
         ) : (
           <div ref={selectionRoot} className="flex-1 overflow-auto" onClick={handleCanvasClick}>
             <table className="w-full min-w-[660px] table-fixed text-left text-[12.5px]">
-              <thead className="sticky top-0 z-10 bg-neutral-100/95 dark:bg-[#242529]/95 backdrop-blur-xs text-neutral-500 dark:text-neutral-400 border-b border-neutral-200/80 dark:border-white/[0.08]">
+              <thead className="sticky top-0 z-10 bg-neutral-100/95 dark:bg-[#242529]/95 glass:bg-white/[0.14] backdrop-blur-md text-neutral-500 dark:text-neutral-400 border-b border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09]">
                 <tr>
                   <th className="w-10 px-3 py-2 align-middle">
                     <div className="flex items-center justify-center">
@@ -567,7 +547,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                   const selected = selectedSet.has(node.id);
                   return (
                     <tr key={node.id} data-file-item="true" data-file-id={node.id} tabIndex={-1} aria-selected={selected}
-                      className={selected ? 'bg-[#007AFF]/[0.12] dark:bg-[#0A84FF]/[0.18]' : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.05]'}
+                      className={selected ? 'bg-[#007AFF]/[0.12] dark:bg-[#0A84FF]/[0.18] glass:bg-[#007AFF]/[0.14]' : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.05] glass:hover:bg-slate-900/[0.045]'}
                       onClick={(e) => handleRowClick(e, node)}
                       onContextMenu={(e) => {
                         if (!selected) onSelect([node.id]);
@@ -637,7 +617,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
               : '无法加载目录内容';
 
     return (
-      <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517]">
+      <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
         <div
           className={`w-14 h-14 rounded-2xl flex items-center justify-center mb-4 ${
             isPermission
@@ -680,7 +660,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
               onClick={onRetry}
               className={`flex items-center gap-1.5 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium transition-colors cursor-pointer ${
                 canReconnectNfs && onReconnectNfs
-                  ? 'bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14]'
+                  ? 'bg-white dark:bg-white/[0.08] glass-surface-control border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14]'
                   : 'bg-[#007AFF] hover:bg-[#0066D6] text-white'
               }`}
             >
@@ -692,7 +672,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
             <button
               type="button"
               onClick={onGoParent}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] glass-surface-control border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
             >
               <ArrowUpLeft className="w-3.5 h-3.5" />
               <span>返回上一级</span>
@@ -702,7 +682,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
             <button
               type="button"
               onClick={onOpenFeedback}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] glass-surface-control border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
             >
               <MessageSquareText className="w-3.5 h-3.5" />
               <span>打开反馈</span>
@@ -712,7 +692,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
             <button
               type="button"
               onClick={onClearSearch}
-              className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+              className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] glass-surface-control border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
             >
               退出搜索
             </button>
@@ -735,7 +715,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   if (loading && items.length === 0) {
     if (isSearching) {
       return (
-        <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517]">
+        <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
           <Loader2 className="w-7 h-7 text-[#007AFF] dark:text-[#409CFF] animate-spin mb-3" />
           <p className="text-[13.5px] font-medium text-neutral-800 dark:text-neutral-200">
             正在异步搜索「{searchQuery.trim()}」...
@@ -749,12 +729,12 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
     if (viewMode === 'icons') {
       return (
-        <div className="flex-1 min-w-0 p-5 bg-white dark:bg-[#141517] overflow-hidden select-none">
+        <div className="flex-1 min-w-0 p-5 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl overflow-hidden select-none">
           <div className="grid grid-cols-[repeat(auto-fill,minmax(122px,1fr))] gap-x-3 gap-y-4">
             {Array.from({ length: 12 }).map((_, i) => (
               <div key={i} className="flex flex-col items-center gap-2 p-2.5">
-                <div className="w-12 h-12 rounded-xl bg-neutral-200/70 dark:bg-white/[0.06] animate-pulse" />
-                <div className="w-16 h-3 rounded bg-neutral-200/70 dark:bg-white/[0.06] animate-pulse" />
+                <div className="w-12 h-12 rounded-xl bg-neutral-200/70 dark:bg-white/[0.06] glass:bg-slate-900/[0.06] animate-pulse" />
+                <div className="w-16 h-3 rounded bg-neutral-200/70 dark:bg-white/[0.06] glass:bg-slate-900/[0.06] animate-pulse" />
               </div>
             ))}
           </div>
@@ -763,21 +743,21 @@ export const FileViews: React.FC<FileViewsProps> = ({
     }
 
     return (
-      <div className="flex-1 min-w-0 bg-white dark:bg-[#141517] overflow-hidden select-none">
-        <div className="px-4 py-2.5 border-b border-neutral-200/80 dark:border-white/[0.07] flex items-center gap-2 text-[12px] text-neutral-400 dark:text-neutral-500">
+      <div className="flex-1 min-w-0 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl overflow-hidden select-none">
+        <div className="px-4 py-2.5 border-b border-neutral-200/80 dark:border-white/[0.07] glass:border-slate-900/[0.08] flex items-center gap-2 text-[12px] text-neutral-400 dark:text-neutral-500">
           <Loader2 className="w-3.5 h-3.5 animate-spin text-[#007AFF] dark:text-[#409CFF]" />
           <span>正在加载目录内容...</span>
         </div>
-        <div className="divide-y divide-neutral-100 dark:divide-white/[0.04] px-4">
+        <div className="divide-y divide-neutral-100 dark:divide-white/[0.04] glass:divide-slate-900/[0.05] px-4">
           {Array.from({ length: 10 }).map((_, i) => (
             <div key={i} className="h-[36px] flex items-center gap-4">
-              <div className="w-5 h-5 rounded bg-neutral-200/75 dark:bg-white/[0.06] animate-pulse shrink-0" />
+              <div className="w-5 h-5 rounded bg-neutral-200/75 dark:bg-white/[0.06] glass:bg-slate-900/[0.06] animate-pulse shrink-0" />
               <div
-                className="h-3 rounded bg-neutral-200/75 dark:bg-white/[0.06] animate-pulse"
+                className="h-3 rounded bg-neutral-200/75 dark:bg-white/[0.06] glass:bg-slate-900/[0.06] animate-pulse"
                 style={{ width: `${140 + ((i * 37) % 160)}px` }}
               />
-              <div className="ml-auto w-20 h-3 rounded bg-neutral-200/60 dark:bg-white/[0.05] animate-pulse" />
-              <div className="w-14 h-3 rounded bg-neutral-200/60 dark:bg-white/[0.05] animate-pulse" />
+              <div className="ml-auto w-20 h-3 rounded bg-neutral-200/60 dark:bg-white/[0.05] glass:bg-slate-900/[0.05] animate-pulse" />
+              <div className="w-14 h-3 rounded bg-neutral-200/60 dark:bg-white/[0.05] glass:bg-slate-900/[0.05] animate-pulse" />
             </div>
           ))}
         </div>
@@ -800,10 +780,10 @@ export const FileViews: React.FC<FileViewsProps> = ({
         className={`flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none transition-colors ${
           dragOverCanvas
             ? 'bg-[#007AFF]/[0.05] ring-2 ring-inset ring-[#007AFF]/50'
-            : 'bg-white dark:bg-[#141517]'
+            : 'bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl'
         }`}
       >
-        <div className="w-14 h-14 rounded-2xl bg-neutral-100 dark:bg-white/[0.05] flex items-center justify-center mb-4 text-neutral-400 dark:text-neutral-500">
+        <div className="w-14 h-14 rounded-2xl bg-neutral-100 dark:bg-white/[0.05] glass:bg-slate-900/[0.055] flex items-center justify-center mb-4 text-neutral-400 dark:text-neutral-500">
           {isSearching ? (
             <Search className="w-6 h-6" strokeWidth={1.6} />
           ) : isTrashView ? (
@@ -846,21 +826,10 @@ export const FileViews: React.FC<FileViewsProps> = ({
           <button
             type="button"
             onClick={onClearSearch}
-            className="mt-4 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+            className="mt-4 px-4 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] glass-surface-control border border-neutral-200 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
           >
             清除搜索条件
           </button>
-        )}
-        {!isSearching && isTrashView && recycleBinInfo?.supported && onEmptySystemRecycleBin && recycleBinInfo.itemCount > 0 && (
-          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-            <button
-              type="button"
-              onClick={onEmptySystemRecycleBin}
-              className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-rose-600 hover:bg-rose-700 text-white transition-colors cursor-pointer"
-            >
-              清空系统回收站
-            </button>
-          </div>
         )}
         {!isSearching && !isTrashView && activeLocation.type === 'folder' && canCreateFolder && (
           <button
@@ -875,50 +844,6 @@ export const FileViews: React.FC<FileViewsProps> = ({
       </div>
     );
   }
-
-  // Trash banner if in trash view
-  const TrashBanner =
-    isTrashView && (items.length > 0 || recycleBinInfo?.supported) ? (
-      <div className="shrink-0 px-4 py-2 bg-neutral-50 dark:bg-[#1A1B1E] border-b border-neutral-200/80 dark:border-white/[0.07] flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
-        <span className="text-neutral-600 dark:text-neutral-400">
-          {recycleBinInfo?.supported
-            ? `Windows 系统回收站：${recycleBinInfo.itemCount} 个项目（${formatBytes(recycleBinInfo.totalBytes)}）${
-                items.length > 0 ? ` · 应用内虚拟废纸篓：${items.length} 个项目` : ''
-              }`
-            : `废纸篓中包含 ${items.length} 个项目，支持跨协议一键还原。`}
-        </span>
-        <div className="flex items-center gap-2 shrink-0">
-          {recycleBinInfo?.supported && onEmptySystemRecycleBin && recycleBinInfo.itemCount > 0 && (
-            <button
-              type="button"
-              onClick={onEmptySystemRecycleBin}
-              className="px-3 py-1 rounded-[6px] bg-rose-600 hover:bg-rose-700 text-white font-medium transition-colors cursor-pointer whitespace-nowrap"
-            >
-              清空系统回收站
-            </button>
-          )}
-          {selectedIds.length > 0 && (
-            <button
-              type="button"
-              onClick={() => onRestoreFromTrash(selectedIds)}
-              className="flex items-center gap-1.5 px-3 py-1 rounded-[6px] bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>还原所选</span>
-            </button>
-          )}
-          {items.length > 0 && (
-            <button
-              type="button"
-              onClick={onEmptyTrash}
-              className="px-3 py-1 rounded-[6px] bg-rose-600 hover:bg-rose-700 text-white font-medium transition-colors cursor-pointer whitespace-nowrap"
-            >
-              清倒废纸篓
-            </button>
-          )}
-        </div>
-      </div>
-    ) : null;
 
   // ================= 1. LIST VIEW =================
   if (viewMode === 'list') {
@@ -999,12 +924,12 @@ export const FileViews: React.FC<FileViewsProps> = ({
               onOpenNode(node);
             }}
             onContextMenu={(e) => openItemMenu(e, node.id)}
-            className={`h-[36px] text-[13px] transition-colors cursor-default select-none ${
+            className={`${density === 'compact' ? 'h-[29px] text-[12.5px]' : 'h-[36px] text-[13px]'} transition-colors cursor-default select-none ${
               isDragOver
                 ? 'bg-[#007AFF]/18 ring-1 ring-inset ring-[#007AFF]'
                 : selected
                   ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
-                  : 'odd:bg-white even:bg-[#F9FAFB] dark:odd:bg-[#141517] dark:even:bg-[#18191C] text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100/90 dark:hover:bg-white/[0.05]'
+                  : 'odd:bg-white even:bg-[#F9FAFB] dark:odd:bg-[#141517] dark:even:bg-[#18191C] glass:odd:bg-transparent glass:even:bg-slate-900/[0.024] text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100/90 dark:hover:bg-white/[0.05] glass:hover:bg-slate-900/[0.05]'
             }`}
           >
             {/* Name */}
@@ -1150,7 +1075,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                             e.stopPropagation();
                             onExpandFolder(folderAddress, { force: true });
                           }}
-                          className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-white/[0.08] border border-rose-200 dark:border-rose-400/30 text-[11.5px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-500/20 transition-colors cursor-pointer shrink-0"
+                          className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-white/[0.08] glass-surface-control border border-rose-200 dark:border-rose-400/30 text-[11.5px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-500/20 transition-colors cursor-pointer shrink-0"
                         >
                           <RefreshCw className="w-3 h-3" />
                           <span>重试</span>
@@ -1183,8 +1108,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
     };
 
     return (
-      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
-        {TrashBanner}
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
         <div
           ref={selectionRoot}
           onMouseDown={handleCanvasMouseDown}
@@ -1202,7 +1126,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
           <table ref={observeListTable} className="w-full min-w-[340px] table-fixed border-collapse text-left">
             <thead
               onClick={(e) => e.stopPropagation()}
-              className="sticky top-0 z-10 bg-[#F8F9FA]/95 dark:bg-[#1B1C20]/95 backdrop-blur-md border-b border-neutral-200/90 dark:border-white/[0.08] text-[11.5px] font-medium text-neutral-500 dark:text-neutral-400 select-none"
+              className="sticky top-0 z-10 bg-[#F8F9FA]/95 dark:bg-[#1B1C20]/95 glass:bg-white/[0.14] backdrop-blur-md border-b border-neutral-200/90 dark:border-white/[0.08] glass:border-slate-900/[0.09] text-[11.5px] font-medium text-neutral-500 dark:text-neutral-400 select-none"
             >
               <tr>
                 <th
@@ -1267,8 +1191,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   // ================= 2. ICON GRID VIEW =================
   if (viewMode === 'icons') {
     return (
-      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
-        {TrashBanner}
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
         <div
           ref={selectionRoot}
           onMouseDown={handleCanvasMouseDown}
@@ -1326,12 +1249,12 @@ export const FileViews: React.FC<FileViewsProps> = ({
                     onOpenNode(node);
                   }}
                   onContextMenu={(e) => openItemMenu(e, node.id)}
-                  className={`group flex flex-col items-center p-3 rounded-[10px] transition-colors cursor-default select-none ${
+                  className={`group flex flex-col items-center ${density === 'compact' ? 'p-2' : 'p-3'} rounded-[10px] transition-colors cursor-default select-none ${
                     isDragOver
                       ? 'bg-[#007AFF]/15 ring-1 ring-[#007AFF]'
                       : selected
-                        ? 'bg-black/[0.06] dark:bg-white/[0.09]'
-                        : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.04]'
+                        ? 'bg-black/[0.06] dark:bg-white/[0.09] glass:bg-[#007AFF]/[0.12] glass:ring-1 glass:ring-inset glass:ring-[#007AFF]/26 glass:shadow-[inset_1px_1px_4px_rgba(255,255,255,0.28),0_2px_10px_rgba(0,122,255,0.08)]'
+                        : 'hover:bg-black/[0.03] dark:hover:bg-white/[0.04] glass:hover:bg-slate-900/[0.045]'
                   }`}
                 >
                   <div className="h-[74px] flex items-center justify-center mb-2">
@@ -1434,11 +1357,10 @@ export const FileViews: React.FC<FileViewsProps> = ({
         : undefined;
 
     return (
-      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
-        {TrashBanner}
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
         <div
           ref={columnsContainerRef}
-          className="flex-1 min-w-0 flex overflow-x-auto overflow-y-hidden divide-x divide-neutral-200/85 dark:divide-white/[0.08]"
+          className="flex-1 min-w-0 flex overflow-x-auto overflow-y-hidden divide-x divide-neutral-200/85 dark:divide-white/[0.08] glass:divide-slate-900/[0.09]"
           onContextMenu={(e) => onContextMenu(e, null)}
         >
           {columns.map((col, colIdx) => {
@@ -1487,7 +1409,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                 className={`relative w-[248px] shrink-0 h-full overflow-y-auto py-1.5 px-1.5 transition-colors ${
                   isColDragOver && !dragOverFolderId
                     ? 'bg-[#007AFF]/[0.05] ring-2 ring-inset ring-[#007AFF]/45'
-                    : 'bg-white dark:bg-[#141517]'
+                    : 'bg-white dark:bg-[#141517] glass:bg-transparent'
                 }`}
               >
                 {marqueeColumn === col.id && marquee}
@@ -1582,8 +1504,8 @@ export const FileViews: React.FC<FileViewsProps> = ({
                               : isPrimarySelected
                                 ? 'bg-[#007AFF] dark:bg-[#0A84FF] text-white'
                                 : isActive
-                                  ? 'bg-black/[0.08] dark:bg-white/[0.12] text-neutral-900 dark:text-white font-medium'
-                                  : 'text-neutral-800 dark:text-neutral-200 hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+                                  ? 'bg-black/[0.08] dark:bg-white/[0.12] glass:bg-slate-900/[0.075] glass:shadow-[inset_1px_1px_3px_rgba(255,255,255,0.24)] text-neutral-900 dark:text-white font-medium'
+                                  : 'text-neutral-800 dark:text-neutral-200 hover:bg-black/[0.04] dark:hover:bg-white/[0.05] glass:hover:bg-slate-900/[0.045]'
                           }`}
                         >
                           <FileIcon node={entry} size="sm" showThumbnail={false} />
@@ -1610,8 +1532,8 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
           {/* Rightmost Preview Column in Miller Columns View */}
           {previewNode && (
-            <div className="w-[310px] shrink-0 h-full overflow-y-auto p-5 bg-[#FAFAFB] dark:bg-[#18191D] flex flex-col">
-              <div className="flex flex-col items-center text-center pb-4 border-b border-neutral-200/80 dark:border-white/[0.08]">
+            <div className="w-[310px] shrink-0 h-full overflow-y-auto p-5 bg-[#FAFAFB] dark:bg-[#18191D] glass:bg-slate-900/[0.025] glass:backdrop-blur-xl flex flex-col">
+              <div className="flex flex-col items-center text-center pb-4 border-b border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09]">
                 <InlinePreview node={previewNode} volume={volumes.find((v) => v.id === previewNode.volumeId)} />
 
                 <h3 className="text-[14px] font-semibold text-neutral-900 dark:text-white break-all">
@@ -1624,7 +1546,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
                 <button
                   type="button"
                   onClick={() => onQuickLook(previewNode)}
-                  className="mt-3 flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200 dark:border-white/[0.12] text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+                  className="mt-3 flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12px] font-medium bg-white dark:bg-white/[0.08] glass-surface-control border border-neutral-200 dark:border-white/[0.12] text-neutral-800 dark:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
                 >
                   <Eye className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#409CFF]" />
                   <span>快速预览</span>
@@ -1675,8 +1597,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   const activeGalleryNode = items.find((i) => i.id === selection.focus) ?? items[0];
 
   return (
-    <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517]">
-      {TrashBanner}
+    <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
       <div
         onDragOver={handleCanvasDragOver}
         onDragLeave={handleCanvasDragLeave}
@@ -1684,7 +1605,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
         className={`flex-1 min-w-0 min-h-0 flex flex-col items-center justify-center p-6 overflow-hidden transition-colors ${
           dragOverCanvas
             ? 'bg-[#007AFF]/[0.04] ring-2 ring-inset ring-[#007AFF]/45'
-            : 'bg-[#F8F9FA] dark:bg-[#111214]'
+            : 'bg-[#F8F9FA] dark:bg-[#111214] glass:bg-transparent'
         }`}
         onClick={(e) => {
           if (!isPreviewContent(e.target)) handleCanvasClick();
@@ -1746,7 +1667,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
       {/* Bottom Filmstrip */}
       <div ref={selectionRoot} onClick={handleCanvasClick} onContextMenu={(e) => onContextMenu(e, null)}
-        className="h-[112px] shrink-0 px-4 py-2.5 bg-white dark:bg-[#18191D] border-t border-neutral-200/90 dark:border-white/[0.08] flex items-center gap-2.5 overflow-x-auto">
+        className="h-[112px] shrink-0 px-4 py-2.5 bg-white dark:bg-[#18191D] glass:bg-white/[0.12] glass:backdrop-blur-xl border-t border-neutral-200/90 dark:border-white/[0.08] glass:border-slate-900/[0.09] flex items-center gap-2.5 overflow-x-auto">
         {items.map((node) => {
           const selected = selectedSet.has(node.id);
           const dropTarget = node.kind === 'folder' && !isTrashView &&
@@ -1780,12 +1701,12 @@ export const FileViews: React.FC<FileViewsProps> = ({
               onClick={(e) => handleRowClick(e, node)}
               onDoubleClick={() => onOpenNode(node)}
               onContextMenu={(e) => openItemMenu(e, node.id)}
-              className={`w-[96px] h-[88px] shrink-0 rounded-[9px] p-2 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer ${
+              className={`w-[96px] h-[88px] shrink-0 rounded-[9px] p-2 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer border border-transparent ${
                 dragOverFolderId === node.id
                   ? 'bg-[#007AFF]/20 ring-2 ring-inset ring-[#007AFF]'
                   : selected
-                    ? 'bg-[#007AFF]/12 ring-2 ring-[#007AFF] dark:ring-[#0A84FF]'
-                    : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+                    ? 'bg-[#007AFF]/12 ring-2 ring-[#007AFF] dark:ring-[#0A84FF] glass:ring-0 glass-active-card'
+                    : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06] glass:hover:bg-slate-900/[0.045]'
               }`}
             >
               <div className="h-11 flex items-center justify-center">

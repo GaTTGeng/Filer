@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
+import { ModalOverlay } from './ModalOverlay';
 
 export interface ConfirmDialogProps {
   open: boolean;
@@ -41,10 +42,9 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   if (!open) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[2px] p-4"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) {
+    <ModalOverlay
+      onBackdropMouseDown={() => {
+        if (!busy) {
           onCancel();
         }
       }}
@@ -54,7 +54,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
         aria-describedby="confirm-dialog-desc"
-        className="w-full max-w-[420px] rounded-[14px] bg-white/98 dark:bg-[#232529]/98 border border-black/10 dark:border-white/[0.12] shadow-2xl overflow-hidden select-none"
+        className="w-full max-w-[420px] rounded-[14px] bg-white/98 dark:bg-[#232529]/98 glass-modal-card border border-black/10 dark:border-white/[0.12] shadow-2xl overflow-hidden select-none"
       >
         <div className="px-5 pt-5 pb-4 flex items-start gap-3.5">
           <div
@@ -91,7 +91,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
               {description}
             </p>
             {details && details.length > 0 && (
-              <div className="mt-3 max-h-[112px] overflow-y-auto rounded-[8px] bg-neutral-100/80 dark:bg-white/[0.05] border border-neutral-200/70 dark:border-white/[0.07] px-3 py-2 space-y-1">
+              <div className="mt-3 max-h-[112px] overflow-y-auto rounded-[8px] bg-neutral-100/80 dark:bg-white/[0.05] glass:bg-slate-900/[0.035] border border-neutral-200/70 dark:border-white/[0.07] glass:border-slate-900/[0.09] px-3 py-2 space-y-1">
                 {details.slice(0, 6).map((item, idx) => (
                   <div
                     key={`${item}-${idx}`}
@@ -111,12 +111,12 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           </div>
         </div>
 
-        <div className="px-5 py-3 bg-neutral-50/90 dark:bg-white/[0.03] border-t border-neutral-200/80 dark:border-white/[0.08] flex items-center justify-end gap-2">
+        <div className="px-5 py-3 bg-neutral-50/90 dark:bg-white/[0.03] glass:bg-slate-900/[0.03] border-t border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09] flex items-center justify-end gap-2">
           <button
             type="button"
             disabled={busy}
             onClick={onCancel}
-            className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] border border-neutral-200/90 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer disabled:opacity-50"
+            className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium bg-white dark:bg-white/[0.08] glass-surface-control border border-neutral-200/90 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/[0.14] transition-colors cursor-pointer disabled:opacity-50"
           >
             {cancelLabel}
           </button>
@@ -134,6 +134,6 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

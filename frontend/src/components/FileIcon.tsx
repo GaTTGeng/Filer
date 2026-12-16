@@ -95,7 +95,7 @@ export const FileIcon: React.FC<FileIconProps> = ({
           />
           <rect x="4" y="14" width="56" height="37" rx="6" fill="#94A3B8" />
         </svg>
-        <span className="absolute -bottom-0.5 -right-0.5 bg-white dark:bg-neutral-900 rounded-sm p-0.5 ring-1 ring-black/15 dark:ring-white/20 text-neutral-700 dark:text-neutral-200">
+        <span className="absolute -bottom-0.5 -right-0.5 bg-white dark:bg-neutral-900 glass:bg-white/60 glass:backdrop-blur-md rounded-sm p-0.5 ring-1 ring-black/15 dark:ring-white/20 glass:ring-slate-900/[0.14] text-neutral-700 dark:text-neutral-200">
           <CornerUpRight className={size === 'sm' ? 'w-2.5 h-2.5' : 'w-3 h-3'} />
         </span>
       </div>
@@ -142,7 +142,7 @@ export const FileIcon: React.FC<FileIconProps> = ({
 
   if (size === 'sm') {
     return (
-      <div className="w-5 h-5 shrink-0 flex items-center justify-center rounded-[4px] bg-white dark:bg-neutral-800 border border-neutral-200/90 dark:border-neutral-700/80">
+      <div className="w-5 h-5 shrink-0 flex items-center justify-center rounded-[4px] bg-white dark:bg-neutral-800 glass:bg-white/45 glass:backdrop-blur-sm border border-neutral-200/90 dark:border-neutral-700/80 glass:border-slate-900/[0.12]">
         <InnerGlyph />
       </div>
     );

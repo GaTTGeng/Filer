@@ -20,6 +20,8 @@ import {
 import { formatBytes } from '../utils/format';
 import { getUpdateVersionDisplay } from '../utils/updates';
 import { Checkbox } from './Checkbox';
+import { ModalOverlay } from './ModalOverlay';
+import { HelpTip } from './HelpTip';
 
 interface FeedbackAttachment {
   id: string;
@@ -221,19 +223,18 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4"
-      onClick={handleClose}
+    <ModalOverlay
       role="dialog"
-      aria-modal="true"
-      aria-labelledby="feedback-modal-title"
+      ariaModal
+      ariaLabelledBy="feedback-modal-title"
+      onBackdropClick={handleClose}
     >
       <div
-        className="w-full max-w-[560px] max-h-[calc(100vh-32px)] flex flex-col rounded-[14px] bg-white dark:bg-[#23252A] border border-neutral-200/90 dark:border-white/[0.12] shadow-2xl overflow-hidden text-neutral-800 dark:text-neutral-100"
+        className="w-full max-w-[560px] max-h-[calc(100vh-32px)] flex flex-col rounded-[14px] bg-white dark:bg-[#23252A] glass-modal-card border border-neutral-200/90 dark:border-white/[0.12] shadow-2xl overflow-hidden text-neutral-800 dark:text-neutral-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="shrink-0 flex items-center justify-between px-5 py-3.5 border-b border-neutral-200/80 dark:border-white/[0.08]">
+        <div className="shrink-0 flex items-center justify-between px-5 py-3.5 border-b border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09]">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-[9px] bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF] flex items-center justify-center">
               <MessageSquareText className="w-4 h-4" />
@@ -306,7 +307,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                   <div
                     role="radiogroup"
                     aria-label="反馈类型"
-                    className="grid grid-cols-4 gap-1.5 p-1 rounded-[9px] bg-neutral-100/90 dark:bg-white/[0.05] border border-neutral-200/70 dark:border-white/[0.07]"
+                    className="grid grid-cols-4 gap-1.5 p-1 rounded-[9px] bg-neutral-100/90 dark:bg-white/[0.05] glass-segmented-track border border-neutral-200/70 dark:border-white/[0.07]"
                   >
                     {CATEGORY_OPTIONS.map((opt) => {
                       const active = category === opt.id;
@@ -319,7 +320,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                           onClick={() => setCategory(opt.id)}
                           className={`py-1.5 px-2 rounded-[7px] text-[12px] font-medium transition-all cursor-pointer ${
                             active
-                              ? 'bg-white dark:bg-[#2F3239] text-[#007AFF] dark:text-[#409CFF] shadow-xs ring-1 ring-black/[0.06] dark:ring-white/[0.1]'
+                              ? 'bg-white dark:bg-[#2F3239] glass-active-pill text-[#007AFF] dark:text-[#409CFF] shadow-xs ring-1 ring-black/[0.06] dark:ring-white/[0.1] glass:ring-0'
                               : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200'
                           }`}
                         >
@@ -350,24 +351,27 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                     maxLength={MAX_BODY_LENGTH}
                     value={content}
                     onChange={(e) => setContent(e.target.value)}
-                    placeholder="例如：在哪个功能、做了什么、预期和实际结果分别是什么？也可以写改进建议。"
-                    className="w-full px-3 py-2 rounded-[9px] text-[13px] leading-relaxed bg-neutral-50/70 dark:bg-[#1A1C20] border border-neutral-200/90 dark:border-white/[0.1] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:bg-white dark:focus:bg-[#17191D] focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 resize-none transition-colors"
+                    placeholder="描述问题、复现步骤或建议"
+                    className="w-full px-3 py-2 rounded-[9px] text-[13px] leading-relaxed bg-neutral-50/70 dark:bg-[#1A1C20] glass-surface-control border border-neutral-200/90 dark:border-white/[0.1] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:bg-white dark:focus:bg-[#17191D] focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 resize-none transition-colors"
                   />
                 </div>
 
                 {(category === 'bug' || category === 'performance') && (
                   <div className="space-y-1.5">
-                    <label htmlFor="feedback-error" className="block text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
-                      错误提示或错误码（选填）
-                    </label>
+                    <div className="flex items-center gap-1">
+                      <label htmlFor="feedback-error" className="text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
+                        错误提示或错误码（选填）
+                      </label>
+                      <HelpTip text="检测到的账号、网址、路径和密钥会在发送副本中自动遮盖" />
+                    </div>
                     <textarea
                       id="feedback-error"
                       rows={2}
                       maxLength={500}
                       value={errorMessage}
                       onChange={e => setErrorMessage(e.target.value)}
-                      placeholder="请粘贴相关提示；检测到的账号、网址、路径和密钥会在发送副本中遮盖。"
-                      className="w-full px-3 py-2 rounded-[9px] text-[13px] bg-neutral-50/70 dark:bg-[#1A1C20] border border-neutral-200/90 dark:border-white/[0.1] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/15 resize-none"
+                      placeholder="粘贴错误提示或错误码"
+                      className="w-full px-3 py-2 rounded-[9px] text-[13px] bg-neutral-50/70 dark:bg-[#1A1C20] glass-surface-control border border-neutral-200/90 dark:border-white/[0.1] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/15 resize-none"
                     />
                   </div>
                 )}
@@ -375,8 +379,9 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                 {/* Attachments Uploader */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
-                      添加附件（选填）
+                    <span className="inline-flex items-center gap-1 text-[12px] font-medium text-neutral-600 dark:text-neutral-300">
+                      <span>添加附件（选填）</span>
+                      <HelpTip text="支持 PNG/JPEG（单张 ≤ 1 MiB）与 UTF-8 文本（单文件 ≤ 64 KiB），合计 ≤ 2 MiB。请勿提交密码、令牌或隐私信息。" />
                     </span>
                     <span className="text-[11px] text-neutral-400 dark:text-neutral-500 tabular-nums">
                       {attachments.length} / {MAX_ATTACHMENTS}
@@ -425,7 +430,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                     className={`flex items-center justify-center gap-2.5 px-3.5 py-3 rounded-[9px] border border-dashed transition-colors cursor-pointer select-none ${
                       dragActive
                         ? 'border-[#007AFF] bg-[#007AFF]/[0.07] text-[#007AFF] dark:text-[#409CFF]'
-                        : 'border-neutral-300/90 dark:border-white/[0.14] bg-neutral-50/50 dark:bg-white/[0.02] hover:border-[#007AFF]/60 hover:bg-neutral-100/60 dark:hover:bg-white/[0.04] text-neutral-500 dark:text-neutral-400'
+                        : 'border-neutral-300/90 dark:border-white/[0.14] glass:border-slate-900/[0.18] bg-neutral-50/50 dark:bg-white/[0.02] glass:bg-slate-900/[0.025] hover:border-[#007AFF]/60 hover:bg-neutral-100/60 dark:hover:bg-white/[0.04] glass:hover:bg-slate-900/[0.045] text-neutral-500 dark:text-neutral-400'
                     }`}
                   >
                     <Paperclip className="w-4 h-4 shrink-0" />
@@ -453,7 +458,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                         return (
                           <li
                             key={item.id}
-                            className="flex items-center gap-2 px-2.5 py-1.5 rounded-[8px] bg-neutral-50 dark:bg-white/[0.04] border border-neutral-200/80 dark:border-white/[0.08] min-w-0"
+                            className="flex items-center gap-2 px-2.5 py-1.5 rounded-[8px] bg-neutral-50 dark:bg-white/[0.04] glass-surface-control border border-neutral-200/80 dark:border-white/[0.08] min-w-0"
                           >
                             {item.previewUrl && !item.previewFailed ? (
                               <img
@@ -498,28 +503,26 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                   )}
                 </div>
 
-                <p className="text-[11.5px] text-neutral-500 dark:text-neutral-400">
-                  单张截图最多 1 MiB，单个 UTF-8 文本最多 64 KiB，合计最多 2 MiB。正文、错误提示和文本附件中检测到的敏感信息会自动遮盖；仍请勿提交密码、令牌或隐私信息。
-                </p>
                 {attachments.length > 0 && (
-                  <label className="flex gap-2 items-start text-[12px] cursor-pointer select-none">
+                  <label className="flex gap-2 items-center text-[12px] cursor-pointer select-none">
                     <Checkbox
-                      className="mt-0.5"
                       checked={reviewed}
                       onChange={(e) => setReviewed(e.target.checked)}
                     />
-                    <span>我已检查并遮盖附件中的敏感信息（截图中的文字不会自动打码）</span>
+                    <span>我已检查并遮盖附件中的敏感信息</span>
+                    <HelpTip text="截图中的文字不会自动打码，提交前请确认已遮盖隐私内容。" />
                   </label>
                 )}
                 <div className="rounded-[10px] bg-[#007AFF]/[0.045] px-3.5 py-2.5 text-[12px]">
-                  <p className="flex items-center gap-2 font-medium">
+                  <p className="flex items-center gap-1.5 font-medium">
                     <ShieldCheck className="w-4 h-4 text-[#007AFF]" />
-                    提交时附带的诊断信息
+                    <span>提交时附带的诊断信息</span>
+                    <HelpTip text="包含版本、架构、安装范围及脱敏操作事件；不含日志原文、堆栈、账号、文件名或路径。" />
                   </p>
-                  <p className="mt-1 text-neutral-500 dark:text-neutral-400">
-                    发送 Filer 和 Windows 版本、架构及安装范围，附上近 30 分钟的最多 64 条事件（含此前运行的最近一次启动或渲染故障等；记录操作、阶段、结果、耗时、网络路由类别和状态码）及近 3 天分模块的告警和错误计数。诊断不含日志原文、堆栈、地址、账号、文件名或路径。
+                  <p className="mt-1 text-[11.5px] text-neutral-500 dark:text-neutral-400">
+                    附带基础环境、近 30 分钟最多 64 条事件及近 3 天告警计数（不含文件名或路径）。
                   </p>
-                  {logDirectoryPath && <p className="mt-1 truncate">本地日志目录：{logDirectoryPath}</p>}
+                  {logDirectoryPath && <p className="mt-1 text-[11.5px] text-neutral-500 dark:text-neutral-400 truncate">本地日志目录：{logDirectoryPath}</p>}
                 </div>
 
                 {/* Optional Contact */}
@@ -536,8 +539,8 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                     type="text"
                     value={contact}
                     onChange={(e) => setContact(e.target.value)}
-                    placeholder="邮箱或 GitHub 用户名，便于我们同步处理进度"
-                    className="w-full px-3 py-2 rounded-[9px] text-[12.5px] bg-neutral-50/70 dark:bg-[#1A1C20] border border-neutral-200/90 dark:border-white/[0.1] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:bg-white dark:focus:bg-[#17191D] focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 transition-colors"
+                    placeholder="邮箱或 GitHub 用户名"
+                    className="w-full px-3 py-2 rounded-[9px] text-[12.5px] bg-neutral-50/70 dark:bg-[#1A1C20] glass-surface-control border border-neutral-200/90 dark:border-white/[0.1] text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:bg-white dark:focus:bg-[#17191D] focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/15 transition-colors"
                   />
                 </div>
               </fieldset>
@@ -552,7 +555,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
             )}
 
             {/* Footer */}
-            <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-neutral-50 dark:bg-[#1D1F24] border-t border-neutral-200/80 dark:border-white/[0.08]">
+            <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-neutral-50 dark:bg-[#1D1F24] glass:bg-slate-900/[0.03] border-t border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09]">
               <span className="text-[11.5px] text-neutral-500 dark:text-neutral-400 truncate">
                 附带基础环境、操作记录与告警计数
                 {attachments.length > 0 ? ` · ${attachments.length} 个附件` : ''}
@@ -562,7 +565,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
                   type="button"
                   onClick={handleClose}
                   disabled={submitting}
-                  className="px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium text-neutral-700 dark:text-neutral-200 bg-white dark:bg-white/[0.08] border border-neutral-200/90 dark:border-white/[0.12] hover:bg-neutral-100 dark:hover:bg-white/[0.14] disabled:opacity-40 transition-colors cursor-pointer"
+                  className="px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium text-neutral-700 dark:text-neutral-200 bg-white dark:bg-white/[0.08] glass-surface-control border border-neutral-200/90 dark:border-white/[0.12] hover:bg-neutral-100 dark:hover:bg-white/[0.14] disabled:opacity-40 transition-colors cursor-pointer"
                 >
                   取消
                 </button>
@@ -588,6 +591,6 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({
           </form>
         )}
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

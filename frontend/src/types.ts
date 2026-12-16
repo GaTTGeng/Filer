@@ -2,6 +2,9 @@ export type StorageCategory = 'local' | 'cloud' | 'nfs';
 
 export type ViewMode = 'icons' | 'list' | 'columns' | 'gallery';
 
+export type AppearanceTheme = 'light' | 'dark' | 'glass';
+export type UiDensity = 'comfortable' | 'compact';
+
 export type SortField = 'name' | 'modifiedAt' | 'size' | 'kind';
 export type SortDirection = 'asc' | 'desc';
 

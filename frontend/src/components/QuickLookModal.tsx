@@ -16,6 +16,7 @@ import { filerApi } from '../services/filerApi';
 import { formatBytes, formatDateTime, formatPosixMode } from '../utils/format';
 import { FileIcon } from './FileIcon';
 import { Tooltip } from './Tooltip';
+import { ModalOverlay } from './ModalOverlay';
 
 interface QuickLookModalProps {
   node: FileNode | null;
@@ -208,10 +209,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   const displayedDimensions = naturalDimensions ?? node.imageDimensions;
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-6"
-      onClick={onClose}
-    >
+    <ModalOverlay onBackdropClick={onClose} className="p-6">
       <div
         ref={dialogRef}
         role="dialog"
@@ -219,10 +217,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
         aria-label={`快速预览：${node.name}`}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-3xl max-h-[84vh] rounded-[14px] bg-white/96 dark:bg-[#1E1F23]/96 backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden outline-none focus:outline-none focus-visible:outline-none"
+        className="w-full max-w-3xl max-h-[84vh] rounded-[14px] bg-white/96 dark:bg-[#1E1F23]/96 glass-modal-card backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden outline-none focus:outline-none focus-visible:outline-none"
       >
         {/* Top bar */}
-        <div className="h-[46px] px-4 border-b border-neutral-200/80 dark:border-white/[0.08] flex items-center justify-between gap-4 shrink-0">
+        <div className="h-[46px] px-4 border-b border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09] flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <Tooltip label="关闭预览" shortcut="Esc">
               <button
@@ -292,7 +290,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
         </div>
 
         {/* Content body */}
-        <div className="flex-1 min-h-[300px] overflow-auto bg-[#F8F9FA] dark:bg-[#131417] flex items-center justify-center p-6">
+        <div className="flex-1 min-h-[300px] overflow-auto bg-[#F8F9FA] dark:bg-[#131417] glass:bg-slate-900/[0.03] flex items-center justify-center p-6">
           {loading ? (
             <div className="flex flex-col items-center gap-2.5 text-neutral-500 dark:text-neutral-400">
               <Loader2 className="w-6 h-6 animate-spin text-[#007AFF]" />
@@ -382,11 +380,11 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                 </div>
               )}
               {effectiveTextContent && effectiveTextContent.length > 0 ? (
-                <pre className="w-full flex-1 min-h-0 overflow-auto p-5 rounded-xl bg-white dark:bg-[#1A1B1F] border border-neutral-200/80 dark:border-white/[0.08] text-[12.5px] leading-relaxed font-mono text-neutral-800 dark:text-neutral-200 whitespace-pre-wrap break-words">
+                <pre className="w-full flex-1 min-h-0 overflow-auto p-5 rounded-xl bg-white dark:bg-[#1A1B1F] glass-surface-control border border-neutral-200/80 dark:border-white/[0.08] text-[12.5px] leading-relaxed font-mono text-neutral-800 dark:text-neutral-200 whitespace-pre-wrap break-words">
                   {effectiveTextContent}
                 </pre>
               ) : (
-                <div className="flex-1 flex items-center justify-center rounded-xl bg-white dark:bg-[#1A1B1F] border border-neutral-200/80 dark:border-white/[0.08] text-[12.5px] text-neutral-400">
+                <div className="flex-1 flex items-center justify-center rounded-xl bg-white dark:bg-[#1A1B1F] glass-surface-control border border-neutral-200/80 dark:border-white/[0.08] text-[12.5px] text-neutral-400">
                   （空文本文件）
                 </div>
               )}
@@ -425,7 +423,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
         </div>
 
         {/* Footer metadata bar (clean unboxed text) */}
-        <div className="px-4 py-2.5 border-t border-neutral-200/80 dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3 text-[11.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+        <div className="px-4 py-2.5 border-t border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09] flex flex-wrap items-center justify-between gap-3 text-[11.5px] text-neutral-500 dark:text-neutral-400 tabular-nums">
           <div className="flex items-center gap-2">
             <span>{volume?.name ?? '本地磁盘'}</span>
             <span aria-hidden="true">·</span>
@@ -458,6 +456,6 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

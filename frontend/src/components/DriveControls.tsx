@@ -1,6 +1,15 @@
 import { useState } from 'react';
 import type { StorageVolume } from '../types';
 import { Checkbox } from './Checkbox';
+import { Select } from './Select';
+
+const DRIVE_LETTER_OPTIONS = [
+  { value: '', label: '仅应用内' },
+  { value: 'W:', label: 'W:' },
+  { value: 'V:', label: 'V:' },
+  { value: 'U:', label: 'U:' },
+  { value: 'T:', label: 'T:' },
+];
 
 export const DriveLetterSelect = ({ label, value, onChange, disabled }: {
   label: string;
@@ -8,16 +17,14 @@ export const DriveLetterSelect = ({ label, value, onChange, disabled }: {
   onChange: (letter: string) => void;
   disabled?: boolean;
 }) => (
-  <select
-    className="rounded-md border border-black/10 dark:border-white/15 bg-white dark:bg-neutral-800 px-1.5 py-1"
-    aria-label={label}
+  <Select
+    ariaLabel={label}
+    size="sm"
     value={value}
     disabled={disabled}
-    onChange={(e) => onChange(e.target.value)}
-  >
-    <option value="">仅应用内</option>
-    {['W:', 'V:', 'U:', 'T:'].map((letter) => <option key={letter}>{letter}</option>)}
-  </select>
+    options={DRIVE_LETTER_OPTIONS}
+    onChange={onChange}
+  />
 );
 
 export const DriveControls = ({ volume, onChange }: {

@@ -43,7 +43,7 @@ export function AddressInput({ initialValue, onResolve, onNavigate, onCancel }: 
   };
 
   return (
-    <div className="relative h-[32px] flex items-center gap-2 px-3 rounded-[8px] bg-white dark:bg-[#16171A] border border-[#007AFF]/70">
+    <div className="relative h-[32px] flex items-center gap-2 px-3 rounded-[8px] bg-white dark:bg-[#16171A] glass-input-active border border-[#007AFF]/70">
       {pending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderOpen className="w-3.5 h-3.5" />}
       <input
         ref={inputRef}
@@ -71,7 +71,7 @@ export function AddressInput({ initialValue, onResolve, onNavigate, onCancel }: 
         }}
       />
       {error && (
-        <div id="address-error" role="alert" className="absolute top-full mt-1 left-0 w-full break-words rounded-lg bg-white dark:bg-[#26282C] p-2 text-xs text-rose-600 dark:text-rose-400 shadow-lg">
+        <div id="address-error" role="alert" className="absolute top-full mt-1 left-0 w-full break-words rounded-lg bg-white dark:bg-[#26282C] glass-popover border border-neutral-200/80 dark:border-white/[0.1] p-2 text-xs text-rose-600 dark:text-rose-400 shadow-lg">
           {error}
         </div>
       )}

@@ -69,7 +69,7 @@ export function GoogleDriveRecovery({ issue, name, onDismiss, onConnected, onRet
   };
 
   return (
-    <aside role="status" className="fixed bottom-12 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-white dark:bg-neutral-800 dark:text-white shadow-lg border border-black/10 p-4 text-sm max-w-md">
+    <aside role="status" className="fixed bottom-12 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-white dark:bg-neutral-800 glass-popover dark:text-white shadow-lg border border-black/10 p-4 text-sm max-w-md">
       <p>{needsSignIn ? `「${name}」需要使用原 Google 账号重新登录。` : `「${name}」暂时无法连接，请检查网络后重试。`}</p>
       {message && <p className="mt-2">{message}</p>}
       <div className="mt-3 flex justify-end gap-4">

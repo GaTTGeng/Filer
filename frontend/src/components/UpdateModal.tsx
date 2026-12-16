@@ -15,6 +15,8 @@ import {
 import { UpdateCheckResult, UpdateDownloadProgressEvent } from '../types';
 import { formatBytes, formatDateTime } from '../utils/format';
 import { canRestartUpdate, getUpdateVersionDisplay } from '../utils/updates';
+import { ModalOverlay } from './ModalOverlay';
+import { HelpTip } from './HelpTip';
 
 const ReleaseNotes = React.lazy(() => import('./ReleaseNotes'));
 
@@ -105,19 +107,18 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     : '便携版（Portable）';
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4"
-      onClick={onClose}
+    <ModalOverlay
       role="dialog"
-      aria-modal="true"
-      aria-labelledby="update-modal-title"
+      ariaModal
+      ariaLabelledBy="update-modal-title"
+      onBackdropClick={onClose}
     >
       <div
-        className="w-full max-w-[520px] rounded-[14px] bg-white dark:bg-[#23252A] border border-neutral-200/90 dark:border-white/[0.12] shadow-2xl overflow-hidden text-neutral-800 dark:text-neutral-100"
+        className="w-full max-w-[520px] rounded-[14px] bg-white dark:bg-[#23252A] glass-modal-card border border-neutral-200/90 dark:border-white/[0.12] shadow-2xl overflow-hidden text-neutral-800 dark:text-neutral-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-neutral-200/80 dark:border-white/[0.08]">
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09]">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-[9px] bg-[#007AFF]/12 text-[#007AFF] dark:text-[#409CFF] flex items-center justify-center">
               <Sparkles className="w-4 h-4" />
@@ -170,31 +171,31 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               className={`rounded-[10px] border px-3.5 py-2.5 flex items-center justify-between gap-3 ${
                 previewUpdatesEnabled
                   ? 'border-amber-300/70 dark:border-amber-400/25 bg-amber-50/75 dark:bg-amber-500/[0.09]'
-                  : 'border-neutral-200/80 dark:border-white/[0.08] bg-neutral-50/80 dark:bg-white/[0.03]'
+                  : 'border-neutral-200/80 dark:border-white/[0.08] glass-surface-control bg-neutral-50/80 dark:bg-white/[0.03]'
               }`}
             >
-              <div className="flex items-start gap-2.5 min-w-0">
+              <div className="flex items-center gap-2.5 min-w-0">
                 <FlaskConical
-                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  className={`w-4 h-4 shrink-0 ${
                     previewUpdatesEnabled
                       ? 'text-amber-600 dark:text-amber-400'
                       : 'text-neutral-400 dark:text-neutral-500'
                   }`}
                 />
-                <div className="min-w-0">
-                  <div className="text-[12.5px] font-medium text-neutral-800 dark:text-neutral-100 flex items-center gap-1.5">
-                    <span>预览版更新</span>
-                    <span className="text-[10.5px] font-normal text-neutral-500 dark:text-neutral-400">
-                      {previewUpdatesEnabled ? '预览通道' : '正式通道'}
-                    </span>
-                  </div>
-                  <div className="text-[11px] leading-snug text-neutral-500 dark:text-neutral-400 mt-0.5">
-                    {previewUpdatesEnabled
-                      ? '已开启：优先接收最新预览版更新，关闭后将在下一次正式版发布时自动切换回正式版。'
-                      : pendingStableReturn
-                        ? '已关闭预览版更新，将在下一次正式版发布时切回正式通道。'
-                        : '当前仅接收正式版。开启后将检查并下载新预览版，不会自动重启。'}
-                  </div>
+                <div className="text-[12.5px] font-medium text-neutral-800 dark:text-neutral-100 flex items-center gap-1.5 min-w-0">
+                  <span>预览版更新</span>
+                  <HelpTip
+                    text={
+                      previewUpdatesEnabled
+                        ? '优先获取最新预览版更新，关闭后将在下一次正式版发布时切回正式通道。'
+                        : pendingStableReturn
+                          ? '已关闭预览版更新，将在下一次正式版发布时切回正式通道。'
+                          : '开启后检查并下载最新预览版，不会自动重启。'
+                    }
+                  />
+                  <span className="text-[10.5px] font-normal text-neutral-500 dark:text-neutral-400">
+                    {previewUpdatesEnabled ? '预览通道' : '正式通道'}
+                  </span>
                 </div>
               </div>
               <button
@@ -282,7 +283,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <div
                   role="region"
                   aria-label="更新说明"
-                  className="min-w-0 max-w-full max-h-52 overflow-x-hidden overflow-y-auto [overflow-wrap:anywhere] select-text space-y-2 rounded-[9px] bg-neutral-50 dark:bg-[#191B1F] border border-neutral-200/80 dark:border-white/[0.08] p-3 text-[12.5px] leading-relaxed text-neutral-700 dark:text-neutral-200"
+                  className="min-w-0 max-w-full max-h-52 overflow-x-hidden overflow-y-auto [overflow-wrap:anywhere] select-text space-y-2 rounded-[9px] bg-neutral-50 dark:bg-[#191B1F] glass:bg-slate-900/[0.03] border border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.1] p-3 text-[12.5px] leading-relaxed text-neutral-700 dark:text-neutral-200"
                 >
                   {release.releaseNotes.trim() ? (
                     <React.Suspense fallback="正在加载更新说明...">
@@ -310,7 +311,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
               {/* Download / Verify progress */}
               {(isDownloading || isInstalling || waiting || isPackageReady) && (
-                <div className="rounded-[9px] bg-neutral-50 dark:bg-[#191B1F] border border-neutral-200/80 dark:border-white/[0.08] p-3 space-y-2">
+                <div className="rounded-[9px] bg-neutral-50 dark:bg-[#191B1F] glass:bg-slate-900/[0.03] border border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.1] p-3 space-y-2">
                   <div className="flex items-center justify-between text-[12px]">
                     <span className="flex items-center gap-1.5 font-medium">
                       {isPackageReady && !isInstalling ? (
@@ -374,13 +375,13 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 bg-neutral-50/80 dark:bg-[#1C1E22] border-t border-neutral-200/80 dark:border-white/[0.08] flex items-center justify-between gap-2">
+        <div className="px-5 py-3 bg-neutral-50/80 dark:bg-[#1C1E22] glass:bg-slate-900/[0.03] border-t border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             {hasUpdate && release && !isDownloading && !isInstalling && !waiting && !pendingStableReturn && (
               <button
                 type="button"
                 onClick={() => onSkipVersion(release.version)}
-                className="px-2.5 py-1.5 rounded-[7px] text-[12px] text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-100 hover:bg-black/[0.05] dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
+                className="px-2.5 py-1.5 rounded-[7px] text-[12px] text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-100 hover:bg-black/[0.05] dark:hover:bg-white/[0.07] glass:hover:bg-slate-900/[0.06] transition-colors cursor-pointer"
               >
                 跳过此版本
               </button>
@@ -389,7 +390,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <button
                 type="button"
                 onClick={onCheckAgain}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] border border-neutral-200 dark:border-white/[0.12] bg-white dark:bg-white/[0.06] hover:bg-neutral-100 dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] border border-neutral-200 dark:border-white/[0.12] bg-white dark:bg-white/[0.06] glass-surface-control hover:bg-neutral-100 dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 <span>重新检查</span>
@@ -402,7 +403,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <button
                 type="button"
                 onClick={onCancelDownload}
-                className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium border border-neutral-200 dark:border-white/[0.12] bg-white dark:bg-white/[0.06] hover:bg-neutral-100 dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
+                className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium border border-neutral-200 dark:border-white/[0.12] bg-white dark:bg-white/[0.06] glass-surface-control hover:bg-neutral-100 dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
               >
                 {waiting ? '取消本次安装' : '取消下载'}
               </button>
@@ -410,7 +411,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium border border-neutral-200 dark:border-white/[0.12] bg-white dark:bg-white/[0.06] hover:bg-neutral-100 dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
+                className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium border border-neutral-200 dark:border-white/[0.12] bg-white dark:bg-white/[0.06] glass-surface-control hover:bg-neutral-100 dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
               >
                 {hasUpdate ? '稍后提醒' : '关闭'}
               </button>
@@ -463,6 +464,6 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </ModalOverlay>
   );
 };

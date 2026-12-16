@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   FolderOpen,
   Eye,
@@ -9,7 +9,14 @@ import {
   Trash2,
   Info,
   FolderPlus,
-  FilePlus,
+  FileText,
+  FileCode2,
+  FileSpreadsheet,
+  FileJson,
+  Presentation,
+  Table,
+  Plus,
+  ChevronRight,
   ExternalLink,
   RotateCcw,
   FolderSearch,
@@ -20,6 +27,7 @@ import {
 } from 'lucide-react';
 import { ContextMenuState, FileNode, StorageAddress } from '../types';
 import { STORAGE_ROOT_PATH } from '../utils/storagePath';
+import { NEW_FILE_TEMPLATES, NewFileTemplate } from '../utils/newFileTemplates';
 
 interface ContextMenuProps {
   menu: ContextMenuState | null;
@@ -46,10 +54,31 @@ interface ContextMenuProps {
   onRestore: () => void;
   onShowInfo: () => void;
   onNewFolder: () => void;
-  onNewFile: () => void;
+  onNewFile: (template?: NewFileTemplate) => void;
   onToggleStar: (id: string) => void;
   onRemoveRecent?: (node: FileNode) => void;
   onRefresh: () => void;
+}
+
+function renderTemplateIcon(id: string) {
+  switch (id) {
+    case 'docx':
+      return <FileText className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF] group-hover/item:text-white" />;
+    case 'xlsx':
+      return <FileSpreadsheet className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400 group-hover/item:text-white" />;
+    case 'pptx':
+      return <Presentation className="w-3.5 h-3.5 shrink-0 text-orange-500 dark:text-orange-400 group-hover/item:text-white" />;
+    case 'json':
+      return <FileJson className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400 group-hover/item:text-white" />;
+    case 'csv':
+      return <Table className="w-3.5 h-3.5 shrink-0 text-teal-600 dark:text-teal-400 group-hover/item:text-white" />;
+    case 'html':
+    case 'yaml':
+    case 'py':
+      return <FileCode2 className="w-3.5 h-3.5 shrink-0 text-indigo-500 dark:text-indigo-400 group-hover/item:text-white" />;
+    default:
+      return <FileText className="w-3.5 h-3.5 shrink-0 text-neutral-500 dark:text-neutral-400 group-hover/item:text-white" />;
+  }
 }
 
 export const ContextMenu: React.FC<ContextMenuProps> = ({
@@ -83,6 +112,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onRefresh,
 }) => {
   const ref = useRef<HTMLDivElement>(null);
+  const [newSubmenuOpen, setNewSubmenuOpen] = useState(false);
+
+  useEffect(() => {
+    setNewSubmenuOpen(false);
+  }, [menu]);
 
   useEffect(() => {
     if (!menu) return;
@@ -111,17 +145,21 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   // Keep inside viewport bounds
   const left = Math.min(menu.x, window.innerWidth - 236);
   const top = Math.max(8, Math.min(menu.y, window.innerHeight - 440));
+  const openSubmenuLeft = left + 224 + 224 > window.innerWidth - 12;
 
   const deleteItemCls =
     'w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer disabled:opacity-35 disabled:pointer-events-none';
   const itemCls =
-    'w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-neutral-800 dark:text-neutral-200 hover:bg-[#007AFF] hover:text-white transition-colors cursor-pointer disabled:opacity-35 disabled:pointer-events-none';
+    'group/item w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-4 text-[12.5px] text-neutral-800 dark:text-neutral-200 hover:bg-[#007AFF] hover:text-white transition-colors cursor-pointer disabled:opacity-35 disabled:pointer-events-none';
+
+  const docTemplates = NEW_FILE_TEMPLATES.filter((t) => t.group === 'document');
+  const codeTemplates = NEW_FILE_TEMPLATES.filter((t) => t.group === 'code');
 
   return (
     <div
       ref={ref}
       style={{ left, top }}
-      className="fixed z-50 w-[224px] max-h-[calc(100vh-16px)] overflow-y-auto p-1.5 rounded-[11px] bg-white/95 dark:bg-[#26282C]/96 backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-xl select-none"
+      className="fixed z-50 w-[224px] p-1.5 rounded-[11px] bg-white/95 dark:bg-[#26282C]/96 glass-popover backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-xl select-none"
     >
       {targetNode ? (
         <>
@@ -226,7 +264,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
           {!isTrashView && (canRevealInExplorer || canCopyPath) && (
             <>
-              <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
+              <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08] glass:bg-slate-900/[0.09]" />
               {canRevealInExplorer && (
                 <button
                   type="button"
@@ -260,7 +298,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             </>
           )}
 
-          <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
+          <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08] glass:bg-slate-900/[0.09]" />
 
           {!isTrashView ? (
             <>
@@ -311,7 +349,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 <span className="text-[11px] opacity-60">Ctrl+X</span>
               </button>
 
-              <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
+              <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08] glass:bg-slate-900/[0.09]" />
 
               <button
                 type="button"
@@ -388,6 +426,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           <button
             type="button"
             className={itemCls}
+            onMouseEnter={() => setNewSubmenuOpen(false)}
             onClick={() => {
               onRefresh();
               onClose();
@@ -398,39 +437,104 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               <span>刷新</span>
             </span>
           </button>
-          <button
-            type="button"
-            disabled={!canCreateFolder}
-            onClick={() => {
-              onNewFolder();
-              onClose();
-            }}
-            className={itemCls}
-          >
-            <span className="flex items-center gap-2">
-              <FolderPlus className="w-3.5 h-3.5" />
-              <span>新建文件夹</span>
-            </span>
-          </button>
 
-          <button
-            type="button"
-            disabled={!canCreateFolder}
-            onClick={() => {
-              onNewFile();
-              onClose();
+          {/* Unified New Submenu */}
+          <div
+            className="relative"
+            onMouseEnter={() => {
+              if (canCreateFolder) setNewSubmenuOpen(true);
             }}
-            className={itemCls}
+            onMouseLeave={() => setNewSubmenuOpen(false)}
           >
-            <span className="flex items-center gap-2">
-              <FilePlus className="w-3.5 h-3.5" />
-              <span>新建文件</span>
-            </span>
-          </button>
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={newSubmenuOpen}
+              disabled={!canCreateFolder}
+              onClick={() => {
+                if (canCreateFolder) setNewSubmenuOpen((v) => !v);
+              }}
+              className={itemCls}
+            >
+              <span className="flex items-center gap-2">
+                <Plus className="w-3.5 h-3.5" />
+                <span>新建</span>
+              </span>
+              <ChevronRight className="w-3.5 h-3.5 opacity-60" />
+            </button>
+
+            {newSubmenuOpen && canCreateFolder && (
+              <div
+                role="menu"
+                aria-label="新建二级菜单"
+                className={`absolute top-0 ${
+                  openSubmenuLeft ? 'right-full mr-1' : 'left-full ml-1'
+                } w-[224px] max-h-[calc(100vh-32px)] overflow-y-auto p-1.5 rounded-[11px] bg-white/96 dark:bg-[#26282C]/96 glass-popover backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-xl z-50`}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onNewFolder();
+                    onClose();
+                  }}
+                  className={itemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    <FolderPlus className="w-3.5 h-3.5 shrink-0 text-[#007AFF] dark:text-[#409CFF] group-hover/item:text-white" />
+                    <span>新建文件夹</span>
+                  </span>
+                </button>
+
+                <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08] glass:bg-slate-900/[0.09]" />
+
+                {docTemplates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onNewFile(tpl);
+                      onClose();
+                    }}
+                    className={itemCls}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      {renderTemplateIcon(tpl.id)}
+                      <span className="truncate">{tpl.label}</span>
+                    </span>
+                    <span className="text-[11px] font-mono opacity-60 shrink-0">{tpl.extension}</span>
+                  </button>
+                ))}
+
+                <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08] glass:bg-slate-900/[0.09]" />
+
+                {codeTemplates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onNewFile(tpl);
+                      onClose();
+                    }}
+                    className={itemCls}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      {renderTemplateIcon(tpl.id)}
+                      <span className="truncate">{tpl.label}</span>
+                    </span>
+                    <span className="text-[11px] font-mono opacity-60 shrink-0">{tpl.extension}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
             disabled={!canPaste}
+            onMouseEnter={() => setNewSubmenuOpen(false)}
             onClick={() => {
               onPaste();
               onClose();
@@ -444,11 +548,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             <span className="text-[11px] opacity-60">Ctrl+V</span>
           </button>
 
-          <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08]" />
+          <div className="my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08] glass:bg-slate-900/[0.09]" />
 
           {!isTrashView && canRevealInExplorer && (
             <button
               type="button"
+              onMouseEnter={() => setNewSubmenuOpen(false)}
               onClick={() => {
                 onRevealInExplorer();
                 onClose();
@@ -465,6 +570,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           {!isTrashView && canCopyPath && (
             <button
               type="button"
+              onMouseEnter={() => setNewSubmenuOpen(false)}
               onClick={() => {
                 onCopyFullPath();
                 onClose();
@@ -480,6 +586,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
           <button
             type="button"
+            onMouseEnter={() => setNewSubmenuOpen(false)}
             onClick={() => {
               onShowInfo();
               onClose();
@@ -496,3 +603,4 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     </div>
   );
 };
+
