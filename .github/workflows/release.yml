@@ -78,18 +78,25 @@ jobs:
           VERSION: ${{ needs.build-windows.outputs.version }}
         run: |
           {
-            echo "## Filer ${TAG} (Windows x64)"
+            echo "## Filer ${TAG}（Windows x64）"
             echo ""
-            echo "### Downloads"
-            echo "- **Installer (Recommended):** \`Filer-${VERSION}-win-x64-setup.exe\` — Standard Windows installer with Start Menu shortcut and clean uninstaller."
-            echo "- **Portable Archive:** \`Filer-${VERSION}-win-x64-portable.zip\` — Extract and run \`Filer.Desktop.exe\` directly without installation."
-            echo "- **Checksums:** \`SHA256SUMS.txt\`"
+            echo "### 更新内容"
             echo ""
-            echo "### System Requirements"
+            echo "<!-- 发布前请按「新增 / 修复 / 调整」填写本次更新内容 -->"
+            echo ""
+            echo "### 下载方式"
+            echo ""
+            echo "- **标准安装包（推荐）**：\`Filer-${VERSION}-win-x64-setup.exe\` — 支持当前用户或系统级安装、开始菜单/桌面快捷方式及干净卸载。"
+            echo "- **便携压缩包**：\`Filer-${VERSION}-win-x64-portable.zip\` — 解压后直接运行 \`Filer.Desktop.exe\`，无需安装。"
+            echo "- **哈希校验文件**：\`SHA256SUMS.txt\`"
+            echo ""
+            echo "### 系统要求"
+            echo ""
             echo "- Windows 10 / Windows 11 (64-bit)"
-            echo "- [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (pre-installed on Windows 11; Filer automatically checks and guides installation on startup if missing)"
+            echo "- [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)（Windows 11 默认预装；如缺失，Filer 启动与安装阶段将自动引导下载）"
             echo ""
-            echo "### SHA256 Checksums"
+            echo "### SHA256 校验值"
+            echo ""
             echo '```text'
             cat release-assets/SHA256SUMS.txt
             echo '```'
