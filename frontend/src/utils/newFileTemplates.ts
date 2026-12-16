@@ -1,5 +1,5 @@
 export interface NewFileTemplate {
-  id: string;
+  id: 'txt' | 'md' | 'docx' | 'xlsx' | 'pptx' | 'json' | 'csv' | 'html' | 'yaml' | 'py';
   label: string;
   baseName: string;
   extension: string;

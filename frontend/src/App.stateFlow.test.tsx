@@ -493,6 +493,57 @@ describe('App core state flows', () => {
     vi.clearAllMocks();
   });
 
+  describe('appearance preferences', () => {
+    afterEach(() => {
+      localStorage.removeItem('filer:appearance-theme');
+      localStorage.removeItem('filer:ui-density');
+      document.documentElement.classList.remove('dark', 'glass');
+    });
+
+    it('restores host settings over stale cache and saves theme, density and reset from Settings', async () => {
+      localStorage.setItem('filer:appearance-theme', 'dark');
+      localStorage.setItem('filer:ui-density', 'comfortable');
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+        ...defaultConfig, ui: { ...defaultConfig.ui, appearanceTheme: 'glass', uiDensity: 'compact' },
+      });
+      render(<App />);
+      const row = (await screen.findByText('readme.md')).closest('tr');
+      expect(document.documentElement.classList.contains('glass')).toBe(true);
+      expect(document.documentElement.classList.contains('dark')).toBe(false);
+      expect(row?.classList.contains('h-[29px]')).toBe(true);
+      fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+      fireEvent.click(screen.getByRole('tab', { name: '外观' }));
+      expect(screen.getByRole('radio', { name: /液态玻璃/ }).getAttribute('aria-checked')).toBe('true');
+
+      const expectSaved = (appearanceTheme: string, uiDensity: string) => waitFor(() =>
+        expect(filerApi.config.updateUi).toHaveBeenLastCalledWith(
+          expect.objectContaining({ appearanceTheme, uiDensity, darkMode: appearanceTheme === 'dark' })
+        )
+      );
+      await expectSaved('glass', 'compact');
+      fireEvent.click(screen.getByRole('radio', { name: /浅色/ }));
+      await expectSaved('light', 'compact');
+      fireEvent.click(screen.getByRole('button', { name: '标准' }));
+      await expectSaved('light', 'comfortable');
+      fireEvent.click(screen.getByRole('radio', { name: /深色/ }));
+      fireEvent.click(screen.getByRole('button', { name: '紧凑' }));
+      await expectSaved('dark', 'compact');
+      fireEvent.click(screen.getByRole('tab', { name: '反馈与关于' }));
+      fireEvent.click(screen.getByRole('button', { name: '重置偏好' }));
+      await expectSaved('light', 'comfortable');
+    });
+
+    it('imports WebView-only preferences when the host has only the legacy darkMode flag', async () => {
+      localStorage.setItem('filer:appearance-theme', 'glass');
+      localStorage.setItem('filer:ui-density', 'compact');
+      render(<App />);
+      await screen.findByText('readme.md');
+      await waitFor(() => expect(filerApi.config.updateUi).toHaveBeenCalledWith(
+        expect.objectContaining({ appearanceTheme: 'glass', uiDensity: 'compact', darkMode: false })
+      ));
+    });
+  });
+
   it('bootstraps volumes and initial directory, navigates into a subfolder, and handles back navigation', async () => {
     render(<App />);
 
@@ -518,6 +569,91 @@ describe('App core state flows', () => {
 
     await waitFor(() => {
       expect(screen.getByText('readme.md')).toBeTruthy();
+    });
+  });
+
+  describe('desktop title bar', () => {
+    const button = (name: string) => screen.getByRole('button', { name });
+
+    it('routes title gestures to the host without dragging tabs or caption buttons', async () => {
+      render(<App />);
+      await screen.findByText('Projects');
+      const title = screen.getByRole('banner').firstElementChild!;
+      const controls = filerApi.windowControls;
+      for (const target of [screen.getByRole('tab'), button('最小化'), button('最大化'), button('关闭')]) {
+        fireEvent.mouseDown(target);
+        fireEvent.doubleClick(target);
+      }
+      expect(controls.startDrag).not.toHaveBeenCalled();
+      expect(controls.toggleMaximize).not.toHaveBeenCalled();
+      fireEvent.mouseDown(title);
+      fireEvent.mouseDown(title, { detail: 2 });
+      fireEvent.doubleClick(title);
+      expect(controls.startDrag).toHaveBeenCalledOnce();
+      expect(controls.toggleMaximize).toHaveBeenCalledOnce();
+      await screen.findByRole('button', { name: '向下还原' });
+      act(() => listeners.windowStateChanged.forEach(handler => handler({ isMaximized: false })));
+      fireEvent.click(button('最大化'));
+      expect(controls.toggleMaximize).toHaveBeenCalledTimes(2);
+      fireEvent.click(button('最小化'));
+      expect(controls.minimize).toHaveBeenCalledOnce();
+    });
+
+    it('leaves native activation of the close button on an inactive tab intact', async () => {
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.click(button('新建标签页'));
+      const first = screen.getAllByRole('tab')[0];
+      const close = within(first).getByRole('button', { name: '关闭标签页' });
+      for (const key of ['Enter', ' ']) {
+        expect(fireEvent.keyDown(close, { key })).toBe(true);
+        expect(first.getAttribute('aria-selected')).toBe('false');
+      }
+      fireEvent.click(close);
+      expect(screen.getAllByRole('tab')).toHaveLength(1);
+      expect(filerApi.windowControls.close).not.toHaveBeenCalled();
+    });
+
+    it('saves the latest session and window preferences before a single native close', async () => {
+      render(<App />);
+      await screen.findByText('Projects');
+      const close = button('关闭');
+      const add = button('新建标签页');
+      fireEvent.click(button('偏好设置与诊断'));
+      const remember = screen.getByRole('switch', { name: '记住上次窗口位置与尺寸' });
+      const dismiss = button('关闭设置窗口');
+      let finish!: (ui: AppConfigSnapshot['ui']) => void;
+      vi.mocked(filerApi.config.updateUi).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      fireEvent.click(remember);
+      fireEvent.click(dismiss);
+      fireEvent.click(add);
+      fireEvent.click(close);
+      fireEvent.click(close);
+      expect(filerApi.config.updateUi).toHaveBeenLastCalledWith(expect.objectContaining({ rememberWindowBounds: false }));
+      expect(filerApi.config.updateSession).toHaveBeenLastCalledWith({
+        tabs: [defaultConfig.session.tabs[0], defaultConfig.session.tabs[0]], activeTabIndex: 1,
+      });
+      expect(filerApi.windowControls.close).not.toHaveBeenCalled();
+      await act(async () => finish(defaultConfig.ui));
+      expect(filerApi.windowControls.close).toHaveBeenCalledOnce();
+    });
+
+    it('does not trap users in the window if a save stalls', async () => {
+      render(<App />);
+      await screen.findByText('Projects');
+      const close = button('关闭');
+      const add = button('新建标签页');
+      vi.useFakeTimers();
+      try {
+        vi.mocked(filerApi.config.updateSession).mockReturnValueOnce(new Promise(() => {}));
+        fireEvent.click(add);
+        fireEvent.click(close);
+        expect(filerApi.windowControls.close).not.toHaveBeenCalled();
+        await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+        expect(filerApi.windowControls.close).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
@@ -812,17 +948,34 @@ describe('App core state flows', () => {
       });
       render(<App />);
       fireEvent.contextMenu((await screen.findByText('Projects')).closest('table')!);
+      fireEvent.mouseEnter(screen.getByText('新建'));
       fireEvent.click(screen.getByText('新建'));
       fireEvent.click(screen.getByRole('menuitem', { name: /文本文档/ }));
       const editor = await screen.findByDisplayValue(second.name);
       expect(filerApi.storage.createFile).toHaveBeenCalledWith(
-        { ...root, path: second.path }, { overwrite: false }
+        { ...root, path: second.path }, { overwrite: false, templateId: 'txt' }
       );
       fireEvent.change(editor, { target: { value: 'notes.txt' } });
       fireEvent.keyDown(editor, { key: 'Enter' });
       await screen.findByText('notes.txt');
       expect(filerApi.storage.move).toHaveBeenCalledWith(
         { ...root, path: second.path }, { ...root, path: '/notes.txt' }, 'fail'
+      );
+    });
+
+    it('passes the selected toolbar template to storage and uses the returned file metadata', async () => {
+      const workbook: FileNode = {
+        ...blank, id: 'vol-local-c:/新建 Excel 表格.xlsx', path: '/新建 Excel 表格.xlsx',
+        name: '新建 Excel 表格.xlsx', extension: 'xlsx', sizeBytes: 1500, kindLabel: '文稿',
+      };
+      vi.mocked(filerApi.storage.createFile).mockResolvedValueOnce(workbook);
+      render(<App />);
+      await screen.findByText('Projects');
+      fireEvent.click(newEntryButton());
+      fireEvent.click(screen.getByRole('menuitem', { name: /Excel 表格/ }));
+      await screen.findByDisplayValue(workbook.name);
+      expect(filerApi.storage.createFile).toHaveBeenCalledWith(
+        { ...root, path: workbook.path }, { overwrite: false, templateId: 'xlsx' }
       );
     });
 
@@ -2615,6 +2768,24 @@ describe('App core state flows', () => {
       expect(screen.queryByRole('button', { name: '重启更新' })).toBeNull();
     });
 
+    it('shows one update dialog and preserves the channel when disabling preview fails', async () => {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+        ...defaultConfig, updates: { autoCheckOnStartup: false, previewEnabled: true },
+      });
+      updateUpdatesConfigMock.mockRejectedValueOnce(new Error('预览设置保存失败'));
+      render(<App />);
+      await screen.findByText('Projects');
+      vi.mocked(filerApi.updates.getStatus).mockRejectedValueOnce(new Error('状态不可用'));
+      fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+      fireEvent.click(screen.getByRole('tab', { name: '软件更新' }));
+      fireEvent.click(screen.getByRole('switch', { name: '预览版更新' }));
+      await screen.findByText('预览设置保存失败');
+      expect(updateUpdatesConfigMock).toHaveBeenCalledWith({ previewEnabled: false });
+      expect(screen.getAllByRole('dialog')).toHaveLength(1);
+      expect(screen.getByRole('switch', { name: '切换预览版更新通道' }).getAttribute('aria-checked')).toBe('true');
+      expect(updateCheckMock).not.toHaveBeenCalled();
+    });
+
     it('does not install results from a superseded channel even if download resolves late', async () => {
       let finish!: (v: typeof downloaded) => void;
       updateDownloadMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
@@ -2673,6 +2844,21 @@ describe('App core state flows', () => {
       await waitFor(() => expect(updateInstallMock).toHaveBeenCalledWith('1.3.0'));
       expect(vi.mocked(filerApi.config.updateSession).mock.invocationCallOrder[0])
         .toBeLessThan(updateInstallMock.mock.invocationCallOrder[0]);
+    });
+
+    it('waits for a pending appearance write before restarting without issuing a duplicate', async () => {
+      let finish!: () => void;
+      vi.mocked(filerApi.config.updateUi).mockImplementationOnce(() =>
+        new Promise((resolve) => { finish = () => resolve(defaultConfig.ui); })
+      );
+      await enable();
+      const restart = await screen.findByRole('button', { name: '重启更新' });
+      await waitFor(() => expect(filerApi.config.updateUi).toHaveBeenCalledTimes(1));
+      await act(async () => { fireEvent.click(restart); });
+      expect(updateInstallMock).not.toHaveBeenCalled();
+      await act(async () => { finish(); });
+      await waitFor(() => expect(updateInstallMock).toHaveBeenCalledWith(version));
+      expect(filerApi.config.updateUi).toHaveBeenCalledTimes(1);
     });
 
     it('leaves the window open if saving the latest tabs fails', async () => {

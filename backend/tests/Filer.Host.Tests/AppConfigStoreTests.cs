@@ -35,6 +35,37 @@ public sealed class AppConfigStoreTests : IDisposable
     }
 
     [Fact]
+    public void Appearance_PreservesGlassAndDensityAcrossLegacyConfigPatchesAndRestarts()
+    {
+        File.WriteAllText(_configPath, """{ "schemaVersion": 1, "ui": { "darkMode": true } }""");
+        var store = new AppConfigStore(_configPath);
+        Assert.Equal("dark", store.GetSnapshot().Ui.AppearanceTheme);
+        Assert.Null(store.GetSnapshot().Ui.UiDensity);
+
+        var glass = store.UpdateUiPreferences(new UiPreferencesPatchDto
+        {
+            AppearanceTheme = "glass", DarkMode = true, UiDensity = "compact",
+        });
+        Assert.False(glass.DarkMode);
+        store.UpdateUiPreferences(new UiPreferencesPatchDto { ShowHiddenFiles = true });
+        store.UpdateUiPreferences(new UiPreferencesPatchDto { AppearanceTheme = "invalid", UiDensity = "invalid" });
+
+        var restarted = new AppConfigStore(_configPath);
+        var ui = restarted.GetSnapshot().Ui;
+        Assert.Equal("glass", ui.AppearanceTheme);
+        Assert.Equal("compact", ui.UiDensity);
+        Assert.False(ui.DarkMode);
+        Assert.True(ui.ShowHiddenFiles);
+
+        var dark = restarted.UpdateUiPreferences(new UiPreferencesPatchDto { DarkMode = true });
+        Assert.Equal("dark", dark.AppearanceTheme);
+        Assert.True(dark.DarkMode);
+        var light = restarted.UpdateUiPreferences(new UiPreferencesPatchDto { DarkMode = false });
+        Assert.Equal("light", light.AppearanceTheme);
+        Assert.Equal("compact", light.UiDensity);
+    }
+
+    [Fact]
     public void HiddenFiles_OptInSurvivesOtherPatchesAndRestart()
     {
         File.WriteAllText(_configPath, """{ "schemaVersion": 1, "ui": { "showJunctions": true } }""");
@@ -297,11 +328,13 @@ public sealed class AppConfigStoreTests : IDisposable
 
         // Update UI via RPC
         var uiResponse = await dispatcher.DispatchJsonAsync(
-            """{"jsonrpc":"2.0","id":1,"method":"config.updateUi","params":{"darkMode":true,"viewMode":"gallery","showJunctions":true,"showHiddenFiles":true,"restoreTabsOnStartup":false}}""");
+            """{"jsonrpc":"2.0","id":1,"method":"config.updateUi","params":{"appearanceTheme":"dark","uiDensity":"comfortable","viewMode":"gallery","showJunctions":true,"showHiddenFiles":true,"restoreTabsOnStartup":false}}""");
         using (var doc = JsonDocument.Parse(uiResponse))
         {
             var result = doc.RootElement.GetProperty("result");
             Assert.True(result.GetProperty("darkMode").GetBoolean());
+            Assert.Equal("dark", result.GetProperty("appearanceTheme").GetString());
+            Assert.Equal("comfortable", result.GetProperty("uiDensity").GetString());
             Assert.Equal("gallery", result.GetProperty("viewMode").GetString());
             Assert.True(result.GetProperty("showJunctions").GetBoolean());
             Assert.True(result.GetProperty("showHiddenFiles").GetBoolean());

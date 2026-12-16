@@ -62,15 +62,17 @@ const MountForm: React.FC<MountModalProps> = ({
   const [cloudPassword, setCloudPassword] = useState('');
 
   const [gatewayProgress, setGatewayProgress] = useState<CloudGatewayProgressEvent | null>(null);
+  const [webLoginSupported, setWebLoginSupported] = useState(true);
   const [webLoggingIn, setWebLoggingIn] = useState(false);
-  const [capturedCredentialKey, setCapturedCredentialKey] = useState<string | null>(null);
-  const [capturedAccountHint, setCapturedAccountHint] = useState<string | null>(null);
+  const [webSession, setWebSession] = useState<{
+    presetId: string; endpoint: string; credentialKey: string; accountHint?: string;
+  } | null>(null);
   const [cloudStatusMessage, setCloudStatusMessage] = useState<string | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
 
   const initial = editingNfs?.config;
   const [host, setHost] = useState(initial?.host ?? '');
-  const [port, setPort] = useState(String(initial?.port ?? 2049));
+  const [directPort, setDirectPort] = useState(String(initial?.port ?? 2049));
   const [portmapPort, setPortmapPort] = useState(String(initial?.portmapPort ?? 111));
   const [exportPath, setExportPath] = useState(initial?.exportPath ?? '');
   const [displayName, setDisplayName] = useState(editingNfs?.displayName ?? '');
@@ -101,23 +103,34 @@ const MountForm: React.FC<MountModalProps> = ({
   const [mountError, setMountError] = useState<string | null>(null);
 
   const isExperimentalV4 = protocol === 'NFSv4.1 (实验)';
+  // Only NFSv4.1 accepts a direct TCP override; NFSv3 resolves its service via Portmap.
+  const port = isExperimentalV4 ? directPort : '2049';
   const selectedPreset =
     presets.find((p) => p.id === selectedPresetId) ?? presets[0] ?? FALLBACK_PRESETS[0];
   const usesBuiltInGateway = Boolean(selectedPreset.usesBuiltInGateway);
+  const canWebLogin = webLoginSupported && selectedPreset.supportsWebLogin !== false;
+  const endpoint = cloudEndpoint.trim() || selectedPreset.defaultEndpoint;
+  const session = canWebLogin && webSession?.presetId === selectedPreset.id && webSession.endpoint === endpoint
+    ? webSession : null;
+  const capturedCredentialKey = session?.credentialKey;
+  const hasManualCreds = cloudUsername.trim().length > 0 || cloudPassword.length > 0;
   const needsEndpointInput =
     !usesBuiltInGateway &&
     Boolean(selectedPreset.requiresEndpointConfiguration) &&
     !cloudEndpoint.trim();
+
+  const resetCloudSession = () => {
+    setWebSession(null);
+    setCloudStatusMessage(null);
+    setCloudError(null);
+  };
 
   const applyPreset = (preset: WebDavPreset) => {
     setSelectedPresetId(preset.id);
     setCloudEndpoint(preset.defaultEndpoint);
     setCloudUsername('');
     setCloudPassword('');
-    setCapturedCredentialKey(null);
-    setCapturedAccountHint(null);
-    setCloudStatusMessage(null);
-    setCloudError(null);
+    resetCloudSession();
   };
 
   useEffect(() => {
@@ -126,7 +139,9 @@ const MountForm: React.FC<MountModalProps> = ({
     void filerApi.cloud
       .getPresets()
       .then((res) => {
-        if (!cancelled && res.presets && res.presets.length > 0) {
+        if (cancelled) return;
+        setWebLoginSupported(res.webLoginSupported !== false);
+        if (res.presets && res.presets.length > 0) {
           setPresets(res.presets);
           setSelectedPresetId((prev) => {
             const matched = res.presets.find((p) => p.id === prev) ?? res.presets[0];
@@ -177,11 +192,18 @@ const MountForm: React.FC<MountModalProps> = ({
     setDiscoverError(null);
   }, [host, port, portmapPort, protocol, uid, gid, privilegedSourcePort]);
 
+  const changeProtocol = (next: NfsMountConfig['protocol']) => {
+    setProtocol(next);
+    if (next === 'NFSv4.1 (实验)') setReadOnly(true);
+    setMountError(null);
+    setDiscoverError(null);
+  };
+
   const validNumber = (value: string, min: number, max: number) =>
     value.trim() !== '' && Number.isInteger(Number(value)) && Number(value) >= min && Number(value) <= max;
   const validEndpoint = isExperimentalV4
     ? validNumber(port, 1, 65535)
-    : Number(port) === 2049 && validNumber(portmapPort, 1, 65535);
+    : validNumber(portmapPort, 1, 65535);
   const canDiscover = Boolean(host.trim()) && validEndpoint &&
     validNumber(uid, 0, 2147483647) && validNumber(gid, 0, 2147483647);
   const canSubmitNfs = canDiscover && Boolean(exportPath.trim()) && !discovering;
@@ -196,7 +218,7 @@ const MountForm: React.FC<MountModalProps> = ({
         displayName: selectedPreset.defaultDisplayName,
         config: {
           provider: 'WebDAV',
-          endpoint: cloudEndpoint.trim() || selectedPreset.defaultEndpoint,
+          endpoint,
           bucketOrRoot: selectedPreset.defaultRoot || '/',
           account: override.accountHint?.trim() || '',
           syncMode: '直连挂载',
@@ -208,9 +230,7 @@ const MountForm: React.FC<MountModalProps> = ({
       };
     }
 
-    const endpoint = cloudEndpoint.trim() || selectedPreset.defaultEndpoint;
     const trimmedUser = cloudUsername.trim();
-    const hasManualCreds = trimmedUser.length > 0 || cloudPassword.length > 0;
 
     return {
       displayName: selectedPreset.defaultDisplayName,
@@ -218,7 +238,7 @@ const MountForm: React.FC<MountModalProps> = ({
         provider: 'WebDAV',
         endpoint,
         bucketOrRoot: selectedPreset.defaultRoot || '/',
-        account: trimmedUser || capturedAccountHint?.trim() || '',
+        account: trimmedUser || session?.accountHint?.trim() || '',
         syncMode: '直连挂载',
         readOnly: false,
         allowInsecureTls: false,
@@ -276,16 +296,15 @@ const MountForm: React.FC<MountModalProps> = ({
   };
 
   const handleCloudWebLogin = async (autoConnectAfterLogin: boolean) => {
-    if (webLoggingIn || mounting) return;
+    if (webLoggingIn || mounting || !canWebLogin) return;
     setWebLoggingIn(true);
-    setCloudError(null);
-    setCloudStatusMessage(null);
+    resetCloudSession();
 
     try {
       const res = await filerApi.cloud.startWebLogin({
         presetId: selectedPreset.id,
         loginUrl: selectedPreset.defaultLoginUrl,
-        targetEndpoint: cloudEndpoint.trim() || selectedPreset.defaultEndpoint,
+        targetEndpoint: endpoint,
         title: `登录 ${selectedPreset.name}`,
         captureCookieNames: selectedPreset.captureCookieNames,
         captureTokenKeys: selectedPreset.captureTokenKeys,
@@ -304,8 +323,7 @@ const MountForm: React.FC<MountModalProps> = ({
 
       setCloudUsername('');
       setCloudPassword('');
-      setCapturedCredentialKey(res.credentialKey);
-      setCapturedAccountHint(res.accountHint ?? null);
+      setWebSession({ presetId: selectedPreset.id, endpoint, credentialKey: res.credentialKey, accountHint: res.accountHint });
       setCloudStatusMessage('登录成功');
 
       if (autoConnectAfterLogin && onMountCloud) {
@@ -333,8 +351,7 @@ const MountForm: React.FC<MountModalProps> = ({
       return;
     }
 
-    const hasManualCreds = cloudUsername.trim().length > 0 || cloudPassword.length > 0;
-    if (!hasManualCreds && !capturedCredentialKey && selectedPreset.supportsWebLogin) {
+    if (!hasManualCreds && !capturedCredentialKey && canWebLogin) {
       await handleCloudWebLogin(true);
       return;
     }
@@ -470,6 +487,7 @@ const MountForm: React.FC<MountModalProps> = ({
           <div className="grid grid-cols-2 p-1 rounded-[9px] bg-black/[0.05] dark:bg-white/[0.06] glass-segmented-track border border-transparent">
             <button
               type="button"
+              disabled={isBusy}
               onClick={() => setTab('cloud')}
               className={`flex items-center justify-center gap-1.5 py-1.5 rounded-[7px] text-[12.5px] font-medium transition-all cursor-pointer ${
                 tab === 'cloud'
@@ -482,6 +500,7 @@ const MountForm: React.FC<MountModalProps> = ({
             </button>
             <button
               type="button"
+              disabled={isBusy}
               onClick={() => setTab('nfs')}
               className={`flex items-center justify-center gap-1.5 py-1.5 rounded-[7px] text-[12.5px] font-medium transition-all cursor-pointer ${
                 tab === 'nfs'
@@ -511,6 +530,7 @@ const MountForm: React.FC<MountModalProps> = ({
                       <button
                         key={preset.id}
                         type="button"
+                        disabled={isBusy}
                         onClick={() => applyPreset(preset)}
                         className={`flex flex-col items-start gap-0.5 px-3 py-2.5 rounded-[9px] text-left border transition-all cursor-pointer ${
                           active
@@ -582,16 +602,22 @@ const MountForm: React.FC<MountModalProps> = ({
                           type="url"
                           required
                           value={cloudEndpoint}
+                          disabled={isBusy}
                           onChange={(e) => {
                             setCloudEndpoint(e.target.value);
-                            setCloudError(null);
+                            resetCloudSession();
                           }}
-                          placeholder="https://..."
+                          placeholder={selectedPreset.endpointPlaceholder || 'https://...'}
                           className={`${inputClass} font-mono`}
                         />
                       </div>
                     )}
 
+                    {!canWebLogin && (
+                      <p role="status" className="text-[12px] text-neutral-500 dark:text-neutral-400">
+                        当前环境不支持网页登录，可使用账号和应用密码连接。
+                      </p>
+                    )}
                     <div className="grid grid-cols-2 gap-2.5">
                       <div>
                         <label
@@ -599,15 +625,16 @@ const MountForm: React.FC<MountModalProps> = ({
                           className="flex items-center gap-1 text-[11.5px] font-medium text-neutral-600 dark:text-neutral-300 mb-1"
                         >
                           <span>账号（可选）</span>
-                          <HelpTip text="留空则使用网页登录" />
+                          {canWebLogin && <HelpTip text="账号和密码均留空时使用网页登录" />}
                         </label>
                         <input
                           id="cloud-basic-username"
                           type="text"
                           value={cloudUsername}
+                          disabled={isBusy}
                           onChange={(e) => {
                             setCloudUsername(e.target.value);
-                            setCloudError(null);
+                            resetCloudSession();
                           }}
                           placeholder="选填"
                           className={inputClass}
@@ -625,9 +652,10 @@ const MountForm: React.FC<MountModalProps> = ({
                           id="cloud-basic-password"
                           type="password"
                           value={cloudPassword}
+                          disabled={isBusy}
                           onChange={(e) => {
                             setCloudPassword(e.target.value);
-                            setCloudError(null);
+                            resetCloudSession();
                           }}
                           placeholder="选填"
                           className={inputClass}
@@ -638,11 +666,11 @@ const MountForm: React.FC<MountModalProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        void (cloudUsername.trim().length > 0 || cloudPassword.length > 0
+                        void (hasManualCreds || !canWebLogin
                           ? executeCloudMount()
                           : handleCloudWebLogin(true))
                       }
-                      disabled={isBusy || needsEndpointInput}
+                      disabled={isBusy || !onMountCloud || needsEndpointInput}
                       className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-[8px] text-[13px] font-medium text-white bg-[#007AFF] hover:bg-[#0066D6] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       {webLoggingIn || mounting ? (
@@ -655,7 +683,7 @@ const MountForm: React.FC<MountModalProps> = ({
                           ? `正在登录 ${selectedPreset.name}...`
                           : mounting
                             ? `正在连接 ${selectedPreset.name}...`
-                            : cloudUsername.trim().length > 0 || cloudPassword.length > 0
+                            : hasManualCreds || !canWebLogin
                               ? `连接并挂载 ${selectedPreset.name}`
                               : capturedCredentialKey
                                 ? `重新登录 ${selectedPreset.name}`
@@ -711,7 +739,9 @@ const MountForm: React.FC<MountModalProps> = ({
                     max={65535}
                     id="nfs-port"
                     value={port}
-                    onChange={(e) => setPort(e.target.value)}
+                    readOnly={!isExperimentalV4}
+                    title={isExperimentalV4 ? undefined : 'NFSv3 通过 Portmap 自动发现服务端口'}
+                    onChange={(e) => setDirectPort(e.target.value)}
                     className={`${inputClass} font-mono-tabular`}
                   />
                 </div>
@@ -733,12 +763,6 @@ const MountForm: React.FC<MountModalProps> = ({
                   </div>
                 )}
               </div>
-              {!isExperimentalV4 && Number(port) !== 2049 && (
-                <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">
-                  当前客户端通过 Portmap 发现服务，请将 TCP 端口保留为 2049。如需自定义端口，请修改 Portmap 端口。
-                </p>
-              )}
-
               {/* Export path + Discover button */}
               <div>
                 <div className="flex items-center justify-between mb-1">
@@ -882,12 +906,8 @@ const MountForm: React.FC<MountModalProps> = ({
                       { value: 'NFSv3 (TCP)', label: 'NFSv3 (TCP) · 推荐' },
                       { value: 'NFSv4.1 (实验)', label: 'NFSv4.1 (实验)' },
                     ]}
-                    onChange={(next) => {
-                      setProtocol(next);
-                      if (next === 'NFSv4.1 (实验)') setReadOnly(true);
-                      setMountError(null);
-                      setDiscoverError(null);
-                    }}
+                    disabled={mounting}
+                    onChange={changeProtocol}
                   />
                 </div>
                 <div>
@@ -931,7 +951,8 @@ const MountForm: React.FC<MountModalProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => setProtocol('NFSv3 (TCP)')}
+                    disabled={mounting}
+                    onClick={() => changeProtocol('NFSv3 (TCP)')}
                     className="text-[11.5px] font-medium text-[#007AFF] dark:text-[#409CFF] hover:underline cursor-pointer shrink-0"
                   >
                     切换回 NFSv3
@@ -1030,7 +1051,7 @@ const MountForm: React.FC<MountModalProps> = ({
                     ? '正在登录...'
                     : mounting
                       ? '正在连接云盘...'
-                      : capturedCredentialKey || cloudUsername.trim().length > 0 || cloudPassword.length > 0
+                      : capturedCredentialKey || hasManualCreds || !canWebLogin
                         ? '连接并挂载'
                         : '登录并连接'
                   : editingNfs

@@ -38,6 +38,7 @@ import { WindowHeader } from './components/WindowHeader';
 import { FileViews } from './components/FileViews';
 import type { FileSelectionHandle } from './components/useFileSelection';
 import { compareFiles } from './utils/fileSort';
+import type { NewFileTemplate } from './utils/newFileTemplates';
 import { InspectorPanel } from './components/InspectorPanel';
 import { QuickLookModal } from './components/QuickLookModal';
 import { MountModal } from './components/MountModal';
@@ -693,7 +694,9 @@ export const App: React.FC = () => {
           const ui = loadedConfig.ui;
           setViewMode(ui.viewMode);
           setSortConfig({ field: ui.sortField, direction: ui.sortDirection });
-          setAppearanceTheme((prev) => (ui.darkMode ? 'dark' : prev === 'glass' ? 'glass' : 'light'));
+          // Older snapshots stored only darkMode; keep their WebView-only glass/density choices.
+          setAppearanceTheme((prev) => ui.appearanceTheme ?? (ui.darkMode ? 'dark' : prev === 'glass' ? 'glass' : 'light'));
+          setUiDensity((prev) => ui.uiDensity ?? prev);
           setSidebarCollapsed(ui.sidebarCollapsed);
           setSidebarSections(ui.sidebarSections);
           setInspectorOpen(ui.inspectorOpen);
@@ -1068,16 +1071,21 @@ export const App: React.FC = () => {
     [resolvePersistedIndexes, showToast, checkDrive]
   );
 
-  // Persist UI preferences whenever they change after initial hydration.
+  // Closing (or restarting) can happen before the debounce timer fires.
+  const flushUiPreferences = useRef<(() => Promise<unknown>) | null>(null);
   useEffect(() => {
     if (!configHydrated) return;
-    const timer = window.setTimeout(() => {
-      void filerApi.config
-        .updateUi({
+    let pending: Promise<unknown> | undefined;
+    const save = () => {
+      window.clearTimeout(timer);
+      if (!pending) {
+        pending = filerApi.config.updateUi({
           viewMode,
           sortField,
           sortDirection,
           darkMode,
+          appearanceTheme,
+          uiDensity,
           sidebarCollapsed,
           sidebarSections,
           inspectorOpen,
@@ -1085,16 +1093,28 @@ export const App: React.FC = () => {
           showHiddenFiles,
           restoreTabsOnStartup,
           rememberWindowBounds,
-        })
-        .catch(() => {});
-    }, 150);
-    return () => window.clearTimeout(timer);
+        });
+        void pending.then(
+          () => { if (flushUiPreferences.current === save) flushUiPreferences.current = null; },
+          () => { pending = undefined; }
+        );
+      }
+      return pending;
+    };
+    const timer = window.setTimeout(save, 150);
+    flushUiPreferences.current = save;
+    return () => {
+      window.clearTimeout(timer);
+      flushUiPreferences.current = null;
+    };
   }, [
     configHydrated,
     viewMode,
     sortField,
     sortDirection,
     darkMode,
+    appearanceTheme,
+    uiDensity,
     sidebarCollapsed,
     sidebarSections,
     inspectorOpen,
@@ -1110,10 +1130,15 @@ export const App: React.FC = () => {
   const flushUpdateSession = useRef<(() => Promise<unknown>) | null>(null);
   useEffect(() => {
     if (backgroundUpdateTrial || !configHydrated || !hasInitializedTabRef.current || autoMountInProgress) return;
-    const save = () => filerApi.config.updateSession({
-      tabs: tabs.map((t) => toPersistedTab(t.location)),
-      activeTabIndex: Math.max(0, tabs.findIndex((t) => t.id === activeTabId)),
-    });
+    let pending: Promise<unknown> | undefined;
+    const save = () => {
+      window.clearTimeout(timer);
+      pending ??= filerApi.config.updateSession({
+        tabs: tabs.map((t) => toPersistedTab(t.location)),
+        activeTabIndex: Math.max(0, tabs.findIndex((t) => t.id === activeTabId)),
+      }).finally(() => { pending = undefined; });
+      return pending;
+    };
     flushUpdateSession.current = save;
     const timer = window.setTimeout(() => { void save().catch(() => {}); },
       waitingToRestart ? 0 : 250);
@@ -1226,13 +1251,30 @@ export const App: React.FC = () => {
     }
   }, [isDesktopHost]);
 
-  const handleCloseWindow = useCallback(() => {
-    if (isDesktopHost) {
-      void filerApi.windowControls.close().catch(() => {});
-    } else {
+  const closingWindow = useRef(false);
+  const handleCloseWindow = useCallback(async () => {
+    if (!isDesktopHost) {
       setIsMaximized((m) => !m);
+      return;
     }
-  }, [isDesktopHost]);
+    if (closingWindow.current) return;
+    closingWindow.current = true;
+    let deadline: number | undefined;
+    try {
+      // WPF reads the window preference during Closing. Don't let the caption
+      // button overtake deferred saves or leave the window stuck on a stalled RPC.
+      await Promise.race([
+        Promise.allSettled([flushUiPreferences.current?.(), flushUpdateSession.current?.()]),
+        new Promise<void>(resolve => { deadline = window.setTimeout(resolve, 1000); }),
+      ]);
+      await filerApi.windowControls.close();
+    } catch {
+      showToast('无法关闭窗口，请重试。');
+    } finally {
+      window.clearTimeout(deadline);
+      closingWindow.current = false;
+    }
+  }, [isDesktopHost, showToast]);
 
   const handleStartWindowDrag = useCallback(() => {
     if (isDesktopHost) {
@@ -2666,7 +2708,7 @@ export const App: React.FC = () => {
 
   const handleNewEntry = async (
     folder: boolean,
-    template?: { baseName: string; extension: string }
+    template?: NewFileTemplate
   ) => {
     if (!writableFolder || creatingEntry || activeTab.location.type !== 'folder') return;
     const targetDir = activeTab.location.address;
@@ -2692,7 +2734,7 @@ export const App: React.FC = () => {
     try {
       const created = folder
         ? await filerApi.storage.createDirectory(destination)
-        : await filerApi.storage.createFile(destination, { overwrite: false });
+        : await filerApi.storage.createFile(destination, { overwrite: false, templateId: template?.id });
       showToast(`已创建${folder ? '文件夹' : '文件'}「${created.name}」`);
       if (generation !== navGenerationRef.current || creationTabRef.current !== activeTab.id) return;
       setFiles((prev) => [...prev.filter((n) => n.id !== created.id), created]);
@@ -2706,7 +2748,7 @@ export const App: React.FC = () => {
   };
 
   const handleNewFolder = () => void handleNewEntry(true);
-  const handleNewFile = (template?: { baseName: string; extension: string }) =>
+  const handleNewFile = (template?: NewFileTemplate) =>
     void handleNewEntry(false, template);
 
   const handleStartRename = useCallback(
@@ -3876,7 +3918,7 @@ export const App: React.FC = () => {
 
   const restartForUpdate = useCallback(async (version: string, generation: number) => {
     if (!flushUpdateSession.current) throw new Error('请等待标签页恢复完成后重试更新。');
-    await flushUpdateSession.current();
+    await Promise.all([flushUiPreferences.current?.(), flushUpdateSession.current()]);
     if (generation !== updateGeneration.current) return;
     const installed = await filerApi.updates.install(version);
     if (generation === updateGeneration.current && installed.message) showToast(installed.message);
@@ -3994,14 +4036,15 @@ export const App: React.FC = () => {
         const status = await filerApi.updates.getStatus().catch(() => null);
         if (generation !== updateGeneration.current) return;
         updateBusy.current = false;
-        setPreviewUpdatesEnabled(Boolean(status?.preferences.previewEnabled));
-        setPendingStableReturn(Boolean(status?.preferences.stableReturnAfterUtc));
+        setPreviewUpdatesEnabled(status ? Boolean(status.preferences.previewEnabled) : previewUpdatesEnabled);
+        setPendingStableReturn(status ? Boolean(status.preferences.stableReturnAfterUtc) : pendingStableReturn);
         setCheckingForUpdates(false);
+        setSettingsModalOpen(false);
         setUpdateModalOpen(true);
         setUpdateActionError(error instanceof Error ? error.message : '切换更新通道失败，请重试。');
       }
     });
-  }, [checkUpdates, isDemoMode, previewUpdatesEnabled, showToast]);
+  }, [checkUpdates, isDemoMode, pendingStableReturn, previewUpdatesEnabled, showToast]);
 
   const handleCheckForUpdates = useCallback(() => {
     setUpdateModalOpen(true);

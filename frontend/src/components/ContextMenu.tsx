@@ -452,7 +452,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               aria-expanded={newSubmenuOpen}
               disabled={!canCreateFolder}
               onClick={() => {
-                if (canCreateFolder) setNewSubmenuOpen((v) => !v);
+                if (canCreateFolder) setNewSubmenuOpen(true);
               }}
               className={itemCls}
             >
@@ -468,7 +468,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 role="menu"
                 aria-label="新建二级菜单"
                 className={`absolute top-0 ${
-                  openSubmenuLeft ? 'right-full mr-1' : 'left-full ml-1'
+                  openSubmenuLeft ? 'right-full' : 'left-full'
                 } w-[224px] max-h-[calc(100vh-32px)] overflow-y-auto p-1.5 rounded-[11px] bg-white/96 dark:bg-[#26282C]/96 glass-popover backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-xl z-50`}
               >
                 <button

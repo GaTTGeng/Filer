@@ -24,6 +24,9 @@ public sealed record UiPreferencesDto
     public string SortField { get; init; } = "name";
     public string SortDirection { get; init; } = "asc";
     public bool DarkMode { get; init; }
+    // Absent until the first UI save: older WebViews kept glass and density locally.
+    public string? AppearanceTheme { get; init; }
+    public string? UiDensity { get; init; }
     public bool SidebarCollapsed { get; init; }
     public SidebarSectionCollapsedDto SidebarSections { get; init; } = new();
     public bool InspectorOpen { get; init; } = true;
@@ -39,6 +42,8 @@ public sealed record UiPreferencesPatchDto
     public string? SortField { get; init; }
     public string? SortDirection { get; init; }
     public bool? DarkMode { get; init; }
+    public string? AppearanceTheme { get; init; }
+    public string? UiDensity { get; init; }
     public bool? SidebarCollapsed { get; init; }
     public SidebarSectionCollapsedDto? SidebarSections { get; init; }
     public bool? InspectorOpen { get; init; }

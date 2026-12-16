@@ -1,4 +1,6 @@
+using System.IO.Compression;
 using System.Net;
+using System.Xml.Linq;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -64,6 +66,89 @@ public sealed class LocalPreviewAndShellTests : IDisposable
             shellFileOperations: shell,
             thumbnailEncoder: thumbnailEncoder);
         return (registry, provider, dispatcher, shell);
+    }
+
+    [Theory]
+    [InlineData("docx", "word/document.xml", "body")]
+    [InlineData("xlsx", "xl/worksheets/sheet1.xml", "sheetData")]
+    [InlineData("pptx", "ppt/slides/slide1.xml", "spTree")]
+    public async Task CreateFile_OfficeTemplatesProduceBoundedPackagesWithInternalRelationships(
+        string templateId, string part, string element)
+    {
+        var (_, _, dispatcher, _) = CreateHarness();
+        using var lease = dispatcher;
+        var path = $"/新建文档 2.{templateId}";
+        var result = await DispatchAsync(dispatcher, "storage.createFile",
+            new { volumeId = "local-test", path, templateId, overwrite = false });
+        Assert.Null(result.Error);
+        var node = Assert.IsType<FileNodeDto>(result.Result);
+        var file = Path.Combine(_tempRoot, path[1..]);
+        Assert.Equal(new FileInfo(file).Length, node.SizeBytes);
+        Assert.InRange(node.SizeBytes, 1, 64 * 1024);
+        Assert.Equal(FileKind.Document, node.Kind);
+        using var zip = ZipFile.OpenRead(file);
+        Assert.NotNull(zip.GetEntry("[Content_Types].xml"));
+        Assert.NotNull(zip.GetEntry("_rels/.rels"));
+        Assert.NotNull(zip.GetEntry(part));
+        foreach (var entry in zip.Entries)
+        {
+            using var stream = entry.Open();
+            var xml = XDocument.Load(stream);
+            if (entry.FullName == part)
+                Assert.Contains(xml.Descendants(), n => n.Name.LocalName == element);
+            if (!entry.FullName.EndsWith(".rels", StringComparison.Ordinal)) continue;
+
+            var basePath = entry.FullName[..entry.FullName.LastIndexOf("_rels/", StringComparison.Ordinal)];
+            foreach (var link in xml.Root!.Elements())
+            {
+                Assert.Null(link.Attribute("TargetMode"));
+                var target = new Uri(new Uri("https://package.invalid/" + basePath), link.Attribute("Target")!.Value);
+                Assert.Equal("package.invalid", target.Host);
+                Assert.NotNull(zip.GetEntry(target.AbsolutePath[1..]));
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("json", "{}\n")]
+    [InlineData("yaml", "---\n{}\n")]
+    [InlineData("html", "<!doctype html>")]
+    [InlineData("py", "")]
+    [InlineData("txt", "")]
+    [InlineData("csv", "")]
+    [InlineData("md", "")]
+    public async Task CreateFile_TextTemplatesCanBeReadBackThroughPreview(string templateId, string expected)
+    {
+        var (_, _, dispatcher, _) = CreateHarness();
+        using var lease = dispatcher;
+        var path = $"/新建.{templateId}";
+        var result = await DispatchAsync(dispatcher, "storage.createFile",
+            new { volumeId = "local-test", path, templateId });
+        Assert.Null(result.Error);
+        var preview = await DispatchAsync(dispatcher, "storage.getPreview", new { volumeId = "local-test", path });
+        var text = Assert.IsType<FilePreviewDto>(preview.Result).TextContent;
+        if (templateId == "html") Assert.StartsWith(expected, text);
+        else Assert.Equal(expected, text);
+    }
+
+    [Fact]
+    public async Task CreateFile_RejectsUnknownMismatchedAndOverwritingTemplatesAndKeepsOrdinaryCreatesEmpty()
+    {
+        var (_, _, dispatcher, _) = CreateHarness();
+        using var lease = dispatcher;
+        Task<RpcResponse> Create(string path, string? templateId, bool overwrite = false) =>
+            DispatchAsync(dispatcher, "storage.createFile", new { volumeId = "local-test", path, templateId, overwrite });
+        Assert.NotNull((await Create("/a.zzz", "zzz")).Error);
+        Assert.NotNull((await Create("/b.txt", "docx")).Error);
+        Assert.NotNull((await Create("/c.py", "py", true)).Error);
+        Assert.Empty(Directory.GetFiles(_tempRoot));
+        Assert.Null((await Create("/d.json", null)).Error);
+        var file = Path.Combine(_tempRoot, "d.json");
+        Assert.Equal(0, new FileInfo(file).Length);
+        await File.WriteAllTextAsync(file, "original");
+        Assert.NotNull((await Create("/d.json", "json")).Error);
+        Assert.NotNull((await Create("/d.json", "json", true)).Error);
+        Assert.Equal("original", await File.ReadAllTextAsync(file));
     }
 
     [Fact]

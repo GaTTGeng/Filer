@@ -107,7 +107,13 @@ public sealed class AppConfigStore
                 ViewMode = patch.ViewMode ?? current.ViewMode,
                 SortField = patch.SortField ?? current.SortField,
                 SortDirection = patch.SortDirection ?? current.SortDirection,
-                DarkMode = patch.DarkMode ?? current.DarkMode,
+                AppearanceTheme = ValidTheme(patch.AppearanceTheme) ?? (patch.DarkMode switch
+                {
+                    true => "dark",
+                    false => "light",
+                    null => current.AppearanceTheme,
+                }),
+                UiDensity = ValidDensity(patch.UiDensity) ?? current.UiDensity,
                 SidebarCollapsed = patch.SidebarCollapsed ?? current.SidebarCollapsed,
                 SidebarSections = patch.SidebarSections ?? current.SidebarSections,
                 InspectorOpen = patch.InspectorOpen ?? current.InspectorOpen,
@@ -857,15 +863,22 @@ public sealed class AppConfigStore
         };
     }
 
+    private static string? ValidTheme(string? theme) => theme is "light" or "dark" or "glass" ? theme : null;
+
+    private static string? ValidDensity(string? density) => density is "comfortable" or "compact" ? density : null;
+
     private static UiPreferencesDto SanitizeUiPreferences(UiPreferencesDto? ui)
     {
         ui ??= new UiPreferencesDto();
+        var theme = ValidTheme(ui.AppearanceTheme) ?? (ui.DarkMode ? "dark" : null);
         return new UiPreferencesDto
         {
             ViewMode = ValidViewModes.Contains(ui.ViewMode ?? string.Empty) ? ui.ViewMode! : "list",
             SortField = ValidSortFields.Contains(ui.SortField ?? string.Empty) ? ui.SortField! : "name",
             SortDirection = ValidSortDirections.Contains(ui.SortDirection ?? string.Empty) ? ui.SortDirection! : "asc",
-            DarkMode = ui.DarkMode,
+            AppearanceTheme = theme,
+            UiDensity = ValidDensity(ui.UiDensity),
+            DarkMode = theme == "dark",
             SidebarCollapsed = ui.SidebarCollapsed,
             SidebarSections = ui.SidebarSections ?? new SidebarSectionCollapsedDto(),
             InspectorOpen = ui.InspectorOpen,

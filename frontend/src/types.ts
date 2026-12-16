@@ -440,6 +440,7 @@ export interface CreateDirectoryOptions {
 }
 
 export interface CreateFileOptions {
+  templateId?: import('./utils/newFileTemplates').NewFileTemplate['id'];
   overwrite?: boolean;
   posixMode?: number;
 }
@@ -594,6 +595,8 @@ export interface UiPreferences {
   sortField: SortField;
   sortDirection: SortDirection;
   darkMode: boolean;
+  appearanceTheme?: AppearanceTheme;
+  uiDensity?: UiDensity;
   sidebarCollapsed: boolean;
   sidebarSections: SidebarSectionCollapsed;
   inspectorOpen: boolean;

@@ -1111,6 +1111,19 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                 normalized);
         }
 
+        var content = NewFileTemplates.GetContent(options, VolumeId, normalized);
+        if (content.Length != 0 && _session is Nfs41Session)
+        {
+            using var stream = new MemoryStream(content, writable: false);
+            await WriteFromStreamAsync(normalized, stream, new WriteFileOptions
+            {
+                Overwrite = false,
+                ExpectedLength = content.Length,
+                PosixMode = options?.PosixMode,
+            }, cancellationToken).ConfigureAwait(false);
+            return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
+        }
+
         var overwrite = options?.Overwrite ?? false;
         var nfsPath = ToNfsRelativePath(normalized);
 
@@ -1144,7 +1157,38 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                 }
             }
 
+            if (content.Length != 0 && _session is not INfsDriveWriter)
+                throw new StorageException(StorageErrorCode.UnsupportedOperation,
+                    "当前 NFS 会话不支持安全写入文件模板。", VolumeId, normalized);
+
+            // NFSv3 uses guarded CREATE. Write only to its returned handle: a temporary
+            // upload followed by RENAME could replace a file created after the lookup.
             var lookup = await _session.CreateFileAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+            if (content.Length != 0)
+            {
+                if (lookup?.Handle is not { Length: > 0 } handle)
+                    throw new StorageException(StorageErrorCode.IoError, "无法取得新建文件的句柄。", VolumeId, normalized);
+                var writer = (INfsDriveWriter)_session;
+                var offset = 0;
+                while (offset < content.Length)
+                {
+                    var reply = await writer.WriteAsync(handle, (ulong)offset, content.AsMemory(offset), cancellationToken)
+                        .ConfigureAwait(false);
+                    if (reply.Count <= 0 || reply.Count > content.Length - offset || reply.WriteVerifier.Length != 8)
+                        throw new StorageException(StorageErrorCode.IoError, "NFS 模板写入不完整。", VolumeId, normalized);
+                    if (reply.Committed != NfsWriteStableHow.FileSync)
+                    {
+                        var commit = await writer.CommitAsync(nfsPath, (ulong)offset, (uint)reply.Count, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (!reply.WriteVerifier.AsSpan().SequenceEqual(commit.WriteVerifier))
+                            throw new StorageException(StorageErrorCode.IoError, "NFS 未确认模板写入。", VolumeId, normalized);
+                    }
+                    offset += reply.Count;
+                }
+                var current = await _session.OpenFileAsync(nfsPath, cancellationToken).ConfigureAwait(false);
+                if (!handle.AsSpan().SequenceEqual(current.Handle))
+                    throw new StorageException(StorageErrorCode.PathNotFound, "NFS 文件已变化，请刷新后重试。", VolumeId, normalized);
+            }
 
             if (options?.PosixMode is int mode)
             {
@@ -1152,7 +1196,7 @@ public sealed class NfsStorageProvider : IStorageProvider, IBoundedReadStoragePr
                 return await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
             }
 
-            return lookup?.Attr is { } created
+            return content.Length == 0 && lookup?.Attr is { } created
                 ? CreatedNode(created)
                 : await GetNodeAsync(normalized, cancellationToken).ConfigureAwait(false);
 

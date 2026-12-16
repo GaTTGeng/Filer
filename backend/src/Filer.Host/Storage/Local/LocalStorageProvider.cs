@@ -473,10 +473,11 @@ public sealed class LocalStorageProvider : IStorageProvider
                     normalizedPath);
             }
 
+            var content = NewFileTemplates.GetContent(options, VolumeId, normalizedPath);
             var mode = overwrite ? FileMode.Create : FileMode.CreateNew;
-            using (var _ = new FileStream(ioPath, mode, FileAccess.Write, FileShare.Read))
+            using (var file = new FileStream(ioPath, mode, FileAccess.Write, FileShare.Read))
             {
-                // Created empty file.
+                file.Write(content);
             }
 
             return GetNodeCore(normalizedPath, ioPath, cancellationToken);

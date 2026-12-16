@@ -303,6 +303,11 @@ describe('FilerApiService (demo mode)', () => {
     const reloadedConfig = await api.config.get();
     expect(reloadedConfig.ui.darkMode).toBe(true);
     expect(reloadedConfig.ui.viewMode).toBe('icons');
+    expect(reloadedConfig.ui.appearanceTheme).toBe('dark');
+    await api.config.updateUi({ appearanceTheme: 'glass', uiDensity: 'compact' });
+    expect((await api.config.get()).ui).toMatchObject({
+      appearanceTheme: 'glass', uiDensity: 'compact', darkMode: false,
+    });
 
     unsubVol();
     unsubTx();

@@ -328,6 +328,7 @@ public sealed record CreateDirectoryOptions
 
 public sealed record CreateFileOptions
 {
+    public string? TemplateId { get; init; }
     public bool Overwrite { get; init; }
     public int? PosixMode { get; init; }
 }
