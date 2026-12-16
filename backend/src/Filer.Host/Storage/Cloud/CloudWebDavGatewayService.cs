@@ -78,6 +78,8 @@ public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDispo
     public string ManagedBinaryPath => Path.Combine(ManagedBinDirectory, _environment.BinaryFileName);
     public string VersionFilePath => Path.Combine(ManagedBinDirectory, "openlist.version");
 
+    internal Func<string?>? PrepareGoogleBrokerForStartup { get; set; }
+
     public CloudGatewayStatusDto GetStatus()
     {
         lock (_stateGate)
@@ -345,6 +347,11 @@ public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDispo
                 _activeBinaryPath = binaryPath;
             }
 
+            var bundledBinary = Path.Combine(_environment.AppBaseDirectory, "gateway", _environment.BinaryFileName);
+            var googleBrokerRenewUrl = string.Equals(binaryPath, bundledBinary, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+                ? PrepareGoogleBrokerForStartup?.Invoke()
+                : null;
+
             var process = _environment.StartServerProcess(
                 binaryPath,
                 ["server", "--data", DataDirectory, "--debug=false", "--dev=false", "--log-std=false"],
@@ -352,7 +359,8 @@ public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDispo
                 // Child diagnostics can contain provider responses. Do not copy them into
                 // Filer logs or the gateway status exposed to the renderer.
                 _ => { },
-                new GatewayDiagnostics(_logger).Observe);
+                new GatewayDiagnostics(_logger).Observe,
+                googleBrokerRenewUrl);
 
             process.Exited += OnGatewayProcessExited;
             lock (_stateGate)

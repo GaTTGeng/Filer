@@ -259,6 +259,51 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         Assert.True(env.LastStartedProcess!.WasKilled);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Start_PreparesBrokerBeforeLaunchingOnlyTheBundledGateway(bool bundled)
+    {
+        var configStore = AppConfigStore.CreateInMemory();
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        using var http = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)));
+        using var service = new CloudWebDavGatewayService(configStore, env, http);
+        var target = bundled
+            ? Path.Combine(env.AppBaseDirectory, "gateway", env.BinaryFileName)
+            : service.ManagedBinaryPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        await File.WriteAllTextAsync(target, "gateway");
+
+        GoogleDriveTokenBroker? broker = null;
+        try
+        {
+            service.PrepareGoogleBrokerForStartup = () =>
+            {
+                Assert.Null(env.LastStartedProcess);
+                broker = new GoogleDriveTokenBroker(configStore, "https://relay.example");
+                return broker.RenewUrl;
+            };
+            Assert.True((await service.StartAsync()).Running);
+            if (bundled)
+            {
+                Assert.NotNull(broker);
+                Assert.Equal(broker.RenewUrl, env.GoogleBrokerAtLaunch);
+                using var client = new System.Net.Sockets.TcpClient();
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                await client.ConnectAsync("127.0.0.1", new Uri(broker.RenewUrl).Port, timeout.Token);
+            }
+            else
+            {
+                Assert.Null(broker);
+                Assert.Null(env.GoogleBrokerAtLaunch);
+            }
+        }
+        finally
+        {
+            broker?.Dispose();
+        }
+    }
+
     [Fact]
     public async Task CloudVolumeManager_DoesNotStartBuiltInGatewayOrRewritePort_ForExternalLoopbackWebDavMount()
     {
@@ -585,6 +630,7 @@ public sealed class CloudWebDavGatewayTests : IDisposable
 
         public List<(string FilePath, IReadOnlyList<string> Arguments)> ExecutedCommands { get; } = [];
         public FakeManagedProcess? LastStartedProcess { get; private set; }
+        public string? GoogleBrokerAtLaunch { get; private set; }
         public int? NextPort { get; set; }
 
         public FakeGatewayEnvironment(string root)
@@ -614,9 +660,11 @@ public sealed class CloudWebDavGatewayTests : IDisposable
             IReadOnlyList<string> arguments,
             string workingDirectory,
             Action<string> onOutputLine,
-            Action<string> onErrorLine)
+            Action<string> onErrorLine,
+            string? googleBrokerRenewUrl = null)
         {
             ExecutedCommands.Add((filePath, arguments.ToArray()));
+            GoogleBrokerAtLaunch = googleBrokerRenewUrl;
             LastStartedProcess = new FakeManagedProcess();
             return LastStartedProcess;
         }

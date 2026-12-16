@@ -1,3 +1,4 @@
+using Filer.Host.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -51,27 +52,49 @@ public sealed partial class CloudWebDavGatewayService
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        await _lifecycleGate.WaitAsync(timeout.Token).ConfigureAwait(false);
+        var stage = "connect";
+        var locked = false;
+        void Report(string outcome, string? error = null) =>
+            OperationLog.Write(_logger, "connection", "cloud.reconnect", stage, outcome, "google", error, target: "broker");
         try
         {
+            await _lifecycleGate.WaitAsync(timeout.Token).ConfigureAwait(false);
+            locked = true;
             var status = GetStatus();
-            if (!status.Running) return GoogleDriveBrokerState.Retry;
+            if (!status.Running)
+            {
+                Report("failure", "connect");
+                return GoogleDriveBrokerState.Retry;
+            }
+
+            stage = "endpoint_validate";
             GoogleDriveDeployment.CheckStorage(DataDirectory);
+            stage = "request";
             using var client = CreateLocalAdminClient(status);
             client.MaxResponseContentBufferSize = 256 * 1024;
             var token = await SignInAdminAsync(client, timeout.Token).ConfigureAwait(false);
-            return await SyncGoogleDriveBrokerUrlAsync(client, token, mount, brokerRenewUrl, timeout.Token)
+            var result = await SyncGoogleDriveBrokerUrlAsync(client, token, mount, brokerRenewUrl, timeout.Token, s => stage = s)
                 .ConfigureAwait(false);
+            if (result == GoogleDriveBrokerState.Retry) Report("failure", "provider");
+            else if (result == GoogleDriveBrokerState.NeedsSignIn) Report("failure", "auth");
+            return result;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            Report("failure", ex is OperationCanceledException ? "timeout" : OperationLog.Failure(ex));
+            throw;
         }
         finally
         {
-            _lifecycleGate.Release();
+            if (locked) _lifecycleGate.Release();
         }
     }
 
     internal static async Task<GoogleDriveBrokerState> SyncGoogleDriveBrokerUrlAsync(HttpClient client, string token,
-        GoogleDriveBinding mount, string brokerRenewUrl, CancellationToken cancellationToken)
+        GoogleDriveBinding mount, string brokerRenewUrl, CancellationToken cancellationToken, Action<string>? stage = null)
     {
+        stage?.Invoke("decode");
         if (string.IsNullOrWhiteSpace(mount.HandleId) || !GoogleDriveTokenBroker.IsLoopbackRenewUrl(brokerRenewUrl))
             return GoogleDriveBrokerState.Retry;
 
@@ -94,8 +117,10 @@ public sealed partial class CloudWebDavGatewayService
         fields["client_secret"] = string.Empty;
         storage["addition"] = fields.ToJsonString();
 
+        stage?.Invoke("driver");
         var result = await SendAdminAsync(client, HttpMethod.Post, "api/admin/storage/update", token, storage, cancellationToken)
             .ConfigureAwait(false);
+        stage?.Invoke("verify");
         var observed = await ReadGoogleDriveStorageAsync(client, token, mount, cancellationToken).ConfigureAwait(false);
         var observedFields = JsonNode.Parse(observed["addition"]!.GetValue<string>())!.AsObject();
         if (observedFields["use_online_api"]?.GetValue<bool>() != true ||

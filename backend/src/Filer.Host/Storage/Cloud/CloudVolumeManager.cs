@@ -62,6 +62,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
         if (_gatewayService is not null)
         {
             _gatewayService.StateChanged += OnGatewayStateChanged;
+            _gatewayService.PrepareGoogleBrokerForStartup = PrepareGoogleBrokerForStartup;
         }
     }
 
@@ -1042,6 +1043,8 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
         if (_gatewayService is not null)
         {
             _gatewayService.StateChanged -= OnGatewayStateChanged;
+            if (_gatewayService.PrepareGoogleBrokerForStartup == PrepareGoogleBrokerForStartup)
+                _gatewayService.PrepareGoogleBrokerForStartup = null;
         }
         foreach (var provider in _providers.Values)
         {
@@ -1065,6 +1068,8 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
         if (_gatewayService is not null)
         {
             _gatewayService.StateChanged -= OnGatewayStateChanged;
+            if (_gatewayService.PrepareGoogleBrokerForStartup == PrepareGoogleBrokerForStartup)
+                _gatewayService.PrepareGoogleBrokerForStartup = null;
         }
         foreach (var provider in _providers.Values)
         {
