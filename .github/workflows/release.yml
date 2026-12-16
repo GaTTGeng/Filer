@@ -61,6 +61,7 @@ jobs:
 
   release-draft:
     name: Create GitHub Release Draft
+    concurrency: release-draft-${{ github.ref_name }}
     runs-on: ubuntu-latest
     needs: [verify, build-windows]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-release.g')
@@ -108,9 +109,21 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.build-windows.outputs.tag }}
         run: |
-          if gh release view "${TAG}" >/dev/null 2>&1; then
+          # A rerun must never replace published assets or turn a release back into a draft.
+          # List all pages (including drafts); a failed lookup is not evidence of a new tag.
+          set -eo pipefail
+          state=$(gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" |
+            jq -er --arg tag "$TAG" '
+              if type != "array" or length == 0 or any(.[]; type != "array")
+              then error("Unexpected release list") else . end |
+              [.[][] | select(.tag_name == $tag)] |
+              if length == 0 then "new"
+              elif length == 1 and .[0].draft == true and .[0].prerelease == false then "draft"
+              else error("Refusing to modify a published, prerelease or ambiguous tag: " + $tag)
+              end')
+          if [[ "$state" == draft ]]; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --draft --title "Filer ${TAG}" --notes-file release-notes.md
+            gh release edit "${TAG}" --title "Filer ${TAG}" --notes-file release-notes.md
           else
             gh release create "${TAG}" release-assets/* \
               --draft \
