@@ -159,6 +159,24 @@ public sealed class AppConfigStore
         });
     }
 
+    // Manual installs do not pass through RecordChannelInstall. Only advance the
+    // publication floor when the running preview itself was observed on a feed.
+    internal UpdatePreferencesDto RecordUpdateCheck(
+        DateTimeOffset checkedAtUtc, DateTimeOffset? runningPreviewAtUtc, long releaseId)
+    {
+        return MutateAndSave(doc =>
+        {
+            var next = doc.Updates with { LastCheckedAtUtc = checkedAtUtc };
+            if (next.PreviewEnabled && runningPreviewAtUtc is { } published &&
+                (next.PreviewPublishedAtUtc is null || published > next.PreviewPublishedAtUtc ||
+                 (published == next.PreviewPublishedAtUtc && releaseId > next.PreviewReleaseId)))
+            {
+                next = next with { PreviewPublishedAtUtc = published, PreviewReleaseId = releaseId };
+            }
+            return (doc with { Updates = next }, next != doc.Updates, next);
+        });
+    }
+
     // Installed version and publication order come from the host, never from RPC parameters.
     internal void RecordChannelInstall(string version, DateTimeOffset? previewPublishedAtUtc, long releaseId)
     {

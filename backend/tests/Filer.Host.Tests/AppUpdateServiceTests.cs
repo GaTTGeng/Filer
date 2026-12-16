@@ -1009,6 +1009,85 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.Null(env.LaunchedInstallerPath);
     }
 
+    [Theory]
+    [InlineData(-1, 200)]
+    [InlineData(0, 122)]
+    public async Task ManuallyInstalledPreviewRemembersPublicationBeforeMirrorFallsBehind(int offset, int releaseId)
+    {
+        var path = Path.Combine(_tempDir, "config.json");
+        var env = new FakeUpdateEnvironment(PreviewVersion, _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var current = PreviewJson(github: true);
+        var mirror = PreviewJson(new string('f', 40));
+        var published = DateTimeOffset.UtcNow.AddDays(-1);
+        current["published_at"] = published;
+        mirror["published_at"] = published.AddSeconds(offset);
+        mirror["id"] = releaseId;
+        var online = true;
+        using var client = new HttpClient(new StubHttpMessageHandler(req =>
+            req.RequestUri!.Host == "mirror.test" ? JsonReply(mirror) :
+            online ? JsonReply(new JsonArray(current.DeepClone())) : new(HttpStatusCode.ServiceUnavailable)));
+        string[] sources = [Mirror + "/releases/latest", AppUpdateService.DefaultGitHubLatestReleaseUrl];
+        using (var service = new AppUpdateService(new AppConfigStore(path), env, client, latestReleaseUrls: sources))
+        {
+            service.UpdatePreferences(new() { PreviewEnabled = true });
+            var initial = await service.CheckForUpdatesAsync();
+            Assert.Equal(PreviewVersion, initial.Release!.Version);
+            Assert.False(initial.UpdateAvailable);
+        }
+
+        online = false;
+        using var restarted = new AppUpdateService(new AppConfigStore(path), env, client, latestReleaseUrls: sources);
+        var stale = await restarted.CheckForUpdatesAsync(includeSkipped: true);
+        Assert.Null(stale.Error);
+        Assert.False(stale.UpdateAvailable);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.DownloadUpdateAsync(stale.Release!.Version));
+
+        mirror = PreviewJson(new string('4', 40));
+        mirror["published_at"] = published;
+        mirror["id"] = 124;
+        Assert.True((await restarted.CheckForUpdatesAsync()).UpdateAvailable);
+        Assert.Equal(123L, new AppConfigStore(path).GetSnapshot().Updates.PreviewReleaseId);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PreviewRemembersInstalledPublicationEvenWhenAnotherFeedHasANewerUpdate(bool installedOnMirror)
+    {
+        var path = Path.Combine(_tempDir, "config.json");
+        var env = new FakeUpdateEnvironment(PreviewVersion, _tempDir, UpdateInstallKinds.Installed, UpdateInstallScopes.User);
+        var published = DateTimeOffset.UtcNow.AddDays(-3);
+        var running = PreviewJson(github: !installedOnMirror);
+        running["published_at"] = published;
+        var newer = PreviewJson(new string('d', 40), github: installedOnMirror);
+        newer["published_at"] = published.AddDays(1);
+        newer["id"] = 124;
+        var mirror = installedOnMirror ? running : newer;
+        var github = installedOnMirror ? newer : running;
+        var online = true;
+        using var client = new HttpClient(new StubHttpMessageHandler(req =>
+            req.RequestUri!.Host == "mirror.test" ? JsonReply(mirror) :
+            online ? JsonReply(new JsonArray(github.DeepClone())) : new(HttpStatusCode.ServiceUnavailable)));
+        string[] sources = [Mirror + "/releases/latest", AppUpdateService.DefaultGitHubLatestReleaseUrl];
+        var store = new AppConfigStore(path);
+        using (var service = new AppUpdateService(store, env, client, latestReleaseUrls: sources))
+        {
+            service.UpdatePreferences(new() { PreviewEnabled = true });
+            var initial = await service.CheckForUpdatesAsync();
+            Assert.True(initial.UpdateAvailable);
+            Assert.Equal("1.2.0-release.gdddddddddddd", initial.Release!.Version);
+        }
+
+        online = false;
+        mirror = PreviewJson(new string('c', 40));
+        mirror["published_at"] = published.AddDays(-1);
+        using var restarted = new AppUpdateService(new AppConfigStore(path), env, client, latestReleaseUrls: sources);
+        var stale = await restarted.CheckForUpdatesAsync();
+        Assert.False(stale.UpdateAvailable);
+        Assert.Equal(published, store.GetSnapshot().Updates.PreviewPublishedAtUtc);
+        Assert.Equal(123L, store.GetSnapshot().Updates.PreviewReleaseId);
+    }
+
     [Fact]
     public async Task SwitchingOffInvalidatesInFlightDownloadAndRejectsPreviouslyVerifiedInstaller()
     {

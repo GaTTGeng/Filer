@@ -1348,18 +1348,16 @@ public sealed partial class AppUpdateService : IDisposable
         return false;
     }
 
-    private void RecordLastChecked(DateTimeOffset checkedAtUtc)
+    private UpdatePreferencesDto? RecordLastChecked(DateTimeOffset checkedAtUtc, UpdateReleaseInfo? runningPreview = null)
     {
         try
         {
-            _configStore.UpdateUpdatePreferences(new UpdatePreferencesPatchDto
-            {
-                LastCheckedAtUtc = checkedAtUtc,
-            });
+            return _configStore.RecordUpdateCheck(checkedAtUtc, runningPreview?.PublishedAtUtc, runningPreview?.ReleaseId ?? 0);
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Failed to persist LastCheckedAtUtc.");
+            _logger.LogDebug(ex, "Failed to persist update check.");
+            return null;
         }
     }
 
