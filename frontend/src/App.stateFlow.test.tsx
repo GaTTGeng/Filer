@@ -2052,6 +2052,17 @@ describe('App core state flows', () => {
       );
     });
 
+    it('does not move a child out of its selected folder when pasting a cut back in place', async () => {
+      await openView('list');
+      fireEvent.click(screen.getByRole('button', { name: '展开 Projects' }));
+      fireEvent.click(await screen.findByText('filer-spec.txt'));
+      fireEvent.click(file(folder), { ctrlKey: true });
+      expect(selected()).toEqual([folder, projectsEntries[0].id]);
+      press('x', { ctrlKey: true });
+      await act(async () => { press('v', { ctrlKey: true }); });
+      expect(filerApi.transfer.enqueue).not.toHaveBeenCalled();
+    });
+
     it('navigates folders and history, reloads the current view and never closes the last tab', async () => {
       await openView('list');
       press('ArrowDown');
@@ -2309,6 +2320,29 @@ describe('App core state flows', () => {
         operation, source: { volumeId: mockLocalVolume.id, path: '/readme.md' },
         destination: { ...address, path: '/Users/Test/Downloads/readme.md' },
       })));
+    });
+
+    it('transfers only recursive roots when dragging an expanded range to Downloads', async () => {
+      const address = { volumeId: mockLocalVolume.id, path: '/Downloads' };
+      vi.mocked(filerApi.storage.listSystemFolders).mockResolvedValueOnce([{
+        key: 'downloads', name: '下载', exists: true, address, nativePath: 'C:\\Downloads',
+        nodeId: 'vol-local-c:/Downloads',
+      }]);
+      for (const title of ['Projects', 'readme.md']) {
+        vi.mocked(filerApi.transfer.enqueue).mockResolvedValueOnce({
+          id: title, status: 'pending', title, totalBytes: 1, transferredBytes: 0,
+          sourceLabel: 'source', targetLabel: 'target', speedLabel: '', protocolHint: 'local',
+        });
+      }
+      render(<App />);
+      fireEvent.click(await screen.findByRole('button', { name: '展开 Projects' }));
+      await screen.findByText('filer-spec.txt');
+      fireEvent.click(screen.getByText('Projects'));
+      fireEvent.click(screen.getByText('readme.md'), { shiftKey: true });
+      const dataTransfer = startDrag(screen.getByText('Projects'));
+      await act(async () => { fireEvent.drop(screen.getByText('下载'), { dataTransfer }); });
+      expect(vi.mocked(filerApi.transfer.enqueue).mock.calls.map(([request]) => request.source.path))
+        .toEqual(['/Projects', '/readme.md']);
     });
 
     it('only recycles the actual drag and refuses forged, stale and mapped-drive drops', async () => {
@@ -4169,6 +4203,36 @@ describe('App core state flows', () => {
       await screen.findByText(first.originalPath);
       expect(screen.getByText('Windows 系统回收站中有 2 个项目')).toBeTruthy();
     };
+
+    it.each(['menu', 'keyboard'])('recycles live local search results from the trash tab via %s', async (action) => {
+      await openTrash();
+      vi.mocked(filerApi.storage.search).mockResolvedValueOnce({
+        query: 'readme', entries: [rootEntries[1]], truncated: false, scannedDirectories: 1, durationMs: 1,
+      });
+      fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
+      const search = screen.getByRole('textbox', { name: '搜索文件' });
+      fireEvent.change(search, { target: { value: 'readme' } });
+      const result = await screen.findByText('readme.md');
+      search.blur();
+      if (action === 'menu') {
+        fireEvent.contextMenu(result);
+        await act(async () => { fireEvent.click(screen.getByText('移到废纸篓')); });
+      } else {
+        fireEvent.click(result);
+        fireEvent.keyDown(window, { key: ' ' });
+        fireEvent.click(await screen.findByRole('button', { name: '关闭预览' }));
+        fireEvent.keyDown(window, { key: 'Delete', shiftKey: true });
+        expect(screen.getByRole('alertdialog').textContent).toContain('永久删除 1 个项目');
+        fireEvent.click(screen.getByRole('button', { name: '取消' }));
+        await act(async () => { fireEvent.keyDown(window, { key: 'Delete' }); });
+      }
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(filerApi.storage.delete).toHaveBeenCalledWith(
+        { volumeId: mockLocalVolume.id, path: '/readme.md' },
+        { recursive: true, useRecycleBin: true }
+      );
+      expect(filerApi.storage.deleteRecycleBinItems).not.toHaveBeenCalled();
+    });
 
     it('inspects a Shell row and confirms a single restore before refreshing', async () => {
       await openTrash();
