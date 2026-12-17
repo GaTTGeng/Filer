@@ -68,7 +68,7 @@ public sealed class FrontendTargetResolverTests
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), $"filer-frontend-dist-test-{Guid.NewGuid():N}");
         var frontendDist = Path.Combine(tempRoot, "frontend", "dist");
-        var nestedBin = Path.Combine(tempRoot, "backend", "src", "Filer.Desktop", "bin", "Release", "net8.0-windows");
+        var nestedBin = Path.Combine(tempRoot, "backend", "src", "Filer.Desktop", "bin", "Release", "net10.0-windows");
         Directory.CreateDirectory(frontendDist);
         Directory.CreateDirectory(nestedBin);
         File.WriteAllText(Path.Combine(frontendDist, "index.html"), "<!doctype html>");

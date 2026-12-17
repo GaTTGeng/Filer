@@ -1606,7 +1606,7 @@ public sealed class TransferEngineTests : IDisposable
 
             if (RejectFirstWriteAfterRead && WriteSafelyCallCount == 1)
             {
-                await source.ReadAsync(new byte[1], cancellationToken);
+                await source.ReadExactlyAsync(new byte[1], cancellationToken);
                 throw new NfsException("Safe write unavailable", NfsV3Status.NotSupp);
             }
 

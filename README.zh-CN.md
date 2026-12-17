@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-**Filer** 是一款面向 Windows 的类 macOS 访达（Finder）统一文件管理中心，采用 **.NET 8 + WPF + WebView2** 作为桌面宿主壳、**React + TypeScript + Tailwind CSS** 构建前端界面。你可以在同一个多标签页窗口内统一浏览、快速预览并跨卷传输 **Windows 本地磁盘** 与 **远程 Linux / NAS NFSv3 共享盘** 中的文件。
+**Filer** 是一款面向 Windows 的类 macOS 访达（Finder）统一文件管理中心，采用 **.NET 10 + WPF + WebView2** 作为桌面宿主壳、**React + TypeScript + Tailwind CSS** 构建前端界面。你可以在同一个多标签页窗口内统一浏览、快速预览并跨卷传输 **Windows 本地磁盘** 与 **远程 Linux / NAS NFSv3 共享盘** 中的文件。
 
 > [!NOTE]
 > **Filer 与 NfsSharp 的区别：**
@@ -98,7 +98,7 @@ Google Drive 位于云盘选择器的第一格。已保存的坚果云挂载和�
 
 ### 环境要求
 
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
 - [Node.js 22+](https://nodejs.org/) 与 `npm`
 - Windows 10/11 及 WebView2 Runtime（运行 `Filer.Desktop` 所需；`Filer.Host` 与 `Filer.Host.Tests` 支持跨平台构建与测试）
 - 可选：[Inno Setup 6](https://jrsoftware.org/isinfo.php)（在 Windows 上打包 `setup.exe` 安装包时使用）
@@ -116,7 +116,7 @@ Filer/
 │       ├── components/              # 类访达 UI 组件
 │       ├── services/                # 强类型 RPC API 客户端与 Demo 兜底
 │       └── utils/                   # 路径归一化与格式化工具
-├── backend/                         # .NET 8 后端与 Windows 桌面宿主工程
+├── backend/                         # .NET 10 后端与 Windows 桌面宿主工程
 │   ├── Directory.Build.props        # 统一版本号（1.0.0）与构建属性
 │   ├── src/
 │   │   ├── Filer.Host/              # 跨平台 RPC 调度、存储/NFS/传输/配置/日志诊断核心

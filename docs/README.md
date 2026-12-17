@@ -5,7 +5,7 @@
 Filer is a Windows desktop file manager split cleanly into two top-level stacks:
 
 - **`frontend/`** — React 19 + TypeScript + Tailwind CSS UI bundled by Vite. Communicates with the desktop host via `frontend/src/bridge/hostBridge.ts` (WebView2 `WebMessage` with Loopback HTTP/WebSocket fallback, plus standalone browser demo mode via `?demo=1`).
-- **`backend/`** — .NET 8 solution (`Filer.sln`):
+- **`backend/`** — .NET 10 solution (`Filer.sln`):
   - `backend/src/Filer.Host` — Cross-platform host core containing the JSON-RPC 2.0 `BridgeDispatcher`, session-authenticated `LoopbackBridgeServer` (`/health`, `/rpc`, `/ws`, `/stream/{id}` with HTTP Range support), local Windows storage & NFSv3 providers, unified async transfer engine, config/credential store, structured logging, and WebView2 runtime probe. References [`NfsSharp.Client`](https://www.nuget.org/packages/NfsSharp.Client) via NuGet.
   - `backend/src/Filer.Desktop` — Windows WPF + WebView2 desktop shell with frameless `WindowChrome`, Win32 maximize/drag interop, WebView2 runtime detection, Windows Recycle Bin / Shell integration, and virtual host mapping for packaged `frontend/dist/` assets.
   - `backend/tests/Filer.Host.Tests` — xUnit unit test suite covering the host bridge, storage providers, transfer engine, config store, diagnostics, and WebView2 probe.
