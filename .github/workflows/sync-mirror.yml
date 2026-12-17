@@ -72,7 +72,7 @@ jobs:
           # A published tag may predate the R2 uploader.
           ref: refs/heads/main
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Validate channel and tag before using mirror credentials
