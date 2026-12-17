@@ -29,11 +29,12 @@ jobs:
           cache: false
       - name: Prepare verified OpenList source and web files
         run: bash packaging/openlist/prepare.sh openlist-src
-      - name: Test Google routing and cold-start recovery
+      - name: Test Google routing, cold-start recovery and managed uploads
         working-directory: openlist-src
         run: |
           go test ./internal/filerproxy
-          go test ./drivers/google_drive -run TestFilerBroker
+          go test ./drivers/google_drive -run 'TestFiler(Broker|Upload)'
+          go test ./server -run TestFilerGoogleUpload
           GOOS=windows GOARCH=amd64 go test -c ./internal/filerproxy -o "$RUNNER_TEMP/filerproxy.test.exe"
       - name: Compile Windows gateway
         uses: OpenListTeam/cgo-actions@d760a8ec1a6be1f8ec181229e11cb2671797f9e0

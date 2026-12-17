@@ -1027,7 +1027,8 @@ public sealed class WebDavProviderFactory : ICloudProviderFactory
             normalizedConfig,
             context.Credentials,
             context.HttpClient,
-            _loggerFactory.CreateLogger<WebDavClient>());
+            _loggerFactory.CreateLogger<WebDavClient>(),
+            context.GoogleUploadGrant);
 
         try
         {

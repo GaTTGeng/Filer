@@ -32,6 +32,7 @@ public sealed record CloudProviderMountContext
     public CloudCredentialPayload Credentials { get; init; } = new();
     public Func<CloudCredentialPayload, Task>? PersistCredentialsAsync { get; init; }
     public HttpClient? HttpClient { get; init; }
+    internal string? GoogleUploadGrant { get; init; }
 }
 
 /// <summary>

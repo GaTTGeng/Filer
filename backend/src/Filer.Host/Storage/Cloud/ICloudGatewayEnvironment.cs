@@ -143,6 +143,7 @@ public sealed class DefaultCloudGatewayEnvironment : ICloudGatewayEnvironment
     {
         var startInfo = CreateStartInfo(filePath, arguments, workingDirectory);
         startInfo.Environment["FILER_GATEWAY_DIAGNOSTICS"] = "1";
+        CloudWebDavGatewayService.ConfigureUploadKey(this, filePath, startInfo.Environment);
         // Do not inherit an override from the desktop's environment.
         const string brokerVariable = "FILER_GOOGLE_BROKER_RENEW_URL";
         startInfo.Environment.Remove(brokerVariable);

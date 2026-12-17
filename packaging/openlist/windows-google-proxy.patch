@@ -1273,3 +1273,554 @@ index 0000000..e1d804d
 +		})
 +	}
 +}
+diff --git a/drivers/google_drive/driver.go b/drivers/google_drive/driver.go
+index da9d0f8..0ae130b 100644
+--- a/drivers/google_drive/driver.go
++++ b/drivers/google_drive/driver.go
+@@ -20,6 +20,7 @@ type GoogleDrive struct {
+ 	AccessToken            string
+ 	ServiceAccountFile     int
+ 	ServiceAccountFileList []string
++	filerManaged           bool
+ }
+ 
+ func (d *GoogleDrive) Config() driver.Config {
+@@ -113,6 +114,10 @@ func (d *GoogleDrive) Remove(ctx context.Context, obj model.Obj) error {
+ }
+ 
+ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up driver.UpdateProgress) error {
++	return d.put(ctx, dstDir, stream, up, true)
++}
++
++func (d *GoogleDrive) put(ctx context.Context, dstDir model.Obj, stream model.FileStreamer, up driver.UpdateProgress, canRefresh bool) error {
+ 	obj := stream.GetExist()
+ 	var (
+ 		e    Error
+@@ -147,16 +152,28 @@ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.Fi
+ 		return err
+ 	}
+ 	if e.Error.Code != 0 {
+-		if e.Error.Code == 401 {
++		if e.Error.Code == 401 && canRefresh {
+ 			err = d.refreshToken()
+ 			if err != nil {
+ 				return err
+ 			}
+-			return d.Put(ctx, dstDir, stream, up)
++			return d.put(ctx, dstDir, stream, up, !d.FilerManaged())
+ 		}
+ 		return fmt.Errorf("%s: %v", e.Error.Message, e.Error.Errors)
+ 	}
+ 	putUrl := res.Header().Get("location")
++	if d.FilerManaged() && (res.StatusCode() != http.StatusOK || !validFilerSession(putUrl)) {
++		return fmt.Errorf("Drive did not open an upload session (HTTP %d)", res.StatusCode())
++	}
++	if d.FilerManaged() {
++		if d.ChunkSize < 1 || d.ChunkSize > 32 {
++			return fmt.Errorf("invalid Drive upload chunk size")
++		}
++		if stream.GetSize() == 0 {
++			return d.putFilerChunk(ctx, putUrl, nil, 0, 0, 0)
++		}
++		return d.chunkUpload(ctx, stream, putUrl, up)
++	}
+ 	if stream.GetSize() < d.ChunkSize*1024*1024 {
+ 		_, err = d.request(putUrl, http.MethodPut, func(req *resty.Request) {
+ 			req.SetHeader("Content-Length", strconv.FormatInt(stream.GetSize(), 10)).
+diff --git a/drivers/google_drive/filer_broker.go b/drivers/google_drive/filer_broker.go
+index ebca36f..73fb383 100644
+--- a/drivers/google_drive/filer_broker.go
++++ b/drivers/google_drive/filer_broker.go
+@@ -28,12 +28,17 @@ func validFilerBroker(raw string) bool {
+ // The desktop owns the listener and supplies its current address before
+ // OpenList loads persisted storages. Keep non-Filer Google mounts untouched.
+ func (d *GoogleDrive) bindManagedBroker() {
++	d.filerManaged = false
+ 	if !d.UseOnlineAPI || !filerMountPath.MatchString(d.GetStorage().MountPath) ||
+ 		d.RootFolderID != "root" || d.ClientID != "" || d.ClientSecret != "" ||
+ 		!filerHandle.MatchString(d.RefreshToken) || !validFilerBroker(d.APIAddress) {
+ 		return
+ 	}
++	d.filerManaged = true
+ 	if current := os.Getenv(filerBrokerVariable); validFilerBroker(current) {
+ 		d.APIAddress = current
+ 	}
+ }
++
++// FilerManaged records the validated binding before refresh can rotate a token.
++func (d *GoogleDrive) FilerManaged() bool { return d.filerManaged }
+diff --git a/drivers/google_drive/filer_upload.go b/drivers/google_drive/filer_upload.go
+new file mode 100644
+index 0000000..649b175
+--- /dev/null
++++ b/drivers/google_drive/filer_upload.go
+@@ -0,0 +1,73 @@
++package google_drive
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++
++	"github.com/OpenListTeam/OpenList/v4/drivers/base"
++	"github.com/avast/retry-go"
++)
++
++func validFilerSession(raw string) bool {
++	u, err := url.Parse(raw)
++	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" ||
++		(u.Host != "www.googleapis.com" && u.Host != "drive.googleapis.com") {
++		return false
++	}
++	return u.Query().Get("upload_id") != ""
++}
++
++// The Location is opaque. In particular, a second '?' would become part of
++// the upload ID. Never follow a redirect with the upload data or credentials.
++func (d *GoogleDrive) putFilerChunk(ctx context.Context, session string, body io.Reader, start, size, total int64) error {
++	req, err := http.NewRequestWithContext(ctx, http.MethodPut, session, body)
++	if err != nil {
++		return retry.Unrecoverable(fmt.Errorf("invalid Drive session"))
++	}
++	req.Header.Set("Authorization", "Bearer "+d.AccessToken)
++	// net/http chooses the wire framing from the field, not Header.
++	req.ContentLength = size
++	end := start + size
++	if total != 0 {
++		req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end-1, total))
++	}
++	client := *base.HttpClient
++	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	res, err := client.Do(req)
++	if err != nil {
++		return fmt.Errorf("Drive upload transport failed")
++	}
++	defer res.Body.Close()
++	const limit = 64 << 10
++	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
++	if err != nil || len(data) > limit {
++		return retry.Unrecoverable(fmt.Errorf("invalid Drive upload response"))
++	}
++	if res.StatusCode == http.StatusUnauthorized {
++		if err := d.refreshToken(); err != nil {
++			return err
++		}
++		return fmt.Errorf("Drive upload requires refreshed authorization")
++	}
++	if end < total {
++		if res.StatusCode == http.StatusPermanentRedirect && res.Header.Get("Range") == fmt.Sprintf("bytes=0-%d", end-1) {
++			return nil
++		}
++	} else if res.StatusCode == http.StatusOK || res.StatusCode == http.StatusCreated {
++		var file struct {
++			ID string `json:"id"`
++		}
++		if json.Unmarshal(data, &file) == nil && file.ID != "" {
++			return nil
++		}
++	}
++	failure := fmt.Errorf("Drive did not confirm the upload (HTTP %d)", res.StatusCode)
++	if res.StatusCode >= 500 || res.StatusCode == http.StatusTooManyRequests {
++		return failure
++	}
++	return retry.Unrecoverable(failure)
++}
+diff --git a/drivers/google_drive/filer_upload_test.go b/drivers/google_drive/filer_upload_test.go
+new file mode 100644
+index 0000000..199efba
+--- /dev/null
++++ b/drivers/google_drive/filer_upload_test.go
+@@ -0,0 +1,64 @@
++package google_drive
++
++import (
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/OpenListTeam/OpenList/v4/drivers/base"
++)
++
++type filerChunkStub func(*http.Request) (*http.Response, error)
++
++func (s filerChunkStub) RoundTrip(r *http.Request) (*http.Response, error) { return s(r) }
++
++func TestFilerUploadSession(t *testing.T) {
++	const session = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc%2B123"
++	if !validFilerSession(session) {
++		t.Fatal("valid session rejected")
++	}
++	for _, bad := range []string{"", "https://www.googleapis.com/", "http://www.googleapis.com/upload?upload_id=test", "https://www.googleapis.com.example.org/upload?upload_id=test", "https://www.googleapis.com:444/upload?upload_id=test", "https://other@www.googleapis.com/upload?upload_id=test"} {
++		if validFilerSession(bad) {
++			t.Fatal("accepted invalid upload session")
++		}
++	}
++	old := base.HttpClient
++	t.Cleanup(func() { base.HttpClient = old })
++	for _, tc := range []struct {
++		name      string
++		status    int
++		ack, body string
++		total     int64
++		ok        bool
++	}{
++		{"pending", 308, "bytes=0-2", "", 6, true},
++		{"short", 308, "bytes=0-1", "", 6, false},
++		{"missing range", 308, "", "", 6, false},
++		{"premature completion", 200, "", `{"id":"test"}`, 6, false},
++		{"unfinished", 308, "bytes=0-2", "", 3, false},
++		{"bad json", 200, "", "not json", 3, false},
++		{"missing file", 200, "", "{}", 3, false},
++		{"oversized", 200, "", strings.Repeat(" ", 65536) + `{"id":"test"}`, 3, false},
++		{"denied", 403, "", "forbidden", 3, false},
++		{"redirect", 302, "", "", 3, false},
++		{"created", 201, "", `{"id":"test"}`, 3, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			calls := 0
++			base.HttpClient = &http.Client{Transport: filerChunkStub(func(r *http.Request) (*http.Response, error) {
++				calls++
++				res := &http.Response{Request: r, StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body)), Header: make(http.Header)}
++				res.Header.Set("Range", tc.ack)
++				if tc.status == 302 {
++					res.Header.Set("Location", "https://example.org/next")
++				}
++				return res, nil
++			})}
++			err := (&GoogleDrive{}).putFilerChunk(t.Context(), session, strings.NewReader("abc"), 0, 3, tc.total)
++			if (err == nil) != tc.ok || calls != 1 {
++				t.Fatalf("unexpected response acceptance: %v (%d calls)", err, calls)
++			}
++		})
++	}
++}
+diff --git a/drivers/google_drive/util.go b/drivers/google_drive/util.go
+index 6681d0f..84c1463 100644
+--- a/drivers/google_drive/util.go
++++ b/drivers/google_drive/util.go
+@@ -347,7 +347,9 @@ func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer,
+ 	}
+ 
+ 	var offset int64 = 0
+-	url += "?includeItemsFromAllDrives=true&supportsAllDrives=true"
++	if !d.FilerManaged() {
++		url += "?includeItemsFromAllDrives=true&supportsAllDrives=true"
++	}
+ 	for offset < file.GetSize() {
+ 		if utils.IsCanceled(ctx) {
+ 			return ctx.Err()
+@@ -359,7 +361,16 @@ func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer,
+ 		}
+ 		limitedReader := driver.NewLimitedUploadStream(ctx, reader)
+ 		err = retry.Do(func() error {
+-			reader.Seek(0, io.SeekStart)
++			if _, err := reader.Seek(0, io.SeekStart); err != nil {
++				return err
++			}
++			if d.FilerManaged() {
++				if err := d.putFilerChunk(ctx, url, limitedReader, offset, chunkSize, file.GetSize()); err != nil {
++					return err
++				}
++				up(float64(offset+chunkSize) / float64(file.GetSize()) * 100)
++				return nil
++			}
+ 			req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, limitedReader)
+ 			if err != nil {
+ 				return err
+diff --git a/server/filer_google_upload.go b/server/filer_google_upload.go
+new file mode 100644
+index 0000000..86b6fc7
+--- /dev/null
++++ b/server/filer_google_upload.go
+@@ -0,0 +1,76 @@
++package server
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++	"net"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++
++	"github.com/OpenListTeam/OpenList/v4/drivers/google_drive"
++	"github.com/OpenListTeam/OpenList/v4/internal/conf"
++	"github.com/OpenListTeam/OpenList/v4/internal/model"
++	"github.com/OpenListTeam/OpenList/v4/internal/op"
++	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
++)
++
++// Only the bundled server receives the key. Do not pass it to subprocesses.
++func takeFilerUploadKey() []byte {
++	const name = "FILER_GATEWAY_UPLOAD_KEY"
++	key, err := hex.DecodeString(os.Getenv(name))
++	os.Unsetenv(name)
++	if err != nil || len(key) != sha256.Size {
++		return nil
++	}
++	return key
++}
++
++// The bootstrap admin has web upload but not general DAV management. The
++// desktop may delegate PUT/MKCOL for one writable, broker-backed mount. Do
++// not modify the shared user, its database permissions, or other DAV verbs.
++func filerGoogleUpload(r *http.Request, user *model.User, key []byte) bool {
++	if len(key) != sha256.Size || !user.IsAdmin() || user.Permission != 0x71ff || user.BasePath != "/" ||
++		conf.Conf.Scheme.Address != "127.0.0.1" || conf.Conf.Database.Type != "sqlite3" ||
++		conf.Conf.Database.DBFile != filepath.Join(conf.DataDir, "data.db") {
++		return false
++	}
++	peer, _, err := net.SplitHostPort(r.RemoteAddr)
++	if err != nil || peer != "127.0.0.1" {
++		return false
++	}
++	grant := r.Header.Get("X-Filer-Upload")
++	if len(grant) != 64 {
++		return false
++	}
++	target, ok := strings.CutPrefix(r.URL.Path, handler.Prefix+"/")
++	if !ok {
++		return false
++	}
++	full, err := user.JoinPath(target)
++	if err != nil {
++		return false
++	}
++	// Fail closed on aliases, nested mounts and balanced destinations.
++	var drive *google_drive.GoogleDrive
++	for _, candidate := range op.GetAllStorages() {
++		mount := candidate.GetStorage().MountPath
++		if !utils.IsSubPath(utils.GetActualMountPath(mount), full) {
++			continue
++		}
++		gd, ok := candidate.(*google_drive.GoogleDrive)
++		if drive != nil || !ok || !gd.FilerManaged() || !strings.HasPrefix(full, mount+"/") {
++			return false
++		}
++		drive = gd
++	}
++	if drive == nil {
++		return false
++	}
++	mac := hmac.New(sha256.New, key)
++	fmt.Fprintf(mac, "%d:%s", drive.ID, drive.MountPath)
++	return hmac.Equal([]byte(grant), []byte(hex.EncodeToString(mac.Sum(nil))))
++}
+diff --git a/server/filer_google_upload_test.go b/server/filer_google_upload_test.go
+new file mode 100644
+index 0000000..2bf99aa
+--- /dev/null
++++ b/server/filer_google_upload_test.go
+@@ -0,0 +1,166 @@
++package server
++
++import (
++	"bytes"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"testing"
++
++	"github.com/OpenListTeam/OpenList/v4/drivers/base"
++	_ "github.com/OpenListTeam/OpenList/v4/drivers/google_drive"
++	"github.com/OpenListTeam/OpenList/v4/internal/bootstrap/data"
++	"github.com/OpenListTeam/OpenList/v4/internal/conf"
++	"github.com/OpenListTeam/OpenList/v4/internal/db"
++	"github.com/OpenListTeam/OpenList/v4/internal/model"
++	"github.com/OpenListTeam/OpenList/v4/internal/op"
++	"github.com/gin-gonic/gin"
++	"github.com/glebarez/sqlite"
++	"github.com/go-resty/resty/v2"
++	"gorm.io/gorm"
++	"gorm.io/gorm/logger"
++)
++
++type uploadFixtureTransport func(*http.Request) (*http.Response, error)
++
++func (rt uploadFixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) { return rt(req) }
++
++func TestFilerGoogleUpload(t *testing.T) {
++	const root = "/filer-0123456789abcdef0123456789abcdef"
++	const session = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc%2B123"
++	key := bytes.Repeat([]byte{0x26}, 32)
++	t.Setenv("FILER_GATEWAY_UPLOAD_KEY", hex.EncodeToString(key))
++	t.Setenv("OPENLIST_ADMIN_PASSWORD", "fixture-password")
++	conf.DataDir = t.TempDir()
++	conf.Conf = conf.DefaultConfig(conf.DataDir)
++	conf.Conf.Scheme.Address = "127.0.0.1"
++	conf.MaxBlockLimit = 8 << 20
++	conf.URL = &url.URL{}
++	conn, err := gorm.Open(sqlite.Open(conf.Conf.Database.DBFile), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	db.Init(conn)
++	t.Cleanup(db.Close)
++	data.InitData()
++	user, err := op.GetAdmin()
++	if err != nil || user.CanWebdavManage() || !user.CanWebdavRead() {
++		t.Fatal("expected read-only DAV bootstrap")
++	}
++	other := &model.User{Username: "other", Role: model.GENERAL, BasePath: "/", Permission: user.Permission}
++	other.SetPassword("fixture-password")
++	if err := op.CreateUser(other); err != nil {
++		t.Fatal(err)
++	}
++
++	// The gateway and Google driver are real. Only the token service and provider are simulated.
++	const size = 5*1024*1024 + 17
++	payload := bytes.Repeat([]byte{0x31}, size)
++	payload[size-1] = 0x32
++	received := 0
++	sessions := 0
++	transport := uploadFixtureTransport(func(r *http.Request) (*http.Response, error) {
++		res := &http.Response{Request: r, StatusCode: 200, Header: make(http.Header)}
++		res.Header.Set("Content-Type", "application/json")
++		body := "{}"
++		switch {
++		case r.Method == "GET" && r.URL.Hostname() == "127.0.0.1":
++			body = `{"refresh_token":"filer-gd:0123456789abcdef0123456789abcdef","access_token":"fixture-access"}`
++		case r.Method == "GET" && r.URL.Path == "/drive/v3/files":
++			body = `{"files":[]}`
++			if received == size {
++				body = fmt.Sprintf(`{"files":[{"id":"1","name":"file","size":"%d"}]}`, size)
++			}
++		case r.Method == "POST" && r.URL.Path == "/upload/drive/v3/files":
++			sessions++
++			res.Header.Set("Location", session)
++		case r.Method == "PUT":
++			b, err := io.ReadAll(r.Body)
++			if err != nil {
++				return nil, err
++			}
++			end := received + len(b)
++			if r.Header.Get("X-Filer-Upload") != "" || r.URL.String() != session || r.ContentLength != int64(len(b)) || r.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", received, end-1, size) || end > size || !bytes.Equal(b, payload[received:end]) {
++				t.Errorf("invalid resumable upload: session=%t, ContentLength=%d, bytes=%d", r.URL.String() == session, r.ContentLength, len(b))
++			}
++			received = end
++			if end == size {
++				body = `{"id":"1"}`
++			}
++			if end < size {
++				res.StatusCode = 308
++				res.Header.Set("Range", fmt.Sprintf("bytes=0-%d", end-1))
++			}
++		default:
++			return nil, fmt.Errorf("unexpected provider operation")
++		}
++		res.Body = io.NopCloser(strings.NewReader(body))
++		return res, nil
++	})
++	base.HttpClient = &http.Client{Transport: transport}
++	base.RestyClient = resty.NewWithClient(base.HttpClient)
++	base.NoRedirectClient = resty.NewWithClient(base.HttpClient)
++	id, err := op.CreateStorage(t.Context(), model.Storage{
++		Driver: "GoogleDrive", MountPath: root, CacheExpiration: 30,
++		Addition: `{"root_folder_id":"root","refresh_token":"filer-gd:0123456789abcdef0123456789abcdef","use_online_api":true,"api_url_address":"http://127.0.0.1:51111/oauth/google/renew/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	gin.SetMode(gin.TestMode)
++	engine := gin.New()
++	WebDav(engine.Group("/dav"))
++	mac := hmac.New(sha256.New, key)
++	fmt.Fprintf(mac, "%d:%s", id, root)
++	grant := hex.EncodeToString(mac.Sum(nil))
++	run := func(method, path, account, proof, remote string, body []byte) int {
++		r := httptest.NewRequest(method, "http://127.0.0.1:5244/dav"+path, bytes.NewReader(body))
++		r.RemoteAddr = remote + ":1234"
++		r.SetBasicAuth(account, "fixture-password")
++		r.Header.Set("X-Filer-Upload", proof)
++		r.Header.Set("If-None-Match", "*")
++		r.Header.Set("Depth", "0")
++		w := httptest.NewRecorder()
++		engine.ServeHTTP(w, r)
++		return w.Code
++	}
++	const here = "127.0.0.1"
++	if status := run("PROPFIND", root+"/", "admin", "", here, nil); status != 207 {
++		t.Fatalf("probe: %d", status)
++	}
++	for _, tc := range []struct{ method, path, user, proof, remote string }{
++		{"PUT", root + "/file", "admin", "", here},
++		{"PUT", root + "/file", "admin", strings.Repeat("0", 64), here},
++		{"PUT", root + "/file", "other", grant, here},
++		{"PUT", root + "/file", "admin", grant, "192.0.2.1"},
++		{"PUT", "/other/file", "admin", grant, here},
++		{"DELETE", root + "/file", "admin", grant, here},
++	} {
++		if status := run(tc.method, tc.path, tc.user, tc.proof, tc.remote, nil); status != 403 {
++			t.Fatalf("unexpected %s permission: %d", tc.method, status)
++		}
++	}
++	check := httptest.NewRequest("PUT", "http://127.0.0.1:5244/dav"+root+"/file", nil)
++	check.RemoteAddr = here + ":1234"
++	check.Header.Set("X-Filer-Upload", grant)
++	restricted := *user
++	restricted.Permission &^= 1 << 3
++	if filerGoogleUpload(check, &restricted, key) || filerGoogleUpload(check, user, nil) {
++		t.Fatal("custom permissions or a missing key enabled uploads")
++	}
++	if sessions != 0 {
++		t.Fatal("unauthorized request reached Google")
++	}
++	if status := run("PUT", root+"/file", "admin", grant, here, payload); status != 201 || received != size || sessions != 1 {
++		t.Fatalf("PUT: %d, received %d of %d, sessions %d", status, received, size, sessions)
++	}
++	if user.CanWebdavManage() || run("PUT", root+"/second", "admin", "", here, nil) != 403 {
++		t.Fatal("request updated persistent permissions")
++	}
++}
+diff --git a/server/webdav.go b/server/webdav.go
+index 74523b0..6e720ba 100644
+--- a/server/webdav.go
++++ b/server/webdav.go
+@@ -28,7 +28,8 @@ func WebDav(dav *gin.RouterGroup) {
+ 			log.Errorf("%s %s %+v", request.Method, request.URL.Path, err)
+ 		},
+ 	}
+-	dav.Use(WebDAVAuth)
++	key := takeFilerUploadKey()
++	dav.Use(func(c *gin.Context) { webDAVAuth(c, key) })
+ 	uploadLimiter := middlewares.UploadRateLimiter(stream.ClientUploadLimit)
+ 	downloadLimiter := middlewares.DownloadRateLimiter(stream.ClientDownloadLimit)
+ 	dav.Any("/*path", uploadLimiter, downloadLimiter, ServeWebDAV)
+@@ -48,6 +49,10 @@ func ServeWebDAV(c *gin.Context) {
+ }
+ 
+ func WebDAVAuth(c *gin.Context) {
++	webDAVAuth(c, nil)
++}
++
++func webDAVAuth(c *gin.Context, key []byte) {
+ 	// check count of login
+ 	ip := c.ClientIP()
+ 	guest, _ := op.GetGuest()
+@@ -117,11 +122,12 @@ func WebDAVAuth(c *gin.Context) {
+ 		c.Abort()
+ 		return
+ 	}
+-	if (c.Request.Method == "PUT" || c.Request.Method == "MKCOL") && !user.CanWebdavManage() {
++	if (c.Request.Method == "PUT" || c.Request.Method == "MKCOL") && !user.CanWebdavManage() && !filerGoogleUpload(c.Request, user, key) {
+ 		c.Status(http.StatusForbidden)
+ 		c.Abort()
+ 		return
+ 	}
++	c.Request.Header.Del("X-Filer-Upload")
+ 	if c.Request.Method == "MOVE" && !user.CanWebdavManage() {
+ 		c.Status(http.StatusForbidden)
+ 		c.Abort()

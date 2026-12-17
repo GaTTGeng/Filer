@@ -333,6 +333,77 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GoogleUpload_CapabilityIsBoundToTheActiveWritableBundledMount(bool bundled)
+    {
+        const string volume = "cloud-managed-17";
+        const string root = "/filer-0123456789abcdef0123456789abcdef";
+        const string handle = "abcdef0123456789abcdef0123456789";
+        const string credentialKey = CloudWebDavGatewayService.ManagedCredentialKey;
+        const string keyName = "FILER_GATEWAY_UPLOAD_KEY";
+        var store = AppConfigStore.CreateInMemory();
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        using var http = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)));
+        using var gateway = new CloudWebDavGatewayService(store, env, http);
+        var target = bundled ? Path.Combine(env.AppBaseDirectory, "gateway", env.BinaryFileName) : gateway.ManagedBinaryPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        await File.WriteAllTextAsync(target, "gateway");
+        var status = await gateway.StartAsync();
+        var config = new CloudMountConfigDto { Endpoint = status.Endpoint, BucketOrRoot = root };
+        var envVars = new Dictionary<string, string?> { [keyName] = "inherited" };
+        CloudWebDavGatewayService.ConfigureUploadKey(env, target, envVars);
+        Assert.Null(gateway.GoogleUploadGrant(volume, config, credentialKey));
+        store.SetCredential($"{CloudVolumeManager.GoogleHandlePrefix}17:{root}", handle, "fixture");
+        store.SetCredential(GoogleDriveTokenBroker.CredentialKey(handle), "fixture", "fixture");
+        var grant = gateway.GoogleUploadGrant(volume, config, credentialKey);
+        if (!bundled)
+        {
+            Assert.False(envVars.ContainsKey(keyName));
+            Assert.Null(grant);
+            return;
+        }
+
+        var key = Convert.FromHexString(envVars[keyName]!);
+        Assert.Equal(32, key.Length);
+        var expected = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes($"17:{root}"));
+        Assert.Equal(Convert.ToHexString(expected).ToLowerInvariant(), grant);
+        Assert.Null(gateway.GoogleUploadGrant(volume, config with { ReadOnly = true }, credentialKey));
+        Assert.Null(gateway.GoogleUploadGrant(volume, config with { Endpoint = "https://example.org/dav" }, credentialKey));
+        Assert.Null(gateway.GoogleUploadGrant(volume, config with { BucketOrRoot = "/" }, credentialKey));
+        Assert.Null(gateway.GoogleUploadGrant("cloud-managed-18", config, credentialKey));
+        Assert.Null(gateway.GoogleUploadGrant(volume, config, "external"));
+
+        var calls = 0;
+        using var dav = new HttpClient(new StubHttpHandler(request =>
+        {
+            calls++;
+            Assert.Equal("Basic", request.Headers.Authorization?.Scheme);
+            if (request.Method.Method is "PUT" or "MKCOL")
+                Assert.Equal(grant, Assert.Single(request.Headers.GetValues("X-Filer-Upload")));
+            else
+                Assert.False(request.Headers.Contains("X-Filer-Upload"));
+            if (request.Method == HttpMethod.Put)
+            {
+                Assert.True(request.Headers.ExpectContinue);
+                Assert.Equal("*", Assert.Single(request.Headers.IfNoneMatch).Tag);
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+            return new HttpResponseMessage(request.Method.Method == "PROPFIND" ? HttpStatusCode.NotFound : HttpStatusCode.Created);
+        }));
+        var credentials = new CloudCredentialPayload { PresetId = "builtin-gateway", Username = "admin", Password = "fixture" };
+        using var client = new WebDavClient(volume, config, credentials, dav, googleUploadGrant: grant);
+        Assert.Null(await client.TryGetEntryAsync(root + "/file"));
+        await client.CreateDirectoryAsync(root + "/folder");
+        using var body = new MemoryStream(new byte[512 * 1024]);
+        var error = await Assert.ThrowsAsync<StorageException>(() => client.PutStreamAsync(root + "/file", body, overwrite: false));
+        Assert.Equal(StorageErrorCode.PermissionDenied, error.ErrorCode);
+        Assert.False(error.Retryable);
+        Assert.Equal(3, calls);
+    }
+
+
     [Fact]
     public async Task CloudVolumeManager_DoesNotStartBuiltInGatewayOrRewritePort_ForExternalLoopbackWebDavMount()
     {
