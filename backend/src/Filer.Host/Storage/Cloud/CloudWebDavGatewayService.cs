@@ -80,6 +80,43 @@ public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDispo
 
     internal Func<string?>? PrepareGoogleBrokerForStartup { get; set; }
 
+    // A desktop process grants the bundled gateway upload access one mount at a
+    // time. Never persist the key or use a Google token as a WebDAV credential.
+    private static readonly byte[] UploadKey = RandomNumberGenerator.GetBytes(32);
+
+    internal static bool IsBundled(ICloudGatewayEnvironment environment, string? binaryPath) =>
+        string.Equals(binaryPath, Path.Combine(environment.AppBaseDirectory, "gateway", environment.BinaryFileName),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    internal static void ConfigureUploadKey(ICloudGatewayEnvironment environment, string binaryPath,
+        IDictionary<string, string?> variables)
+    {
+        const string key = "FILER_GATEWAY_UPLOAD_KEY";
+        variables.Remove(key);
+        if (IsBundled(environment, binaryPath))
+            variables[key] = Convert.ToHexString(UploadKey);
+    }
+
+    internal string? GoogleUploadGrant(string volumeId, CloudMountConfigDto config, string credentialKey)
+    {
+        const string prefix = "cloud-managed-";
+        var root = config.BucketOrRoot;
+        if (config.ReadOnly || credentialKey != ManagedCredentialKey ||
+            !volumeId.StartsWith(prefix, StringComparison.Ordinal) ||
+            !long.TryParse(volumeId.AsSpan(prefix.Length), out var id) || id <= 0 || volumeId != $"{prefix}{id}" ||
+            !root.StartsWith("/filer-", StringComparison.Ordinal) || !Guid.TryParseExact(root.AsSpan(7), "N", out var guid) ||
+            root != $"/filer-{guid:N}") return null;
+
+        var status = GetStatus();
+        if (!status.Running || !IsBundled(_environment, status.BinaryPath) || config.Endpoint != status.Endpoint ||
+            !_configStore.TryGetCredential($"{CloudVolumeManager.GoogleHandlePrefix}{id}:{root}", out var handle) ||
+            !Guid.TryParseExact(handle, "N", out _) ||
+            !_configStore.HasCredential(GoogleDriveTokenBroker.CredentialKey(handle))) return null;
+
+        var binding = FormattableString.Invariant($"{id}:{root}");
+        return Convert.ToHexString(HMACSHA256.HashData(UploadKey, Encoding.UTF8.GetBytes(binding))).ToLowerInvariant();
+    }
+
     public CloudGatewayStatusDto GetStatus()
     {
         lock (_stateGate)
@@ -347,8 +384,7 @@ public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDispo
                 _activeBinaryPath = binaryPath;
             }
 
-            var bundledBinary = Path.Combine(_environment.AppBaseDirectory, "gateway", _environment.BinaryFileName);
-            var googleBrokerRenewUrl = string.Equals(binaryPath, bundledBinary, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+            var googleBrokerRenewUrl = IsBundled(_environment, binaryPath)
                 ? PrepareGoogleBrokerForStartup?.Invoke()
                 : null;
 

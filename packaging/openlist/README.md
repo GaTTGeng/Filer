@@ -54,3 +54,20 @@ use a generic label; drivers using their own HTTP stacks may have no
 transport events. The gateway never emits URLs, paths, query strings,
 proxy addresses, headers, bodies, provider messages or raw errors in this
 diagnostic format. No TLS or routing policy is changed.
+
+## Managed Google Drive uploads
+
+OpenList 4.2.10 initializes the admin with web uploads and WebDAV reads, not
+general WebDAV management. For a writable Google mount the desktop signs a
+grant bound to the storage ID and mount root with a random per-process key.
+Only the bundled child receives that key. The gateway removes it from the
+environment when installing its WebDAV handler. In addition to normal Basic
+authentication, the scoped PUT/MKCOL path requires the bootstrap admin,
+loopback peer and listener, local database, and a single matching managed
+Google Drive. Stored permissions, read-only mounts and other verbs are not
+changed. No manual database, account or cloud service changes are needed.
+
+Managed uploads keep the original HTTPS resumable session URI, send a known
+length per chunk and require an exact intermediate acknowledgement or a
+completed file response. A missing or inconsistent acknowledgement fails
+the transfer rather than advancing to the next chunk.

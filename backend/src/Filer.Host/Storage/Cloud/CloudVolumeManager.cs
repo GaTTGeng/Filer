@@ -492,6 +492,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 CredentialKey = credentialKey,
                 Config = configWithAccount,
                 Credentials = credentialPayload,
+                GoogleUploadGrant = _gatewayService?.GoogleUploadGrant(volumeId, configWithAccount, credentialKey),
                 PersistCredentialsAsync = !string.IsNullOrWhiteSpace(credentialKey)
                     ? updated =>
                     {
@@ -775,6 +776,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 CredentialKey = current.CredentialKey,
                 Config = updatedConfig,
                 Credentials = credentialPayload,
+                GoogleUploadGrant = _gatewayService?.GoogleUploadGrant(current.VolumeId, updatedConfig, current.CredentialKey),
                 PersistCredentialsAsync = !string.IsNullOrWhiteSpace(current.CredentialKey)
                     ? updated =>
                     {

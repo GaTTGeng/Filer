@@ -68,6 +68,7 @@ internal sealed class WebDavClient : IDisposable
     private readonly string _volumeId;
     private readonly AuthenticationHeaderValue? _authHeader;
     private readonly string? _cookieHeader;
+    private readonly string? _googleUploadGrant;
     private bool _disposed;
 
     public Uri BaseUri => _baseUri;
@@ -77,7 +78,8 @@ internal sealed class WebDavClient : IDisposable
         CloudMountConfigDto config,
         CloudCredentialPayload credentials,
         HttpClient? httpClient = null,
-        ILogger<WebDavClient>? logger = null)
+        ILogger<WebDavClient>? logger = null,
+        string? googleUploadGrant = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(credentials);
@@ -88,6 +90,9 @@ internal sealed class WebDavClient : IDisposable
         _baseUri = ValidateAndNormalizeEndpoint(config.Endpoint, volumeId);
         _basePathPrefix = NormalizeUriPath(Uri.UnescapeDataString(_baseUri.AbsolutePath));
         _authHeader = BuildAuthHeader(credentials);
+        if (_provider == "gateway" && !config.ReadOnly && _authHeader?.Scheme == "Basic" &&
+            _baseUri.Scheme == "http" && _baseUri.Host == "127.0.0.1" && _baseUri.AbsolutePath == "/dav/")
+            _googleUploadGrant = googleUploadGrant;
         _cookieHeader = string.IsNullOrWhiteSpace(credentials.CookieHeader)
             ? null
             : credentials.CookieHeader.Trim();
@@ -452,6 +457,11 @@ internal sealed class WebDavClient : IDisposable
             streamContent.Headers.ContentLength = expectedLength.Value;
         }
 
+        // Get the gateway's authorization result before streaming a large
+        // body: an early 403 can otherwise surface as a socket write failure.
+        if (_provider == "gateway" && streamContent.Headers.ContentLength >= 256 * 1024)
+            request.Headers.ExpectContinue = true;
+
         request.Content = streamContent;
 
         HttpResponseMessage response;
@@ -793,6 +803,9 @@ internal sealed class WebDavClient : IDisposable
         {
             request.Headers.Authorization = _authHeader;
         }
+
+        if (_googleUploadGrant is not null && (method == HttpMethod.Put || method == MkcolMethod))
+            request.Headers.Add("X-Filer-Upload", _googleUploadGrant);
 
         if (_cookieHeader is not null)
         {
