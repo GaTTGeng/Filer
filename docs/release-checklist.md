@@ -97,7 +97,7 @@
 ```markdown
 ## Filer v1.0.0 (Windows x64)
 
-Filer 是一款面向 Windows 的类 macOS 访达（Finder）统一文件管理中心，基于 **.NET 8 + WPF + WebView2** 与 **React + TypeScript** 构建，通过 [`NfsSharp.Client`](https://github.com/GaTTGeng/NfsSharp) 在同一窗口内无缝管理本地 Windows 磁盘与远程 Linux / NAS NFSv3 共享盘。
+Filer 是一款面向 Windows 的类 macOS 访达（Finder）统一文件管理中心，基于 **.NET 10 + WPF + WebView2** 与 **React + TypeScript** 构建，通过 [`NfsSharp.Client`](https://github.com/GaTTGeng/NfsSharp) 在同一窗口内无缝管理本地 Windows 磁盘与远程 Linux / NAS NFSv3 共享盘。
 
 ### 下载方式
 

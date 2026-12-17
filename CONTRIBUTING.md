@@ -6,7 +6,7 @@ Thank you for contributing to Filer!
 
 ### Prerequisites
 
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
 - [Node.js 22+](https://nodejs.org/) and `npm`
 - Windows 10/11 with WebView2 Runtime when running `Filer.Desktop`
 

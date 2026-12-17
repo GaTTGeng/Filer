@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Filer** is a macOS Finder-inspired unified file manager for Windows, built with a **.NET 8 + WPF + WebView2** desktop host and a **React + TypeScript + Tailwind CSS** frontend. It lets you browse, preview, and transfer files across **Windows local drives** and **remote Linux / NAS NFSv3 shares** inside one clean, multi-tabbed workspace.
+**Filer** is a macOS Finder-inspired unified file manager for Windows, built with a **.NET 10 + WPF + WebView2** desktop host and a **React + TypeScript + Tailwind CSS** frontend. It lets you browse, preview, and transfer files across **Windows local drives** and **remote Linux / NAS NFSv3 shares** inside one clean, multi-tabbed workspace.
 
 > [!NOTE]
 > **Filer vs. NfsSharp:**
@@ -98,7 +98,7 @@ Visit the [GitHub Releases](https://github.com/GaTTGeng/Filer/releases) page and
 
 ### Prerequisites
 
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
 - [Node.js 22+](https://nodejs.org/) and `npm`
 - Windows 10/11 + WebView2 Runtime (to run `Filer.Desktop`; `Filer.Host` and `Filer.Host.Tests` build and test cross-platform)
 - Optional: [Inno Setup 6](https://jrsoftware.org/isinfo.php) (for building `setup.exe` on Windows)
@@ -116,7 +116,7 @@ Filer/
 │       ├── components/              # Finder-style UI components
 │       ├── services/                # Typed RPC API client & demo fallback
 │       └── utils/                   # Path normalization & formatting helpers
-├── backend/                         # .NET 8 host and Windows desktop shell
+├── backend/                         # .NET 10 host and Windows desktop shell
 │   ├── Directory.Build.props        # Shared version (1.0.0) & build settings
 │   ├── src/
 │   │   ├── Filer.Host/              # Cross-platform RPC dispatcher, storage/NFS/transfer/config/diagnostics
