@@ -590,6 +590,88 @@ export interface SidebarSectionCollapsed {
   nfs: boolean;
 }
 
+export type CloseWindowAction = 'ask' | 'minimize_to_tray' | 'exit';
+
+export type TrayClickAction = 'toggle_window' | 'show_window' | 'new_tab';
+
+export interface TrayPreferences {
+  showTrayIcon: boolean;
+  closeAction: CloseWindowAction;
+  minimizeToTrayOnMinimize: boolean;
+  startMinimizedToTray: boolean;
+  launchAtStartup: boolean;
+  trayClickAction: TrayClickAction;
+  showTrayBalloonNotifications: boolean;
+  keepMountsAliveInTray: boolean;
+  promptOnFirstCloseAfterUpdate: boolean;
+  lastPromptedVersion?: string | null;
+}
+
+export type TrayPreferencesPatch = Partial<TrayPreferences>;
+
+export type TrayMenuActionType =
+  | 'toggle_window'
+  | 'show_window'
+  | 'hide_to_tray'
+  | 'new_tab'
+  | 'open_location'
+  | 'open_volume'
+  | 'reconnect_volume'
+  | 'open_mount_nfs'
+  | 'open_mount_cloud'
+  | 'open_transfers'
+  | 'toggle_launch_at_startup'
+  | 'set_close_action'
+  | 'check_updates'
+  | 'open_settings'
+  | 'open_tray_settings'
+  | 'open_feedback'
+  | 'quit';
+
+export interface TrayActionEvent {
+  action: TrayMenuActionType;
+  payload?: {
+    volumeId?: string;
+    path?: string;
+    locationType?: 'recents' | 'favorites' | 'trash';
+    closeAction?: CloseWindowAction;
+  };
+}
+
+export interface TrayContextMenuRequestedEvent {
+  x?: number;
+  y?: number;
+}
+
+export interface WindowCloseRequestedEvent {
+  source?: 'caption' | 'system' | 'shortcut';
+}
+
+export interface TrayBalloonNotification {
+  id: string;
+  title: string;
+  message: string;
+  tone?: 'info' | 'success' | 'warning';
+  createdAt: number;
+  allowSuppress?: boolean;
+}
+
+export interface TrayMenuSnapshot {
+  appVersion: string;
+  windowVisible: boolean;
+  launchAtStartup: boolean;
+  closeAction: CloseWindowAction;
+  activeTransferCount: number;
+  mountedRemoteVolumes: Array<{
+    id: string;
+    name: string;
+    category: StorageCategory;
+    mounted: boolean;
+    connectionState?: VolumeConnectionState;
+  }>;
+  updateAvailableVersion?: string | null;
+}
+
 export interface UiPreferences {
   viewMode: ViewMode;
   sortField: SortField;
@@ -604,6 +686,7 @@ export interface UiPreferences {
   showHiddenFiles: boolean;
   restoreTabsOnStartup: boolean;
   rememberWindowBounds: boolean;
+  tray?: TrayPreferences;
 }
 
 export type UiPreferencesPatch = Partial<UiPreferences>;

@@ -45,6 +45,10 @@ import {
   SystemFolder,
   TransferEnqueueRequest,
   TransferTask,
+  TrayActionEvent,
+  TrayContextMenuRequestedEvent,
+  TrayMenuSnapshot,
+  TrayPreferences,
   UiPreferences,
   UiPreferencesPatch,
   UpdateCheckResult,
@@ -54,9 +58,16 @@ import {
   UpdatePreferencesPatch,
   UpdateStatusSnapshot,
   WindowBounds,
+  WindowCloseRequestedEvent,
 } from '../types';
 
-export type { DirectoryChangedEvent, NfsConnectionStateChangedEvent };
+export type {
+  DirectoryChangedEvent,
+  NfsConnectionStateChangedEvent,
+  TrayActionEvent,
+  TrayContextMenuRequestedEvent,
+  WindowCloseRequestedEvent,
+};
 
 export interface StorageVolumesChangedEvent {
   volumeId: string;
@@ -399,8 +410,29 @@ export class HostBridgeClient {
       this.call<WindowStateSnapshot>('window.toggleMaximize'),
     close: (): Promise<{ closing: boolean }> =>
       this.call<{ closing: boolean }>('window.close'),
+    hideToTray: (): Promise<{ hidden: boolean }> =>
+      this.call<{ hidden: boolean }>('window.hideToTray'),
+    showFromTray: (): Promise<WindowStateSnapshot> =>
+      this.call<WindowStateSnapshot>('window.showFromTray'),
+    quit: (): Promise<{ closing: boolean }> =>
+      this.call<{ closing: boolean }>('window.quit'),
     startDrag: (): Promise<{ dragging: boolean }> =>
       this.call<{ dragging: boolean }>('window.startDrag'),
+  };
+
+  readonly tray = {
+    syncConfig: (preferences: TrayPreferences): Promise<{ synced: boolean }> =>
+      this.call<{ synced: boolean }>('tray.syncConfig', preferences),
+    syncMenu: (snapshot: TrayMenuSnapshot): Promise<{ synced: boolean }> =>
+      this.call<{ synced: boolean }>('tray.syncMenu', snapshot),
+    showBalloon: (payload: {
+      title: string;
+      message: string;
+      tone?: 'info' | 'success' | 'warning';
+    }): Promise<{ shown: boolean }> =>
+      this.call<{ shown: boolean }>('tray.showBalloon', payload),
+    setAutoStart: (enabled: boolean): Promise<{ enabled: boolean }> =>
+      this.call<{ enabled: boolean }>('tray.setAutoStart', { enabled }),
   };
 
   private async callPreview<T>(

@@ -104,4 +104,69 @@ describe('SettingsModal', () => {
     fireEvent.click(option);
     expect(props.onSortFieldChange).toHaveBeenCalledWith('modifiedAt');
   });
+
+  it('renders the System Tray settings category and updates tray preferences & preview actions', () => {
+    const onUpdateTrayPreferences = vi.fn();
+    const onResetFirstClosePrompt = vi.fn();
+    const onPreviewTrayMenu = vi.fn();
+    const onPreviewClosePrompt = vi.fn();
+    const onPreviewTrayBalloon = vi.fn();
+
+    const props = renderSettings({
+      initialCategory: 'tray',
+      trayPreferences: {
+        showTrayIcon: true,
+        closeAction: 'minimize_to_tray',
+        minimizeToTrayOnMinimize: false,
+        startMinimizedToTray: false,
+        launchAtStartup: false,
+        trayClickAction: 'toggle_window',
+        showTrayBalloonNotifications: true,
+        keepMountsAliveInTray: true,
+        promptOnFirstCloseAfterUpdate: true,
+        lastPromptedVersion: '1.2.0',
+      },
+      onUpdateTrayPreferences,
+      onResetFirstClosePrompt,
+      onPreviewTrayMenu,
+      onPreviewClosePrompt,
+      onPreviewTrayBalloon,
+    });
+
+    expect(screen.getByRole('tab', { name: '系统托盘' }).getAttribute('aria-selected')).toBe('true');
+
+    // Change close action
+    fireEvent.click(screen.getByRole('button', { name: '直接退出' }));
+    expect(onUpdateTrayPreferences).toHaveBeenCalledWith({ closeAction: 'exit' });
+
+    fireEvent.click(screen.getByRole('button', { name: '每次询问' }));
+    expect(onUpdateTrayPreferences).toHaveBeenCalledWith({ closeAction: 'ask' });
+
+    // Reset post-update first-close prompt
+    fireEvent.click(screen.getByRole('button', { name: '重置提示' }));
+    expect(onResetFirstClosePrompt).toHaveBeenCalledTimes(1);
+
+    // Toggle switches
+    fireEvent.click(screen.getByRole('switch', { name: '开机自动启动' }));
+    expect(onUpdateTrayPreferences).toHaveBeenCalledWith({ launchAtStartup: true });
+
+    fireEvent.click(screen.getByRole('switch', { name: '最小化时隐藏到托盘' }));
+    expect(onUpdateTrayPreferences).toHaveBeenCalledWith({ minimizeToTrayOnMinimize: true });
+
+    // Change single-click action via custom Select
+    fireEvent.click(screen.getByRole('button', { name: '显示/隐藏窗口' }));
+    fireEvent.click(within(screen.getByRole('listbox')).getByRole('option', { name: '新建标签页' }));
+    expect(onUpdateTrayPreferences).toHaveBeenCalledWith({ trayClickAction: 'new_tab' });
+
+    // Preview buttons
+    fireEvent.click(screen.getByRole('button', { name: '测试通知' }));
+    expect(onPreviewTrayBalloon).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '关闭提示' }));
+    expect(props.onClose).toHaveBeenCalled();
+    expect(onPreviewClosePrompt).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '托盘菜单' }));
+    expect(onPreviewTrayMenu).toHaveBeenCalledTimes(1);
+  });
 });

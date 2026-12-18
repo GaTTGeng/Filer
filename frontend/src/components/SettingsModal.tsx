@@ -17,22 +17,31 @@ import {
   MessageSquareText,
   RotateCcw,
   Check,
+  PanelBottom,
+  Bell,
+  Menu,
+  ArrowDownToLine,
 } from 'lucide-react';
 import {
   AppearanceTheme,
+  CloseWindowAction,
   SidebarSectionCollapsed,
   SortDirection,
   SortField,
+  TrayClickAction,
+  TrayPreferences,
+  TrayPreferencesPatch,
   UiDensity,
   ViewMode,
 } from '../types';
+import { DEFAULT_TRAY_PREFERENCES } from '../utils/tray';
 import { formatUpdateVersionForDisplay, getUpdateVersionDisplay } from '../utils/updates';
 import { ModalOverlay } from './ModalOverlay';
 import { HelpTip } from './HelpTip';
 import { FilerAppIcon } from './FilerAppIcon';
 import { Select } from './Select';
 
-export type SettingsCategory = 'general' | 'appearance' | 'updates' | 'shortcuts' | 'about';
+export type SettingsCategory = 'general' | 'appearance' | 'tray' | 'updates' | 'shortcuts' | 'about';
 
 interface SettingsModalProps {
   open: boolean;
@@ -74,6 +83,13 @@ interface SettingsModalProps {
   checkingForUpdates: boolean;
   updateAvailableVersion: string | null;
   onCheckForUpdates: () => void;
+  // System Tray
+  trayPreferences?: TrayPreferences;
+  onUpdateTrayPreferences?: (patch: TrayPreferencesPatch) => void;
+  onPreviewTrayMenu?: () => void;
+  onPreviewClosePrompt?: () => void;
+  onPreviewTrayBalloon?: () => void;
+  onResetFirstClosePrompt?: () => void;
   // Feedback & maintenance
   onOpenFeedback: () => void;
   onResetPreferences: () => void;
@@ -85,15 +101,17 @@ const SwitchControl: React.FC<{
   ariaLabel: string;
   ariaKeyShortcuts?: string;
   accent?: 'blue' | 'amber';
-}> = ({ checked, onToggle, ariaLabel, ariaKeyShortcuts, accent = 'blue' }) => (
+  disabled?: boolean;
+}> = ({ checked, onToggle, ariaLabel, ariaKeyShortcuts, accent = 'blue', disabled = false }) => (
   <button
     type="button"
     role="switch"
     aria-label={ariaLabel}
     aria-checked={checked}
     aria-keyshortcuts={ariaKeyShortcuts}
+    disabled={disabled}
     onClick={onToggle}
-    className={`w-9 h-[20px] rounded-full p-0.5 transition-all duration-180 flex items-center shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]/50 ${
+    className={`w-9 h-[20px] rounded-full p-0.5 transition-all duration-180 flex items-center shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#007AFF]/50 ${
       checked
         ? accent === 'amber'
           ? 'bg-amber-500 glass:bg-amber-500/78 glass:backdrop-blur-md glass:shadow-[inset_1px_1px_3px_rgba(255,255,255,0.28),0_2px_10px_rgba(245,158,11,0.26)] justify-end'
@@ -195,6 +213,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   checkingForUpdates,
   updateAvailableVersion,
   onCheckForUpdates,
+  trayPreferences = DEFAULT_TRAY_PREFERENCES,
+  onUpdateTrayPreferences,
+  onPreviewTrayMenu,
+  onPreviewClosePrompt,
+  onPreviewTrayBalloon,
+  onResetFirstClosePrompt,
   onOpenFeedback,
   onResetPreferences,
 }) => {
@@ -224,6 +248,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const isPreviewAvailable = Boolean(
     updateAvailableVersion && /-release(?:\.g[0-9a-f]{12})?$/i.test(updateAvailableVersion)
   );
+  const updateTray = (patch: TrayPreferencesPatch) => {
+    onUpdateTrayPreferences?.(patch);
+  };
+  const trayEnabled = trayPreferences.showTrayIcon;
+  const isFirstCloseAcknowledged = trayPreferences.lastPromptedVersion === appVersion;
 
   const categories: Array<{
     id: SettingsCategory;
@@ -233,6 +262,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }> = [
     { id: 'general', label: '常规', icon: <SlidersHorizontal className="w-4 h-4" /> },
     { id: 'appearance', label: '外观', icon: <Palette className="w-4 h-4" /> },
+    { id: 'tray', label: '系统托盘', icon: <PanelBottom className="w-4 h-4" /> },
     {
       id: 'updates',
       label: '软件更新',
@@ -663,6 +693,229 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }
                       />
                     ))}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {activeCategory === 'tray' && (
+              <>
+                <div>
+                  <SectionTitle>托盘与关闭行为</SectionTitle>
+                  <div className="divide-y divide-neutral-200/70 dark:divide-white/[0.06] glass:divide-slate-900/[0.08]">
+                    <SettingRow
+                      label="显示托盘图标"
+                      control={
+                        <SwitchControl
+                          checked={trayEnabled}
+                          onToggle={() => updateTray({ showTrayIcon: !trayEnabled })}
+                          ariaLabel="显示托盘图标"
+                        />
+                      }
+                    />
+                    <SettingRow
+                      label="关闭按钮行为"
+                      control={
+                        <div
+                          className={`inline-flex items-center p-0.5 rounded-[8px] bg-neutral-100 dark:bg-white/[0.06] glass-segmented-track border border-neutral-200/70 dark:border-white/[0.07] ${
+                            !trayEnabled ? 'opacity-45 pointer-events-none' : ''
+                          }`}
+                        >
+                          {(
+                            [
+                              { id: 'minimize_to_tray', label: '最小化到托盘' },
+                              { id: 'exit', label: '直接退出' },
+                              { id: 'ask', label: '每次询问' },
+                            ] as Array<{ id: CloseWindowAction; label: string }>
+                          ).map((opt) => {
+                            const active = trayPreferences.closeAction === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                disabled={!trayEnabled}
+                                onClick={() => updateTray({ closeAction: opt.id })}
+                                className={`px-2.5 py-1 rounded-[6px] text-[12px] font-medium transition-all cursor-pointer whitespace-nowrap ${
+                                  active
+                                    ? 'bg-white dark:bg-[#2F3239] glass-active-pill text-[#007AFF] dark:text-[#409CFF] shadow-xs'
+                                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200 glass:hover:bg-white/25'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      }
+                    />
+                    <SettingRow
+                      label="更新后首次关闭提示"
+                      help="更新到新版本后，首次关闭窗口时提示选择行为。"
+                      control={
+                        <div className="flex items-center gap-2.5">
+                          {trayEnabled &&
+                            trayPreferences.promptOnFirstCloseAfterUpdate &&
+                            isFirstCloseAcknowledged &&
+                            onResetFirstClosePrompt && (
+                              <button
+                                type="button"
+                                onClick={onResetFirstClosePrompt}
+                                className="text-[11.5px] text-[#007AFF] dark:text-[#409CFF] hover:underline cursor-pointer"
+                              >
+                                重置提示
+                              </button>
+                            )}
+                          <SwitchControl
+                            checked={trayPreferences.promptOnFirstCloseAfterUpdate}
+                            disabled={!trayEnabled}
+                            onToggle={() =>
+                              updateTray({
+                                promptOnFirstCloseAfterUpdate:
+                                  !trayPreferences.promptOnFirstCloseAfterUpdate,
+                              })
+                            }
+                            ariaLabel="更新后首次关闭提示"
+                          />
+                        </div>
+                      }
+                    />
+                    <SettingRow
+                      label="最小化时隐藏到托盘"
+                      control={
+                        <SwitchControl
+                          checked={trayPreferences.minimizeToTrayOnMinimize}
+                          disabled={!trayEnabled}
+                          onToggle={() =>
+                            updateTray({
+                              minimizeToTrayOnMinimize: !trayPreferences.minimizeToTrayOnMinimize,
+                            })
+                          }
+                          ariaLabel="最小化时隐藏到托盘"
+                        />
+                      }
+                    />
+                    <SettingRow
+                      label="单击托盘图标"
+                      control={
+                        <div className={!trayEnabled ? 'opacity-45 pointer-events-none' : ''}>
+                          <Select<TrayClickAction>
+                            ariaLabel="单击托盘图标"
+                            value={trayPreferences.trayClickAction}
+                            options={[
+                              { value: 'toggle_window', label: '显示/隐藏窗口' },
+                              { value: 'show_window', label: '显示主窗口' },
+                              { value: 'new_tab', label: '新建标签页' },
+                            ]}
+                            onChange={(val) => updateTray({ trayClickAction: val })}
+                          />
+                        </div>
+                      }
+                    />
+                    <SettingRow
+                      label="托盘气泡通知"
+                      control={
+                        <SwitchControl
+                          checked={trayPreferences.showTrayBalloonNotifications}
+                          disabled={!trayEnabled}
+                          onToggle={() =>
+                            updateTray({
+                              showTrayBalloonNotifications:
+                                !trayPreferences.showTrayBalloonNotifications,
+                            })
+                          }
+                          ariaLabel="托盘气泡通知"
+                        />
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <SectionTitle>启动与后台</SectionTitle>
+                  <div className="divide-y divide-neutral-200/70 dark:divide-white/[0.06] glass:divide-slate-900/[0.08]">
+                    <SettingRow
+                      label="开机自动启动"
+                      control={
+                        <SwitchControl
+                          checked={trayPreferences.launchAtStartup}
+                          onToggle={() =>
+                            updateTray({ launchAtStartup: !trayPreferences.launchAtStartup })
+                          }
+                          ariaLabel="开机自动启动"
+                        />
+                      }
+                    />
+                    <SettingRow
+                      label="启动时最小化到托盘"
+                      control={
+                        <SwitchControl
+                          checked={trayPreferences.startMinimizedToTray}
+                          disabled={!trayEnabled}
+                          onToggle={() =>
+                            updateTray({
+                              startMinimizedToTray: !trayPreferences.startMinimizedToTray,
+                            })
+                          }
+                          ariaLabel="启动时最小化到托盘"
+                        />
+                      }
+                    />
+                    <SettingRow
+                      label="后台保持远程卷在线"
+                      help="驻留托盘时维持 NFS 映射、云盘连接与后台传输。"
+                      control={
+                        <SwitchControl
+                          checked={trayPreferences.keepMountsAliveInTray}
+                          disabled={!trayEnabled}
+                          onToggle={() =>
+                            updateTray({
+                              keepMountsAliveInTray: !trayPreferences.keepMountsAliveInTray,
+                            })
+                          }
+                          ariaLabel="后台保持远程卷在线"
+                        />
+                      }
+                    />
+                    <SettingRow
+                      label="预览交互"
+                      control={
+                        <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                          <button
+                            type="button"
+                            disabled={!trayEnabled || !onPreviewTrayMenu}
+                            onClick={() => {
+                              onClose();
+                              onPreviewTrayMenu?.();
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[12px] font-medium bg-neutral-100 dark:bg-white/[0.08] glass-surface-control border border-neutral-200/90 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.14] transition-all cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
+                          >
+                            <Menu className="w-3.5 h-3.5" />
+                            <span>托盘菜单</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!trayEnabled || !onPreviewClosePrompt}
+                            onClick={() => {
+                              onClose();
+                              onPreviewClosePrompt?.();
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[12px] font-medium bg-neutral-100 dark:bg-white/[0.08] glass-surface-control border border-neutral-200/90 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.14] transition-all cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
+                          >
+                            <ArrowDownToLine className="w-3.5 h-3.5" />
+                            <span>关闭提示</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!trayEnabled || !onPreviewTrayBalloon}
+                            onClick={() => onPreviewTrayBalloon?.()}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[12px] font-medium bg-neutral-100 dark:bg-white/[0.08] glass-surface-control border border-neutral-200/90 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.14] transition-all cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
+                          >
+                            <Bell className="w-3.5 h-3.5" />
+                            <span>测试通知</span>
+                          </button>
+                        </div>
+                      }
+                    />
                   </div>
                 </div>
               </>

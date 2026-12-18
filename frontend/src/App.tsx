@@ -4,6 +4,7 @@ import {
   BreadcrumbItem,
   ClipboardState,
   CloudMountRequest,
+  CloseWindowAction,
   ConflictResolution,
   ContextMenuState,
   DirectoryErrorState,
@@ -24,6 +25,10 @@ import {
   StorageVolume,
   SystemFolder,
   TransferTask,
+  TrayActionEvent,
+  TrayBalloonNotification,
+  TrayPreferences,
+  TrayPreferencesPatch,
   UiDensity,
   UpdateCheckResult,
   UpdateDownloadProgressEvent,
@@ -52,7 +57,23 @@ import { UpdateModal } from './components/UpdateModal';
 import { canRestartUpdate, formatUpdateVersionForDisplay, withVerifiedDownload } from './utils/updates';
 import { capturePageScreenshot } from './utils/pageScreenshot';
 import { FeedbackModal } from './components/FeedbackModal';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsCategory, SettingsModal } from './components/SettingsModal';
+import {
+  ResolvedCloseChoice,
+  TrayClosePromptModal,
+} from './components/TrayClosePromptModal';
+import {
+  TrayContextMenu,
+  TrayContextMenuPosition,
+} from './components/TrayContextMenu';
+import { SystemTrayWidget } from './components/SystemTrayWidget';
+import {
+  ClosePromptReason,
+  loadCachedTrayPreferences,
+  normalizeTrayPreferences,
+  saveCachedTrayPreferences,
+  shouldShowClosePrompt,
+} from './utils/tray';
 import {
   BridgeRpcError,
   DirectoryChangedEvent,
@@ -383,8 +404,24 @@ export const App: React.FC = () => {
     return 'comfortable';
   });
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [settingsInitialCategory, setSettingsInitialCategory] = useState<SettingsCategory>('general');
   const [restoreTabsOnStartup, setRestoreTabsOnStartup] = useState(true);
   const [rememberWindowBounds, setRememberWindowBounds] = useState(true);
+  const [trayPreferences, setTrayPreferences] = useState<TrayPreferences>(() =>
+    loadCachedTrayPreferences()
+  );
+  const trayPreferencesRef = useRef<TrayPreferences>(trayPreferences);
+  trayPreferencesRef.current = trayPreferences;
+  const [windowHiddenToTray, setWindowHiddenToTray] = useState(false);
+  const windowHiddenToTrayRef = useRef(windowHiddenToTray);
+  windowHiddenToTrayRef.current = windowHiddenToTray;
+  const [appExitedInBrowser, setAppExitedInBrowser] = useState(false);
+  const [trayClosePrompt, setTrayClosePrompt] = useState<{
+    reason: ClosePromptReason;
+  } | null>(null);
+  const [trayContextMenu, setTrayContextMenu] = useState<TrayContextMenuPosition | null>(null);
+  const [trayBalloons, setTrayBalloons] = useState<TrayBalloonNotification[]>([]);
+  const trayBalloonTimersRef = useRef<Map<string, number>>(new Map());
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
   const [previewUpdatesEnabled, setPreviewUpdatesEnabled] = useState(false);
   const [pendingStableReturn, setPendingStableReturn] = useState(false);
@@ -392,6 +429,8 @@ export const App: React.FC = () => {
   const updateBusy = useRef(false);
   const channelWrites = useRef<Promise<void>>(Promise.resolve());
   const [appVersion, setAppVersion] = useState('1.0.1');
+  const appVersionRef = useRef(appVersion);
+  appVersionRef.current = appVersion;
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
   const [feedbackInitialAttachments, setFeedbackInitialAttachments] = useState<File[]>([]);
@@ -705,6 +744,12 @@ export const App: React.FC = () => {
           setShowHiddenFiles(ui.showHiddenFiles ?? false);
           setRestoreTabsOnStartup(ui.restoreTabsOnStartup);
           setRememberWindowBounds(ui.rememberWindowBounds);
+          if (ui.tray) {
+            const hydratedTray = normalizeTrayPreferences(ui.tray);
+            trayPreferencesRef.current = hydratedTray;
+            setTrayPreferences(hydratedTray);
+            saveCachedTrayPreferences(hydratedTray);
+          }
           if (loadedConfig.updates) {
             setAutoCheckUpdates(loadedConfig.updates.autoCheckOnStartup);
             if (updateGeneration.current === 0) {
@@ -1094,6 +1139,7 @@ export const App: React.FC = () => {
           showHiddenFiles,
           restoreTabsOnStartup,
           rememberWindowBounds,
+          tray: trayPreferencesRef.current,
         });
         void pending.then(
           () => { if (flushUiPreferences.current === save) flushUiPreferences.current = null; },
@@ -1123,6 +1169,7 @@ export const App: React.FC = () => {
     showHiddenFiles,
     restoreTabsOnStartup,
     rememberWindowBounds,
+    trayPreferences,
   ]);
 
   // Keep the latest hydrated session available even while a download is in flight.
@@ -1233,13 +1280,153 @@ export const App: React.FC = () => {
     };
   }, [isDesktopHost, syncAllVolumes, refreshRecycleBinInfo, showToast]);
 
+  const dismissTrayBalloon = useCallback((id: string) => {
+    const timer = trayBalloonTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      trayBalloonTimersRef.current.delete(id);
+    }
+    setTrayBalloons((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  useEffect(() => {
+    const timers = trayBalloonTimersRef.current;
+    return () => {
+      timers.forEach((t) => window.clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
+  const pushTrayBalloon = useCallback(
+    (
+      title: string,
+      message: string,
+      options?: { tone?: 'info' | 'success' | 'warning'; allowSuppress?: boolean; force?: boolean }
+    ) => {
+      if (!options?.force && !trayPreferencesRef.current.showTrayBalloonNotifications) {
+        return;
+      }
+      const id = `balloon-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const entry: TrayBalloonNotification = {
+        id,
+        title,
+        message,
+        tone: options?.tone ?? 'info',
+        createdAt: Date.now(),
+        allowSuppress: options?.allowSuppress,
+      };
+      setTrayBalloons((prev) => [...prev.slice(-2), entry]);
+      const timer = window.setTimeout(() => {
+        trayBalloonTimersRef.current.delete(id);
+        setTrayBalloons((prev) => prev.filter((item) => item.id !== id));
+      }, 5200);
+      trayBalloonTimersRef.current.set(id, timer);
+
+      if (isDesktopHost) {
+        void filerApi.tray
+          ?.showBalloon?.({ title, message, tone: entry.tone })
+          .catch(() => {});
+      }
+    },
+    [isDesktopHost]
+  );
+
+  const handleUpdateTrayPreferences = useCallback(
+    (patch: TrayPreferencesPatch) => {
+      const next = normalizeTrayPreferences(patch, trayPreferencesRef.current);
+      trayPreferencesRef.current = next;
+      setTrayPreferences(next);
+      saveCachedTrayPreferences(next);
+
+      if (!next.showTrayIcon && windowHiddenToTrayRef.current) {
+        setWindowHiddenToTray(false);
+        setTrayContextMenu(null);
+      }
+
+      if (patch.launchAtStartup !== undefined) {
+        void filerApi.tray?.setAutoStart?.(patch.launchAtStartup).catch(() => {});
+      }
+      if (isDesktopHost) {
+        void filerApi.tray?.syncConfig?.(next).catch(() => {});
+      }
+    },
+    [isDesktopHost]
+  );
+
+  useEffect(() => {
+    if (!configHydrated || !isDesktopHost) return;
+    void filerApi.tray?.syncConfig?.(trayPreferences).catch(() => {});
+  }, [configHydrated, isDesktopHost, trayPreferences]);
+
+  const executeHideToTray = useCallback(
+    async (showBalloon = true) => {
+      setTrayContextMenu(null);
+      setTrayClosePrompt(null);
+      let deadline: number | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([flushUiPreferences.current?.(), flushUpdateSession.current?.()]),
+          new Promise<void>((resolve) => {
+            deadline = window.setTimeout(resolve, 600);
+          }),
+        ]);
+      } finally {
+        window.clearTimeout(deadline);
+      }
+      setWindowHiddenToTray(true);
+      if (isDesktopHost) {
+        void filerApi.windowControls.hideToTray?.().catch(() => {});
+      }
+      if (showBalloon) {
+        pushTrayBalloon(
+          'Filer 已最小化到系统托盘',
+          '主窗口已隐藏，点击右下角托盘图标可随时恢复，右键可打开完整托盘菜单。',
+          { tone: 'info', allowSuppress: true }
+        );
+      }
+    },
+    [isDesktopHost, pushTrayBalloon]
+  );
+
+  const handleRestoreFromTray = useCallback(
+    (openNewTab = false) => {
+      setAppExitedInBrowser(false);
+      setWindowHiddenToTray(false);
+      setTrayContextMenu(null);
+      if (isDesktopHost) {
+        void filerApi.windowControls.showFromTray?.().catch(() => {});
+      }
+      if (openNewTab) {
+        setTabs((prev) => {
+          const nextTab: FinderTab = {
+            id: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            location: { type: 'recents' },
+            history: [{ type: 'recents' }],
+            historyIndex: 0,
+            selectedAddresses: [],
+          };
+          setActiveTabId(nextTab.id);
+          return [...prev, nextTab];
+        });
+      }
+    },
+    [isDesktopHost]
+  );
+
   const handleMinimizeWindow = useCallback(() => {
+    if (
+      trayPreferencesRef.current.showTrayIcon &&
+      trayPreferencesRef.current.minimizeToTrayOnMinimize
+    ) {
+      void executeHideToTray(true);
+      return;
+    }
     if (isDesktopHost) {
       void filerApi.windowControls.minimize().catch(() => {});
     } else {
       setIsMaximized((m) => !m);
     }
-  }, [isDesktopHost]);
+  }, [executeHideToTray, isDesktopHost]);
 
   const handleToggleMaximize = useCallback(() => {
     if (isDesktopHost) {
@@ -1253,29 +1440,117 @@ export const App: React.FC = () => {
   }, [isDesktopHost]);
 
   const closingWindow = useRef(false);
+  const executeExitApp = useCallback(
+    async (mode: 'close' | 'quit' = 'close') => {
+      setTrayContextMenu(null);
+      setTrayClosePrompt(null);
+      if (!isDesktopHost) {
+        setWindowHiddenToTray(false);
+        setAppExitedInBrowser(true);
+        return;
+      }
+      if (closingWindow.current) return;
+      closingWindow.current = true;
+      let deadline: number | undefined;
+      try {
+        // WPF reads the window preference during Closing. Don't let the caption
+        // button overtake deferred saves or leave the window stuck on a stalled RPC.
+        await Promise.race([
+          Promise.allSettled([flushUiPreferences.current?.(), flushUpdateSession.current?.()]),
+          new Promise<void>((resolve) => {
+            deadline = window.setTimeout(resolve, 1000);
+          }),
+        ]);
+        if (mode === 'quit' && filerApi.windowControls.quit) {
+          await filerApi.windowControls.quit();
+        } else {
+          await filerApi.windowControls.close();
+        }
+      } catch {
+        showToast('无法关闭窗口，请重试。');
+      } finally {
+        window.clearTimeout(deadline);
+        closingWindow.current = false;
+      }
+    },
+    [isDesktopHost, showToast]
+  );
+
   const handleCloseWindow = useCallback(async () => {
-    if (!isDesktopHost) {
-      setIsMaximized((m) => !m);
+    const promptState = shouldShowClosePrompt(
+      trayPreferencesRef.current,
+      appVersionRef.current
+    );
+    if (promptState.show && promptState.reason) {
+      setTrayContextMenu(null);
+      setTrayClosePrompt({ reason: promptState.reason });
       return;
     }
-    if (closingWindow.current) return;
-    closingWindow.current = true;
-    let deadline: number | undefined;
-    try {
-      // WPF reads the window preference during Closing. Don't let the caption
-      // button overtake deferred saves or leave the window stuck on a stalled RPC.
-      await Promise.race([
-        Promise.allSettled([flushUiPreferences.current?.(), flushUpdateSession.current?.()]),
-        new Promise<void>(resolve => { deadline = window.setTimeout(resolve, 1000); }),
-      ]);
-      await filerApi.windowControls.close();
-    } catch {
-      showToast('无法关闭窗口，请重试。');
-    } finally {
-      window.clearTimeout(deadline);
-      closingWindow.current = false;
+
+    if (
+      trayPreferencesRef.current.showTrayIcon &&
+      trayPreferencesRef.current.closeAction === 'minimize_to_tray'
+    ) {
+      await executeHideToTray(true);
+      return;
     }
-  }, [isDesktopHost, showToast]);
+
+    await executeExitApp('close');
+  }, [executeExitApp, executeHideToTray]);
+
+  const handleConfirmClosePrompt = useCallback(
+    async (choice: ResolvedCloseChoice, remember: boolean) => {
+      const nextTray: TrayPreferences = {
+        ...trayPreferencesRef.current,
+        lastPromptedVersion: appVersionRef.current,
+        closeAction: remember ? choice : 'ask',
+      };
+      trayPreferencesRef.current = nextTray;
+      setTrayPreferences(nextTray);
+      saveCachedTrayPreferences(nextTray);
+      setTrayClosePrompt(null);
+
+      if (isDesktopHost) {
+        void filerApi.tray?.syncConfig?.(nextTray).catch(() => {});
+      }
+
+      if (configHydrated) {
+        try {
+          if (flushUiPreferences.current) {
+            await flushUiPreferences.current();
+          } else {
+            await filerApi.config.updateUi({ tray: nextTray });
+          }
+        } catch {
+          // Best-effort persistence before hiding or closing.
+        }
+      }
+
+      if (choice === 'minimize_to_tray') {
+        await executeHideToTray(true);
+      } else {
+        await executeExitApp('close');
+      }
+    },
+    [configHydrated, executeExitApp, executeHideToTray, isDesktopHost]
+  );
+
+  const handleTrayIconClick = useCallback(() => {
+    const action = trayPreferencesRef.current.trayClickAction;
+    if (action === 'toggle_window') {
+      if (windowHiddenToTrayRef.current) {
+        handleRestoreFromTray(false);
+      } else {
+        void executeHideToTray(false);
+      }
+      return;
+    }
+    if (action === 'new_tab') {
+      handleRestoreFromTray(true);
+      return;
+    }
+    handleRestoreFromTray(false);
+  }, [executeHideToTray, handleRestoreFromTray]);
 
   const handleStartWindowDrag = useCallback(() => {
     if (isDesktopHost) {
@@ -4407,7 +4682,8 @@ export const App: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Leave native selection, clipboard and player shortcuts to the preview.
       if (e.defaultPrevented || e.isComposing || quickLookNode || mountModalOpen ||
-        confirmDialog || conflictPrompt || updateModalOpen || feedbackModalOpen || settingsModalOpen || contextMenu || transferPopoverOpen) return;
+        confirmDialog || conflictPrompt || updateModalOpen || feedbackModalOpen || settingsModalOpen ||
+        contextMenu || transferPopoverOpen || trayClosePrompt || trayContextMenu || windowHiddenToTray || appExitedInBrowser) return;
 
       const target = e.target instanceof Element ? e.target : document.activeElement;
       const inInput = target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], video, audio');
@@ -4493,6 +4769,7 @@ export const App: React.FC = () => {
         handleNewTab();
       } else if ((e.ctrlKey || e.metaKey) && e.key === ',') {
         e.preventDefault();
+        setSettingsInitialCategory('general');
         setSettingsModalOpen(true);
       }
     };
@@ -4515,6 +4792,10 @@ export const App: React.FC = () => {
     mountModalOpen,
     confirmDialog,
     conflictPrompt,
+    trayClosePrompt,
+    trayContextMenu,
+    windowHiddenToTray,
+    appExitedInBrowser,
     clipboard,
     recordRecentNode,
     handleOpenNode,
@@ -4668,6 +4949,234 @@ export const App: React.FC = () => {
       ? (updateCheckResult.release?.version ?? null)
       : null;
 
+  const activeTransferCount = useMemo(
+    () => transfers.filter((t) => t.status === 'running' || t.status === 'pending').length,
+    [transfers]
+  );
+
+  const mountedRemoteCount = useMemo(
+    () =>
+      volumes.filter(
+        (v) =>
+          (v.category === 'nfs' || v.category === 'cloud') &&
+          v.mounted &&
+          v.connectionState !== 'disconnected'
+      ).length,
+    [volumes]
+  );
+
+  const favoriteNodeList = useMemo(
+    () => Array.from(starredNodes.values()),
+    [starredNodes]
+  );
+
+  const handleRequestQuitFromTray = useCallback(() => {
+    setTrayContextMenu(null);
+    if (activeTransferCount > 0) {
+      handleRestoreFromTray(false);
+      setConfirmDialog({
+        title: '确定退出 Filer 吗？',
+        description: `当前仍有 ${activeTransferCount} 项文件传输正在进行。立即退出将中断这些传输任务，建议等待传输完成或继续在系统托盘中运行。`,
+        confirmLabel: '仍然退出',
+        destructive: true,
+        onConfirm: async () => {
+          await executeExitApp('quit');
+        },
+      });
+      return;
+    }
+    void executeExitApp('quit');
+  }, [activeTransferCount, executeExitApp, handleRestoreFromTray]);
+
+  const openSettingsCategory = useCallback(
+    (category: SettingsCategory = 'general') => {
+      if (windowHiddenToTrayRef.current) {
+        handleRestoreFromTray(false);
+      }
+      setSettingsInitialCategory(category);
+      setSettingsModalOpen(true);
+    },
+    [handleRestoreFromTray]
+  );
+
+  // Keep native host tray menu snapshot synced with latest live state.
+  useEffect(() => {
+    if (!configHydrated || !isDesktopHost) return;
+    void filerApi.tray
+      ?.syncMenu?.({
+        appVersion,
+        windowVisible: !windowHiddenToTray,
+        launchAtStartup: trayPreferences.launchAtStartup,
+        closeAction: trayPreferences.closeAction,
+        activeTransferCount,
+        mountedRemoteVolumes: volumes
+          .filter((v) => v.category === 'nfs' || v.category === 'cloud')
+          .map((v) => ({
+            id: v.id,
+            name: v.name,
+            category: v.category,
+            mounted: v.mounted,
+            connectionState: v.connectionState,
+          })),
+        updateAvailableVersion,
+      })
+      .catch(() => {});
+  }, [
+    configHydrated,
+    isDesktopHost,
+    appVersion,
+    windowHiddenToTray,
+    trayPreferences.launchAtStartup,
+    trayPreferences.closeAction,
+    activeTransferCount,
+    volumes,
+    updateAvailableVersion,
+  ]);
+
+  // Subscribe to native desktop host tray & close events (when desktop host implements tray IPC).
+  useEffect(() => {
+    const unsubCloseReq = filerApi.events.onWindowCloseRequested?.(() => {
+      void handleCloseWindow();
+    });
+    const unsubHidden = filerApi.events.onWindowHiddenToTrayChanged?.((evt) => {
+      if (typeof evt?.hidden === 'boolean') {
+        setWindowHiddenToTray(evt.hidden);
+      }
+    });
+    const unsubMenuReq = filerApi.events.onTrayContextMenuRequested?.((evt) => {
+      setTrayContextMenu({
+        x: evt?.x ?? window.innerWidth - 260,
+        y: evt?.y ?? window.innerHeight - 54,
+        anchorBottom: true,
+      });
+    });
+    const unsubTrayAction = filerApi.events.onTrayAction?.((evt: TrayActionEvent) => {
+      switch (evt.action) {
+        case 'toggle_window':
+          handleTrayIconClick();
+          break;
+        case 'show_window':
+          handleRestoreFromTray(false);
+          break;
+        case 'hide_to_tray':
+          void executeHideToTray(false);
+          break;
+        case 'new_tab':
+          handleRestoreFromTray(true);
+          break;
+        case 'open_location':
+          handleRestoreFromTray(false);
+          if (evt.payload?.locationType) {
+            navigateTo({ type: evt.payload.locationType });
+          } else if (evt.payload?.volumeId) {
+            navigateTo({
+              type: 'folder',
+              address: {
+                volumeId: evt.payload.volumeId,
+                path: evt.payload.path ?? STORAGE_ROOT_PATH,
+              },
+            });
+          }
+          break;
+        case 'open_volume':
+          handleRestoreFromTray(false);
+          if (evt.payload?.volumeId) {
+            navigateTo({
+              type: 'folder',
+              address: {
+                volumeId: evt.payload.volumeId,
+                path: evt.payload.path ?? STORAGE_ROOT_PATH,
+              },
+            });
+          }
+          break;
+        case 'reconnect_volume':
+          handleRestoreFromTray(false);
+          if (evt.payload?.volumeId) {
+            void handleReconnectNfs(evt.payload.volumeId);
+          }
+          break;
+        case 'open_mount_nfs':
+          handleRestoreFromTray(false);
+          setMountModal({ tab: 'nfs' });
+          break;
+        case 'open_mount_cloud':
+          handleRestoreFromTray(false);
+          setMountModal({ tab: 'cloud' });
+          break;
+        case 'open_transfers':
+          handleRestoreFromTray(false);
+          setTransferPopoverOpen(true);
+          break;
+        case 'toggle_launch_at_startup':
+          handleUpdateTrayPreferences({
+            launchAtStartup: !trayPreferencesRef.current.launchAtStartup,
+          });
+          break;
+        case 'set_close_action':
+          if (evt.payload?.closeAction) {
+            handleUpdateTrayPreferences({
+              closeAction: evt.payload.closeAction,
+              lastPromptedVersion: appVersionRef.current,
+            });
+          }
+          break;
+        case 'check_updates':
+          handleRestoreFromTray(false);
+          void handleCheckForUpdates();
+          break;
+        case 'open_settings':
+          openSettingsCategory('general');
+          break;
+        case 'open_tray_settings':
+          openSettingsCategory('tray');
+          break;
+        case 'open_feedback':
+          handleRestoreFromTray(false);
+          setFeedbackInitialAttachments([]);
+          setFeedbackInitialError('');
+          setFeedbackModalOpen(true);
+          break;
+        case 'quit':
+          handleRequestQuitFromTray();
+          break;
+      }
+    });
+
+    return () => {
+      unsubCloseReq?.();
+      unsubHidden?.();
+      unsubMenuReq?.();
+      unsubTrayAction?.();
+    };
+  }, [
+    executeHideToTray,
+    handleCheckForUpdates,
+    handleCloseWindow,
+    handleReconnectNfs,
+    handleRequestQuitFromTray,
+    handleRestoreFromTray,
+    handleTrayIconClick,
+    handleUpdateTrayPreferences,
+    navigateTo,
+    openSettingsCategory,
+  ]);
+
+  const closeButtonTooltip = !trayPreferences.showTrayIcon
+    ? '关闭'
+    : trayPreferences.closeAction === 'minimize_to_tray' &&
+        (!trayPreferences.promptOnFirstCloseAfterUpdate ||
+          trayPreferences.lastPromptedVersion === appVersion)
+      ? '最小化到系统托盘'
+      : '关闭';
+
+  const minimizeButtonTooltip =
+    trayPreferences.showTrayIcon && trayPreferences.minimizeToTrayOnMinimize
+      ? '最小化到系统托盘'
+      : isDesktopHost
+        ? '最小化'
+        : '最小化预览';
+
   return (
     <div
       className={`h-screen w-screen overflow-hidden transition-colors duration-200 ${
@@ -4682,7 +5191,7 @@ export const App: React.FC = () => {
     >
       {/* Main Desktop Application Window */}
       <div
-        inert={Boolean(quickLookNode)}
+        inert={Boolean(quickLookNode || windowHiddenToTray || appExitedInBrowser)}
         className={`w-full h-full flex overflow-hidden bg-white dark:bg-[#141517] glass:bg-transparent text-neutral-900 dark:text-neutral-100 transition-all duration-200 ${
           useSimulatedBrowserFrame
             ? 'rounded-[14px] border border-black/[0.13] dark:border-white/[0.15] glass:border-slate-900/[0.13] shadow-[0_22px_60px_-12px_rgba(15,23,42,0.26),0_4px_16px_-2px_rgba(15,23,42,0.10)] dark:shadow-[0_26px_70px_-12px_rgba(0,0,0,0.72),0_4px_18px_-2px_rgba(0,0,0,0.45)] glass:shadow-[0_24px_64px_-12px_rgba(15,23,42,0.18),inset_0_1px_0_rgba(255,255,255,0.58)]'
@@ -4821,7 +5330,9 @@ export const App: React.FC = () => {
             }}
             onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
             onToggleInspector={() => setInspectorOpen((v) => !v)}
-            onOpenSettings={() => setSettingsModalOpen(true)}
+            onOpenSettings={() => openSettingsCategory('general')}
+            minimizeButtonTooltip={minimizeButtonTooltip}
+            closeButtonTooltip={closeButtonTooltip}
             onMinimizeWindow={handleMinimizeWindow}
             onToggleMaximize={handleToggleMaximize}
             onCloseWindow={handleCloseWindow}
@@ -5115,6 +5626,7 @@ export const App: React.FC = () => {
 
       <SettingsModal
         open={settingsModalOpen}
+        initialCategory={settingsInitialCategory}
         onClose={() => setSettingsModalOpen(false)}
         appearanceTheme={appearanceTheme}
         onChangeAppearanceTheme={setAppearanceTheme}
@@ -5155,12 +5667,151 @@ export const App: React.FC = () => {
         checkingForUpdates={checkingForUpdates}
         updateAvailableVersion={updateAvailableVersion}
         onCheckForUpdates={handleCheckForUpdates}
+        trayPreferences={trayPreferences}
+        onUpdateTrayPreferences={handleUpdateTrayPreferences}
+        onPreviewTrayMenu={() => {
+          setTrayContextMenu({
+            x: window.innerWidth - 262,
+            y: window.innerHeight - 54,
+            anchorBottom: true,
+          });
+        }}
+        onPreviewClosePrompt={() => {
+          setTrayClosePrompt({ reason: 'post_update' });
+        }}
+        onPreviewTrayBalloon={() => {
+          pushTrayBalloon(
+            'Filer 托盘通知预览',
+            '最小化到托盘后，云盘同步、NFS 映射与文件传输将在后台持续运行。',
+            { tone: 'info', force: true }
+          );
+        }}
+        onResetFirstClosePrompt={() => {
+          handleUpdateTrayPreferences({ lastPromptedVersion: null });
+          showToast('已重置「更新后首次关闭提示」，下次点击关闭按钮将重新提示');
+        }}
         onOpenFeedback={() => {
           setFeedbackInitialAttachments([]);
           setFeedbackInitialError('');
           setFeedbackModalOpen(true);
         }}
         onResetPreferences={handleResetPreferences}
+      />
+
+      <TrayClosePromptModal
+        open={Boolean(trayClosePrompt)}
+        reason={trayClosePrompt?.reason ?? 'post_update'}
+        appVersion={appVersion}
+        initialChoice={
+          trayPreferences.closeAction === 'exit' ? 'exit' : 'minimize_to_tray'
+        }
+        activeTransferCount={activeTransferCount}
+        mountedRemoteCount={mountedRemoteCount}
+        onConfirm={(choice, remember) => {
+          void handleConfirmClosePrompt(choice, remember);
+        }}
+        onOpenTraySettings={() => {
+          setTrayClosePrompt(null);
+          openSettingsCategory('tray');
+        }}
+        onCancel={() => setTrayClosePrompt(null)}
+      />
+
+      <TrayContextMenu
+        open={Boolean(trayContextMenu)}
+        position={trayContextMenu}
+        appVersion={appVersion}
+        windowVisible={!windowHiddenToTray}
+        trayPreferences={trayPreferences}
+        volumes={volumes}
+        systemFolders={systemFolders}
+        favoriteNodes={favoriteNodeList}
+        activeTransferCount={activeTransferCount}
+        updateAvailableVersion={updateAvailableVersion}
+        onClose={() => setTrayContextMenu(null)}
+        onToggleWindow={() => {
+          if (windowHiddenToTray) {
+            handleRestoreFromTray(false);
+          } else {
+            void executeHideToTray(true);
+          }
+        }}
+        onNewTab={() => handleRestoreFromTray(true)}
+        onNavigate={(location) => {
+          handleRestoreFromTray(false);
+          navigateTo(location);
+        }}
+        onOpenVolume={(address) => {
+          handleRestoreFromTray(false);
+          navigateTo({ type: 'folder', address });
+        }}
+        onReconnectVolume={(volumeId) => {
+          handleRestoreFromTray(false);
+          void handleReconnectNfs(volumeId);
+        }}
+        onOpenMountModal={(tab) => {
+          handleRestoreFromTray(false);
+          setMountModal({ tab });
+        }}
+        onOpenTransfers={() => {
+          handleRestoreFromTray(false);
+          setTransferPopoverOpen(true);
+        }}
+        onToggleLaunchAtStartup={() => {
+          const nextVal = !trayPreferences.launchAtStartup;
+          handleUpdateTrayPreferences({ launchAtStartup: nextVal });
+          showToast(nextVal ? '已开启开机自动启动' : '已关闭开机自动启动');
+        }}
+        onChangeCloseAction={(action: CloseWindowAction) => {
+          handleUpdateTrayPreferences({
+            closeAction: action,
+            lastPromptedVersion: appVersion,
+          });
+          showToast(
+            action === 'minimize_to_tray'
+              ? '关闭按钮已设为「最小化到系统托盘」'
+              : action === 'exit'
+                ? '关闭按钮已设为「直接退出 Filer」'
+                : '关闭按钮已设为「每次关闭时询问」'
+          );
+        }}
+        onCheckUpdates={() => {
+          handleRestoreFromTray(false);
+          void handleCheckForUpdates();
+        }}
+        onOpenSettings={(cat) => openSettingsCategory(cat ?? 'tray')}
+        onOpenFeedback={() => {
+          handleRestoreFromTray(false);
+          setFeedbackInitialAttachments([]);
+          setFeedbackInitialError('');
+          setFeedbackModalOpen(true);
+        }}
+        onQuit={handleRequestQuitFromTray}
+      />
+
+      <SystemTrayWidget
+        isDesktopHost={isDesktopHost}
+        appVersion={appVersion}
+        trayPreferences={trayPreferences}
+        windowHiddenToTray={windowHiddenToTray}
+        appExitedInBrowser={appExitedInBrowser}
+        activeTransferCount={activeTransferCount}
+        mountedRemoteCount={mountedRemoteCount}
+        updateAvailableVersion={updateAvailableVersion}
+        balloons={trayBalloons}
+        onDismissBalloon={dismissTrayBalloon}
+        onDisableBalloons={() => {
+          handleUpdateTrayPreferences({ showTrayBalloonNotifications: false });
+          showToast('已关闭托盘气泡通知');
+        }}
+        onTrayIconClick={handleTrayIconClick}
+        onTrayIconContextMenu={(pos) => setTrayContextMenu(pos)}
+        onRestoreWindow={() => handleRestoreFromTray(false)}
+        onOpenTraySettings={() => openSettingsCategory('tray')}
+        onRelaunchInBrowser={() => {
+          setAppExitedInBrowser(false);
+          setWindowHiddenToTray(false);
+        }}
       />
 
       <UpdateModal

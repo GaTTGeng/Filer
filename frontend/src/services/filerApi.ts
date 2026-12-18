@@ -58,6 +58,10 @@ import {
   SystemFolder,
   TransferEnqueueRequest,
   TransferTask,
+  TrayActionEvent,
+  TrayContextMenuRequestedEvent,
+  TrayMenuSnapshot,
+  TrayPreferences,
   UiPreferences,
   UiPreferencesPatch,
   UpdateCheckResult,
@@ -68,7 +72,9 @@ import {
   UpdatePreferencesPatch,
   UpdateStatusSnapshot,
   WindowBounds,
+  WindowCloseRequestedEvent,
 } from '../types';
+import { DEFAULT_TRAY_PREFERENCES, normalizeTrayPreferences } from '../utils/tray';
 import {
   STORAGE_ROOT_PATH,
   combinePosixStoragePath,
@@ -1089,6 +1095,28 @@ export class FilerApiService {
       if (this.isDemoMode) return () => {};
       return hostBridge.onEvent<CloudGatewayProgressEvent>('cloud.gateway.progress', handler);
     },
+    onTrayAction: (handler: (evt: TrayActionEvent) => void): (() => void) => {
+      if (this.isDemoMode) return () => {};
+      return hostBridge.onEvent<TrayActionEvent>('tray.action', handler);
+    },
+    onTrayContextMenuRequested: (
+      handler: (evt: TrayContextMenuRequestedEvent) => void
+    ): (() => void) => {
+      if (this.isDemoMode) return () => {};
+      return hostBridge.onEvent<TrayContextMenuRequestedEvent>('tray.contextMenuRequested', handler);
+    },
+    onWindowCloseRequested: (
+      handler: (evt: WindowCloseRequestedEvent) => void
+    ): (() => void) => {
+      if (this.isDemoMode) return () => {};
+      return hostBridge.onEvent<WindowCloseRequestedEvent>('window.closeRequested', handler);
+    },
+    onWindowHiddenToTrayChanged: (
+      handler: (evt: { hidden: boolean }) => void
+    ): (() => void) => {
+      if (this.isDemoMode) return () => {};
+      return hostBridge.onEvent<{ hidden: boolean }>('window.hiddenToTrayChanged', handler);
+    },
   };
 
   readonly windowControls = {
@@ -1116,11 +1144,89 @@ export class FilerApiService {
       }
       return hostBridge.windowControls.close();
     },
+    hideToTray: async (): Promise<{ hidden: boolean }> => {
+      if (this.isDemoMode || !this.isDesktopHost) {
+        return { hidden: true };
+      }
+      try {
+        return await hostBridge.windowControls.hideToTray();
+      } catch {
+        // Fallback while desktop backend tray RPC is not yet attached.
+        return { hidden: true };
+      }
+    },
+    showFromTray: async (): Promise<WindowStateSnapshot> => {
+      if (this.isDemoMode || !this.isDesktopHost) {
+        return { isMaximized: false, isMinimized: false, isFocused: true };
+      }
+      try {
+        return await hostBridge.windowControls.showFromTray();
+      } catch {
+        return { isMaximized: false, isMinimized: false, isFocused: true };
+      }
+    },
+    quit: async (): Promise<{ closing: boolean }> => {
+      if (this.isDemoMode || !this.isDesktopHost) {
+        return { closing: true };
+      }
+      try {
+        return await hostBridge.windowControls.quit();
+      } catch {
+        return hostBridge.windowControls.close();
+      }
+    },
     startDrag: (): Promise<{ dragging: boolean }> => {
       if (this.isDemoMode) {
         return Promise.resolve({ dragging: false });
       }
       return hostBridge.windowControls.startDrag();
+    },
+  };
+
+  readonly tray = {
+    syncConfig: async (preferences: TrayPreferences): Promise<{ synced: boolean }> => {
+      if (this.isDemoMode || !this.isDesktopHost) {
+        return { synced: false };
+      }
+      try {
+        return await hostBridge.tray.syncConfig(preferences);
+      } catch {
+        return { synced: false };
+      }
+    },
+    syncMenu: async (snapshot: TrayMenuSnapshot): Promise<{ synced: boolean }> => {
+      if (this.isDemoMode || !this.isDesktopHost) {
+        return { synced: false };
+      }
+      try {
+        return await hostBridge.tray.syncMenu(snapshot);
+      } catch {
+        return { synced: false };
+      }
+    },
+    showBalloon: async (payload: {
+      title: string;
+      message: string;
+      tone?: 'info' | 'success' | 'warning';
+    }): Promise<{ shown: boolean }> => {
+      if (this.isDemoMode || !this.isDesktopHost) {
+        return { shown: false };
+      }
+      try {
+        return await hostBridge.tray.showBalloon(payload);
+      } catch {
+        return { shown: false };
+      }
+    },
+    setAutoStart: async (enabled: boolean): Promise<{ enabled: boolean }> => {
+      if (this.isDemoMode || !this.isDesktopHost) {
+        return { enabled };
+      }
+      try {
+        return await hostBridge.tray.setAutoStart(enabled);
+      } catch {
+        return { enabled };
+      }
     },
   };
 
@@ -1694,6 +1800,7 @@ export class FilerApiService {
         showHiddenFiles: false,
         restoreTabsOnStartup: true,
         rememberWindowBounds: true,
+        tray: { ...DEFAULT_TRAY_PREFERENCES },
       },
       savedNfsMounts: [],
       savedCloudMounts: [],
@@ -1719,6 +1826,7 @@ export class FilerApiService {
             ...fallback.ui.sidebarSections,
             ...(parsed.ui?.sidebarSections ?? {}),
           },
+          tray: normalizeTrayPreferences(parsed.ui?.tray, DEFAULT_TRAY_PREFERENCES),
         },
         session: {
           ...fallback.session,
@@ -1758,6 +1866,9 @@ export class FilerApiService {
             ...current.ui.sidebarSections,
             ...(patch.sidebarSections ?? {}),
           },
+          tray: patch.tray
+            ? normalizeTrayPreferences(patch.tray, current.ui.tray ?? DEFAULT_TRAY_PREFERENCES)
+            : current.ui.tray ?? { ...DEFAULT_TRAY_PREFERENCES },
         };
         this.saveDemoConfig({ ...current, ui: nextUi });
         return nextUi;

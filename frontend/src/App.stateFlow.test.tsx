@@ -8,6 +8,9 @@ import type {
   StorageAddress,
   StorageVolume,
   TransferTask,
+  TrayActionEvent,
+  TrayContextMenuRequestedEvent,
+  WindowCloseRequestedEvent,
 } from './types';
 import { BridgeRpcError } from './bridge/hostBridge';
 import { filerApi } from './services/filerApi';
@@ -33,6 +36,10 @@ const {
     nfsStateChanged: new Set<(evt: NfsConnectionStateChangedEvent) => void>(),
     windowStateChanged: new Set<(state: unknown) => void>(),
     updateProgress: new Set<(evt: unknown) => void>(),
+    trayAction: new Set<(evt: TrayActionEvent) => void>(),
+    trayContextMenuRequested: new Set<(evt: TrayContextMenuRequestedEvent) => void>(),
+    windowCloseRequested: new Set<(evt: WindowCloseRequestedEvent) => void>(),
+    windowHiddenToTrayChanged: new Set<(evt: { hidden: boolean }) => void>(),
   };
 
   const localVol: StorageVolume = {
@@ -137,6 +144,18 @@ const {
       showHiddenFiles: false,
       restoreTabsOnStartup: true,
       rememberWindowBounds: true,
+      tray: {
+        showTrayIcon: true,
+        closeAction: 'exit',
+        minimizeToTrayOnMinimize: false,
+        startMinimizedToTray: false,
+        launchAtStartup: false,
+        trayClickAction: 'toggle_window',
+        showTrayBalloonNotifications: true,
+        keepMountsAliveInTray: true,
+        promptOnFirstCloseAfterUpdate: false,
+        lastPromptedVersion: '1.0.1',
+      },
     },
     savedNfsMounts: [],
     favorites: [],
@@ -202,13 +221,38 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         },
         onCloudGatewayStateChanged: () => () => {},
         onCloudGatewayProgress: () => () => {},
+        onTrayAction: (fn: (e: TrayActionEvent) => void) => {
+          listeners.trayAction.add(fn);
+          return () => listeners.trayAction.delete(fn);
+        },
+        onTrayContextMenuRequested: (fn: (e: TrayContextMenuRequestedEvent) => void) => {
+          listeners.trayContextMenuRequested.add(fn);
+          return () => listeners.trayContextMenuRequested.delete(fn);
+        },
+        onWindowCloseRequested: (fn: (e: WindowCloseRequestedEvent) => void) => {
+          listeners.windowCloseRequested.add(fn);
+          return () => listeners.windowCloseRequested.delete(fn);
+        },
+        onWindowHiddenToTrayChanged: (fn: (e: { hidden: boolean }) => void) => {
+          listeners.windowHiddenToTrayChanged.add(fn);
+          return () => listeners.windowHiddenToTrayChanged.delete(fn);
+        },
       },
       windowControls: {
         getState: vi.fn().mockResolvedValue({ isMaximized: false, isMinimized: false, isFocused: true }),
         minimize: vi.fn().mockResolvedValue({ isMaximized: false, isMinimized: true, isFocused: false }),
         toggleMaximize: vi.fn().mockResolvedValue({ isMaximized: true, isMinimized: false, isFocused: true }),
         close: vi.fn().mockResolvedValue({ closing: true }),
+        hideToTray: vi.fn().mockResolvedValue({ hidden: true }),
+        showFromTray: vi.fn().mockResolvedValue({ shown: true }),
+        quit: vi.fn().mockResolvedValue({ quitting: true }),
         startDrag: vi.fn().mockResolvedValue({ dragging: false }),
+      },
+      tray: {
+        syncConfig: vi.fn().mockResolvedValue({ synced: true }),
+        syncMenu: vi.fn().mockResolvedValue({ synced: true }),
+        showBalloon: vi.fn().mockResolvedValue({ shown: true }),
+        setAutoStart: vi.fn().mockResolvedValue({ enabled: false }),
       },
       storage: {
         listVolumes: vi.fn().mockResolvedValue([mockLocalVolume, mockNfsVolume]),
@@ -451,6 +495,11 @@ describe('App core state flows', () => {
     listeners.nfsStateChanged.clear();
     listeners.windowStateChanged.clear();
     listeners.updateProgress.clear();
+    listeners.trayAction.clear();
+    listeners.trayContextMenuRequested.clear();
+    listeners.windowCloseRequested.clear();
+    listeners.windowHiddenToTrayChanged.clear();
+    localStorage.removeItem('filer:tray-preferences:v1');
 
     updateCheckMock.mockReset().mockResolvedValue({
       currentVersion: '1.0.1',
@@ -4382,6 +4431,126 @@ describe('App core state flows', () => {
       await screen.findByLabelText('选择盘符：Lab NFS');
       expect(filerApi.nfs.setDrive).toHaveBeenLastCalledWith(readOnly.id, 'W:', false);
       expect(filerApi.nfs.unmount).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('system tray, right-click menu & post-update close prompt', () => {
+    const postUpdateConfig: AppConfigSnapshot = {
+      ...defaultConfig,
+      ui: {
+        ...defaultConfig.ui,
+        tray: {
+          showTrayIcon: true,
+          closeAction: 'minimize_to_tray',
+          minimizeToTrayOnMinimize: false,
+          startMinimizedToTray: false,
+          launchAtStartup: false,
+          trayClickAction: 'toggle_window',
+          showTrayBalloonNotifications: true,
+          keepMountsAliveInTray: true,
+          promptOnFirstCloseAfterUpdate: true,
+          lastPromptedVersion: null,
+        },
+      },
+    };
+
+    it('shows the post-update first-close prompt, remembers minimize-to-tray, and skips prompting on subsequent closes', async () => {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce(postUpdateConfig);
+      render(<App />);
+      await screen.findByText('Projects');
+
+      // First close triggers the post-update prompt
+      fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByText(/更新后首次关闭/)).toBeTruthy();
+      expect(within(dialog).getByRole('radio', { name: /最小化到系统托盘/ }).getAttribute('aria-checked')).toBe('true');
+
+      // Confirm minimizing to tray with "remember" checked
+      fireEvent.click(within(dialog).getByRole('button', { name: '最小化到托盘' }));
+
+      await waitFor(() => {
+        expect(filerApi.windowControls.hideToTray).toHaveBeenCalledTimes(1);
+      });
+      expect(filerApi.config.updateUi).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tray: expect.objectContaining({
+            closeAction: 'minimize_to_tray',
+            lastPromptedVersion: '1.0.1',
+          }),
+        })
+      );
+      expect(filerApi.windowControls.close).not.toHaveBeenCalled();
+
+      // Restore from tray, then close again: should hide directly without prompting
+      act(() => {
+        listeners.windowHiddenToTrayChanged.forEach((fn) => fn({ hidden: false }));
+      });
+      fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+      await waitFor(() => {
+        expect(filerApi.windowControls.hideToTray).toHaveBeenCalledTimes(2);
+      });
+      expect(screen.queryByText(/更新后首次关闭/)).toBeNull();
+    });
+
+    it('opens the tray right-click menu from host event and supports quick actions, settings jump, and quitting', async () => {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce(postUpdateConfig);
+      render(<App />);
+      await screen.findByText('Projects');
+
+      act(() => {
+        listeners.trayContextMenuRequested.forEach((fn) => fn({ x: 640, y: 480 }));
+      });
+
+      const menu = await screen.findByRole('menu', { name: '系统托盘右键菜单' });
+      expect(within(menu).getByRole('menuitem', { name: /隐藏到系统托盘/ })).toBeTruthy();
+      expect(within(menu).getByRole('menuitem', { name: /新建标签页/ })).toBeTruthy();
+      expect(within(menu).getByRole('menuitem', { name: /快速访问/ })).toBeTruthy();
+      expect(within(menu).getByRole('menuitem', { name: /挂载与存储卷/ })).toBeTruthy();
+      expect(within(menu).getByRole('menuitem', { name: /退出 Filer/ })).toBeTruthy();
+
+      // Open tray settings directly from tray right-click menu
+      fireEvent.click(within(menu).getByRole('menuitem', { name: /托盘与偏好设置/ }));
+      const settingsDialog = await screen.findByRole('dialog');
+      expect(within(settingsDialog).getByRole('tab', { name: '系统托盘' }).getAttribute('aria-selected')).toBe('true');
+
+      // Close settings, re-open tray menu, and click Quit Filer
+      fireEvent.click(within(settingsDialog).getByRole('button', { name: '关闭设置窗口' }));
+      act(() => {
+        listeners.trayContextMenuRequested.forEach((fn) => fn({ x: 640, y: 480 }));
+      });
+      const menuAgain = await screen.findByRole('menu', { name: '系统托盘右键菜单' });
+      fireEvent.click(within(menuAgain).getByRole('menuitem', { name: /退出 Filer/ }));
+
+      await waitFor(() => {
+        expect(filerApi.windowControls.quit).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it('re-arms the post-update close prompt from the System Tray settings page', async () => {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce({
+        ...postUpdateConfig,
+        ui: {
+          ...postUpdateConfig.ui,
+          tray: {
+            ...postUpdateConfig.ui.tray!,
+            lastPromptedVersion: '1.0.1',
+          },
+        },
+      });
+      render(<App />);
+      await screen.findByText('Projects');
+
+      fireEvent.click(screen.getByRole('button', { name: '偏好设置与诊断' }));
+      fireEvent.click(screen.getByRole('tab', { name: '系统托盘' }));
+      fireEvent.click(screen.getByRole('button', { name: '重置提示' }));
+      fireEvent.click(screen.getByRole('button', { name: '关闭设置窗口' }));
+
+      // Now closing the window shows the post-update prompt again
+      act(() => {
+        listeners.windowCloseRequested.forEach((fn) => fn({ source: 'caption' }));
+      });
+      const promptDialog = await screen.findByRole('dialog');
+      expect(within(promptDialog).getByText(/更新后首次关闭/)).toBeTruthy();
     });
   });
 

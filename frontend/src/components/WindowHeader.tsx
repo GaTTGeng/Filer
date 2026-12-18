@@ -118,6 +118,8 @@ interface WindowHeaderProps {
   onToggleSidebar?: () => void;
   onToggleInspector: () => void;
   onOpenSettings?: () => void;
+  minimizeButtonTooltip?: string;
+  closeButtonTooltip?: string;
   onMinimizeWindow: () => void;
   onToggleMaximize: () => void;
   onCloseWindow: () => void;
@@ -211,6 +213,8 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
   onToggleSidebar,
   onToggleInspector,
   onOpenSettings,
+  minimizeButtonTooltip,
+  closeButtonTooltip,
   onMinimizeWindow,
   onToggleMaximize,
   onCloseWindow,
@@ -444,9 +448,9 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
         {/* Native Windows 11 Window Controls */}
         <div
           data-no-drag="true"
-          className={`${isDesktopHost ? 'flex' : 'hidden md:flex'} items-center shrink-0 pl-2 border-l border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09]`}
+          className="flex items-center shrink-0 pl-2 border-l border-neutral-200/80 dark:border-white/[0.08] glass:border-slate-900/[0.09]"
         >
-          <Tooltip label={isDesktopHost ? '最小化' : '最小化预览'}>
+          <Tooltip label={minimizeButtonTooltip ?? (isDesktopHost ? '最小化' : '最小化预览')}>
             <button
               type="button"
               aria-label={isDesktopHost ? '最小化' : '最小化预览'}
@@ -478,10 +482,10 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
               )}
             </button>
           </Tooltip>
-          <Tooltip label={isDesktopHost ? '关闭' : '切换窗口模式'}>
+          <Tooltip label={closeButtonTooltip ?? '关闭'}>
             <button
               type="button"
-              aria-label={isDesktopHost ? '关闭' : '切换窗口模式'}
+              aria-label="关闭"
               onClick={onCloseWindow}
               className="w-9 h-7 flex items-center justify-center rounded-md text-neutral-500 dark:text-neutral-400 hover:bg-[#E81123] hover:text-white transition-colors cursor-pointer"
             >
