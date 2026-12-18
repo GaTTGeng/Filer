@@ -67,6 +67,27 @@ public partial class App : Application
             throw new InvalidOperationException("已安排重启更新。");
     }
 
+    private EventWaitHandle? _activationEvent;
+    private RegisteredWaitHandle? _activationWait;
+    internal bool RestartPending => _restart is not null;
+
+    private bool RegisterInstance(bool launchAtLogin)
+    {
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        var name = @"Local\Filer.Desktop.Activate." + identity.User?.Value;
+        _activationEvent = new EventWaitHandle(false, EventResetMode.AutoReset, name, out var created);
+        if (!created)
+        {
+            if (!launchAtLogin) _activationEvent.Set();
+            return false;
+        }
+        _activationWait = ThreadPool.RegisterWaitForSingleObject(
+            _activationEvent,
+            (_, _) => Dispatcher.BeginInvoke(new Action(() => (MainWindow as MainWindow)?.RestoreFromTray())),
+            null, Timeout.Infinite, executeOnlyOnce: false);
+        return true;
+    }
+
     private Mutex? _runningInstanceMutex;
     private FilerLogHost? _logHost;
     private ILogger<App>? _logger;
@@ -80,6 +101,12 @@ public partial class App : Application
         var waitedForUpdate = !updates.IsTrial &&
             !e.Args.Contains("--recovery", StringComparer.OrdinalIgnoreCase) && WaitForBackgroundUpdate();
         if (updates.TryStartActive(e.Args, allowRedirectFromSlot: waitedForUpdate))
+        {
+            Shutdown();
+            return;
+        }
+
+        if (!BackgroundUpdateTrial && !RegisterInstance(e.Args.Contains("--startup", StringComparer.OrdinalIgnoreCase)))
         {
             Shutdown();
             return;
@@ -140,6 +167,8 @@ public partial class App : Application
         _logger?.LogInformation("Filer desktop exiting with code {ExitCode}.", e.ApplicationExitCode);
         UnregisterGlobalExceptionHandlers();
         _logHost?.Flush();
+        _activationWait?.Unregister(null);
+        _activationEvent?.Dispose();
         _runningInstanceMutex?.Dispose();
         _runningInstanceMutex = null;
         base.OnExit(e);

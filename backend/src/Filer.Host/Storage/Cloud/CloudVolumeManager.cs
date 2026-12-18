@@ -559,7 +559,8 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
     public async Task<bool> UnmountAsync(
         string volumeId,
         bool removeSaved = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool preserveAutoMount = false)
     {
         ThrowIfDisposed();
         var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
@@ -600,7 +601,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                     _configStore.DeleteCredential(credKey);
                 }
             }
-            else if (saved is not null)
+            else if (saved is not null && !preserveAutoMount)
             {
                 _configStore.SetSavedCloudAutoMount(validVolumeId, autoMount: false);
             }
@@ -623,6 +624,9 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
         string volumeId,
         CancellationToken cancellationToken = default) =>
         ReconnectCoreAsync(volumeId, preserveAutoMount: false, cancellationToken);
+
+    internal Task<StorageVolumeDto> RestoreTrayMountAsync(string volumeId) =>
+        ReconnectCoreAsync(volumeId, preserveAutoMount: true, CancellationToken.None);
 
     private async Task<StorageVolumeDto> ReconnectCoreAsync(
         string volumeId, bool preserveAutoMount, CancellationToken cancellationToken)

@@ -634,6 +634,7 @@ export interface TrayActionEvent {
     volumeId?: string;
     path?: string;
     locationType?: 'recents' | 'favorites' | 'trash';
+    category?: StorageCategory;
     closeAction?: CloseWindowAction;
   };
 }

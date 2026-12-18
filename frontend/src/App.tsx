@@ -1343,14 +1343,26 @@ export const App: React.FC = () => {
         setTrayContextMenu(null);
       }
 
-      if (patch.launchAtStartup !== undefined) {
-        void filerApi.tray?.setAutoStart?.(patch.launchAtStartup).catch(() => {});
+      if (isDesktopHost && patch.launchAtStartup !== undefined) {
+        const requested = patch.launchAtStartup;
+        const restore = (enabled: boolean) => {
+          if (trayPreferencesRef.current.launchAtStartup !== requested) return;
+          const corrected = { ...trayPreferencesRef.current, launchAtStartup: enabled };
+          trayPreferencesRef.current = corrected;
+          setTrayPreferences(corrected);
+          saveCachedTrayPreferences(corrected);
+          showToast('未能设置 Windows 开机自动启动，请重试。');
+        };
+        void filerApi.tray?.setAutoStart?.(requested).then(
+          (result) => { if (result.enabled !== requested) restore(result.enabled); },
+          () => restore(!requested)
+        );
       }
       if (isDesktopHost) {
         void filerApi.tray?.syncConfig?.(next).catch(() => {});
       }
     },
-    [isDesktopHost]
+    [isDesktopHost, showToast]
   );
 
   useEffect(() => {
@@ -1373,10 +1385,18 @@ export const App: React.FC = () => {
       } finally {
         window.clearTimeout(deadline);
       }
-      setWindowHiddenToTray(true);
       if (isDesktopHost) {
-        void filerApi.windowControls.hideToTray?.().catch(() => {});
+        try {
+          if (!(await filerApi.windowControls.hideToTray()).hidden) {
+            showToast('系统托盘不可用，窗口未隐藏。');
+            return;
+          }
+        } catch {
+          showToast('无法隐藏到系统托盘，请重试。');
+          return;
+        }
       }
+      setWindowHiddenToTray(true);
       if (showBalloon) {
         pushTrayBalloon(
           'Filer 已最小化到系统托盘',
@@ -1385,7 +1405,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [isDesktopHost, pushTrayBalloon]
+    [isDesktopHost, pushTrayBalloon, showToast]
   );
 
   const handleRestoreFromTray = useCallback(
@@ -1540,6 +1560,11 @@ export const App: React.FC = () => {
     if (action === 'toggle_window') {
       if (windowHiddenToTrayRef.current) {
         handleRestoreFromTray(false);
+      } else if (isDesktopHost) {
+        void filerApi.windowControls.getState().then((state) => {
+          if (state.isMinimized) handleRestoreFromTray(false);
+          else void executeHideToTray(false);
+        }).catch(() => {});
       } else {
         void executeHideToTray(false);
       }
@@ -1550,7 +1575,7 @@ export const App: React.FC = () => {
       return;
     }
     handleRestoreFromTray(false);
-  }, [executeHideToTray, handleRestoreFromTray]);
+  }, [executeHideToTray, handleRestoreFromTray, isDesktopHost]);
 
   const handleStartWindowDrag = useCallback(() => {
     if (isDesktopHost) {
@@ -5093,7 +5118,18 @@ export const App: React.FC = () => {
         case 'reconnect_volume':
           handleRestoreFromTray(false);
           if (evt.payload?.volumeId) {
-            void handleReconnectNfs(evt.payload.volumeId);
+            const id = evt.payload.volumeId;
+            if (evt.payload.category === 'cloud' || volumesRef.current.find((v) => v.id === id)?.category === 'cloud') {
+              void filerApi.cloud.reconnect(id).then(
+                async (volume) => {
+                  await syncAllVolumes(false);
+                  navigateTo({ type: 'folder', address: getVolumeRootAddress(volume) });
+                },
+                (error: unknown) => showToast(error instanceof Error ? error.message : '无法重新连接云盘。')
+              );
+            } else {
+              void handleReconnectNfs(id);
+            }
           }
           break;
         case 'open_mount_nfs':
@@ -5160,6 +5196,8 @@ export const App: React.FC = () => {
     handleUpdateTrayPreferences,
     navigateTo,
     openSettingsCategory,
+    showToast,
+    syncAllVolumes,
   ]);
 
   const closeButtonTooltip = !trayPreferences.showTrayIcon

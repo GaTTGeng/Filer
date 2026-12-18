@@ -862,7 +862,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                     <SettingRow
                       label="后台保持远程卷在线"
-                      help="驻留托盘时维持 NFS 映射、云盘连接与后台传输。"
+                      help="关闭后，驻留托盘且传输完成时会暂时断开远程卷，恢复窗口后重新连接。"
                       control={
                         <SwitchControl
                           checked={trayPreferences.keepMountsAliveInTray}
