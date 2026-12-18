@@ -316,6 +316,7 @@ export interface StorageVolume {
   rootFolderId: string;
   rootPath?: string; // Always '/' from backend providers
   mounted: boolean;
+  traySuspended?: boolean;
   readOnly?: boolean;
   usedBytes: number;
   totalBytes: number;

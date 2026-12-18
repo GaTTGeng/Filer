@@ -2006,6 +2006,53 @@ describe('App core state flows', () => {
     expect(screen.queryByText('移到废纸篓')).toBeNull();
   });
 
+  it.each(['cloud', 'nfs'] as const)('retains %s folder, selection and history across tray suspension, but not unmount', async (category) => {
+    const remote: StorageVolume = { ...mockNfsVolume, category, name: 'Tray remote' };
+    const folder = {
+      ...rootEntries[0], volumeId: remote.id, id: `${remote.id}:/Projects`, parentId: `${remote.id}:/`,
+    };
+    const file = {
+      ...projectsEntries[0], volumeId: remote.id, id: `${remote.id}:/Projects/tray-note.txt`,
+      parentId: folder.id, path: '/Projects/tray-note.txt', name: 'tray-note.txt',
+    };
+    const list = vi.mocked(filerApi.storage.listVolumes);
+    list.mockResolvedValueOnce([mockLocalVolume, remote]);
+    listDirectoryMock.mockImplementation(async (address: StorageAddress): Promise<DirectoryListing> => ({
+      address,
+      entries: address.volumeId !== remote.id ? rootEntries : address.path === '/' ? [folder] : [file],
+      listedAtUtc: '2026-12-10T00:00:00Z',
+    }));
+    const publish = async (action: 'registered' | 'unregistered', volumes: StorageVolume[]) => {
+      list.mockResolvedValueOnce(volumes);
+      await act(async () => listeners.volumesChanged.forEach((fn) => fn({ volumeId: remote.id, action })));
+    };
+
+    render(<App />);
+    fireEvent.click(await screen.findByText(remote.name));
+    fireEvent.doubleClick(await screen.findByText(folder.name, { selector: '[data-file-id] *' }));
+    const item = (await screen.findByText(file.name)).closest('[data-file-id]')!;
+    fireEvent.click(item);
+    expect(item.getAttribute('aria-selected')).toBe('true');
+
+    const countBefore = listDirectoryMock.mock.calls.length;
+    await publish('unregistered', [mockLocalVolume, { ...remote, mounted: false, traySuspended: true }]);
+    expect(listDirectoryMock).toHaveBeenCalledTimes(countBefore);
+    expect(screen.getByText(file.name).closest('[data-file-id]')?.getAttribute('aria-selected')).toBe('true');
+
+    await publish('registered', [mockLocalVolume, remote]);
+    await waitFor(() => expect(listDirectoryMock.mock.calls.length).toBeGreaterThan(countBefore));
+    expect(screen.getByText(file.name).closest('[data-file-id]')?.getAttribute('aria-selected')).toBe('true');
+
+    fireEvent.keyDown(window, { key: 'ArrowLeft', altKey: true });
+    await waitFor(() => expect(listDirectoryMock).toHaveBeenLastCalledWith({ volumeId: remote.id, path: '/' }));
+    fireEvent.keyDown(window, { key: 'ArrowRight', altKey: true });
+    await screen.findByText(file.name);
+
+    await publish('unregistered', [mockLocalVolume]);
+    await waitFor(() => expect(screen.queryByText(file.name)).toBeNull());
+    expect(listDirectoryMock).toHaveBeenLastCalledWith({ volumeId: mockLocalVolume.id, path: '/' });
+  });
+
   describe('keyboard navigation and multi-selection', () => {
     const press = (key: string, modifiers: KeyboardEventInit = {}) => fireEvent.keyDown(window, { key, ...modifiers });
     const selected = () => Array.from(

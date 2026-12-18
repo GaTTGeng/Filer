@@ -815,7 +815,7 @@ export const App: React.FC = () => {
           }
           // Demo mode can return unmounted volumes alongside live providers.
           const listed = allVolumes.map((v) => {
-            if (v.category !== 'nfs' || v.mounted) return v;
+            if (v.category !== 'nfs' || v.mounted || v.traySuspended) return v;
             const saved = savedNfsList.find((m) => m.volumeId === v.id);
             return saved ? savedNfsToPlaceholderVolume(saved) : v;
           });
@@ -1015,7 +1015,7 @@ export const App: React.FC = () => {
               }
               const volId = tab.location.address.volumeId;
               const stillMountedOrPending =
-                allVolumes.some((v) => v.id === volId && (v.mounted || v.category === 'nfs')) ||
+                allVolumes.some((v) => v.id === volId && (v.mounted || v.traySuspended || v.category === 'nfs')) ||
                 pendingAutoMountIdsRef.current.has(volId) ||
                 reconnectingVolumeIdsRef.current.has(volId);
               if (stillMountedOrPending) {
@@ -2198,6 +2198,10 @@ export const App: React.FC = () => {
     return volumes.some((v) => v.id === volId && v.mounted);
   }, [activeTab.location, volumes]);
 
+  const activeFolderVolumeId = activeTab.location.type === 'folder' ? activeTab.location.address.volumeId : null;
+  const traySuspendedActiveVolume = volumes.some((v) => v.id === activeFolderVolumeId && v.traySuspended);
+  const trayResumeError = volumes.find((v) => v.id === activeFolderVolumeId && v.traySuspended)?.connectionError;
+
   // Load directory contents whenever active tab location changes or its volume finishes mounting.
   useEffect(() => {
     navGenerationRef.current += 1;
@@ -2219,6 +2223,13 @@ export const App: React.FC = () => {
     const address = activeTab.location.address;
     const folderKey = getStorageAddressKey(address);
     activeFolderRef.current = { folderKey, address };
+
+    // Keep the current folder and cached selection while the tray mount is offline.
+    if (traySuspendedActiveVolume) {
+      setDirectoryLoading(false);
+      setDirectoryError(trayResumeError ? { code: 'VOLUME_NOT_MOUNTED', message: trayResumeError } : null);
+      return;
+    }
 
     // Defer initial directory listing while a restored NFS share is still auto-mounting on startup.
     if (!activeFolderVolumeMounted && pendingAutoMountIdsRef.current.has(address.volumeId)) {
@@ -2242,6 +2253,8 @@ export const App: React.FC = () => {
   }, [
     activeTab.location,
     activeFolderVolumeMounted,
+    traySuspendedActiveVolume,
+    trayResumeError,
     showHiddenFiles,
     autoMountInProgress,
     isLocalVolume,

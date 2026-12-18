@@ -69,6 +69,60 @@ public sealed partial class NfsDriveTests
     };
 
     [Fact]
+    public async Task TraySuspension_KeepsDriveMapped_AndPreservesUnmountedIdentityUntilRestoreOrExplicitUnmount()
+    {
+        var registry = new StorageRegistry();
+        var host = new Host();
+        await using var manager = new NfsVolumeManager(registry, new Factory(), driveHost: host);
+        using var bridge = new BridgeDispatcher(storageRegistry: registry, nfsVolumeManager: manager);
+        var mapped = await manager.MountAsync(Request("mapped"));
+        await manager.SetDriveAsync(mapped.Id, "W:", true);
+        var ordinary = await manager.MountAsync(Request("ordinary"));
+
+        // The manager-side guard is also required when a drive was mapped after the list snapshot.
+        Assert.False(await manager.SuspendForTrayAsync(mapped.Id));
+        var lease = Assert.Single(host.Leases);
+
+        async Task<JsonElement[]> ListAsync()
+        {
+            using var doc = JsonDocument.Parse(await bridge.DispatchJsonAsync(
+                """{"jsonrpc":"2.0","id":1,"method":"storage.listVolumes","params":{"category":"nfs"}}"""));
+            return doc.RootElement.GetProperty("result").EnumerateArray().Select(v => v.Clone()).ToArray();
+        }
+
+        static JsonElement Find(JsonElement[] list, string id) =>
+            Assert.Single(list, v => v.GetProperty("id").GetString() == id);
+
+        bridge.SetTrayMountPolicy(true);
+        await bridge.ReconcileTrayMountsAsync();
+        Assert.True(registry.TryGetProvider(mapped.Id, out _));
+        Assert.False(registry.TryGetProvider(ordinary.Id, out _));
+        var hidden = await ListAsync();
+        Assert.Equal("W:", Find(hidden, mapped.Id).GetProperty("driveLetter").GetString());
+        Assert.False(lease.Revoked);
+        var suspended = Find(hidden, ordinary.Id);
+        Assert.False(suspended.GetProperty("mounted").GetBoolean());
+        Assert.True(suspended.GetProperty("traySuspended").GetBoolean());
+
+        bridge.SetTrayMountPolicy(false);
+        await bridge.ReconcileTrayMountsAsync();
+        Assert.True(registry.TryGetProvider(ordinary.Id, out _));
+        Assert.True(Find(await ListAsync(), ordinary.Id).GetProperty("mounted").GetBoolean());
+        Assert.False(lease.Revoked);
+
+        bridge.SetTrayMountPolicy(true);
+        await bridge.ReconcileTrayMountsAsync();
+        using var unmount = JsonDocument.Parse(await bridge.DispatchJsonAsync(
+            """{"jsonrpc":"2.0","id":2,"method":"nfs.unmount","params":{"volumeId":"nfs-ordinary"}}"""));
+        Assert.True(unmount.RootElement.GetProperty("result").GetProperty("unmounted").GetBoolean());
+        bridge.SetTrayMountPolicy(false);
+        await bridge.ReconcileTrayMountsAsync();
+        Assert.False(registry.TryGetProvider(ordinary.Id, out _));
+        Assert.Equal(mapped.Id, Assert.Single(await ListAsync()).GetProperty("id").GetString());
+        Assert.False(lease.Revoked);
+    }
+
+    [Fact]
     public async Task Rpc_UsesLiveLetterOnly_AndCannotReleaseAnotherVolume()
     {
         var registry = new StorageRegistry();
