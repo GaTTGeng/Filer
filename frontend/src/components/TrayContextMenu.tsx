@@ -106,11 +106,13 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
   onQuit,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
+  const pendingSubmenuFocus = useRef(false);
   const [activeSubmenu, setActiveSubmenu] = useState<SubmenuId>(null);
-  const [coords, setCoords] = useState<{ left: number; top: number; openLeft: boolean }>({
+  const [coords, setCoords] = useState<{ left: number; top: number; openLeft: boolean; compact: boolean }>({
     left: 16,
     top: 16,
     openLeft: true,
+    compact: false,
   });
 
   useEffect(() => {
@@ -121,26 +123,44 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
 
   useLayoutEffect(() => {
     if (!open || !position) return;
-    const menuWidth = menuRef.current?.offsetWidth || 248;
-    const menuHeight = menuRef.current?.offsetHeight || 420;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const pad = 10;
+    const updatePlacement = () => {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const pad = 10;
+      const compact = vw < 520 || vh < 640;
+      const menuWidth = Math.min(menuRef.current?.offsetWidth || 248, vw - 2 * pad);
+      const menuHeight = Math.min(menuRef.current?.offsetHeight || 420, vh - 2 * pad);
+      const left = Math.max(pad, Math.min(position.x, vw - menuWidth - pad));
+      const top = Math.max(pad, Math.min(
+        position.anchorBottom ? position.y - menuHeight : position.y,
+        vh - menuHeight - pad
+      ));
+      const openLeft = left + menuWidth + 236 > vw - pad;
+      setCoords((current) => current.left === left && current.top === top &&
+        current.openLeft === openLeft && current.compact === compact
+        ? current : { left, top, openLeft, compact });
+    };
+    updatePlacement();
+    window.addEventListener('resize', updatePlacement);
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(updatePlacement);
+    if (menuRef.current) observer?.observe(menuRef.current);
+    return () => {
+      window.removeEventListener('resize', updatePlacement);
+      observer?.disconnect();
+    };
+  }, [open, position]);
 
-    let left = position.x;
-    if (left + menuWidth > vw - pad) {
-      left = Math.max(pad, vw - menuWidth - pad);
-    }
-    left = Math.max(pad, left);
-
-    let top = position.anchorBottom ? position.y - menuHeight : position.y;
-    if (top + menuHeight > vh - pad) {
-      top = Math.max(pad, vh - menuHeight - pad);
-    }
-    top = Math.max(pad, top);
-
-    const openLeft = left + menuWidth + 236 > vw - pad;
-    setCoords({ left, top, openLeft });
+  useLayoutEffect(() => {
+    if (!open || !position) return;
+    const menu = menuRef.current;
+    const previous = document.activeElement;
+    menu?.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+    return () => {
+      if ((document.activeElement === document.body || menu?.contains(document.activeElement)) &&
+          previous instanceof HTMLElement && previous.isConnected) {
+        previous.focus({ preventScroll: true });
+      }
+    };
   }, [open, position]);
 
   useEffect(() => {
@@ -165,6 +185,63 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
     };
   }, [open, onClose]);
 
+  useLayoutEffect(() => {
+    if (!open || !activeSubmenu) return;
+    const submenu = menuRef.current?.querySelector<HTMLElement>('[data-tray-submenu]');
+    if (!submenu) return;
+    if (coords.compact) {
+      submenu.style.removeProperty('top');
+    } else {
+      const anchor = submenu.parentElement?.getBoundingClientRect();
+      if (anchor) {
+        const y = Math.max(10, Math.min(anchor.top, window.innerHeight - submenu.offsetHeight - 10));
+        submenu.style.top = `${y - anchor.top}px`;
+      }
+    }
+    if (pendingSubmenuFocus.current) {
+      pendingSubmenuFocus.current = false;
+      submenu.querySelector<HTMLElement>('button:not([disabled])')?.focus();
+    }
+  }, [open, coords, activeSubmenu]);
+
+  const handleMenuKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    const level = target.closest<HTMLElement>('[role="menu"]');
+    if (!level) return;
+
+    if (event.key === 'ArrowLeft' || (event.key === 'Escape' && level !== event.currentTarget)) {
+      if (level === event.currentTarget) return;
+      event.preventDefault();
+      event.stopPropagation();
+      level.parentElement?.querySelector<HTMLElement>('button[aria-haspopup="menu"]')?.focus();
+      setActiveSubmenu(null);
+      return;
+    }
+
+    const submenu = target.closest<HTMLElement>('button[data-tray-trigger]')?.dataset.trayTrigger as SubmenuId | undefined;
+    if (submenu && ['ArrowRight', 'Enter', ' '].includes(event.key)) {
+      event.preventDefault();
+      if (activeSubmenu === submenu) {
+        level.querySelector<HTMLElement>('[data-tray-submenu] button:not([disabled])')?.focus();
+      } else {
+        pendingSubmenuFocus.current = true;
+        setActiveSubmenu(submenu);
+      }
+      return;
+    }
+    if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+    const items = Array.from(level.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:not([disabled])'))
+      .filter((item) => item.closest('[role="menu"]') === level);
+    if (items.length === 0) return;
+    event.preventDefault();
+    const current = items.findIndex((item) => item === target);
+    const index = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+      : event.key === 'ArrowDown' ? (current + 1) % items.length
+      : current <= 0 ? items.length - 1 : current - 1;
+    items[index]?.focus();
+  };
+
   if (!open || !position) return null;
 
   const remoteVolumes = volumes.filter((v) => v.category === 'nfs' || v.category === 'cloud');
@@ -179,9 +256,11 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
   const dangerItemCls =
     'group/item w-full px-2.5 py-1.5 rounded-[6px] flex items-center justify-between gap-3 text-[12.5px] text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white transition-colors cursor-pointer';
   const dividerCls = 'my-1 h-px bg-neutral-200/80 dark:bg-white/[0.08] glass:bg-slate-900/[0.09]';
-  const submenuPanelCls = `absolute top-0 ${
-    coords.openLeft ? 'right-full mr-1' : 'left-full ml-1'
-  } w-[232px] max-h-[min(380px,calc(100vh-32px))] overflow-y-auto p-1.5 rounded-[11px] bg-white/96 dark:bg-[#26282C]/96 glass-popover backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-xl z-50 animate-dropdown-in`;
+  const submenuPanelCls = coords.compact
+    ? 'ml-3 my-1 pl-1.5 border-l border-neutral-200 dark:border-white/15'
+    : `absolute top-0 ${
+        coords.openLeft ? 'right-full mr-1' : 'left-full ml-1'
+      } w-[232px] max-h-[min(280px,calc(100dvh-20px))] overflow-y-auto p-1.5 rounded-[11px] bg-white/96 dark:bg-[#26282C]/96 glass-popover backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-xl z-50`;
 
   const closeActionOptions: Array<{ id: CloseWindowAction; label: string }> = [
     { id: 'minimize_to_tray', label: '最小化到系统托盘' },
@@ -201,9 +280,12 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
     <div
       ref={menuRef}
       role="menu"
+      onKeyDown={handleMenuKey}
       aria-label="系统托盘右键菜单"
       style={{ left: coords.left, top: coords.top }}
-      className="fixed z-[70] w-[248px] p-1.5 rounded-[12px] bg-white/96 dark:bg-[#26282C]/96 glass-popover backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-2xl select-none animate-dropdown-in"
+      className={`fixed z-[70] w-[248px] max-w-[calc(100vw-20px)] p-1.5 rounded-[12px] bg-white/96 dark:bg-[#26282C]/96 glass-popover backdrop-blur-2xl border border-black/10 dark:border-white/[0.12] shadow-2xl select-none animate-dropdown-in ${
+        coords.compact ? 'max-h-[calc(100dvh-20px)] overflow-y-auto' : ''
+      }`}
     >
       {/* Header Status Strip */}
       <div className="px-2.5 py-2 mb-1 rounded-[8px] bg-neutral-100/80 dark:bg-white/[0.05] glass:bg-slate-900/[0.04] flex items-center gap-2.5">
@@ -237,7 +319,7 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
       <button
         type="button"
         role="menuitem"
-        onMouseEnter={() => setActiveSubmenu(null)}
+        onMouseEnter={() => { if (!coords.compact) setActiveSubmenu(null); }}
         onClick={() => {
           onToggleWindow();
           onClose();
@@ -257,7 +339,7 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
       <button
         type="button"
         role="menuitem"
-        onMouseEnter={() => setActiveSubmenu(null)}
+        onMouseEnter={() => { if (!coords.compact) setActiveSubmenu(null); }}
         onClick={() => {
           onNewTab();
           onClose();
@@ -274,16 +356,17 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
       {/* Quick Access Submenu */}
       <div
         className="relative"
-        onMouseEnter={() => setActiveSubmenu('quickAccess')}
+        onMouseEnter={() => { if (!coords.compact) setActiveSubmenu('quickAccess'); }}
         onMouseLeave={() => setActiveSubmenu((cur) => (cur === 'quickAccess' ? null : cur))}
       >
         <button
           type="button"
           role="menuitem"
           aria-haspopup="menu"
+          data-tray-trigger="quickAccess"
           aria-expanded={activeSubmenu === 'quickAccess'}
           onClick={() =>
-            setActiveSubmenu((cur) => (cur === 'quickAccess' ? null : 'quickAccess'))
+            setActiveSubmenu((cur) => (coords.compact && cur === 'quickAccess' ? null : 'quickAccess'))
           }
           className={itemCls}
         >
@@ -295,7 +378,7 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
         </button>
 
         {activeSubmenu === 'quickAccess' && (
-          <div role="menu" aria-label="快速访问子菜单" className={submenuPanelCls}>
+          <div role="menu" data-tray-submenu aria-label="快速访问子菜单" className={submenuPanelCls}>
             {systemFolders.map((folder) => (
               <button
                 key={folder.key}
@@ -396,15 +479,16 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
       {/* Storage Mounts Submenu */}
       <div
         className="relative"
-        onMouseEnter={() => setActiveSubmenu('mounts')}
+        onMouseEnter={() => { if (!coords.compact) setActiveSubmenu('mounts'); }}
         onMouseLeave={() => setActiveSubmenu((cur) => (cur === 'mounts' ? null : cur))}
       >
         <button
           type="button"
           role="menuitem"
           aria-haspopup="menu"
+          data-tray-trigger="mounts"
           aria-expanded={activeSubmenu === 'mounts'}
-          onClick={() => setActiveSubmenu((cur) => (cur === 'mounts' ? null : 'mounts'))}
+          onClick={() => setActiveSubmenu((cur) => (coords.compact && cur === 'mounts' ? null : 'mounts'))}
           className={itemCls}
         >
           <span className="flex items-center gap-2">
@@ -422,7 +506,7 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
         </button>
 
         {activeSubmenu === 'mounts' && (
-          <div role="menu" aria-label="挂载与存储卷子菜单" className={submenuPanelCls}>
+          <div role="menu" data-tray-submenu aria-label="挂载与存储卷子菜单" className={submenuPanelCls}>
             <button
               type="button"
               role="menuitem"
@@ -516,7 +600,7 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
       <button
         type="button"
         role="menuitem"
-        onMouseEnter={() => setActiveSubmenu(null)}
+        onMouseEnter={() => { if (!coords.compact) setActiveSubmenu(null); }}
         onClick={() => {
           onOpenTransfers();
           onClose();
@@ -543,7 +627,7 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
         type="button"
         role="menuitemcheckbox"
         aria-checked={trayPreferences.launchAtStartup}
-        onMouseEnter={() => setActiveSubmenu(null)}
+        onMouseEnter={() => { if (!coords.compact) setActiveSubmenu(null); }}
         onClick={() => {
           onToggleLaunchAtStartup();
           onClose();
@@ -560,16 +644,17 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
       {/* Close Button Behavior Submenu */}
       <div
         className="relative"
-        onMouseEnter={() => setActiveSubmenu('closeAction')}
+        onMouseEnter={() => { if (!coords.compact) setActiveSubmenu('closeAction'); }}
         onMouseLeave={() => setActiveSubmenu((cur) => (cur === 'closeAction' ? null : cur))}
       >
         <button
           type="button"
           role="menuitem"
           aria-haspopup="menu"
+          data-tray-trigger="closeAction"
           aria-expanded={activeSubmenu === 'closeAction'}
           onClick={() =>
-            setActiveSubmenu((cur) => (cur === 'closeAction' ? null : 'closeAction'))
+            setActiveSubmenu((cur) => (coords.compact && cur === 'closeAction' ? null : 'closeAction'))
           }
           className={itemCls}
         >
@@ -581,7 +666,7 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
         </button>
 
         {activeSubmenu === 'closeAction' && (
-          <div role="menu" aria-label="关闭按钮行为子菜单" className={submenuPanelCls}>
+          <div role="menu" data-tray-submenu aria-label="关闭按钮行为子菜单" className={submenuPanelCls}>
             {closeActionOptions.map((opt) => {
               const selected = trayPreferences.closeAction === opt.id;
               return (
@@ -609,7 +694,7 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
       <button
         type="button"
         role="menuitem"
-        onMouseEnter={() => setActiveSubmenu(null)}
+        onMouseEnter={() => { if (!coords.compact) setActiveSubmenu(null); }}
         onClick={() => {
           onCheckUpdates();
           onClose();
@@ -631,7 +716,7 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
       <button
         type="button"
         role="menuitem"
-        onMouseEnter={() => setActiveSubmenu(null)}
+        onMouseEnter={() => { if (!coords.compact) setActiveSubmenu(null); }}
         onClick={() => {
           onOpenSettings('tray');
           onClose();
@@ -648,7 +733,7 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
       <button
         type="button"
         role="menuitem"
-        onMouseEnter={() => setActiveSubmenu(null)}
+        onMouseEnter={() => { if (!coords.compact) setActiveSubmenu(null); }}
         onClick={() => {
           onOpenFeedback();
           onClose();
@@ -667,7 +752,7 @@ export const TrayContextMenu: React.FC<TrayContextMenuProps> = ({
       <button
         type="button"
         role="menuitem"
-        onMouseEnter={() => setActiveSubmenu(null)}
+        onMouseEnter={() => { if (!coords.compact) setActiveSubmenu(null); }}
         onClick={() => {
           onQuit();
           onClose();

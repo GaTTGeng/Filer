@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -49,29 +49,52 @@ export const TrayClosePromptModal: React.FC<TrayClosePromptModalProps> = ({
     defaultRemember ?? isPostUpdate
   );
 
-  useEffect(() => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const radios = useRef<Partial<Record<ResolvedCloseChoice, HTMLButtonElement>>>({});
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const previous = document.activeElement;
+    (radios.current[initialChoice] ?? dialogRef.current)?.focus();
+    return () => {
+      const focused = document.activeElement;
+      if ((focused === document.body || focused === dialogRef.current || dialogRef.current?.contains(focused)) &&
+          previous instanceof HTMLElement && previous.isConnected) {
+        previous.focus();
+      }
+    };
+  }, [open, initialChoice]);
+
+  useLayoutEffect(() => {
     if (!open) return;
     setChoice(initialChoice);
     setRemember(defaultRemember ?? isPostUpdate);
   }, [open, initialChoice, defaultRemember, isPostUpdate]);
 
-  useEffect(() => {
-    if (!open) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (busy) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onCancel();
-      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-        const target = e.target as HTMLElement | null;
-        if (target?.tagName === 'INPUT') return;
-        e.preventDefault();
-        setChoice((prev) => (prev === 'minimize_to_tray' ? 'exit' : 'minimize_to_tray'));
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, busy, onCancel]);
+  const handleDialogKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!busy) onCancel();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+
+    const stops = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled])'
+    )).filter((element) => element.tabIndex >= 0);
+    const first = stops[0];
+    const last = stops.at(-1);
+    if (!first || !last) {
+      event.preventDefault();
+    } else if (event.shiftKey && (document.activeElement === first || document.activeElement === event.currentTarget)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
 
   if (!open) return null;
 
@@ -116,12 +139,15 @@ export const TrayClosePromptModal: React.FC<TrayClosePromptModalProps> = ({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
+        tabIndex={-1}
+        onKeyDown={handleDialogKey}
         aria-modal="true"
         aria-labelledby="tray-close-prompt-title"
         aria-describedby="tray-close-prompt-desc"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[396px] rounded-[14px] bg-white/98 dark:bg-[#232529]/98 glass-modal-card border border-black/10 dark:border-white/[0.12] shadow-2xl overflow-hidden text-neutral-900 dark:text-neutral-100 select-none"
+        className="w-full max-w-[396px] max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-[14px] bg-white/98 dark:bg-[#232529]/98 glass-modal-card border border-black/10 dark:border-white/[0.12] shadow-2xl text-neutral-900 dark:text-neutral-100 select-none"
       >
         {/* Compact Header */}
         <div className="px-4 pt-4 pb-3 flex items-start gap-3">
@@ -174,7 +200,17 @@ export const TrayClosePromptModal: React.FC<TrayClosePromptModalProps> = ({
                 type="button"
                 role="radio"
                 aria-checked={selected}
+                tabIndex={selected ? 0 : -1}
+                ref={(node) => { if (node) radios.current[opt.id] = node; else delete radios.current[opt.id]; }}
                 disabled={busy}
+                onKeyDown={(event) => {
+                  if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  const next = opt.id === 'minimize_to_tray' ? 'exit' : 'minimize_to_tray';
+                  setChoice(next);
+                  radios.current[next]?.focus();
+                }}
                 onClick={() => setChoice(opt.id)}
                 className={`w-full px-3 py-2.5 rounded-[10px] border text-left flex items-center gap-2.5 transition-all cursor-pointer disabled:opacity-60 ${
                   selected
