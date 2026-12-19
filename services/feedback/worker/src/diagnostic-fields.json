@@ -113,6 +113,8 @@
     "cloud.gateway.stop",
     "cloud.gateway.ensureRunning",
     "cloud.gateway.updatePreferences",
+    "transfer.beginSubmission",
+    "transfer.endSubmission",
     "transfer.enqueue",
     "transfer.list",
     "transfer.get",

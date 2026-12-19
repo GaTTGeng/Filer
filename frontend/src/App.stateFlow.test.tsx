@@ -433,6 +433,8 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         unmountDemo: vi.fn(),
       },
       transfer: {
+        beginSubmission: vi.fn().mockResolvedValue('submission'),
+        endSubmission: vi.fn().mockResolvedValue(undefined),
         enqueue: vi.fn(),
         list: vi.fn().mockResolvedValue([]),
         get: vi.fn(),
@@ -2424,12 +2426,15 @@ describe('App core state flows', () => {
         key: 'downloads', name: '下载', exists: true, address, nativePath: 'C:\\Downloads',
         nodeId: 'vol-local-c:/Downloads',
       }]);
-      for (const title of ['Projects', 'readme.md']) {
-        vi.mocked(filerApi.transfer.enqueue).mockResolvedValueOnce({
-          id: title, status: 'pending', title, totalBytes: 1, transferredBytes: 0,
-          sourceLabel: 'source', targetLabel: 'target', speedLabel: '', protocolHint: 'local',
-        });
-      }
+      const task = (title: string): TransferTask => ({
+        id: title, status: 'pending', title, totalBytes: 1, transferredBytes: 0,
+        sourceLabel: 'source', targetLabel: 'target', speedLabel: '', protocolHint: 'local',
+      });
+      const enqueue = vi.mocked(filerApi.transfer.enqueue);
+      let completeSecond!: (result: TransferTask) => void;
+      enqueue.mockResolvedValueOnce(task('Projects')).mockReturnValueOnce(
+        new Promise((resolve) => { completeSecond = resolve; }),
+      );
       render(<App />);
       fireEvent.click(await screen.findByRole('button', { name: '展开 Projects' }));
       await screen.findByText('filer-spec.txt');
@@ -2437,7 +2442,14 @@ describe('App core state flows', () => {
       fireEvent.click(screen.getByText('readme.md'), { shiftKey: true });
       const dataTransfer = startDrag(screen.getByText('Projects'));
       await act(async () => { fireEvent.drop(screen.getByText('下载'), { dataTransfer }); });
-      expect(vi.mocked(filerApi.transfer.enqueue).mock.calls.map(([request]) => request.source.path))
+      await waitFor(() => expect(enqueue).toHaveBeenCalledTimes(2));
+      expect(filerApi.transfer.beginSubmission).toHaveBeenCalledOnce();
+      expect(vi.mocked(filerApi.transfer.beginSubmission).mock.invocationCallOrder[0])
+        .toBeLessThan(enqueue.mock.invocationCallOrder[0]);
+      expect(filerApi.transfer.endSubmission).not.toHaveBeenCalled();
+      await act(async () => completeSecond(task('readme.md')));
+      expect(filerApi.transfer.endSubmission).toHaveBeenCalledExactlyOnceWith('submission');
+      expect(enqueue.mock.calls.map(([request]) => request.source.path))
         .toEqual(['/Projects', '/readme.md']);
     });
 

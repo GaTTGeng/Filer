@@ -3188,7 +3188,7 @@ export const App: React.FC = () => {
 
       if (sourceIds.length === 0) return;
 
-      void (async () => {
+      const submit = async () => {
         const resolvedSources: FileNode[] = [];
         for (const id of sourceIds) {
           const cached = allKnownNodesMap.get(id);
@@ -3352,7 +3352,19 @@ export const App: React.FC = () => {
             `已加入传输队列：${mode === 'cut' ? '移动' : '复制'} ${enqueuedCount} 个项目至「${targetFolderName}」`
           );
         }
-      })();
+      };
+      // The host's task list can be idle between items or while the conflict prompt is open.
+      // Keep a submission lease across the whole operation, including source lookup and preflight.
+      void (async () => {
+        const submissionId = await filerApi.transfer.beginSubmission();
+        try {
+          await submit();
+        } finally {
+          if (submissionId) await filerApi.transfer.endSubmission(submissionId);
+        }
+      })().catch((err: unknown) => {
+        showToast(err instanceof Error ? err.message : '无法提交传输任务');
+      });
     },
     [
       volumes,

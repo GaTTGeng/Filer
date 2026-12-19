@@ -122,6 +122,124 @@ public sealed partial class NfsDriveTests
         Assert.False(lease.Revoked);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TraySuspension_WaitsForPreflightAndForGapsBetweenBatchItems(bool useSubmission)
+    {
+        var temp = Directory.CreateTempSubdirectory("filer-tray-transfer-");
+        try
+        {
+            var registry = new StorageRegistry();
+            registry.Register(new LocalStorageProvider(new LocalDriveSnapshot
+            {
+                VolumeId = "local-files", Name = "Files", RootNativePath = temp.FullName,
+                DriveType = LocalDriveType.Fixed, FileSystem = "NTFS", IsReady = true,
+            }));
+            var factory = new Factory();
+            await using var manager = new NfsVolumeManager(registry, factory);
+            using var bridge = new BridgeDispatcher(storageRegistry: registry, nfsVolumeManager: manager);
+            var remote = await manager.MountAsync(Request());
+            var session = factory.Last;
+            session.AddFile("first.txt", [1]);
+            session.AddFile("second.txt", [2]);
+            var firstDone = new TaskCompletionSource<TransferTaskDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondDone = new TaskCompletionSource<TransferTaskDto>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bridge.TransferManager.TaskUpdated += (_, task) =>
+            {
+                if (task.Status is TransferTaskStatus.Completed or TransferTaskStatus.Failed or TransferTaskStatus.Cancelled)
+                {
+                    (task.Title == "first.txt" ? firstDone : secondDone).TrySetResult(task);
+                }
+            };
+
+            async Task<JsonElement> Call(string method, object? parameters = null)
+            {
+                using var response = JsonDocument.Parse(await bridge.DispatchJsonAsync(
+                    JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method, @params = parameters })));
+                Assert.False(response.RootElement.TryGetProperty("error", out _), response.RootElement.ToString());
+                return response.RootElement.GetProperty("result").Clone();
+            }
+            Task<JsonElement> Enqueue(string name) => Call("transfer.enqueue", new
+            {
+                source = new { volumeId = remote.Id, path = "/" + name },
+                destination = new { volumeId = "local-files", path = "/" + name },
+                title = name,
+                operation = "copy",
+                conflictResolution = "fail",
+            });
+
+            var timeout = TimeSpan.FromSeconds(10);
+            Guid submissionId = default;
+            if (useSubmission)
+            {
+                submissionId = (await Call("transfer.beginSubmission")).GetProperty("submissionId").GetGuid();
+                await Enqueue("first.txt");
+                Assert.Equal(TransferTaskStatus.Completed, (await firstDone.Task.WaitAsync(timeout)).Status);
+
+                // The first file is done and the second RPC has not even entered preflight.
+                bridge.SetTrayMountPolicy(true);
+                await bridge.ReconcileTrayMountsAsync().WaitAsync(timeout);
+                Assert.True(registry.TryGetProvider(remote.Id, out _));
+            }
+
+            var preflightEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releasePreflight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pauseOnce = 0;
+            session.BeforeGetAttributesAsync = async (path, ct) =>
+            {
+                if (path == "second.txt" && Interlocked.Exchange(ref pauseOnce, 1) == 0)
+                {
+                    preflightEntered.SetResult();
+                    await releasePreflight.Task.WaitAsync(timeout, ct);
+                }
+            };
+
+            var enqueue = Enqueue("second.txt");
+            await preflightEntered.Task.WaitAsync(timeout);
+            bridge.SetTrayMountPolicy(true);
+            var reconcile = bridge.ReconcileTrayMountsAsync();
+            try
+            {
+                Assert.False(reconcile.IsCompleted);
+                Assert.True(registry.TryGetProvider(remote.Id, out _));
+            }
+            finally { releasePreflight.TrySetResult(); }
+            await enqueue.WaitAsync(timeout);
+            Assert.Equal(TransferTaskStatus.Completed, (await secondDone.Task.WaitAsync(timeout)).Status);
+            await reconcile.WaitAsync(timeout);
+            Assert.Equal(new byte[] { 2 }, await File.ReadAllBytesAsync(System.IO.Path.Combine(temp.FullName, "second.txt")));
+
+            if (useSubmission)
+            {
+                Assert.True(registry.TryGetProvider(remote.Id, out _));
+                Assert.True((await Call("transfer.endSubmission", new { submissionId })).GetProperty("released").GetBoolean());
+            }
+            await bridge.ReconcileTrayMountsAsync().WaitAsync(timeout);
+            Assert.False(registry.TryGetProvider(remote.Id, out _));
+        }
+        finally { temp.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task TraySuspension_ReleasesOrphanedSubmissionWhenDocumentIsReplaced()
+    {
+        var registry = new StorageRegistry();
+        await using var manager = new NfsVolumeManager(registry, new Factory());
+        using var bridge = new BridgeDispatcher(storageRegistry: registry, nfsVolumeManager: manager);
+        var remote = await manager.MountAsync(Request());
+        using var begin = JsonDocument.Parse(await bridge.DispatchJsonAsync(
+            """{"jsonrpc":"2.0","id":1,"method":"transfer.beginSubmission"}"""));
+        Assert.True(begin.RootElement.GetProperty("result").GetProperty("submissionId").TryGetGuid(out _));
+        bridge.SetTrayMountPolicy(true);
+        await bridge.ReconcileTrayMountsAsync();
+        Assert.True(registry.TryGetProvider(remote.Id, out _));
+
+        bridge.ResetTransferSubmissions();
+        await bridge.ReconcileTrayMountsAsync();
+        Assert.False(registry.TryGetProvider(remote.Id, out _));
+    }
+
     [Fact]
     public async Task Rpc_UsesLiveLetterOnly_AndCannotReleaseAnotherVolume()
     {

@@ -1733,6 +1733,11 @@ export class FilerApiService {
   };
 
   readonly transfer = {
+    beginSubmission: async (): Promise<string | null> =>
+      this.isDemoMode ? null : (await hostBridge.transfer.beginSubmission()).submissionId,
+    endSubmission: async (submissionId: string): Promise<void> => {
+      if (!this.isDemoMode) await hostBridge.transfer.endSubmission(submissionId);
+    },
     enqueue: async (request: TransferEnqueueRequest): Promise<TransferTask> => {
       if (this.isDemoMode) return this.demo.enqueueTransfer(request);
       return hostBridge.transfer.enqueue(request);

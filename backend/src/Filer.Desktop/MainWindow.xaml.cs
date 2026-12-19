@@ -502,6 +502,7 @@ public partial class MainWindow : Window
             ConfigureWebViewSettings(core, isDebugBuild);
 
             core.WebMessageReceived += OnWebMessageReceivedAsync;
+            core.NavigationStarting += OnNavigationStarting;
             core.NavigationCompleted += OnNavigationCompleted;
             core.ProcessFailed += OnWebViewProcessFailed;
 
@@ -657,6 +658,7 @@ public partial class MainWindow : Window
 
         var page = _webViewRecovery.OnProcessFailed(e.ProcessFailedKind.ToString(), e.Reason.ToString());
         if (page is null) return;
+        _dispatcher.ResetTransferSubmissions();
         try
         {
             RenderStartupError(page.Title, page.Detail, page.AllowRetry);
@@ -666,6 +668,9 @@ public partial class MainWindow : Window
             _logger.LogError(renderEx, "Failed to display the native WebView2 recovery page.");
         }
     }
+
+    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e) =>
+        _dispatcher.ResetTransferSubmissions();
 
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
@@ -740,6 +745,7 @@ public partial class MainWindow : Window
         if (!_webViewRecovery.BrowserExited && WebView.CoreWebView2 is not null)
         {
             WebView.CoreWebView2.WebMessageReceived -= OnWebMessageReceivedAsync;
+            WebView.CoreWebView2.NavigationStarting -= OnNavigationStarting;
             WebView.CoreWebView2.NavigationCompleted -= OnNavigationCompleted;
             WebView.CoreWebView2.ProcessFailed -= OnWebViewProcessFailed;
         }

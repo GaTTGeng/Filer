@@ -968,6 +968,17 @@ public sealed class BridgeDispatcher : IDisposable
             return Task.FromResult<object?>(_cloudGatewayService.UpdatePreferences(patch));
         });
 
+        Register("transfer.beginSubmission", (_, ct) => BeginTransferSubmissionAsync(ct));
+
+        Register("transfer.endSubmission", (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<TransferSubmissionParams>(parameters, "transfer.endSubmission");
+            bool removed;
+            lock (_transferSubmissionLock) removed = _transferSubmissions.Remove(request.SubmissionId);
+            if (removed && _suspendTrayMounts) _ = Task.Run(ReconcileTrayMountsAsync);
+            return Task.FromResult<object?>(new { released = removed });
+        });
+
         Register("transfer.enqueue", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<TransferEnqueueRequest>(parameters, "transfer.enqueue");
@@ -978,7 +989,7 @@ public sealed class BridgeDispatcher : IDisposable
                     "Both 'source' and 'destination' addresses are required for 'transfer.enqueue'.");
             }
 
-            return await _transferManager.EnqueueAsync(request, ct).ConfigureAwait(false);
+            return await WithTrayMountGateAsync(() => _transferManager.EnqueueAsync(request, ct), ct).ConfigureAwait(false);
         });
 
         Register("transfer.list", (_, _) =>
@@ -999,7 +1010,8 @@ public sealed class BridgeDispatcher : IDisposable
         Register("transfer.retry", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<TransferRetryParams>(parameters, "transfer.retry");
-            return await _transferManager.RetryAsync(request.TaskId, request.ConflictResolution, ct).ConfigureAwait(false);
+            return await WithTrayMountGateAsync(
+                () => _transferManager.RetryAsync(request.TaskId, request.ConflictResolution, ct), ct).ConfigureAwait(false);
         });
 
         Register("transfer.clearCompleted", (parameters, _) =>
@@ -1379,6 +1391,57 @@ public sealed class BridgeDispatcher : IDisposable
     private readonly SemaphoreSlim _trayMountGate = new(1, 1);
     private readonly ConcurrentDictionary<string, StorageVolumeDto> _traySuspendedVolumes = new(StringComparer.Ordinal);
     private volatile bool _suspendTrayMounts;
+    private readonly object _transferSubmissionLock = new();
+    private readonly HashSet<Guid> _transferSubmissions = [];
+    private long _transferSubmissionGeneration;
+
+    private async Task<T> WithTrayMountGateAsync<T>(Func<Task<T>> action, CancellationToken ct)
+    {
+        await _trayMountGate.WaitAsync(ct).ConfigureAwait(false);
+        try { return await action().ConfigureAwait(false); }
+        finally
+        {
+            _trayMountGate.Release();
+            if (_suspendTrayMounts) _ = Task.Run(ReconcileTrayMountsAsync);
+        }
+    }
+
+    private async Task<object?> BeginTransferSubmissionAsync(CancellationToken ct)
+    {
+        long generation;
+        lock (_transferSubmissionLock) generation = _transferSubmissionGeneration;
+        await _trayMountGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            lock (_transferSubmissionLock)
+            {
+                if (generation != _transferSubmissionGeneration)
+                    throw new OperationCanceledException("The transfer submission document was replaced.");
+                var submissionId = Guid.NewGuid();
+                _transferSubmissions.Add(submissionId);
+                return new { submissionId };
+            }
+        }
+        finally { _trayMountGate.Release(); }
+    }
+
+    // A renderer replacement cannot run the old document's finally block.
+    public void ResetTransferSubmissions()
+    {
+        bool hadSubmissions;
+        lock (_transferSubmissionLock)
+        {
+            _transferSubmissionGeneration++;
+            hadSubmissions = _transferSubmissions.Count > 0;
+            _transferSubmissions.Clear();
+        }
+        if (hadSubmissions && _suspendTrayMounts) _ = Task.Run(ReconcileTrayMountsAsync);
+    }
+
+    private bool HasTransferSubmissions
+    {
+        get { lock (_transferSubmissionLock) return _transferSubmissions.Count != 0; }
+    }
 
     public void SetTrayMountPolicy(bool suspend)
     {
@@ -1395,6 +1458,7 @@ public sealed class BridgeDispatcher : IDisposable
             if (_disposed) return;
             if (_suspendTrayMounts)
             {
+                if (HasTransferSubmissions) return;
                 var savedCloud = _appConfigStore.GetSnapshot().SavedCloudMounts.Select(v => v.VolumeId).ToHashSet(StringComparer.Ordinal);
                 var volumes = await _storageRegistry.ListVolumesAsync(null, CancellationToken.None).ConfigureAwait(false);
                 foreach (var volume in volumes)
@@ -1702,6 +1766,7 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record CancelPreviewParams(Guid RequestId);
     private sealed record ReleasePreviewParams(string StreamId);
     private sealed record TransferTaskIdParams(string TaskId);
+    private sealed record TransferSubmissionParams(Guid SubmissionId);
     private sealed record TransferRetryParams(string TaskId, ConflictResolution? ConflictResolution);
     private sealed record TransferClearParams(bool? IncludeFailedAndCancelled);
     private sealed record CancelSearchParams(string? SearchId);
