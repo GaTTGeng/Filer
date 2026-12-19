@@ -473,7 +473,13 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
     /// Safely unmounts the specified NFS volume, unregisters it from <see cref="StorageRegistry"/>,
     /// and guarantees the underlying TCP connection is disposed.
     /// </summary>
-    public async Task<bool> UnmountAsync(string volumeId, CancellationToken cancellationToken = default)
+    public Task<bool> UnmountAsync(string volumeId, CancellationToken cancellationToken = default) =>
+        UnmountCoreAsync(volumeId, forTray: false, cancellationToken);
+
+    internal Task<bool> SuspendForTrayAsync(string volumeId) =>
+        UnmountCoreAsync(volumeId, forTray: true, CancellationToken.None);
+
+    private async Task<bool> UnmountCoreAsync(string volumeId, bool forTray, CancellationToken cancellationToken)
     {
         var validVolumeId = StoragePath.ValidateVolumeId(volumeId);
 
@@ -481,6 +487,10 @@ public sealed partial class NfsVolumeManager : IAsyncDisposable, IDisposable
         await _poolGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            // Check under the same gate used to attach a drive, not a possibly stale volume DTO.
+            if (forTray && (!_sessions.TryGetValue(validVolumeId, out var current) || _mappings.ContainsKey(current)))
+                return false;
+
             if (!_sessions.TryRemove(validVolumeId, out provider))
             {
                 throw new StorageException(

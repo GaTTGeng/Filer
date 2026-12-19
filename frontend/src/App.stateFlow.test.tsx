@@ -433,6 +433,8 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         unmountDemo: vi.fn(),
       },
       transfer: {
+        beginSubmission: vi.fn().mockResolvedValue('submission'),
+        endSubmission: vi.fn().mockResolvedValue(undefined),
         enqueue: vi.fn(),
         list: vi.fn().mockResolvedValue([]),
         get: vi.fn(),
@@ -2006,6 +2008,53 @@ describe('App core state flows', () => {
     expect(screen.queryByText('移到废纸篓')).toBeNull();
   });
 
+  it.each(['cloud', 'nfs'] as const)('retains %s folder, selection and history across tray suspension, but not unmount', async (category) => {
+    const remote: StorageVolume = { ...mockNfsVolume, category, name: 'Tray remote' };
+    const folder = {
+      ...rootEntries[0], volumeId: remote.id, id: `${remote.id}:/Projects`, parentId: `${remote.id}:/`,
+    };
+    const file = {
+      ...projectsEntries[0], volumeId: remote.id, id: `${remote.id}:/Projects/tray-note.txt`,
+      parentId: folder.id, path: '/Projects/tray-note.txt', name: 'tray-note.txt',
+    };
+    const list = vi.mocked(filerApi.storage.listVolumes);
+    list.mockResolvedValueOnce([mockLocalVolume, remote]);
+    listDirectoryMock.mockImplementation(async (address: StorageAddress): Promise<DirectoryListing> => ({
+      address,
+      entries: address.volumeId !== remote.id ? rootEntries : address.path === '/' ? [folder] : [file],
+      listedAtUtc: '2026-12-10T00:00:00Z',
+    }));
+    const publish = async (action: 'registered' | 'unregistered', volumes: StorageVolume[]) => {
+      list.mockResolvedValueOnce(volumes);
+      await act(async () => listeners.volumesChanged.forEach((fn) => fn({ volumeId: remote.id, action })));
+    };
+
+    render(<App />);
+    fireEvent.click(await screen.findByText(remote.name));
+    fireEvent.doubleClick(await screen.findByText(folder.name, { selector: '[data-file-id] *' }));
+    const item = (await screen.findByText(file.name)).closest('[data-file-id]')!;
+    fireEvent.click(item);
+    expect(item.getAttribute('aria-selected')).toBe('true');
+
+    const countBefore = listDirectoryMock.mock.calls.length;
+    await publish('unregistered', [mockLocalVolume, { ...remote, mounted: false, traySuspended: true }]);
+    expect(listDirectoryMock).toHaveBeenCalledTimes(countBefore);
+    expect(screen.getByText(file.name).closest('[data-file-id]')?.getAttribute('aria-selected')).toBe('true');
+
+    await publish('registered', [mockLocalVolume, remote]);
+    await waitFor(() => expect(listDirectoryMock.mock.calls.length).toBeGreaterThan(countBefore));
+    expect(screen.getByText(file.name).closest('[data-file-id]')?.getAttribute('aria-selected')).toBe('true');
+
+    fireEvent.keyDown(window, { key: 'ArrowLeft', altKey: true });
+    await waitFor(() => expect(listDirectoryMock).toHaveBeenLastCalledWith({ volumeId: remote.id, path: '/' }));
+    fireEvent.keyDown(window, { key: 'ArrowRight', altKey: true });
+    await screen.findByText(file.name);
+
+    await publish('unregistered', [mockLocalVolume]);
+    await waitFor(() => expect(screen.queryByText(file.name)).toBeNull());
+    expect(listDirectoryMock).toHaveBeenLastCalledWith({ volumeId: mockLocalVolume.id, path: '/' });
+  });
+
   describe('keyboard navigation and multi-selection', () => {
     const press = (key: string, modifiers: KeyboardEventInit = {}) => fireEvent.keyDown(window, { key, ...modifiers });
     const selected = () => Array.from(
@@ -2377,12 +2426,15 @@ describe('App core state flows', () => {
         key: 'downloads', name: '下载', exists: true, address, nativePath: 'C:\\Downloads',
         nodeId: 'vol-local-c:/Downloads',
       }]);
-      for (const title of ['Projects', 'readme.md']) {
-        vi.mocked(filerApi.transfer.enqueue).mockResolvedValueOnce({
-          id: title, status: 'pending', title, totalBytes: 1, transferredBytes: 0,
-          sourceLabel: 'source', targetLabel: 'target', speedLabel: '', protocolHint: 'local',
-        });
-      }
+      const task = (title: string): TransferTask => ({
+        id: title, status: 'pending', title, totalBytes: 1, transferredBytes: 0,
+        sourceLabel: 'source', targetLabel: 'target', speedLabel: '', protocolHint: 'local',
+      });
+      const enqueue = vi.mocked(filerApi.transfer.enqueue);
+      let completeSecond!: (result: TransferTask) => void;
+      enqueue.mockResolvedValueOnce(task('Projects')).mockReturnValueOnce(
+        new Promise((resolve) => { completeSecond = resolve; }),
+      );
       render(<App />);
       fireEvent.click(await screen.findByRole('button', { name: '展开 Projects' }));
       await screen.findByText('filer-spec.txt');
@@ -2390,7 +2442,14 @@ describe('App core state flows', () => {
       fireEvent.click(screen.getByText('readme.md'), { shiftKey: true });
       const dataTransfer = startDrag(screen.getByText('Projects'));
       await act(async () => { fireEvent.drop(screen.getByText('下载'), { dataTransfer }); });
-      expect(vi.mocked(filerApi.transfer.enqueue).mock.calls.map(([request]) => request.source.path))
+      await waitFor(() => expect(enqueue).toHaveBeenCalledTimes(2));
+      expect(filerApi.transfer.beginSubmission).toHaveBeenCalledOnce();
+      expect(vi.mocked(filerApi.transfer.beginSubmission).mock.invocationCallOrder[0])
+        .toBeLessThan(enqueue.mock.invocationCallOrder[0]);
+      expect(filerApi.transfer.endSubmission).not.toHaveBeenCalled();
+      await act(async () => completeSecond(task('readme.md')));
+      expect(filerApi.transfer.endSubmission).toHaveBeenCalledExactlyOnceWith('submission');
+      expect(enqueue.mock.calls.map(([request]) => request.source.path))
         .toEqual(['/Projects', '/readme.md']);
     });
 
@@ -4490,6 +4549,25 @@ describe('App core state flows', () => {
         expect(filerApi.windowControls.hideToTray).toHaveBeenCalledTimes(2);
       });
       expect(screen.queryByText(/更新后首次关闭/)).toBeNull();
+    });
+
+    it.each([
+      ['open_tray_settings', '系统托盘'],
+      ['open_settings', '常规'],
+    ] as const)('restores an ordinarily minimized desktop window for %s', async (action, category) => {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce(postUpdateConfig);
+      render(<App />);
+      await screen.findByText('Projects');
+
+      fireEvent.click(screen.getByRole('button', { name: '最小化' }));
+      expect(filerApi.windowControls.minimize).toHaveBeenCalledOnce();
+      expect(filerApi.windowControls.hideToTray).not.toHaveBeenCalled();
+
+      act(() => { listeners.trayAction.forEach((fn) => fn({ action })); });
+
+      expect(filerApi.windowControls.showFromTray).toHaveBeenCalledOnce();
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByRole('tab', { name: category }).getAttribute('aria-selected')).toBe('true');
     });
 
     it('opens the tray right-click menu from host event and supports quick actions, settings jump, and quitting', async () => {

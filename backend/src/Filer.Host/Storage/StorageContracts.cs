@@ -194,6 +194,7 @@ public sealed record StorageVolumeDto
     public string RootFolderId { get; init; } = string.Empty;
     public string RootPath { get; init; } = StoragePath.Root;
     public bool Mounted { get; init; }
+    public bool TraySuspended { get; init; }
     public bool ReadOnly { get; init; }
     public long UsedBytes { get; init; }
     public long TotalBytes { get; init; }

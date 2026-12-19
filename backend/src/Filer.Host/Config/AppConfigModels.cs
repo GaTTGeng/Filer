@@ -18,6 +18,60 @@ public sealed record SidebarSectionCollapsedDto
     public bool Nfs { get; init; }
 }
 
+public sealed record TrayPreferencesDto
+{
+    public bool ShowTrayIcon { get; init; } = true;
+    public string CloseAction { get; init; } = "minimize_to_tray";
+    public bool MinimizeToTrayOnMinimize { get; init; }
+    public bool StartMinimizedToTray { get; init; }
+    public bool LaunchAtStartup { get; init; }
+    public string TrayClickAction { get; init; } = "toggle_window";
+    public bool ShowTrayBalloonNotifications { get; init; } = true;
+    public bool KeepMountsAliveInTray { get; init; } = true;
+    public bool PromptOnFirstCloseAfterUpdate { get; init; } = true;
+    public string? LastPromptedVersion { get; init; }
+
+    internal static TrayPreferencesDto Merge(TrayPreferencesDto? current, TrayPreferencesPatchDto? patch)
+    {
+        current ??= new();
+        var version = patch?.LastPromptedVersion ?? default;
+        var versionText = version.ValueKind == System.Text.Json.JsonValueKind.String ? version.GetString() : null;
+        var lastVersion = version.ValueKind == System.Text.Json.JsonValueKind.Null ? null
+            : versionText is { Length: > 0 and <= 128 } ? versionText
+            : current.LastPromptedVersion is { Length: > 0 and <= 128 } ? current.LastPromptedVersion : null;
+        var close = patch?.CloseAction ?? current.CloseAction;
+        var click = patch?.TrayClickAction ?? current.TrayClickAction;
+        return current with
+        {
+            ShowTrayIcon = patch?.ShowTrayIcon ?? current.ShowTrayIcon,
+            CloseAction = close is "ask" or "exit" or "minimize_to_tray" ? close : "minimize_to_tray",
+            MinimizeToTrayOnMinimize = patch?.MinimizeToTrayOnMinimize ?? current.MinimizeToTrayOnMinimize,
+            StartMinimizedToTray = patch?.StartMinimizedToTray ?? current.StartMinimizedToTray,
+            LaunchAtStartup = patch?.LaunchAtStartup ?? current.LaunchAtStartup,
+            TrayClickAction = click is "toggle_window" or "show_window" or "new_tab" ? click : "toggle_window",
+            ShowTrayBalloonNotifications = patch?.ShowTrayBalloonNotifications ?? current.ShowTrayBalloonNotifications,
+            KeepMountsAliveInTray = patch?.KeepMountsAliveInTray ?? current.KeepMountsAliveInTray,
+            PromptOnFirstCloseAfterUpdate = patch?.PromptOnFirstCloseAfterUpdate ?? current.PromptOnFirstCloseAfterUpdate,
+            LastPromptedVersion = lastVersion,
+        };
+    }
+}
+
+public sealed record TrayPreferencesPatchDto
+{
+    public bool? ShowTrayIcon { get; init; }
+    public string? CloseAction { get; init; }
+    public bool? MinimizeToTrayOnMinimize { get; init; }
+    public bool? StartMinimizedToTray { get; init; }
+    public bool? LaunchAtStartup { get; init; }
+    public string? TrayClickAction { get; init; }
+    public bool? ShowTrayBalloonNotifications { get; init; }
+    public bool? KeepMountsAliveInTray { get; init; }
+    public bool? PromptOnFirstCloseAfterUpdate { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public System.Text.Json.JsonElement LastPromptedVersion { get; init; }
+}
+
 public sealed record UiPreferencesDto
 {
     public string ViewMode { get; init; } = "list";
@@ -34,6 +88,7 @@ public sealed record UiPreferencesDto
     public bool ShowHiddenFiles { get; init; }
     public bool RestoreTabsOnStartup { get; init; } = true;
     public bool RememberWindowBounds { get; init; } = true;
+    public TrayPreferencesDto Tray { get; init; } = new();
 }
 
 public sealed record UiPreferencesPatchDto
@@ -51,6 +106,7 @@ public sealed record UiPreferencesPatchDto
     public bool? ShowHiddenFiles { get; init; }
     public bool? RestoreTabsOnStartup { get; init; }
     public bool? RememberWindowBounds { get; init; }
+    public TrayPreferencesPatchDto? Tray { get; init; }
 }
 
 public sealed record SavedNfsMountDto

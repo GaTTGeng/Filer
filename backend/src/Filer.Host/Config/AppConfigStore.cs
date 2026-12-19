@@ -121,6 +121,7 @@ public sealed class AppConfigStore
                 ShowHiddenFiles = patch.ShowHiddenFiles ?? current.ShowHiddenFiles,
                 RestoreTabsOnStartup = patch.RestoreTabsOnStartup ?? current.RestoreTabsOnStartup,
                 RememberWindowBounds = patch.RememberWindowBounds ?? current.RememberWindowBounds,
+                Tray = TrayPreferencesDto.Merge(current.Tray, patch.Tray),
             });
 
             return (doc with { Ui = merged }, true, merged);
@@ -904,6 +905,7 @@ public sealed class AppConfigStore
             ShowHiddenFiles = ui.ShowHiddenFiles,
             RestoreTabsOnStartup = ui.RestoreTabsOnStartup,
             RememberWindowBounds = ui.RememberWindowBounds,
+            Tray = TrayPreferencesDto.Merge(ui.Tray, null),
         };
     }
 

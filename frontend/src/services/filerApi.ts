@@ -1148,12 +1148,7 @@ export class FilerApiService {
       if (this.isDemoMode || !this.isDesktopHost) {
         return { hidden: true };
       }
-      try {
-        return await hostBridge.windowControls.hideToTray();
-      } catch {
-        // Fallback while desktop backend tray RPC is not yet attached.
-        return { hidden: true };
-      }
+      return await hostBridge.windowControls.hideToTray();
     },
     showFromTray: async (): Promise<WindowStateSnapshot> => {
       if (this.isDemoMode || !this.isDesktopHost) {
@@ -1222,11 +1217,7 @@ export class FilerApiService {
       if (this.isDemoMode || !this.isDesktopHost) {
         return { enabled };
       }
-      try {
-        return await hostBridge.tray.setAutoStart(enabled);
-      } catch {
-        return { enabled };
-      }
+      return await hostBridge.tray.setAutoStart(enabled);
     },
   };
 
@@ -1742,6 +1733,11 @@ export class FilerApiService {
   };
 
   readonly transfer = {
+    beginSubmission: async (): Promise<string | null> =>
+      this.isDemoMode ? null : (await hostBridge.transfer.beginSubmission()).submissionId,
+    endSubmission: async (submissionId: string): Promise<void> => {
+      if (!this.isDemoMode) await hostBridge.transfer.endSubmission(submissionId);
+    },
     enqueue: async (request: TransferEnqueueRequest): Promise<TransferTask> => {
       if (this.isDemoMode) return this.demo.enqueueTransfer(request);
       return hostBridge.transfer.enqueue(request);

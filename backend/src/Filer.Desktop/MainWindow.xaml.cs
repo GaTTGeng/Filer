@@ -47,6 +47,13 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer? _trialDeadline;
     private bool _preparingUpdateOnExit;
     private bool _allowClose;
+    private bool _hostCloseRequested;
+    private bool _hiddenToTray;
+    private bool _startingInTray;
+    private bool _trayStartupSignalPending;
+    private NativeTray? _nativeTray;
+    private TrayPreferencesDto _trayPreferences = new();
+    private WindowState _lastVisibleWindowState = WindowState.Normal;
 
     public MainWindow(string[]? launchArgs = null, FilerLogHost? logHost = null)
     {
@@ -103,6 +110,24 @@ public partial class MainWindow : Window
             logHost: _logHost,
             webLoginBroker: webLoginBroker,
             thumbnailEncoder: new WpfThumbnailEncoder());
+        if (!_backgroundUpdateTrial)
+        {
+            _nativeTray = new NativeTray(
+                (action, payload) => _dispatcher.PublishEvent("tray.action", new { action, payload }),
+                RestoreFromTray, CloseFromHost,
+                () => !_hiddenToTray && WindowState != WindowState.Minimized,
+                () => !_webViewRecovery.BrowserExited && RecoveryHost.Visibility != Visibility.Visible);
+            ConfigureTray(_appConfigStore.GetSnapshot().Ui.Tray);
+            _startingInTray = _trayPreferences.StartMinimizedToTray && _nativeTray.Visible;
+            if (_startingInTray)
+            {
+                ShowActivated = false;
+                ShowInTaskbar = false;
+                Opacity = 0;
+                Loaded += OnLoadedIntoTray;
+            }
+        }
+
         _deviceChangeMonitor = new DeviceChangeMonitor(this, () => _localVolumeManager.ScheduleRefresh());
         _loopbackServer = new LoopbackBridgeServer(
             _dispatcher,
@@ -232,8 +257,83 @@ public partial class MainWindow : Window
         UpdateRootFrameBorderBrush();
     }
 
+    private void OnLoadedIntoTray(object sender, RoutedEventArgs e)
+    {
+        Loaded -= OnLoadedIntoTray;
+        if (_startingInTray)
+        {
+            _startingInTray = false;
+            _trayStartupSignalPending = TryHideToTray();
+        }
+        Opacity = 1;
+        if (!_hiddenToTray) ShowInTaskbar = true;
+    }
+
+    internal void ConfigureTray(TrayPreferencesDto preferences)
+    {
+        _trayPreferences = preferences;
+        if (!preferences.ShowTrayIcon && _hiddenToTray) RestoreFromTray();
+        _nativeTray?.Configure(preferences);
+        if (_hiddenToTray && _nativeTray?.Ready == true)
+            _dispatcher.SetTrayMountPolicy(!preferences.KeepMountsAliveInTray);
+    }
+
+    internal void SyncTrayMenu(TrayMenuSnapshot snapshot)
+    {
+        _nativeTray?.SyncMenu(snapshot with { WindowVisible = !_hiddenToTray && WindowState != WindowState.Minimized });
+        if (_trayStartupSignalPending)
+        {
+            _trayStartupSignalPending = false;
+            PublishTrayVisibility();
+        }
+    }
+
+    internal bool ShowTrayBalloon(TrayBalloonRequest request) => _nativeTray?.ShowBalloon(request) == true;
+
+    internal bool TryHideToTray()
+    {
+        if (_nativeTray?.Visible != true || _hostCloseRequested || _preparingUpdateOnExit) return false;
+        if (_hiddenToTray) return true;
+        _hiddenToTray = true;
+        Hide();
+        ShowInTaskbar = false;
+        PublishTrayVisibility();
+        return true;
+    }
+
+    internal void RestoreFromTray()
+    {
+        var wasHidden = _hiddenToTray;
+        _startingInTray = false;
+        _trayStartupSignalPending = false;
+        _hiddenToTray = false;
+        ShowInTaskbar = true;
+        ShowActivated = true;
+        Opacity = 1;
+        if (WindowState == WindowState.Minimized) WindowState = _lastVisibleWindowState;
+        if (!IsVisible) Show();
+        Activate();
+        if (wasHidden) PublishTrayVisibility();
+    }
+
+    private void PublishTrayVisibility()
+    {
+        _dispatcher.PublishEvent("window.hiddenToTrayChanged", new { hidden = _hiddenToTray });
+        if (_nativeTray?.Ready == true)
+            _dispatcher.SetTrayMountPolicy(_hiddenToTray && !_trayPreferences.KeepMountsAliveInTray);
+    }
+
+    internal void CloseFromHost()
+    {
+        _hostCloseRequested = true;
+        Close();
+    }
+
     private void OnWindowStateChanged(object? sender, EventArgs e)
     {
+        if (WindowState != WindowState.Minimized) _lastVisibleWindowState = WindowState;
+        else if (_trayPreferences.MinimizeToTrayOnMinimize && !_hiddenToTray)
+            Dispatcher.BeginInvoke(new Action(() => { if (WindowState == WindowState.Minimized) TryHideToTray(); }));
         UpdateWindowChromeFrame();
     }
 
@@ -244,7 +344,10 @@ public partial class MainWindow : Window
             return;
         }
 
-        _ = Dispatcher.BeginInvoke(() => ApplyWindowThemeBrushes(preferences.DarkMode, preferences.AppearanceTheme));
+        _ = Dispatcher.BeginInvoke(() =>
+        {
+            ApplyWindowThemeBrushes(preferences.DarkMode, preferences.AppearanceTheme);
+        });
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -268,6 +371,13 @@ public partial class MainWindow : Window
                 e.Cancel = true;
                 return;
             }
+            if (!_hostCloseRequested && !app.RestartPending && _nativeTray?.Ready == true &&
+                !_webViewRecovery.BrowserExited && RecoveryHost.Visibility != Visibility.Visible)
+            {
+                e.Cancel = true;
+                _dispatcher.PublishEvent("window.closeRequested", new { source = "system" });
+                return;
+            }
             if (_dispatcher.UpdateService.ReadyVersionOnExit is { } version)
             {
                 e.Cancel = true;
@@ -286,7 +396,8 @@ public partial class MainWindow : Window
                 return;
             }
 
-            var isMaximized = WindowState == WindowState.Maximized;
+            var isMaximized = WindowState == WindowState.Maximized ||
+                (WindowState == WindowState.Minimized && _lastVisibleWindowState == WindowState.Maximized);
             var rect = WindowState == WindowState.Normal
                 ? new Rect(Left, Top, ActualWidth > 0 ? ActualWidth : Width, ActualHeight > 0 ? ActualHeight : Height)
                 : RestoreBounds;
@@ -351,6 +462,7 @@ public partial class MainWindow : Window
 
     private async void OnLoadedAsync(object sender, RoutedEventArgs e)
     {
+        Loaded -= OnLoadedAsync;
         var stage = "loopback_start";
         try
         {
@@ -390,6 +502,7 @@ public partial class MainWindow : Window
             ConfigureWebViewSettings(core, isDebugBuild);
 
             core.WebMessageReceived += OnWebMessageReceivedAsync;
+            core.NavigationStarting += OnNavigationStarting;
             core.NavigationCompleted += OnNavigationCompleted;
             core.ProcessFailed += OnWebViewProcessFailed;
 
@@ -404,7 +517,9 @@ public partial class MainWindow : Window
                 token = _loopbackServer.AuthToken,
             });
 
+            var frontendOrigin = JsonSerializer.Serialize(_frontendTarget.EntryUri.GetLeftPart(UriPartial.Authority));
             await core.AddScriptToExecuteOnDocumentCreatedAsync(
+                $"if (window === window.top && window.location.origin === {frontendOrigin}) " +
                 $"window.__FILER_HOST__ = Object.freeze({bootstrapPayload});");
 
             if (_webViewRecovery.BrowserExited) return;
@@ -475,6 +590,10 @@ public partial class MainWindow : Window
 
     private async void OnWebMessageReceivedAsync(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        if (_frontendTarget is null || !Uri.TryCreate(e.Source, UriKind.Absolute, out var source) ||
+            Uri.Compare(source, _frontendTarget.EntryUri, UriComponents.SchemeAndServer, UriFormat.SafeUnescaped,
+                StringComparison.OrdinalIgnoreCase) != 0)
+            return;
         try
         {
             var rawMessage = e.WebMessageAsJson;
@@ -539,6 +658,7 @@ public partial class MainWindow : Window
 
         var page = _webViewRecovery.OnProcessFailed(e.ProcessFailedKind.ToString(), e.Reason.ToString());
         if (page is null) return;
+        _dispatcher.ResetTransferSubmissions();
         try
         {
             RenderStartupError(page.Title, page.Detail, page.AllowRetry);
@@ -548,6 +668,9 @@ public partial class MainWindow : Window
             _logger.LogError(renderEx, "Failed to display the native WebView2 recovery page.");
         }
     }
+
+    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e) =>
+        _dispatcher.ResetTransferSubmissions();
 
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
@@ -603,6 +726,7 @@ public partial class MainWindow : Window
                 : null,
             submitFeedback: _dispatcher.DispatchJsonAsync);
         RecoveryHost.Visibility = Visibility.Visible;
+        if (_hiddenToTray) RestoreFromTray();
     }
 
     private void OnClosed(object? sender, EventArgs e)
@@ -613,6 +737,7 @@ public partial class MainWindow : Window
             _trialDeadline.Tick -= OnTrialDeadline;
             _dispatcher.UpdateService.StartupTrialConfirmed -= OnStartupTrialConfirmed;
         }
+        _nativeTray?.Dispose();
         _logger.LogInformation("MainWindow closed; disposing desktop host services.");
         StateChanged -= OnWindowStateChanged;
         _appConfigStore.UiPreferencesUpdated -= OnUiPreferencesUpdated;
@@ -620,6 +745,7 @@ public partial class MainWindow : Window
         if (!_webViewRecovery.BrowserExited && WebView.CoreWebView2 is not null)
         {
             WebView.CoreWebView2.WebMessageReceived -= OnWebMessageReceivedAsync;
+            WebView.CoreWebView2.NavigationStarting -= OnNavigationStarting;
             WebView.CoreWebView2.NavigationCompleted -= OnNavigationCompleted;
             WebView.CoreWebView2.ProcessFailed -= OnWebViewProcessFailed;
         }

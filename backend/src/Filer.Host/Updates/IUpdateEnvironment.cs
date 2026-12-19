@@ -275,6 +275,9 @@ public sealed class DefaultUpdateEnvironment : IUpdateEnvironment
         Process.Start(startInfo);
     }
 
+    public static string GetBootstrapExecutable(string runningDirectory) =>
+        new RestartLayout(RestartLayout.InstallationRoot(runningDirectory)).Bootstrap;
+
     public void RequestAppShutdown()
     {
         _windowController?.Close();

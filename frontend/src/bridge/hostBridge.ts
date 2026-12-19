@@ -731,6 +731,10 @@ export class HostBridgeClient {
   };
 
   readonly transfer = {
+    beginSubmission: (): Promise<{ submissionId: string }> =>
+      this.call<{ submissionId: string }>('transfer.beginSubmission', undefined, LONG_RUNNING_RPC_TIMEOUT_MS),
+    endSubmission: (submissionId: string): Promise<{ released: boolean }> =>
+      this.call<{ released: boolean }>('transfer.endSubmission', { submissionId }),
     enqueue: (request: TransferEnqueueRequest): Promise<TransferTask> =>
       this.call<TransferTask>('transfer.enqueue', request),
     list: (): Promise<TransferTask[]> =>

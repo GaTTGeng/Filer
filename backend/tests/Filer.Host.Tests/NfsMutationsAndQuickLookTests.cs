@@ -565,6 +565,7 @@ public sealed class NfsMutationsAndQuickLookTests
         }
 
         public Action<string>? BeforeOpen { get; set; }
+        public Func<string, CancellationToken, Task>? BeforeGetAttributesAsync { get; set; }
 
         public void AddHardLink(string name, string target) => _nodes[name] = _nodes[target];
 
@@ -640,12 +641,13 @@ public sealed class NfsMutationsAndQuickLookTests
             return plus.Select(e => new NfsEntry(e.Name, e.FileId)).ToArray();
         }
 
-        public Task<NfsFattr> GetItemAttributesAsync(string path, CancellationToken cancellationToken = default)
+        public async Task<NfsFattr> GetItemAttributesAsync(string path, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (BeforeGetAttributesAsync is { } before) await before(path, cancellationToken);
             if (_nodes.TryGetValue(path, out var entry))
             {
-                return Task.FromResult(ToFattr(entry));
+                return ToFattr(entry);
             }
 
             throw new NfsException($"Path '{path}' not found.", NfsV3Status.NoEnt);

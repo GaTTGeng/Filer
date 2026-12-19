@@ -1,18 +1,19 @@
 using System.Windows;
 using Filer.Desktop.Interop;
 using Filer.Host.Bridge;
+using Filer.Host.Config;
 using Filer.Host.Updates;
 
 namespace Filer.Desktop;
 
-internal sealed class WpfWindowController : IWindowController, IRestartUpdateHost, IDisposable
+internal sealed class WpfWindowController : IWindowController, ITrayController, IRestartUpdateHost, IDisposable
 {
-    private readonly Window _window;
+    private readonly MainWindow _window;
     private bool _disposed;
 
     public event EventHandler<WindowStateSnapshot>? StateChanged;
 
-    public WpfWindowController(Window window)
+    public WpfWindowController(MainWindow window)
     {
         _window = window ?? throw new ArgumentNullException(nameof(window));
         _window.StateChanged += OnWindowChanged;
@@ -55,9 +56,20 @@ internal sealed class WpfWindowController : IWindowController, IRestartUpdateHos
     {
         InvokeOnUiThread(() =>
         {
-            _window.Close();
+            _window.CloseFromHost();
         });
     }
+
+    public bool HideToTray() => InvokeOnUiThread(_window.TryHideToTray);
+    public WindowStateSnapshot ShowFromTray() => InvokeOnUiThread(() =>
+    {
+        _window.RestoreFromTray();
+        return ReadStateUnsafe();
+    });
+    public void SyncConfig(TrayPreferencesDto preferences) => InvokeOnUiThread(() => _window.ConfigureTray(preferences));
+    public void SyncMenu(TrayMenuSnapshot snapshot) => InvokeOnUiThread(() => _window.SyncTrayMenu(snapshot));
+    public bool ShowBalloon(TrayBalloonRequest request) => InvokeOnUiThread(() => _window.ShowTrayBalloon(request));
+    public bool SetAutoStart(bool enabled) => InvokeOnUiThread(() => NativeTray.SetAutoStart(enabled));
 
     public void StartDrag()
     {

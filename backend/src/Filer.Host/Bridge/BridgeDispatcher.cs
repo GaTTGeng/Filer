@@ -249,7 +249,7 @@ public sealed class BridgeDispatcher : IDisposable
         if (operation is not ("system.ping" or "window.getState" or "storage.getThumbnail" or "storage.releasePreview"
             or "storage.cancelPreview" or "storage.getNode" or "storage.listVolumes" or "transfer.list" or "transfer.get"
             or "config.updateWindowBounds" or "config.updateSession" or "cloud.gateway.status" or "app.getUpdateStatus"
-            or "nfs.checkHealth" or "nfs.getVolumeStat")) return true;
+            or "nfs.checkHealth" or "nfs.getVolumeStat" or "tray.syncConfig" or "tray.syncMenu")) return true;
         var now = Environment.TickCount64;
         if (!_lastSample.TryGetValue(operation, out var last)) return _lastSample.TryAdd(operation, now);
         return now - last >= 10_000 && _lastSample.TryUpdate(operation, now, last);
@@ -374,6 +374,45 @@ public sealed class BridgeDispatcher : IDisposable
             return Task.FromResult<object?>(new { closing = true });
         });
 
+        Register("window.quit", (_, _) =>
+        {
+            _windowController.Close();
+            return Task.FromResult<object?>(new { closing = true });
+        });
+        Register("window.hideToTray", (_, _) =>
+        {
+            var hidden = _windowController is ITrayController tray && tray.HideToTray();
+            return Task.FromResult<object?>(new { hidden });
+        });
+        Register("window.showFromTray", (_, _) => Task.FromResult<object?>(
+            _windowController is ITrayController tray ? tray.ShowFromTray() : _windowController.GetState()));
+        Register("tray.syncConfig", (parameters, _) =>
+        {
+            var preferences = DeserializeRequiredParams<TrayPreferencesDto>(parameters, "tray.syncConfig");
+            var tray = _windowController as ITrayController;
+            tray?.SyncConfig(TrayPreferencesDto.Merge(preferences, null));
+            return Task.FromResult<object?>(new { synced = tray is not null });
+        });
+        Register("tray.syncMenu", (parameters, _) =>
+        {
+            var snapshot = DeserializeRequiredParams<TrayMenuSnapshot>(parameters, "tray.syncMenu");
+            var tray = _windowController as ITrayController;
+            tray?.SyncMenu(snapshot);
+            return Task.FromResult<object?>(new { synced = tray is not null });
+        });
+        Register("tray.showBalloon", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<TrayBalloonRequest>(parameters, "tray.showBalloon");
+            var shown = _windowController is ITrayController tray && tray.ShowBalloon(request);
+            return Task.FromResult<object?>(new { shown });
+        });
+        Register("tray.setAutoStart", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<TrayAutoStartRequest>(parameters, "tray.setAutoStart");
+            var enabled = _windowController is ITrayController tray && tray.SetAutoStart(request.Enabled);
+            return Task.FromResult<object?>(new { enabled });
+        });
+
         Register("window.startDrag", (_, _) =>
         {
             _windowController.StartDrag();
@@ -391,7 +430,15 @@ public sealed class BridgeDispatcher : IDisposable
         Register("storage.listVolumes", async (parameters, ct) =>
         {
             var request = DeserializeOptionalParams<ListVolumesParams>(parameters);
-            return await _storageRegistry.ListVolumesAsync(request?.Category, ct).ConfigureAwait(false);
+            // A listing can overlap the transition from a placeholder back to a live provider.
+            // Include placeholders from both sides of the lookup, with live results taking priority.
+            var before = _traySuspendedVolumes.Values.ToArray();
+            var live = await _storageRegistry.ListVolumesAsync(request?.Category, ct).ConfigureAwait(false);
+            var known = live.Select(v => v.Id).ToHashSet(StringComparer.Ordinal);
+            var restoredDuringList = before.Where(v => _storageRegistry.TryGetProvider(v.Id, out _));
+            return live.Concat(_traySuspendedVolumes.Values.Concat(restoredDuringList)
+                .Where(v => (request?.Category is null || v.Category == request.Category) && known.Add(v.Id)))
+                .ToArray();
         });
 
         Register("storage.refreshLocalVolumes", async (_, ct) =>
@@ -702,20 +749,23 @@ public sealed class BridgeDispatcher : IDisposable
         Register("nfs.unmount", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "nfs.unmount");
-            var unmounted = await _nfsVolumeManager.UnmountAsync(request.VolumeId, ct).ConfigureAwait(false);
-            if (unmounted)
+            return await EndTrayMountAsync(StoragePath.ValidateVolumeId(request.VolumeId), async suspended =>
             {
-                try
+                var unmounted = suspended || await _nfsVolumeManager.UnmountAsync(request.VolumeId, ct).ConfigureAwait(false);
+                if (unmounted)
                 {
-                    _appConfigStore.SetSavedNfsAutoMount(request.VolumeId, autoMount: false);
+                    try
+                    {
+                        _appConfigStore.SetSavedNfsAutoMount(request.VolumeId, autoMount: false);
+                    }
+                    catch
+                    {
+                        // Best-effort persistence: never fail an already-completed NFS unmount if config storage is unavailable.
+                    }
                 }
-                catch
-                {
-                    // Best-effort persistence: never fail an already-completed NFS unmount if config storage is unavailable.
-                }
-            }
 
-            return new { unmounted, volumeId = request.VolumeId };
+                return new { unmounted, volumeId = request.VolumeId };
+            }, ct).ConfigureAwait(false);
         });
 
         Register("nfs.mapDrive", async (parameters, ct) =>
@@ -871,10 +921,13 @@ public sealed class BridgeDispatcher : IDisposable
         Register("cloud.unmount", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<CloudUnmountParams>(parameters, "cloud.unmount");
-            var unmounted = await _cloudVolumeManager
-                .UnmountAsync(request.VolumeId, request.RemoveSaved ?? false, ct)
-                .ConfigureAwait(false);
-            return new { unmounted, volumeId = request.VolumeId };
+            return await EndTrayMountAsync(StoragePath.ValidateVolumeId(request.VolumeId), async suspended =>
+            {
+                var unmounted = await _cloudVolumeManager
+                    .UnmountAsync(request.VolumeId, request.RemoveSaved ?? false, ct)
+                    .ConfigureAwait(false);
+                return new { unmounted = unmounted || suspended, volumeId = request.VolumeId };
+            }, ct).ConfigureAwait(false);
         });
 
         Register("cloud.reconnect", async (parameters, ct) =>
@@ -915,6 +968,17 @@ public sealed class BridgeDispatcher : IDisposable
             return Task.FromResult<object?>(_cloudGatewayService.UpdatePreferences(patch));
         });
 
+        Register("transfer.beginSubmission", (_, ct) => BeginTransferSubmissionAsync(ct));
+
+        Register("transfer.endSubmission", (parameters, ct) =>
+        {
+            var request = DeserializeRequiredParams<TransferSubmissionParams>(parameters, "transfer.endSubmission");
+            bool removed;
+            lock (_transferSubmissionLock) removed = _transferSubmissions.Remove(request.SubmissionId);
+            if (removed && _suspendTrayMounts) _ = Task.Run(ReconcileTrayMountsAsync);
+            return Task.FromResult<object?>(new { released = removed });
+        });
+
         Register("transfer.enqueue", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<TransferEnqueueRequest>(parameters, "transfer.enqueue");
@@ -925,7 +989,7 @@ public sealed class BridgeDispatcher : IDisposable
                     "Both 'source' and 'destination' addresses are required for 'transfer.enqueue'.");
             }
 
-            return await _transferManager.EnqueueAsync(request, ct).ConfigureAwait(false);
+            return await WithTrayMountGateAsync(() => _transferManager.EnqueueAsync(request, ct), ct).ConfigureAwait(false);
         });
 
         Register("transfer.list", (_, _) =>
@@ -946,7 +1010,8 @@ public sealed class BridgeDispatcher : IDisposable
         Register("transfer.retry", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<TransferRetryParams>(parameters, "transfer.retry");
-            return await _transferManager.RetryAsync(request.TaskId, request.ConflictResolution, ct).ConfigureAwait(false);
+            return await WithTrayMountGateAsync(
+                () => _transferManager.RetryAsync(request.TaskId, request.ConflictResolution, ct), ct).ConfigureAwait(false);
         });
 
         Register("transfer.clearCompleted", (parameters, _) =>
@@ -1046,11 +1111,12 @@ public sealed class BridgeDispatcher : IDisposable
             }
         });
 
-        Register("config.removeNfsMount", (parameters, _) =>
+        Register("config.removeNfsMount", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "config.removeNfsMount");
-            var removed = _appConfigStore.RemoveSavedNfsMount(request.VolumeId);
-            return Task.FromResult<object?>(new { removed, volumeId = request.VolumeId });
+            return await EndTrayMountAsync(StoragePath.ValidateVolumeId(request.VolumeId), _ =>
+                Task.FromResult<object?>(new { removed = _appConfigStore.RemoveSavedNfsMount(request.VolumeId), volumeId = request.VolumeId }),
+                ct).ConfigureAwait(false);
         });
 
         Register("config.saveCloudMount", (parameters, _) =>
@@ -1069,8 +1135,11 @@ public sealed class BridgeDispatcher : IDisposable
         Register("config.removeCloudMount", async (parameters, ct) =>
         {
             var request = DeserializeRequiredParams<VolumeIdParams>(parameters, "config.removeCloudMount");
-            var removed = await _cloudVolumeManager.UnmountAsync(request.VolumeId, removeSaved: true, ct).ConfigureAwait(false);
-            return new { removed, volumeId = request.VolumeId };
+            return await EndTrayMountAsync(StoragePath.ValidateVolumeId(request.VolumeId), async _ =>
+            {
+                var removed = await _cloudVolumeManager.UnmountAsync(request.VolumeId, removeSaved: true, ct).ConfigureAwait(false);
+                return new { removed, volumeId = request.VolumeId };
+            }, ct).ConfigureAwait(false);
         });
 
         Register("config.setFavorites", (parameters, _) =>
@@ -1319,6 +1388,168 @@ public sealed class BridgeDispatcher : IDisposable
         return value;
     }
 
+    private readonly SemaphoreSlim _trayMountGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, StorageVolumeDto> _traySuspendedVolumes = new(StringComparer.Ordinal);
+    private volatile bool _suspendTrayMounts;
+    private readonly object _transferSubmissionLock = new();
+    private readonly HashSet<Guid> _transferSubmissions = [];
+    private long _transferSubmissionGeneration;
+
+    private async Task<T> WithTrayMountGateAsync<T>(Func<Task<T>> action, CancellationToken ct)
+    {
+        await _trayMountGate.WaitAsync(ct).ConfigureAwait(false);
+        try { return await action().ConfigureAwait(false); }
+        finally
+        {
+            _trayMountGate.Release();
+            if (_suspendTrayMounts) _ = Task.Run(ReconcileTrayMountsAsync);
+        }
+    }
+
+    private async Task<object?> BeginTransferSubmissionAsync(CancellationToken ct)
+    {
+        long generation;
+        lock (_transferSubmissionLock) generation = _transferSubmissionGeneration;
+        await _trayMountGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            lock (_transferSubmissionLock)
+            {
+                if (generation != _transferSubmissionGeneration)
+                    throw new OperationCanceledException("The transfer submission document was replaced.");
+                var submissionId = Guid.NewGuid();
+                _transferSubmissions.Add(submissionId);
+                return new { submissionId };
+            }
+        }
+        finally { _trayMountGate.Release(); }
+    }
+
+    // A renderer replacement cannot run the old document's finally block.
+    public void ResetTransferSubmissions()
+    {
+        bool hadSubmissions;
+        lock (_transferSubmissionLock)
+        {
+            _transferSubmissionGeneration++;
+            hadSubmissions = _transferSubmissions.Count > 0;
+            _transferSubmissions.Clear();
+        }
+        if (hadSubmissions && _suspendTrayMounts) _ = Task.Run(ReconcileTrayMountsAsync);
+    }
+
+    private bool HasTransferSubmissions
+    {
+        get { lock (_transferSubmissionLock) return _transferSubmissions.Count != 0; }
+    }
+
+    public void SetTrayMountPolicy(bool suspend)
+    {
+        if (_suspendTrayMounts == suspend) return;
+        _suspendTrayMounts = suspend;
+        _ = Task.Run(ReconcileTrayMountsAsync);
+    }
+
+    internal async Task ReconcileTrayMountsAsync()
+    {
+        await _trayMountGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_disposed) return;
+            if (_suspendTrayMounts)
+            {
+                if (HasTransferSubmissions) return;
+                var savedCloud = _appConfigStore.GetSnapshot().SavedCloudMounts.Select(v => v.VolumeId).ToHashSet(StringComparer.Ordinal);
+                var volumes = await _storageRegistry.ListVolumesAsync(null, CancellationToken.None).ConfigureAwait(false);
+                foreach (var volume in volumes)
+                {
+                    // Do not interrupt a queued, running, or conflict-paused transfer.
+                    if (_disposed || !_suspendTrayMounts || _transferManager.ListTasks().Any(
+                        task => task.Status is TransferTaskStatus.Pending or TransferTaskStatus.Running)) return;
+                    if (!volume.Mounted) continue;
+                    var isNfs = volume.Category == StorageCategory.Nfs && volume.NfsConfig is not null;
+                    var isCloud = volume.Category == StorageCategory.Cloud && savedCloud.Contains(volume.Id);
+                    if ((!isNfs && !isCloud) || (isNfs && volume.DriveLetter is not null)) continue;
+
+                    // Publish the placeholder before the registry emits its unregistered event.
+                    _traySuspendedVolumes[volume.Id] = volume with
+                    {
+                        Mounted = false, TraySuspended = true,
+                        ConnectionState = VolumeConnectionState.Disconnected, ConnectionError = null,
+                    };
+                    try
+                    {
+                        var suspended = isNfs
+                            ? await _nfsVolumeManager.SuspendForTrayAsync(volume.Id).ConfigureAwait(false)
+                            : await _cloudVolumeManager.UnmountAsync(volume.Id, preserveAutoMount: true).ConfigureAwait(false);
+                        if (!suspended) _traySuspendedVolumes.TryRemove(volume.Id, out _);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (_storageRegistry.TryGetProvider(volume.Id, out _))
+                            _traySuspendedVolumes.TryRemove(volume.Id, out _);
+                        LogTrayMountFailure(ex);
+                    }
+                }
+                return;
+            }
+
+            foreach (var (id, volume) in _traySuspendedVolumes.ToArray())
+            {
+                if (_disposed || _suspendTrayMounts) return;
+                try
+                {
+                    if (!_storageRegistry.TryGetProvider(id, out _))
+                    {
+                        if (volume.NfsConfig is { } config && volume.Category == StorageCategory.Nfs)
+                        {
+                            await _nfsVolumeManager.MountAsync(new NfsMountRequest
+                            {
+                                VolumeId = id, DisplayName = volume.Name, Config = config,
+                            }).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await _cloudVolumeManager.RestoreTrayMountAsync(id).ConfigureAwait(false);
+                        }
+                    }
+                    _traySuspendedVolumes.TryRemove(id, out _);
+                }
+                catch (Exception ex)
+                {
+                    // Keep the volume identity when the network is unavailable; a later reconnect
+                    // must reopen the original tab, not replace it with a local root.
+                    _traySuspendedVolumes.TryUpdate(id, volume with
+                    {
+                        ConnectionError = "无法恢复远程卷，请重新连接。",
+                    }, volume);
+                    PublishEvent("storage.volumesChanged", new { volumeId = id, action = "updated" });
+                    LogTrayMountFailure(ex);
+                }
+            }
+        }
+        catch (Exception ex) { LogTrayMountFailure(ex); }
+        finally { _trayMountGate.Release(); }
+    }
+
+    private async Task<object?> EndTrayMountAsync(string id, Func<bool, Task<object?>> action, CancellationToken ct)
+    {
+        // An explicit disconnect/delete must win over the background reconnect.
+        await _trayMountGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var suspended = _traySuspendedVolumes.ContainsKey(id);
+            var result = await action(suspended && !_storageRegistry.TryGetProvider(id, out _)).ConfigureAwait(false);
+            if (_traySuspendedVolumes.TryRemove(id, out _) && !_storageRegistry.TryGetProvider(id, out _))
+                PublishEvent("storage.volumesChanged", new { volumeId = id, action = "unregistered" });
+            return result;
+        }
+        finally { _trayMountGate.Release(); }
+    }
+
+    private void LogTrayMountFailure(Exception ex) =>
+        _logger.LogWarning("Could not change tray remote-mount availability. Error={ErrorType}", ex.GetType().Name);
+
     private void OnWindowStateChanged(object? sender, WindowStateSnapshot state)
     {
         PublishEvent("window.stateChanged", state);
@@ -1326,7 +1557,9 @@ public sealed class BridgeDispatcher : IDisposable
 
     private void OnStorageVolumesChanged(object? sender, StorageVolumesChangedEventArgs e)
     {
+        if (e.Action == "registered") _traySuspendedVolumes.TryRemove(e.VolumeId, out _);
         PublishEvent("storage.volumesChanged", new { volumeId = e.VolumeId, action = e.Action });
+        if (_suspendTrayMounts && e.Action == "registered") _ = Task.Run(ReconcileTrayMountsAsync);
     }
 
     private void OnNfsConnectionStateChanged(object? sender, NfsConnectionStateChangedEventDto e)
@@ -1372,6 +1605,7 @@ public sealed class BridgeDispatcher : IDisposable
     {
         if (e.Status is TransferTaskStatus.Completed or TransferTaskStatus.Failed or TransferTaskStatus.Cancelled)
         {
+            if (_suspendTrayMounts) _ = Task.Run(ReconcileTrayMountsAsync);
             var outcome = e.Status switch
             {
                 TransferTaskStatus.Failed => "failure",
@@ -1532,6 +1766,7 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record CancelPreviewParams(Guid RequestId);
     private sealed record ReleasePreviewParams(string StreamId);
     private sealed record TransferTaskIdParams(string TaskId);
+    private sealed record TransferSubmissionParams(Guid SubmissionId);
     private sealed record TransferRetryParams(string TaskId, ConflictResolution? ConflictResolution);
     private sealed record TransferClearParams(bool? IncludeFailedAndCancelled);
     private sealed record CancelSearchParams(string? SearchId);

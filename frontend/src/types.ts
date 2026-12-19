@@ -316,6 +316,7 @@ export interface StorageVolume {
   rootFolderId: string;
   rootPath?: string; // Always '/' from backend providers
   mounted: boolean;
+  traySuspended?: boolean;
   readOnly?: boolean;
   usedBytes: number;
   totalBytes: number;
@@ -634,6 +635,7 @@ export interface TrayActionEvent {
     volumeId?: string;
     path?: string;
     locationType?: 'recents' | 'favorites' | 'trash';
+    category?: StorageCategory;
     closeAction?: CloseWindowAction;
   };
 }

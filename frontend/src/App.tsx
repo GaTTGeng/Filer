@@ -815,7 +815,7 @@ export const App: React.FC = () => {
           }
           // Demo mode can return unmounted volumes alongside live providers.
           const listed = allVolumes.map((v) => {
-            if (v.category !== 'nfs' || v.mounted) return v;
+            if (v.category !== 'nfs' || v.mounted || v.traySuspended) return v;
             const saved = savedNfsList.find((m) => m.volumeId === v.id);
             return saved ? savedNfsToPlaceholderVolume(saved) : v;
           });
@@ -1015,7 +1015,7 @@ export const App: React.FC = () => {
               }
               const volId = tab.location.address.volumeId;
               const stillMountedOrPending =
-                allVolumes.some((v) => v.id === volId && (v.mounted || v.category === 'nfs')) ||
+                allVolumes.some((v) => v.id === volId && (v.mounted || v.traySuspended || v.category === 'nfs')) ||
                 pendingAutoMountIdsRef.current.has(volId) ||
                 reconnectingVolumeIdsRef.current.has(volId);
               if (stillMountedOrPending) {
@@ -1343,14 +1343,26 @@ export const App: React.FC = () => {
         setTrayContextMenu(null);
       }
 
-      if (patch.launchAtStartup !== undefined) {
-        void filerApi.tray?.setAutoStart?.(patch.launchAtStartup).catch(() => {});
+      if (isDesktopHost && patch.launchAtStartup !== undefined) {
+        const requested = patch.launchAtStartup;
+        const restore = (enabled: boolean) => {
+          if (trayPreferencesRef.current.launchAtStartup !== requested) return;
+          const corrected = { ...trayPreferencesRef.current, launchAtStartup: enabled };
+          trayPreferencesRef.current = corrected;
+          setTrayPreferences(corrected);
+          saveCachedTrayPreferences(corrected);
+          showToast('未能设置 Windows 开机自动启动，请重试。');
+        };
+        void filerApi.tray?.setAutoStart?.(requested).then(
+          (result) => { if (result.enabled !== requested) restore(result.enabled); },
+          () => restore(!requested)
+        );
       }
       if (isDesktopHost) {
         void filerApi.tray?.syncConfig?.(next).catch(() => {});
       }
     },
-    [isDesktopHost]
+    [isDesktopHost, showToast]
   );
 
   useEffect(() => {
@@ -1373,10 +1385,18 @@ export const App: React.FC = () => {
       } finally {
         window.clearTimeout(deadline);
       }
-      setWindowHiddenToTray(true);
       if (isDesktopHost) {
-        void filerApi.windowControls.hideToTray?.().catch(() => {});
+        try {
+          if (!(await filerApi.windowControls.hideToTray()).hidden) {
+            showToast('系统托盘不可用，窗口未隐藏。');
+            return;
+          }
+        } catch {
+          showToast('无法隐藏到系统托盘，请重试。');
+          return;
+        }
       }
+      setWindowHiddenToTray(true);
       if (showBalloon) {
         pushTrayBalloon(
           'Filer 已最小化到系统托盘',
@@ -1385,7 +1405,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [isDesktopHost, pushTrayBalloon]
+    [isDesktopHost, pushTrayBalloon, showToast]
   );
 
   const handleRestoreFromTray = useCallback(
@@ -1540,6 +1560,11 @@ export const App: React.FC = () => {
     if (action === 'toggle_window') {
       if (windowHiddenToTrayRef.current) {
         handleRestoreFromTray(false);
+      } else if (isDesktopHost) {
+        void filerApi.windowControls.getState().then((state) => {
+          if (state.isMinimized) handleRestoreFromTray(false);
+          else void executeHideToTray(false);
+        }).catch(() => {});
       } else {
         void executeHideToTray(false);
       }
@@ -1550,7 +1575,7 @@ export const App: React.FC = () => {
       return;
     }
     handleRestoreFromTray(false);
-  }, [executeHideToTray, handleRestoreFromTray]);
+  }, [executeHideToTray, handleRestoreFromTray, isDesktopHost]);
 
   const handleStartWindowDrag = useCallback(() => {
     if (isDesktopHost) {
@@ -2173,6 +2198,10 @@ export const App: React.FC = () => {
     return volumes.some((v) => v.id === volId && v.mounted);
   }, [activeTab.location, volumes]);
 
+  const activeFolderVolumeId = activeTab.location.type === 'folder' ? activeTab.location.address.volumeId : null;
+  const traySuspendedActiveVolume = volumes.some((v) => v.id === activeFolderVolumeId && v.traySuspended);
+  const trayResumeError = volumes.find((v) => v.id === activeFolderVolumeId && v.traySuspended)?.connectionError;
+
   // Load directory contents whenever active tab location changes or its volume finishes mounting.
   useEffect(() => {
     navGenerationRef.current += 1;
@@ -2194,6 +2223,13 @@ export const App: React.FC = () => {
     const address = activeTab.location.address;
     const folderKey = getStorageAddressKey(address);
     activeFolderRef.current = { folderKey, address };
+
+    // Keep the current folder and cached selection while the tray mount is offline.
+    if (traySuspendedActiveVolume) {
+      setDirectoryLoading(false);
+      setDirectoryError(trayResumeError ? { code: 'VOLUME_NOT_MOUNTED', message: trayResumeError } : null);
+      return;
+    }
 
     // Defer initial directory listing while a restored NFS share is still auto-mounting on startup.
     if (!activeFolderVolumeMounted && pendingAutoMountIdsRef.current.has(address.volumeId)) {
@@ -2217,6 +2253,8 @@ export const App: React.FC = () => {
   }, [
     activeTab.location,
     activeFolderVolumeMounted,
+    traySuspendedActiveVolume,
+    trayResumeError,
     showHiddenFiles,
     autoMountInProgress,
     isLocalVolume,
@@ -3150,7 +3188,7 @@ export const App: React.FC = () => {
 
       if (sourceIds.length === 0) return;
 
-      void (async () => {
+      const submit = async () => {
         const resolvedSources: FileNode[] = [];
         for (const id of sourceIds) {
           const cached = allKnownNodesMap.get(id);
@@ -3314,7 +3352,19 @@ export const App: React.FC = () => {
             `已加入传输队列：${mode === 'cut' ? '移动' : '复制'} ${enqueuedCount} 个项目至「${targetFolderName}」`
           );
         }
-      })();
+      };
+      // The host's task list can be idle between items or while the conflict prompt is open.
+      // Keep a submission lease across the whole operation, including source lookup and preflight.
+      void (async () => {
+        const submissionId = await filerApi.transfer.beginSubmission();
+        try {
+          await submit();
+        } finally {
+          if (submissionId) await filerApi.transfer.endSubmission(submissionId);
+        }
+      })().catch((err: unknown) => {
+        showToast(err instanceof Error ? err.message : '无法提交传输任务');
+      });
     },
     [
       volumes,
@@ -4989,8 +5039,9 @@ export const App: React.FC = () => {
   }, [activeTransferCount, executeExitApp, handleRestoreFromTray]);
 
   const openSettingsCategory = useCallback(
-    (category: SettingsCategory = 'general') => {
-      if (windowHiddenToTrayRef.current) {
+    (category: SettingsCategory = 'general', restoreWindow = false) => {
+      // Native tray actions are also available while the window is minimized to the taskbar.
+      if (restoreWindow || windowHiddenToTrayRef.current) {
         handleRestoreFromTray(false);
       }
       setSettingsInitialCategory(category);
@@ -5093,7 +5144,18 @@ export const App: React.FC = () => {
         case 'reconnect_volume':
           handleRestoreFromTray(false);
           if (evt.payload?.volumeId) {
-            void handleReconnectNfs(evt.payload.volumeId);
+            const id = evt.payload.volumeId;
+            if (evt.payload.category === 'cloud' || volumesRef.current.find((v) => v.id === id)?.category === 'cloud') {
+              void filerApi.cloud.reconnect(id).then(
+                async (volume) => {
+                  await syncAllVolumes(false);
+                  navigateTo({ type: 'folder', address: getVolumeRootAddress(volume) });
+                },
+                (error: unknown) => showToast(error instanceof Error ? error.message : '无法重新连接云盘。')
+              );
+            } else {
+              void handleReconnectNfs(id);
+            }
           }
           break;
         case 'open_mount_nfs':
@@ -5126,10 +5188,10 @@ export const App: React.FC = () => {
           void handleCheckForUpdates();
           break;
         case 'open_settings':
-          openSettingsCategory('general');
+          openSettingsCategory('general', true);
           break;
         case 'open_tray_settings':
-          openSettingsCategory('tray');
+          openSettingsCategory('tray', true);
           break;
         case 'open_feedback':
           handleRestoreFromTray(false);
@@ -5160,6 +5222,8 @@ export const App: React.FC = () => {
     handleUpdateTrayPreferences,
     navigateTo,
     openSettingsCategory,
+    showToast,
+    syncAllVolumes,
   ]);
 
   const closeButtonTooltip = !trayPreferences.showTrayIcon

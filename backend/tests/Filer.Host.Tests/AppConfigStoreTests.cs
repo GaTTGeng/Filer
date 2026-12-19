@@ -35,6 +35,32 @@ public sealed class AppConfigStoreTests : IDisposable
     }
 
     [Fact]
+    public void TrayPreferences_OldConfigDefaultsAndTraySettingsSurviveRestart()
+    {
+        File.WriteAllText(_configPath, """{"schemaVersion":1,"ui":{"darkMode":true}}""");
+        var store = new AppConfigStore(_configPath);
+        Assert.True(store.GetSnapshot().Ui.Tray.ShowTrayIcon);
+        Assert.False(store.GetSnapshot().Ui.Tray.LaunchAtStartup);
+        store.UpdateUiPreferences(new UiPreferencesPatchDto
+        {
+            Tray = new()
+            {
+                CloseAction = "ask",
+                TrayClickAction = "new_tab",
+                StartMinimizedToTray = true,
+                KeepMountsAliveInTray = false,
+            },
+        });
+        store.UpdateUiPreferences(new UiPreferencesPatchDto { SidebarCollapsed = true });
+        var snapshot = new AppConfigStore(_configPath).GetSnapshot();
+        Assert.Equal("ask", snapshot.Ui.Tray.CloseAction);
+        Assert.Equal("new_tab", snapshot.Ui.Tray.TrayClickAction);
+        Assert.True(snapshot.Ui.Tray.StartMinimizedToTray);
+        Assert.False(snapshot.Ui.Tray.KeepMountsAliveInTray);
+        Assert.True(snapshot.Ui.SidebarCollapsed);
+    }
+
+    [Fact]
     public void Appearance_PreservesGlassAndDensityAcrossLegacyConfigPatchesAndRestarts()
     {
         File.WriteAllText(_configPath, """{ "schemaVersion": 1, "ui": { "darkMode": true } }""");
