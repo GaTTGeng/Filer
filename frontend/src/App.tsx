@@ -5039,8 +5039,9 @@ export const App: React.FC = () => {
   }, [activeTransferCount, executeExitApp, handleRestoreFromTray]);
 
   const openSettingsCategory = useCallback(
-    (category: SettingsCategory = 'general') => {
-      if (windowHiddenToTrayRef.current) {
+    (category: SettingsCategory = 'general', restoreWindow = false) => {
+      // Native tray actions are also available while the window is minimized to the taskbar.
+      if (restoreWindow || windowHiddenToTrayRef.current) {
         handleRestoreFromTray(false);
       }
       setSettingsInitialCategory(category);
@@ -5187,10 +5188,10 @@ export const App: React.FC = () => {
           void handleCheckForUpdates();
           break;
         case 'open_settings':
-          openSettingsCategory('general');
+          openSettingsCategory('general', true);
           break;
         case 'open_tray_settings':
-          openSettingsCategory('tray');
+          openSettingsCategory('tray', true);
           break;
         case 'open_feedback':
           handleRestoreFromTray(false);

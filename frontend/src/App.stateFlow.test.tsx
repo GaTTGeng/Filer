@@ -4551,6 +4551,25 @@ describe('App core state flows', () => {
       expect(screen.queryByText(/更新后首次关闭/)).toBeNull();
     });
 
+    it.each([
+      ['open_tray_settings', '系统托盘'],
+      ['open_settings', '常规'],
+    ] as const)('restores an ordinarily minimized desktop window for %s', async (action, category) => {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce(postUpdateConfig);
+      render(<App />);
+      await screen.findByText('Projects');
+
+      fireEvent.click(screen.getByRole('button', { name: '最小化' }));
+      expect(filerApi.windowControls.minimize).toHaveBeenCalledOnce();
+      expect(filerApi.windowControls.hideToTray).not.toHaveBeenCalled();
+
+      act(() => { listeners.trayAction.forEach((fn) => fn({ action })); });
+
+      expect(filerApi.windowControls.showFromTray).toHaveBeenCalledOnce();
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByRole('tab', { name: category }).getAttribute('aria-selected')).toBe('true');
+    });
+
     it('opens the tray right-click menu from host event and supports quick actions, settings jump, and quitting', async () => {
       vi.mocked(filerApi.config.get).mockResolvedValueOnce(postUpdateConfig);
       render(<App />);
