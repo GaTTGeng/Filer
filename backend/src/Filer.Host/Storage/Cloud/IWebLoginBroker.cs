@@ -58,6 +58,25 @@ public static class WebDavPresetCatalog
         CaptureTokenKeys = ["token", "access_token"],
     };
 
+    private static readonly WebDavPresetDto GenericWebDav = new()
+        {
+            Id = "webdav",
+            Name = "WebDAV",
+            Badge = "自定义",
+            Description = "连接任意 WebDAV 网盘或 NAS",
+            DefaultDisplayName = "WebDAV 云盘",
+            DefaultEndpoint = string.Empty,
+            EndpointPlaceholder = "https://dav.example.com/dav",
+            RequiresEndpointConfiguration = true,
+            UsesBuiltInGateway = false,
+            DefaultRoot = StoragePath.Root,
+            DefaultLoginUrl = string.Empty,
+            SupportsWebLogin = true,
+            PreferredAuthMode = "web_login",
+            CaptureCookieNames = [],
+            CaptureTokenKeys = ["token", "access_token", "auth_token", "jwt"],
+        };
+
     public static IReadOnlyList<WebDavPresetDto> All { get; } =
     [
         new()
@@ -130,38 +149,39 @@ public static class WebDavPresetCatalog
         {
             Id = "nextcloud",
             Name = "移动云盘",
-            Badge = "私有云",
-            Description = "填写移动云盘 WebDAV 地址后，登录账号并连接",
+            Badge = "账号登录",
+            Description = "登录移动云盘账号后自动挂载",
             DefaultDisplayName = "移动云盘",
             DefaultEndpoint = string.Empty,
-            EndpointPlaceholder = "https://cloud.example.com/remote.php/dav/files/username",
-            RequiresEndpointConfiguration = true,
-            UsesBuiltInGateway = false,
+            EndpointPlaceholder = string.Empty,
+            RequiresEndpointConfiguration = false,
+            UsesBuiltInGateway = true,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = string.Empty,
             SupportsWebLogin = true,
-            PreferredAuthMode = "web_login",
-            CaptureCookieNames = ["oc_sessionPassphrase", "nc_token", "nc_username", "oc_username"],
-            CaptureTokenKeys = ["token", "access_token"],
+            PreferredAuthMode = "builtin_gateway",
+            CaptureCookieNames = [],
+            CaptureTokenKeys = [],
         },
         new()
         {
-            Id = "webdav",
-            Name = "WebDAV",
-            Badge = "自定义",
-            Description = "连接任意 WebDAV 网盘或 NAS",
-            DefaultDisplayName = "WebDAV 云盘",
+            Id = "quark",
+            Name = "夸克网盘",
+            Badge = "账号登录",
+            Description = "登录夸克网盘账号后自动挂载",
+            DefaultDisplayName = "夸克网盘",
             DefaultEndpoint = string.Empty,
-            EndpointPlaceholder = "https://dav.example.com/dav",
-            RequiresEndpointConfiguration = true,
-            UsesBuiltInGateway = false,
+            EndpointPlaceholder = string.Empty,
+            RequiresEndpointConfiguration = false,
+            UsesBuiltInGateway = true,
             DefaultRoot = StoragePath.Root,
             DefaultLoginUrl = string.Empty,
             SupportsWebLogin = true,
-            PreferredAuthMode = "web_login",
+            PreferredAuthMode = "builtin_gateway",
             CaptureCookieNames = [],
-            CaptureTokenKeys = ["token", "access_token", "auth_token", "jwt"],
+            CaptureTokenKeys = [],
         },
+        GenericWebDav,
     ];
 
     public static WebDavPresetDto? FindById(string? id)
@@ -174,6 +194,8 @@ public static class WebDavPresetCatalog
         var key = id.Trim();
         return string.Equals(key, Jianguoyun.Id, StringComparison.OrdinalIgnoreCase)
             ? Jianguoyun
-            : All.FirstOrDefault(p => string.Equals(p.Id, key, StringComparison.OrdinalIgnoreCase));
+            : string.Equals(key, GenericWebDav.Id, StringComparison.OrdinalIgnoreCase)
+                ? GenericWebDav
+                : All.FirstOrDefault(p => string.Equals(p.Id, key, StringComparison.OrdinalIgnoreCase));
     }
 }

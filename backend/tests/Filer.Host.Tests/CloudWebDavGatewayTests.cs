@@ -48,9 +48,15 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         var mobileCloud = Assert.Single(presets, p => p.Id == "nextcloud");
         Assert.Equal("移动云盘", mobileCloud.Name);
         Assert.Equal("移动云盘", mobileCloud.DefaultDisplayName);
-        Assert.False(mobileCloud.UsesBuiltInGateway);
-        Assert.True(mobileCloud.RequiresEndpointConfiguration);
-        Assert.Contains(presets, p => p.Id == "webdav" && !p.UsesBuiltInGateway && p.RequiresEndpointConfiguration);
+        Assert.True(mobileCloud.UsesBuiltInGateway);
+        Assert.False(mobileCloud.RequiresEndpointConfiguration);
+        var quark = Assert.Single(presets, p => p.Id == "quark");
+        Assert.Equal("夸克网盘", quark.Name);
+        Assert.True(quark.UsesBuiltInGateway);
+        Assert.False(quark.RequiresEndpointConfiguration);
+        var genericWebDav = Assert.Single(presets, p => p.Id == "webdav");
+        Assert.False(genericWebDav.UsesBuiltInGateway);
+        Assert.True(genericWebDav.RequiresEndpointConfiguration);
     }
 
     [Fact]
