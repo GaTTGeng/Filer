@@ -48,9 +48,12 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         var mobileCloud = Assert.Single(presets, p => p.Id == "nextcloud");
         Assert.Equal("移动云盘", mobileCloud.Name);
         Assert.Equal("移动云盘", mobileCloud.DefaultDisplayName);
-        Assert.False(mobileCloud.UsesBuiltInGateway);
-        Assert.True(mobileCloud.RequiresEndpointConfiguration);
-        Assert.Contains(presets, p => p.Id == "webdav" && !p.UsesBuiltInGateway && p.RequiresEndpointConfiguration);
+        Assert.True(mobileCloud.UsesBuiltInGateway);
+        Assert.False(mobileCloud.RequiresEndpointConfiguration);
+        var quark = Assert.Single(presets, p => p.Id == "webdav");
+        Assert.Equal("夸克网盘", quark.Name);
+        Assert.True(quark.UsesBuiltInGateway);
+        Assert.False(quark.RequiresEndpointConfiguration);
     }
 
     [Fact]
@@ -85,6 +88,40 @@ public sealed class CloudWebDavGatewayTests : IDisposable
                 LoginUrl = "https://example.invalid/login",
             }));
         Assert.Equal(StorageErrorCode.InvalidOperation, error.ErrorCode);
+    }
+
+    [Fact]
+    public void CookieManagedPresets_BuildOpenListAdditionsWithoutExposingSecrets()
+    {
+        var mobile = CloudVolumeManager.BuildOpenListCookieAddition("nextcloud", new WebLoginCaptureOutput
+        {
+            CookieHeader = "Os_SSo_Sid=mail-cookie",
+            BearerToken = "Basic mobile-authorization",
+        });
+        Assert.Equal("139Yun", CloudVolumeManager.DriverForCookiePreset("nextcloud"));
+        Assert.Equal("personal_new", mobile["type"]);
+        Assert.Equal("/", mobile["root_folder_id"]);
+        Assert.Equal("Os_SSo_Sid=mail-cookie", mobile["mail_cookies"]);
+        Assert.Equal("mobile-authorization", mobile["authorization"]);
+
+        var quark = CloudVolumeManager.BuildOpenListCookieAddition("webdav", new WebLoginCaptureOutput
+        {
+            CookieHeader = "__pus=quark-cookie",
+        });
+        Assert.Equal("Quark", CloudVolumeManager.DriverForCookiePreset("webdav"));
+        Assert.Equal("__pus=quark-cookie", quark["cookie"]);
+        Assert.Equal("0", quark["root_folder_id"]);
+        Assert.False((bool)quark["use_transcoding_address"]);
+    }
+
+    [Theory]
+    [InlineData("nextcloud")]
+    [InlineData("webdav")]
+    public void CookieManagedPresets_RequireCapturedCredentials(string presetId)
+    {
+        var error = Assert.Throws<StorageException>(() =>
+            CloudVolumeManager.BuildOpenListCookieAddition(presetId, new WebLoginCaptureOutput()));
+        Assert.Equal(StorageErrorCode.PermissionDenied, error.ErrorCode);
     }
 
     [Fact]
