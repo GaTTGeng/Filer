@@ -73,10 +73,10 @@ export const createCloudPresets = (): WebDavPreset[] => [
   },
   {
     id: 'nextcloud',
-    name: 'Nextcloud',
+    name: '移动云盘',
     badge: '私有云',
-    description: '填写 Nextcloud WebDAV 地址后，登录账号并连接',
-    defaultDisplayName: 'Nextcloud',
+    description: '填写移动云盘 WebDAV 地址后，登录账号并连接',
+    defaultDisplayName: '移动云盘',
     defaultEndpoint: '',
     endpointPlaceholder: 'https://cloud.example.com/remote.php/dav/files/username',
     requiresEndpointConfiguration: true,
