@@ -11,14 +11,14 @@ namespace Filer.Host.Tests;
 public sealed class ManagedCloudAuthorizationTests
 {
     [Theory]
-    [InlineData("baidu", "baiduyun", "openapi.baidu.com")]
-    [InlineData("aliyun", "alicloud", "openapi.aliyundrive.com")]
-    [InlineData("onedrive", "onedrive", "login.microsoftonline.com")]
-    [InlineData("nextcloud", "139yun", "yun.139.com")]
-    [InlineData("quark", "quarkyun", "pan.quark.cn")]
-    public async Task SignIn_ExchangesProviderCodeForRefreshToken(string preset, string route, string loginHost)
+    [InlineData("baidu", "BaiduNetdisk", "baiduyun", "openapi.baidu.com")]
+    [InlineData("aliyun", "AliyundriveOpen", "alicloud", "openapi.aliyundrive.com")]
+    [InlineData("onedrive", "Onedrive", "onedrive", "login.microsoftonline.com")]
+    [InlineData("nextcloud", "139Yun", "139yun", "yun.139.com")]
+    [InlineData("quark", "QuarkOpen", "quarkyun", "pan.quark.cn")]
+    public async Task SignIn_ExchangesProviderCodeForRefreshToken(string preset, string driver, string route, string loginHost)
     {
-        var relay = new RelayHandler(route, loginHost);
+        var relay = new RelayHandler(route, loginHost);\n        Assert.Equal(driver, ManagedCloudAuthorization.ForPreset(preset).Driver);
         using var client = new HttpClient(relay);
         var broker = new CallbackBroker();
 
