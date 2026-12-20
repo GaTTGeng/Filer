@@ -37,14 +37,14 @@ describe('Google Drive mount picker', () => {
     const webLogin = vi.spyOn(filerApi.cloud, 'startWebLogin');
     const mount = vi.fn();
     render(<MountModal open onMountNfs={vi.fn()} onMountCloud={mount} onClose={vi.fn()} />);
-    fireEvent.click(screen.getByRole('button', { name: /Nextcloud.*私有云/ }));
+    fireEvent.click(screen.getByRole('button', { name: /移动云盘.*私有云/ }));
     await screen.findByText(/当前环境不支持网页登录/);
     const endpoint = screen.getByLabelText('WebDAV 服务地址');
     expect(endpoint.getAttribute('placeholder')).toBe(presets.find(p => p.id === 'nextcloud')!.endpointPlaceholder);
     fireEvent.change(endpoint, { target: { value: 'https://dav.example.invalid/files' } });
     expect(screen.queryByRole('button', { name: /登录并连接/ })).toBeNull();
     fireEvent.change(screen.getByLabelText('账号（可选）'), { target: { value: 'demo' } });
-    fireEvent.click(screen.getByRole('button', { name: '连接并挂载 Nextcloud' }));
+    fireEvent.click(screen.getByRole('button', { name: '连接并挂载 移动云盘' }));
     expect(mount).toHaveBeenCalledWith(expect.objectContaining({ credentials: { username: 'demo' } }));
     expect(webLogin).not.toHaveBeenCalled();
   });
