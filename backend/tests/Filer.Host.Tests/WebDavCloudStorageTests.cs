@@ -485,8 +485,8 @@ public sealed class WebDavCloudStorageTests : IDisposable
         var ex = await Assert.ThrowsAsync<StorageException>(() =>
             manager.StartWebLoginAsync(new CloudWebLoginRequest
             {
-                PresetId = "nextcloud",
-                LoginUrl = "https://cloud.example.com/login",
+                PresetId = "webdav",
+                LoginUrl = "https://dav.example.com/login",
                 TargetEndpoint = "",
             }));
         Assert.Equal(StorageErrorCode.InvalidOperation, ex.ErrorCode);
