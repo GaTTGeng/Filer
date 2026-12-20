@@ -1,123 +1,254 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Web;
+using Filer.Host.Diagnostics;
+using Microsoft.Extensions.Logging;
 
 namespace Filer.Host.Storage.Cloud;
 
-internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRoute, string LoginHost)
+internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRoute, string LoginHost, string DriverText)
 {
+    private const string QuarkProviderRedirect = "https://oauth.fnnas.com/api/v1/redirect/fromQuark";
+    private const string QuarkStatePrefix = "com.trim.cloudstorage--trimNonce__";
     private static readonly Uri Relay = new("https://api.oplist.org/");
 
     internal static ManagedCloudAuthorization ForPreset(string presetId) => presetId switch
     {
-        "baidu" => new("BaiduNetdisk", "baiduyun", "openapi.baidu.com"),
-        "aliyun" => new("AliyundriveOpen", "alicloud", "openapi.aliyundrive.com"),
-        "onedrive" => new("Onedrive", "onedrive", "login.microsoftonline.com"),
-        "nextcloud" => new("139Yun", "139yun", "yun.139.com"),
-        "quark" => new("QuarkOpen", "quarkyun", "pan.quark.cn"),
+        "baidu" => new("BaiduNetdisk", "baiduyun", "openapi.baidu.com", "baiduyun_go"),
+        "aliyun" => new("AliyundriveOpen", "alicloud", "openapi.aliyundrive.com", "alicloud_go"),
+        "onedrive" => new("Onedrive", "onedrive", "login.microsoftonline.com", "onedrive_go"),
+        "nextcloud" => new("139Yun", "139yun", "yun.139.com", "139yun_go"),
+        "quark" => new("QuarkOpen", "quarkyun", "pan.quark.cn", "quarkyun_fn"),
         _ => throw new StorageException(StorageErrorCode.InvalidOperation, "请选择要登录的云盘。"),
     };
 
     internal async Task<string?> SignInAsync(
-        IWebLoginBroker broker, string displayName, CancellationToken cancellationToken)
+        IWebLoginBroker broker, string displayName, CancellationToken cancellationToken, ILogger? logger = null)
     {
         using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
             Timeout = TimeSpan.FromSeconds(45),
         };
-        return await SignInAsync(client, broker, displayName, cancellationToken).ConfigureAwait(false);
+        return await SignInAsync(client, broker, displayName, cancellationToken, logger).ConfigureAwait(false);
     }
 
     internal async Task<string?> SignInAsync(
         HttpClient client, IWebLoginBroker broker, string displayName, CancellationToken cancellationToken)
     {
         var callback = new Uri(Relay, $"{OAuthRoute}/callback");
-        var start = new Uri(Relay, $"{OAuthRoute}/requests?server_use=true&server_set=true&driver_txt={OAuthRoute}_go");
-        using var response = await client.GetAsync(start, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw AuthorizationFailed();
-        }
-
-        using var body = await response.Content.ReadFromJsonAsync<JsonDocument>(cancellationToken).ConfigureAwait(false);
-        if (body is null || !body.RootElement.TryGetProperty("text", out var link) ||
-            link.ValueKind != JsonValueKind.String || !Uri.TryCreate(link.GetString(), UriKind.Absolute, out var login) ||
-            login.Scheme != Uri.UriSchemeHttps || login.Host != LoginHost || !login.IsDefaultPort ||
-            !string.IsNullOrEmpty(login.UserInfo))
-        {
-            throw AuthorizationFailed();
-        }
-
-        var loginQuery = HttpUtility.ParseQueryString(login.Query);
-        if (!string.Equals(loginQuery["redirect_uri"], callback.AbsoluteUri, StringComparison.Ordinal))
-        {
-            throw AuthorizationFailed();
-        }
-
-        // Keep the relay's cookies in this client. The WebView only visits the provider.
-        var state = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        loginQuery["state"] = state;
-        var authorized = await broker.CaptureAsync(new CloudWebLoginRequest
-        {
-            LoginUrl = new UriBuilder(login) { Query = loginQuery.ToString() }.Uri.AbsoluteUri,
-            Title = $"登录 {displayName}",
-            OAuthCallback = callback,
-        }, cancellationToken).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (authorized.Cancelled)
-        {
-            return null;
-        }
-
-        if (!Uri.TryCreate(authorized.FinalUrl, UriKind.Absolute, out var returned) ||
-            !MatchesCallback(callback, returned))
-        {
-            throw AuthorizationFailed();
-        }
-
-        var authorization = HttpUtility.ParseQueryString(returned.Query);
-        if (!string.Equals(authorization["state"], state, StringComparison.Ordinal) ||
-            string.IsNullOrWhiteSpace(authorization["code"]))
-        {
-            throw AuthorizationFailed();
-        }
-
-        var exchange = new UriBuilder(callback)
-        {
-            Query = $"code={Uri.EscapeDataString(authorization["code"]!)}",
-        }.Uri;
-        using var tokenResponse = await client.GetAsync(exchange, cancellationToken).ConfigureAwait(false);
-        var location = tokenResponse.Headers.Location;
-        if (tokenResponse.StatusCode != HttpStatusCode.Found || location is null ||
-            !Uri.TryCreate(callback, location, out var result) ||
-            result.GetLeftPart(UriPartial.Query) != Relay.AbsoluteUri || result.Fragment.Length < 2)
-        {
-            throw AuthorizationFailed();
-        }
-
+        var start = new Uri(Relay, $"{OAuthRoute}/requests?server_use=true&server_set=true&driver_txt={DriverText}");
+        var started = Stopwatch.StartNew();
+        HttpResponseMessage response;
         try
         {
-            using var tokens = JsonDocument.Parse(Convert.FromBase64String(Uri.UnescapeDataString(result.Fragment[1..])));
-            if (tokens.RootElement.TryGetProperty("refresh_token", out var refresh) &&
-                refresh.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(refresh.GetString()))
-            {
-                return refresh.GetString();
-            }
+            response = await client.GetAsync(start, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is FormatException or JsonException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            throw AuthorizationFailed();
+            LogFailure(logger, "start_request", ex, started.ElapsedMilliseconds);
+            throw;
         }
 
-        throw AuthorizationFailed();
+        using (response)
+        {
+            if (!response.IsSuccessStatusCode)
+            {
+                throw AuthorizationFailed(
+                    logger, "start_response", "http", response.StatusCode, started.ElapsedMilliseconds);
+            }
+
+            JsonDocument? body;
+            try
+            {
+                body = await response.Content.ReadFromJsonAsync<JsonDocument>(cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (JsonException ex)
+            {
+                LogFailure(logger, "start_decode", ex, started.ElapsedMilliseconds);
+                throw AuthorizationFailed(logger, "start_decode", "invalid_json", elapsedMs: started.ElapsedMilliseconds);
+            }
+
+            if (body is null || !body.RootElement.TryGetProperty("text", out var link) ||
+                link.ValueKind != JsonValueKind.String ||
+                !Uri.TryCreate(link.GetString(), UriKind.Absolute, out var login) ||
+                login.Scheme != Uri.UriSchemeHttps || login.Host != LoginHost || !login.IsDefaultPort ||
+                !string.IsNullOrEmpty(login.UserInfo))
+            {
+                throw AuthorizationFailed(logger, "login_url_validation", "invalid_login_url", elapsedMs: started.ElapsedMilliseconds);
+            }
+
+            var loginQuery = HttpUtility.ParseQueryString(login.Query);
+            var redirectUri = loginQuery["redirect_uri"];
+            var quark = OAuthRoute.Equals("quarkyun", StringComparison.Ordinal);
+            if (quark)
+            {
+                if (!string.Equals(redirectUri, QuarkProviderRedirect, StringComparison.Ordinal))
+                {
+                    throw AuthorizationFailed(logger, "login_url_validation", "invalid_provider_redirect",
+                        elapsedMs: started.ElapsedMilliseconds);
+                }
+            }
+            else if (!string.Equals(redirectUri, callback.AbsoluteUri, StringComparison.Ordinal))
+            {
+                throw AuthorizationFailed(logger, "login_url_validation", "invalid_callback_redirect",
+                    elapsedMs: started.ElapsedMilliseconds);
+            }
+
+            // Quark's relay supplies its own state containing the nonce used by the exchange.
+            // Do not overwrite it with a client-generated OAuth state.
+            var state = quark ? null : Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            if (state is not null)
+            {
+                loginQuery["state"] = state;
+            }
+
+            WebLoginCaptureOutput authorized;
+            try
+            {
+                authorized = await broker.CaptureAsync(new CloudWebLoginRequest
+                {
+                    LoginUrl = new UriBuilder(login) { Query = loginQuery.ToString() }.Uri.AbsoluteUri,
+                    Title = $"登录 {displayName}",
+                    OAuthCallback = callback,
+                }, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                LogFailure(logger, "callback_capture", ex, started.ElapsedMilliseconds);
+                throw;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (authorized.Cancelled)
+            {
+                Log(logger, "callback_capture", "canceled", elapsedMs: started.ElapsedMilliseconds);
+                return null;
+            }
+
+            if (!Uri.TryCreate(authorized.FinalUrl, UriKind.Absolute, out var returned) ||
+                !MatchesCallback(callback, returned))
+            {
+                throw AuthorizationFailed(logger, "callback_validation", "invalid_callback",
+                    elapsedMs: started.ElapsedMilliseconds);
+            }
+
+            var authorization = HttpUtility.ParseQueryString(returned.Query);
+            Uri exchange;
+            if (quark)
+            {
+                var nonce = authorization["nonce"];
+                if (string.IsNullOrWhiteSpace(nonce))
+                {
+                    throw AuthorizationFailed(logger, "callback_validation", "missing_nonce",
+                        elapsedMs: started.ElapsedMilliseconds);
+                }
+
+                exchange = new UriBuilder(callback)
+                {
+                    Query = $"nonce={Uri.EscapeDataString(nonce)}",
+                }.Uri;
+            }
+            else
+            {
+                if (!string.Equals(authorization["state"], state, StringComparison.Ordinal) ||
+                    string.IsNullOrWhiteSpace(authorization["code"]))
+                {
+                    throw AuthorizationFailed(logger, "callback_validation", "invalid_code_callback",
+                        elapsedMs: started.ElapsedMilliseconds);
+                }
+
+                exchange = new UriBuilder(callback)
+                {
+                    Query = $"code={Uri.EscapeDataString(authorization["code"]!)}",
+                }.Uri;
+            }
+
+            HttpResponseMessage tokenResponse;
+            try
+            {
+                tokenResponse = await client.GetAsync(exchange, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                LogFailure(logger, "token_exchange", ex, started.ElapsedMilliseconds);
+                throw;
+            }
+
+            using (tokenResponse)
+            {
+                var location = tokenResponse.Headers.Location;
+                if (tokenResponse.StatusCode != HttpStatusCode.Found || location is null ||
+                    !Uri.TryCreate(callback, location, out var result) ||
+                    result.GetLeftPart(UriPartial.Query) != Relay.AbsoluteUri ||
+                    result.Fragment.Length < 2)
+                {
+                    throw AuthorizationFailed(logger, "token_exchange", "invalid_relay_response",
+                        tokenResponse.StatusCode, started.ElapsedMilliseconds);
+                }
+
+                try
+                {
+                    using var tokens = JsonDocument.Parse(
+                        Convert.FromBase64String(Uri.UnescapeDataString(result.Fragment[1..])));
+                    if (tokens.RootElement.TryGetProperty("refresh_token", out var refresh) &&
+                        refresh.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(refresh.GetString()))
+                    {
+                        Log(logger, "token_decode", "success", elapsedMs: started.ElapsedMilliseconds);
+                        return refresh.GetString();
+                    }
+                }
+                catch (Exception ex) when (ex is FormatException or JsonException)
+                {
+                    LogFailure(logger, "token_decode", ex, started.ElapsedMilliseconds);
+                    throw AuthorizationFailed(logger, "token_decode", "invalid_token_payload",
+                        elapsedMs: started.ElapsedMilliseconds);
+                }
+
+                throw AuthorizationFailed(logger, "token_decode", "missing_refresh_token",
+                    elapsedMs: started.ElapsedMilliseconds);
+            }
+        }
+    }
+
+    private void LogFailure(ILogger? logger, string stage, Exception error, long elapsedMs)
+    {
+        Log(logger, stage, "failure", OperationLog.Failure(error), elapsedMs: elapsedMs);
+    }
+
+    private void Log(
+        ILogger? logger, string stage, string outcome, string? errorType = null,
+        HttpStatusCode? status = null, long? elapsedMs = null)
+    {
+        if (logger is null)
+        {
+            return;
+        }
+
+        OperationLog.Write(
+            logger,
+            "cloud_authorization",
+            OAuthRoute,
+            stage,
+            outcome,
+            provider: OAuthRoute,
+            errorType: errorType,
+            httpStatus: status is { } value ? (int)value : null,
+            elapsedMs: elapsedMs,
+            route: OAuthRoute);
+    }
+
+    private StorageException AuthorizationFailed(
+        ILogger? logger, string stage, string reason, HttpStatusCode? status = null, long? elapsedMs = null)
+    {
+        Log(logger, stage, "failure", reason, status, elapsedMs);
+        return new StorageException(StorageErrorCode.PermissionDenied, "云盘授权未完成，请重新登录。");
     }
 
     private static bool MatchesCallback(Uri expected, Uri actual) =>
         string.Equals(expected.AbsoluteUri, actual.GetLeftPart(UriPartial.Path), StringComparison.Ordinal) &&
         string.IsNullOrEmpty(actual.UserInfo);
-
-    private static StorageException AuthorizationFailed() =>
-        new(StorageErrorCode.PermissionDenied, "云盘授权未完成，请重新登录。");
 }

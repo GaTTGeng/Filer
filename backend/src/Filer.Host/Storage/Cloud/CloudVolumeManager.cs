@@ -139,7 +139,8 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             {
                 var authorization = ManagedCloudAuthorization.ForPreset(preset.Id);
                 driver = authorization.Driver;
-                var refreshToken = await authorization.SignInAsync(_webLoginBroker, preset.Name, cancellationToken)
+                var refreshToken = await authorization.SignInAsync(
+                        _webLoginBroker, preset.Name, cancellationToken, _logger)
                     .ConfigureAwait(false);
                 addition = refreshToken is null ? null : CloudWebDavGatewayService.RelayAddition(authorization, refreshToken);
             }
