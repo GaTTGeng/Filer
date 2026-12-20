@@ -95,7 +95,11 @@ public sealed class ManagedCloudAuthorizationTests
             var finalUrl = quark
                 ? $"{request.OAuthCallback}{(missingNonce ? string.Empty : $"?nonce={(wrongNonce ? "wrong-nonce" : "relay-nonce")}")}"
                 : $"{request.OAuthCallback}?code=some%2Bcode&state={(wrongState ? "wrong" : state)}";
-            if (!quark)
+            if (quark)
+            {
+                Assert.Equal("com.trim.cloudstorage--trimNonce__relay-nonce", state);
+            }
+            else
             {
                 Assert.False(string.IsNullOrWhiteSpace(state));
             }

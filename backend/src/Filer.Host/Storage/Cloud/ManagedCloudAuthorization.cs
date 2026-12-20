@@ -84,6 +84,7 @@ internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRout
             var loginQuery = HttpUtility.ParseQueryString(login.Query);
             var redirectUri = loginQuery["redirect_uri"];
             var quark = OAuthRoute.Equals("quarkyun", StringComparison.Ordinal);
+            string? expectedQuarkNonce = null;
             if (quark)
             {
                 if (!string.Equals(redirectUri, QuarkProviderRedirect, StringComparison.Ordinal))
@@ -91,6 +92,17 @@ internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRout
                     throw AuthorizationFailed(logger, "login_url_validation", "invalid_provider_redirect",
                         elapsedMs: started.ElapsedMilliseconds);
                 }
+
+                var providerState = loginQuery["state"];
+                if (string.IsNullOrWhiteSpace(providerState) ||
+                    !providerState.StartsWith(QuarkStatePrefix, StringComparison.Ordinal) ||
+                    providerState.Length == QuarkStatePrefix.Length)
+                {
+                    throw AuthorizationFailed(logger, "login_url_validation", "invalid_provider_state",
+                        elapsedMs: started.ElapsedMilliseconds);
+                }
+
+                expectedQuarkNonce = providerState[QuarkStatePrefix.Length..];
             }
             else if (!string.Equals(redirectUri, callback.AbsoluteUri, StringComparison.Ordinal))
             {
@@ -144,6 +156,12 @@ internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRout
                 if (string.IsNullOrWhiteSpace(nonce))
                 {
                     throw AuthorizationFailed(logger, "callback_validation", "missing_nonce",
+                        elapsedMs: started.ElapsedMilliseconds);
+                }
+
+                if (!string.Equals(nonce, expectedQuarkNonce, StringComparison.Ordinal))
+                {
+                    throw AuthorizationFailed(logger, "callback_validation", "nonce_mismatch",
                         elapsedMs: started.ElapsedMilliseconds);
                 }
 
