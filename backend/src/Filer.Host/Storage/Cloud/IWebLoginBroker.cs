@@ -129,10 +129,10 @@ public static class WebDavPresetCatalog
         new()
         {
             Id = "nextcloud",
-            Name = "Nextcloud",
+            Name = "移动云盘",
             Badge = "私有云",
-            Description = "填写 Nextcloud WebDAV 地址后，登录账号并连接",
-            DefaultDisplayName = "Nextcloud",
+            Description = "填写移动云盘 WebDAV 地址后，登录账号并连接",
+            DefaultDisplayName = "移动云盘",
             DefaultEndpoint = string.Empty,
             EndpointPlaceholder = "https://cloud.example.com/remote.php/dav/files/username",
             RequiresEndpointConfiguration = true,
