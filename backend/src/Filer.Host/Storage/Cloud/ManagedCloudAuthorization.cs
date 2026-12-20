@@ -36,7 +36,7 @@ internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRout
     }
 
     internal async Task<string?> SignInAsync(
-        HttpClient client, IWebLoginBroker broker, string displayName, CancellationToken cancellationToken)
+        HttpClient client, IWebLoginBroker broker, string displayName, CancellationToken cancellationToken, ILogger? logger = null)
     {
         var callback = new Uri(Relay, $"{OAuthRoute}/callback");
         var start = new Uri(Relay, $"{OAuthRoute}/requests?server_use=true&server_set=true&driver_txt={DriverText}");

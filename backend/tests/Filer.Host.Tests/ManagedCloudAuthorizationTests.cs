@@ -45,6 +45,21 @@ public sealed class ManagedCloudAuthorizationTests
         Assert.Equal(0, relay.ExchangeCount);
     }
 
+    [Fact]
+    public async Task Quark_MismatchedNonceDoesNotExchangeToken()
+    {
+        var relay = new RelayHandler("quarkyun", "pan.quark.cn");
+        using var client = new HttpClient(relay);
+        var broker = new CallbackBroker(quark: true, wrongNonce: true);
+        var authorization = ManagedCloudAuthorization.ForPreset("quark");
+
+        var exception = await Assert.ThrowsAsync<StorageException>(
+            () => authorization.SignInAsync(client, broker, "Quark", CancellationToken.None));
+
+        Assert.Equal(StorageErrorCode.PermissionDenied, exception.ErrorCode);
+        Assert.Equal(0, relay.ExchangeCount);
+    }
+
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -68,7 +83,7 @@ public sealed class ManagedCloudAuthorizationTests
         Assert.Equal(0, relay.ExchangeCount);
     }
 
-    private sealed class CallbackBroker(bool cancelled = false, bool wrongState = false, bool quark = false, bool missingNonce = false) : IWebLoginBroker
+    private sealed class CallbackBroker(bool cancelled = false, bool wrongState = false, bool quark = false, bool missingNonce = false, bool wrongNonce = false) : IWebLoginBroker
     {
         public bool IsSupported => true;
 
@@ -78,7 +93,7 @@ public sealed class ManagedCloudAuthorizationTests
             var state = HttpUtility.ParseQueryString(login.Query)["state"];
             Assert.NotNull(request.OAuthCallback);
             var finalUrl = quark
-                ? $"{request.OAuthCallback}{(missingNonce ? string.Empty : "?nonce=relay-nonce")}"
+                ? $"{request.OAuthCallback}{(missingNonce ? string.Empty : $"?nonce={(wrongNonce ? "wrong-nonce" : "relay-nonce")}")}"
                 : $"{request.OAuthCallback}?code=some%2Bcode&state={(wrongState ? "wrong" : state)}";
             if (!quark)
             {
