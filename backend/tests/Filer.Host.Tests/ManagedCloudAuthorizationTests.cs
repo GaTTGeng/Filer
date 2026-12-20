@@ -11,23 +11,53 @@ namespace Filer.Host.Tests;
 public sealed class ManagedCloudAuthorizationTests
 {
     [Theory]
-    [InlineData("baidu", "BaiduNetdisk", "baiduyun", "openapi.baidu.com")]
-    [InlineData("aliyun", "AliyundriveOpen", "alicloud", "openapi.aliyundrive.com")]
-    [InlineData("onedrive", "Onedrive", "onedrive", "login.microsoftonline.com")]
-    [InlineData("nextcloud", "139Yun", "139yun", "yun.139.com")]
-    [InlineData("quark", "QuarkOpen", "quarkyun", "pan.quark.cn")]
-    public async Task SignIn_ExchangesProviderCodeForRefreshToken(string preset, string driver, string route, string loginHost)
+    [InlineData("baidu", "BaiduNetdisk", "baiduyun", "openapi.baidu.com", "baiduyun_go")]
+    [InlineData("aliyun", "AliyundriveOpen", "alicloud", "openapi.aliyundrive.com", "alicloud_go")]
+    [InlineData("onedrive", "Onedrive", "onedrive", "login.microsoftonline.com", "onedrive_go")]
+    [InlineData("nextcloud", "139Yun", "139yun", "yun.139.com", "139yun_go")]
+    [InlineData("quark", "QuarkOpen", "quarkyun", "pan.quark.cn", "quarkyun_fn")]
+    public async Task SignIn_ExchangesProviderCodeForRefreshToken(string preset, string driver, string route, string loginHost, string driverText)
     {
         var relay = new RelayHandler(route, loginHost);
         Assert.Equal(driver, ManagedCloudAuthorization.ForPreset(preset).Driver);
         using var client = new HttpClient(relay);
-        var broker = new CallbackBroker();
+        var broker = new CallbackBroker(quark: preset == "quark");
 
         var result = await ManagedCloudAuthorization.ForPreset(preset)
             .SignInAsync(client, broker, "Cloud drive", CancellationToken.None);
 
         Assert.Equal("test-refresh-token", result);
         Assert.Equal(1, relay.ExchangeCount);
+    }
+
+    [Fact]
+    public async Task Quark_MissingNonceDoesNotExchangeToken()
+    {
+        var relay = new RelayHandler("quarkyun", "pan.quark.cn");
+        using var client = new HttpClient(relay);
+        var broker = new CallbackBroker(quark: true, missingNonce: true);
+        var authorization = ManagedCloudAuthorization.ForPreset("quark");
+
+        var exception = await Assert.ThrowsAsync<StorageException>(
+            () => authorization.SignInAsync(client, broker, "Quark", CancellationToken.None));
+
+        Assert.Equal(StorageErrorCode.PermissionDenied, exception.ErrorCode);
+        Assert.Equal(0, relay.ExchangeCount);
+    }
+
+    [Fact]
+    public async Task Quark_MismatchedNonceDoesNotExchangeToken()
+    {
+        var relay = new RelayHandler("quarkyun", "pan.quark.cn");
+        using var client = new HttpClient(relay);
+        var broker = new CallbackBroker(quark: true, wrongNonce: true);
+        var authorization = ManagedCloudAuthorization.ForPreset("quark");
+
+        var exception = await Assert.ThrowsAsync<StorageException>(
+            () => authorization.SignInAsync(client, broker, "Quark", CancellationToken.None));
+
+        Assert.Equal(StorageErrorCode.PermissionDenied, exception.ErrorCode);
+        Assert.Equal(0, relay.ExchangeCount);
     }
 
     [Theory]
@@ -53,7 +83,7 @@ public sealed class ManagedCloudAuthorizationTests
         Assert.Equal(0, relay.ExchangeCount);
     }
 
-    private sealed class CallbackBroker(bool cancelled = false, bool wrongState = false) : IWebLoginBroker
+    private sealed class CallbackBroker(bool cancelled = false, bool wrongState = false, bool quark = false, bool missingNonce = false, bool wrongNonce = false) : IWebLoginBroker
     {
         public bool IsSupported => true;
 
@@ -61,12 +91,22 @@ public sealed class ManagedCloudAuthorizationTests
         {
             var login = new Uri(request.LoginUrl);
             var state = HttpUtility.ParseQueryString(login.Query)["state"];
-            Assert.False(string.IsNullOrWhiteSpace(state));
             Assert.NotNull(request.OAuthCallback);
+            var finalUrl = quark
+                ? $"{request.OAuthCallback}{(missingNonce ? string.Empty : $"?nonce={(wrongNonce ? "wrong-nonce" : "relay-nonce")}")}"
+                : $"{request.OAuthCallback}?code=some%2Bcode&state={(wrongState ? "wrong" : state)}";
+            if (quark)
+            {
+                Assert.Equal("com.trim.cloudstorage--trimNonce__relay-nonce", state);
+            }
+            else
+            {
+                Assert.False(string.IsNullOrWhiteSpace(state));
+            }
             return Task.FromResult(new WebLoginCaptureOutput
             {
                 Cancelled = cancelled,
-                FinalUrl = $"{request.OAuthCallback}?code=some%2Bcode&state={(wrongState ? "wrong" : state)}",
+                FinalUrl = finalUrl,
             });
         }
     }
@@ -83,15 +123,31 @@ public sealed class ManagedCloudAuthorizationTests
             if (uri.AbsolutePath == $"/{route}/requests")
             {
                 Assert.Equal("true", query["server_use"]);
-                Assert.Equal(route + "_go", query["driver_txt"]);
+                Assert.Equal(route == "quarkyun" ? "quarkyun_fn" : route + "_go", query["driver_txt"]);
+                var redirect = route == "quarkyun"
+                    ? "https://oauth.fnnas.com/api/v1/redirect/fromQuark"
+                    : $"https://api.oplist.org/{route}/callback";
+                var state = route == "quarkyun"
+                    ? "&state=" + Uri.EscapeDataString("com.trim.cloudstorage--trimNonce__relay-nonce")
+                    : string.Empty;
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = JsonContent.Create(new { text = $"https://{loginHost}/authorize?redirect_uri=https%3A%2F%2Fapi.oplist.org%2F{route}%2Fcallback" }),
+                    Content = JsonContent.Create(new
+                    {
+                        text = $"https://{loginHost}/authorize?redirect_uri={Uri.EscapeDataString(redirect)}{state}"
+                    }),
                 });
             }
 
             Assert.Equal($"/{route}/callback", uri.AbsolutePath);
-            Assert.Equal("some+code", query["code"]);
+            if (route == "quarkyun")
+            {
+                Assert.Equal("relay-nonce", query["nonce"]);
+            }
+            else
+            {
+                Assert.Equal("some+code", query["code"]);
+            }
             ExchangeCount++;
             var token = Convert.ToBase64String(Encoding.UTF8.GetBytes("""{"refresh_token":"test-refresh-token"}"""));
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Found)
