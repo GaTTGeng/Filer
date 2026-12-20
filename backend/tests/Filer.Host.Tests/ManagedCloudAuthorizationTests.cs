@@ -18,7 +18,8 @@ public sealed class ManagedCloudAuthorizationTests
     [InlineData("quark", "QuarkOpen", "quarkyun", "pan.quark.cn")]
     public async Task SignIn_ExchangesProviderCodeForRefreshToken(string preset, string driver, string route, string loginHost)
     {
-        var relay = new RelayHandler(route, loginHost);\n        Assert.Equal(driver, ManagedCloudAuthorization.ForPreset(preset).Driver);
+        var relay = new RelayHandler(route, loginHost);
+        Assert.Equal(driver, ManagedCloudAuthorization.ForPreset(preset).Driver);
         using var client = new HttpClient(relay);
         var broker = new CallbackBroker();
 
