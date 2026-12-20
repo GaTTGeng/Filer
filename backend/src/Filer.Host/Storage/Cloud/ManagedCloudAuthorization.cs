@@ -60,11 +60,23 @@ internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRout
                     logger, "start_response", "http", response.StatusCode, started.ElapsedMilliseconds);
             }
 
-            JsonDocument? body;
+            Uri? login = null;
             try
             {
-                body = await response.Content.ReadFromJsonAsync<JsonDocument>(cancellationToken)
+                using var body = await response.Content.ReadFromJsonAsync<JsonDocument>(cancellationToken)
                     .ConfigureAwait(false);
+
+                if (body is null || !body.RootElement.TryGetProperty("text", out var link) ||
+                    link.ValueKind != JsonValueKind.String ||
+                    !Uri.TryCreate(link.GetString(), UriKind.Absolute, out var parsedLogin) ||
+                    parsedLogin.Scheme != Uri.UriSchemeHttps || parsedLogin.Host != LoginHost ||
+                    !parsedLogin.IsDefaultPort || !string.IsNullOrEmpty(parsedLogin.UserInfo))
+                {
+                    throw AuthorizationFailed(logger, "login_url_validation", "invalid_login_url",
+                        elapsedMs: started.ElapsedMilliseconds);
+                }
+
+                login = parsedLogin;
             }
             catch (JsonException ex)
             {
@@ -72,13 +84,10 @@ internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRout
                 throw AuthorizationFailed(logger, "start_decode", "invalid_json", elapsedMs: started.ElapsedMilliseconds);
             }
 
-            if (body is null || !body.RootElement.TryGetProperty("text", out var link) ||
-                link.ValueKind != JsonValueKind.String ||
-                !Uri.TryCreate(link.GetString(), UriKind.Absolute, out var login) ||
-                login.Scheme != Uri.UriSchemeHttps || login.Host != LoginHost || !login.IsDefaultPort ||
-                !string.IsNullOrEmpty(login.UserInfo))
+            if (login is null)
             {
-                throw AuthorizationFailed(logger, "login_url_validation", "invalid_login_url", elapsedMs: started.ElapsedMilliseconds);
+                throw AuthorizationFailed(logger, "login_url_validation", "invalid_login_url",
+                    elapsedMs: started.ElapsedMilliseconds);
             }
 
             var loginQuery = HttpUtility.ParseQueryString(login.Query);
