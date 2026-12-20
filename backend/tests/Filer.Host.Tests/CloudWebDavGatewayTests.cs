@@ -54,7 +54,9 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         Assert.Equal("夸克网盘", quark.Name);
         Assert.True(quark.UsesBuiltInGateway);
         Assert.False(quark.RequiresEndpointConfiguration);
-        Assert.DoesNotContain(presets, p => p.Id == "webdav");
+        var genericWebDav = Assert.Single(presets, p => p.Id == "webdav");
+        Assert.False(genericWebDav.UsesBuiltInGateway);
+        Assert.True(genericWebDav.RequiresEndpointConfiguration);
     }
 
     [Fact]

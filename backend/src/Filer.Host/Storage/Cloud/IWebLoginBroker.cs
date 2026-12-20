@@ -181,7 +181,7 @@ public static class WebDavPresetCatalog
             CaptureCookieNames = [],
             CaptureTokenKeys = [],
         },
-
+        GenericWebDav,
     ];
 
     public static WebDavPresetDto? FindById(string? id)

@@ -13,7 +13,7 @@ describe('Google Drive mount picker', () => {
     const api = new FilerApiService('demo');
     const { presets } = await api.cloud.getPresets();
     expect(presets.map(({ id }) => id)).toEqual([
-      'googledrive', 'baidu', 'aliyun', 'onedrive', 'nextcloud', 'quark',
+      'googledrive', 'baidu', 'aliyun', 'onedrive', 'nextcloud', 'quark', 'webdav',
     ]);
     await expect(api.cloud.signInAndMount(presets[0].id)).rejects.toThrow(/正式版授权/);
 
@@ -45,6 +45,25 @@ describe('Google Drive mount picker', () => {
     expect(await screen.findByText('已取消登录')).toBeTruthy();
     expect(signIn).toHaveBeenCalledWith('quark');
     expect(webLogin).not.toHaveBeenCalled();
+  });
+
+  it('keeps generic WebDAV available for custom endpoints', async () => {
+    const { presets } = await new FilerApiService('demo').cloud.getPresets();
+    vi.spyOn(filerApi.cloud, 'getPresets').mockResolvedValue({ webLoginSupported: true, presets });
+    const webLogin = vi.spyOn(filerApi.cloud, 'startWebLogin')
+      .mockResolvedValueOnce({ captured: true, cancelled: false, credentialKey: 'test-key',
+        hasBearerToken: false, hasCookie: true, cookieCount: 1, message: '' });
+    const mount = vi.fn().mockRejectedValueOnce(new Error('首次挂载失败'));
+    render(<MountModal open onMountNfs={vi.fn()} onMountCloud={mount} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /WebDAV.*自定义/ }));
+    const endpoint = screen.getByLabelText('WebDAV 服务地址');
+    fireEvent.change(endpoint, { target: { value: 'https://first.example.invalid/dav' } });
+    fireEvent.click(screen.getByRole('button', { name: '登录并连接 WebDAV' }));
+    expect(endpoint.hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: /移动云盘.*账号登录/ }).hasAttribute('disabled')).toBe(true);
+    await screen.findByText('首次挂载失败');
+    expect(screen.getByText('已登录')).toBeTruthy();
+    expect(webLogin).toHaveBeenCalledWith(expect.objectContaining({ targetEndpoint: 'https://first.example.invalid/dav' }));
   });
 
   it('routes a configured desktop sign-in by ID, without generic web login or account fields', async () => {
