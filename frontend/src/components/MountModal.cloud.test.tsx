@@ -64,7 +64,7 @@ describe('Google Drive mount picker', () => {
     fireEvent.change(endpoint, { target: { value: 'https://first.example.invalid/dav' } });
     fireEvent.click(screen.getByRole('button', { name: '登录并连接 WebDAV' }));
     expect(endpoint.hasAttribute('disabled')).toBe(true);
-    expect(screen.getByRole('button', { name: /Nextcloud.*私有云/ }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: /移动云盘.*私有云/ }).hasAttribute('disabled')).toBe(true);
     await screen.findByText('首次挂载失败');
     expect(screen.getByText('已登录')).toBeTruthy();
     fireEvent.change(endpoint, { target: { value: 'https://second.example.invalid/dav' } });
