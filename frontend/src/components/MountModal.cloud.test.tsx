@@ -13,7 +13,7 @@ describe('Google Drive mount picker', () => {
     const api = new FilerApiService('demo');
     const { presets } = await api.cloud.getPresets();
     expect(presets.map(({ id }) => id)).toEqual([
-      'googledrive', 'baidu', 'aliyun', 'onedrive', 'nextcloud', 'webdav',
+      'googledrive', 'baidu', 'aliyun', 'onedrive', 'nextcloud', 'quark',
     ]);
     await expect(api.cloud.signInAndMount(presets[0].id)).rejects.toThrow(/正式版授权/);
 
@@ -37,7 +37,7 @@ describe('Google Drive mount picker', () => {
     const webLogin = vi.spyOn(filerApi.cloud, 'startWebLogin');
     const mount = vi.fn();
     render(<MountModal open onMountNfs={vi.fn()} onMountCloud={mount} onClose={vi.fn()} />);
-    fireEvent.click(screen.getByRole('button', { name: /移动云盘.*私有云/ }));
+    fireEvent.click(screen.getByRole('button', { name: /夸克网盘.*账号登录/ }));
     await screen.findByText(/当前环境不支持网页登录/);
     const endpoint = screen.getByLabelText('WebDAV 服务地址');
     expect(endpoint.getAttribute('placeholder')).toBe(presets.find(p => p.id === 'nextcloud')!.endpointPlaceholder);

@@ -15,6 +15,8 @@ internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRout
         "baidu" => new("BaiduNetdisk", "baiduyun", "openapi.baidu.com"),
         "aliyun" => new("AliyundriveOpen", "alicloud", "openapi.aliyundrive.com"),
         "onedrive" => new("Onedrive", "onedrive", "login.microsoftonline.com"),
+        "nextcloud" => new("139Yun", "139yun", "yun.139.com"),
+        "quark" => new("Quark", "quark", "pan.quark.cn"),
         _ => throw new StorageException(StorageErrorCode.InvalidOperation, "请选择要登录的云盘。"),
     };
 

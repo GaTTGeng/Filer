@@ -14,6 +14,8 @@ public sealed class ManagedCloudAuthorizationTests
     [InlineData("baidu", "baiduyun", "openapi.baidu.com")]
     [InlineData("aliyun", "alicloud", "openapi.aliyundrive.com")]
     [InlineData("onedrive", "onedrive", "login.microsoftonline.com")]
+    [InlineData("nextcloud", "139yun", "yun.139.com")]
+    [InlineData("quark", "quark", "pan.quark.cn")]
     public async Task SignIn_ExchangesProviderCodeForRefreshToken(string preset, string route, string loginHost)
     {
         var relay = new RelayHandler(route, loginHost);
