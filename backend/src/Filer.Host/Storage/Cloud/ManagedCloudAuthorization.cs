@@ -127,6 +127,7 @@ internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRout
                 loginQuery["state"] = state;
             }
 
+            var captureCallback = quark ? new Uri(QuarkProviderRedirect) : callback;
             WebLoginCaptureOutput authorized;
             try
             {
@@ -134,7 +135,7 @@ internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRout
                 {
                     LoginUrl = new UriBuilder(login) { Query = loginQuery.ToString() }.Uri.AbsoluteUri,
                     Title = $"登录 {displayName}",
-                    OAuthCallback = callback,
+                    OAuthCallback = captureCallback,
                 }, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -151,7 +152,7 @@ internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRout
             }
 
             if (!Uri.TryCreate(authorized.FinalUrl, UriKind.Absolute, out var returned) ||
-                !MatchesCallback(callback, returned))
+                !MatchesCallback(captureCallback, returned))
             {
                 throw AuthorizationFailed(logger, "callback_validation", "invalid_callback",
                     elapsedMs: started.ElapsedMilliseconds);
@@ -161,16 +162,25 @@ internal sealed record ManagedCloudAuthorization(string Driver, string OAuthRout
             Uri exchange;
             if (quark)
             {
-                var nonce = authorization["nonce"];
-                if (string.IsNullOrWhiteSpace(nonce))
+                var providerState = authorization["state"];
+                if (string.IsNullOrWhiteSpace(providerState) ||
+                    !providerState.StartsWith(QuarkStatePrefix, StringComparison.Ordinal))
                 {
-                    throw AuthorizationFailed(logger, "callback_validation", "missing_nonce",
+                    throw AuthorizationFailed(logger, "callback_validation", "invalid_provider_state",
                         elapsedMs: started.ElapsedMilliseconds);
                 }
 
-                if (!string.Equals(nonce, expectedQuarkNonce, StringComparison.Ordinal))
+                var nonce = providerState[QuarkStatePrefix.Length..];
+                if (string.IsNullOrWhiteSpace(nonce) ||
+                    !string.Equals(nonce, expectedQuarkNonce, StringComparison.Ordinal))
                 {
                     throw AuthorizationFailed(logger, "callback_validation", "nonce_mismatch",
+                        elapsedMs: started.ElapsedMilliseconds);
+                }
+
+                if (string.IsNullOrWhiteSpace(authorization["code"]))
+                {
+                    throw AuthorizationFailed(logger, "callback_validation", "missing_provider_code",
                         elapsedMs: started.ElapsedMilliseconds);
                 }
 

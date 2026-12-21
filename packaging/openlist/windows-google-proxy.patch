@@ -1824,3 +1824,23 @@ index 74523b0..6e720ba 100644
  	if c.Request.Method == "MOVE" && !user.CanWebdavManage() {
  		c.Status(http.StatusForbidden)
  		c.Abort()
+diff --git a/drivers/quark_open/util.go b/drivers/quark_open/util.go
+index 788ca0e..02d478b 100644
+--- a/drivers/quark_open/util.go
++++ b/drivers/quark_open/util.go
+@@ -456,6 +456,15 @@ func (d *QuarkOpen) _refreshToken() (string, string, error) {
+ 			}
+ 			return "", "", fmt.Errorf("empty token returned from official API, a wrong refresh token may have been used")
+ 		}
++		// The hosted renew endpoint also supplies the client credentials required
++		// to sign Quark Open API requests. Keep them with the refreshed tokens;
++		// otherwise the first list request is sent with empty auth headers.
++		if resp.AppID != "" {
++			d.AppID = resp.AppID
++		}
++		if resp.SignKey != "" {
++			d.SignKey = resp.SignKey
++		}
+ 		return resp.RefreshToken, resp.AccessToken, nil
+ 	}
+ 
