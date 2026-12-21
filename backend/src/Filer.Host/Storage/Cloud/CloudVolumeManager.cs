@@ -138,14 +138,21 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             }
             else
             {
+                OperationLog.Write(_logger, "cloud_authorization", "cloud.signInAndMount", "authorization_start",
+                    "start", provider: preset.Id, target: "managed_gateway");
                 var authorization = ManagedCloudAuthorization.ForPreset(preset.Id);
                 driver = authorization.Driver;
                 var refreshToken = await authorization.SignInAsync(
                         _webLoginBroker, preset.Name, cancellationToken, _logger)
                     .ConfigureAwait(false);
-                addition = refreshToken is null ? null : CloudWebDavGatewayService.RelayAddition(authorization, refreshToken);
-                    OperationLog.Write(_logger, "cloud_authorization", "cloud.signInAndMount", "authorization_complete",
-                        "success", provider: preset.Id, target: "managed_gateway");
+                if (refreshToken is null)
+                {
+                    return null;
+                }
+
+                addition = CloudWebDavGatewayService.RelayAddition(authorization, refreshToken);
+                OperationLog.Write(_logger, "cloud_authorization", "cloud.signInAndMount", "authorization_complete",
+                    "success", provider: preset.Id, target: "managed_gateway");
             }
         }
         catch (StorageException ex) when (googleDrive && !cancellationToken.IsCancellationRequested)
