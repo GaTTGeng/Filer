@@ -137,19 +137,12 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             }
             else
             {
-                if (preset.Id is "nextcloud" or "webdav")
-                {
-                    (driver, addition) = await CaptureOpenListCookieDriveAsync(preset, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                else
-                {
-                    var authorization = ManagedCloudAuthorization.ForPreset(preset.Id);
-                    driver = authorization.Driver;
-                    var refreshToken = await authorization.SignInAsync(_webLoginBroker, preset.Name, cancellationToken, _logger)
-                        .ConfigureAwait(false);
-                    addition = refreshToken is null ? null : CloudWebDavGatewayService.RelayAddition(authorization, refreshToken);
-                }
+                var authorization = ManagedCloudAuthorization.ForPreset(preset.Id);
+                driver = authorization.Driver;
+                var refreshToken = await authorization.SignInAsync(
+                        _webLoginBroker, preset.Name, cancellationToken, _logger)
+                    .ConfigureAwait(false);
+                addition = refreshToken is null ? null : CloudWebDavGatewayService.RelayAddition(authorization, refreshToken);
             }
         }
         catch (StorageException ex) when (googleDrive && !cancellationToken.IsCancellationRequested)
@@ -224,93 +217,6 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             }
             throw CreateManagedMountError(preset.Name, googleDrive && id > 0, ex);
         }
-    }
-
-    private async Task<(string Driver, Dictionary<string, object>? Addition)> CaptureOpenListCookieDriveAsync(
-        WebDavPresetDto preset,
-        CancellationToken cancellationToken)
-    {
-        var capture = await _webLoginBroker.CaptureAsync(new CloudWebLoginRequest
-        {
-            PresetId = preset.Id,
-            LoginUrl = preset.DefaultLoginUrl,
-            Title = $"登录 {preset.Name}",
-            CaptureCookieNames = preset.CaptureCookieNames,
-            CaptureTokenKeys = preset.CaptureTokenKeys,
-            Label = preset.DefaultDisplayName,
-        }, cancellationToken).ConfigureAwait(false);
-
-        return (DriverForCookiePreset(preset.Id),
-            capture.Cancelled ? null : BuildOpenListCookieAddition(preset.Id, capture));
-    }
-
-    internal static string DriverForCookiePreset(string presetId) => presetId switch
-    {
-        "nextcloud" => "139Yun",
-        "webdav" => "Quark",
-        _ => throw new StorageException(StorageErrorCode.InvalidOperation, "请选择要登录的云盘。"),
-    };
-
-    internal static Dictionary<string, object> BuildOpenListCookieAddition(
-        string presetId,
-        WebLoginCaptureOutput capture)
-    {
-        ArgumentNullException.ThrowIfNull(capture);
-        var cookie = capture.CookieHeader?.Trim();
-        var bearer = NormalizeAuthorization(capture.BearerToken);
-
-        return presetId switch
-        {
-            "nextcloud" when !string.IsNullOrWhiteSpace(cookie) || !string.IsNullOrWhiteSpace(bearer) =>
-                BuildMobileCloudAddition(cookie, bearer),
-            "webdav" when !string.IsNullOrWhiteSpace(cookie) =>
-                new Dictionary<string, object>
-                {
-                    ["cookie"] = cookie!,
-                    ["root_folder_id"] = "0",
-                    ["use_transcoding_address"] = false,
-                    ["only_list_video_file"] = false,
-                },
-            "nextcloud" => throw new StorageException(
-                StorageErrorCode.PermissionDenied,
-                "未检测到移动云盘登录信息，请完成登录后再点击“已完成登录，立即连接”。"),
-            "webdav" => throw new StorageException(
-                StorageErrorCode.PermissionDenied,
-                "未检测到夸克网盘 Cookie，请完成登录后再点击“已完成登录，立即连接”。"),
-            _ => throw new StorageException(StorageErrorCode.InvalidOperation, "请选择要登录的云盘。"),
-        };
-    }
-
-    private static Dictionary<string, object> BuildMobileCloudAddition(string? cookie, string? authorization)
-    {
-        var addition = new Dictionary<string, object>
-        {
-            ["type"] = "personal_new",
-            ["root_folder_id"] = "/",
-        };
-        if (!string.IsNullOrWhiteSpace(cookie))
-        {
-            addition["mail_cookies"] = cookie;
-        }
-        if (!string.IsNullOrWhiteSpace(authorization))
-        {
-            addition["authorization"] = authorization;
-        }
-
-        return addition;
-    }
-
-    private static string? NormalizeAuthorization(string? value)
-    {
-        var trimmed = value?.Trim();
-        if (string.IsNullOrWhiteSpace(trimmed))
-        {
-            return null;
-        }
-
-        return trimmed.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase)
-            ? trimmed["Basic ".Length..].Trim()
-            : trimmed;
     }
 
     internal static StorageException CreateManagedMountError(string presetName, bool verifyingGoogleDirectory, Exception error)
