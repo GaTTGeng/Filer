@@ -93,10 +93,11 @@ public sealed class ManagedCloudAuthorizationTests
             var state = HttpUtility.ParseQueryString(login.Query)["state"];
             Assert.NotNull(request.OAuthCallback);
             var finalUrl = quark
-                ? $"{request.OAuthCallback}{(missingNonce ? string.Empty : $"?nonce={(wrongNonce ? "wrong-nonce" : "relay-nonce")}")}"
+                ? $"{request.OAuthCallback}{(missingNonce ? string.Empty : $"?code=provider-code&state={Uri.EscapeDataString(wrongNonce ? "com.trim.cloudstorage--trimNonce__wrong-nonce" : state!)}")}"
                 : $"{request.OAuthCallback}?code=some%2Bcode&state={(wrongState ? "wrong" : state)}";
             if (quark)
             {
+                Assert.Equal("https://oauth.fnnas.com/api/v1/redirect/fromQuark", request.OAuthCallback!.AbsoluteUri);
                 Assert.Equal("com.trim.cloudstorage--trimNonce__relay-nonce", state);
             }
             else
