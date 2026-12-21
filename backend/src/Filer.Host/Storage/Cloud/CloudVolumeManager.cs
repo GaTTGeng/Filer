@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Filer.Host.Config;
+using Filer.Host.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -137,12 +138,21 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             }
             else
             {
+                OperationLog.Write(_logger, "cloud_authorization", "cloud.signInAndMount", "authorization_start",
+                    "start", provider: preset.Id, target: "managed_gateway");
                 var authorization = ManagedCloudAuthorization.ForPreset(preset.Id);
                 driver = authorization.Driver;
                 var refreshToken = await authorization.SignInAsync(
                         _webLoginBroker, preset.Name, cancellationToken, _logger)
                     .ConfigureAwait(false);
-                addition = refreshToken is null ? null : CloudWebDavGatewayService.RelayAddition(authorization, refreshToken);
+                if (refreshToken is null)
+                {
+                    return null;
+                }
+
+                addition = CloudWebDavGatewayService.RelayAddition(authorization, refreshToken);
+                OperationLog.Write(_logger, "cloud_authorization", "cloud.signInAndMount", "authorization_complete",
+                    "success", provider: preset.Id, target: "managed_gateway");
             }
         }
         catch (StorageException ex) when (googleDrive && !cancellationToken.IsCancellationRequested)
@@ -165,8 +175,12 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
         long id = 0;
         try
         {
+            OperationLog.Write(_logger, "cloud_authorization", "cloud.signInAndMount", "gateway_register_start",
+                "start", provider: preset.Id, target: "managed_gateway");
             var added = await _gatewayService.AddCloudDriveAsync(driver, root, addition, cancellationToken)
                 .ConfigureAwait(false);
+            OperationLog.Write(_logger, "cloud_authorization", "cloud.signInAndMount", "gateway_register_complete",
+                "success", provider: preset.Id, target: "managed_gateway");
             id = added.StorageId;
             if (googleDrive) _logger.LogInformation("Google Drive storage registration completed.");
             if (fingerprint is not null)
@@ -178,6 +192,8 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 _configStore.SetCredential(HandleKey(id, root), googleHandleId);
             }
             cancellationToken.ThrowIfCancellationRequested();
+            OperationLog.Write(_logger, "cloud_authorization", "cloud.signInAndMount", "mount_start",
+                "start", provider: preset.Id, target: "managed_gateway");
             return await MountAsync(new CloudMountRequest
             {
                 VolumeId = $"{ManagedVolumePrefix}{id}",
@@ -215,6 +231,8 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             {
                 _logger.LogWarning("Could not mount authorized drive {PresetId}: {ErrorType}.", preset.Id, ex.GetType().Name);
             }
+            OperationLog.Write(_logger, "cloud_authorization", "cloud.signInAndMount", "mount_or_register",
+                "failure", provider: preset.Id, errorType: OperationLog.Failure(ex), target: "managed_gateway");
             throw CreateManagedMountError(preset.Name, googleDrive && id > 0, ex);
         }
     }
