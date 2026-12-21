@@ -215,6 +215,7 @@ public sealed class WebView2WebLoginBroker : IWebLoginBroker
 
                 if (_request.OAuthCallback is { } callback)
                 {
+                    var intermediateCallbacks = _request.OAuthIntermediateCallbacks ?? [];
                     core.NewWindowRequested += (_, args) => args.Handled = true;
                     core.NavigationStarting += (_, args) =>
                     {
@@ -224,13 +225,27 @@ public sealed class WebView2WebLoginBroker : IWebLoginBroker
                             return;
                         }
 
-                        if (!string.Equals(uri.GetLeftPart(UriPartial.Path), callback.AbsoluteUri, StringComparison.Ordinal) ||
-                            !string.IsNullOrEmpty(uri.UserInfo))
+                        if (!string.IsNullOrEmpty(uri.UserInfo))
+                        {
+                            return;
+                        }
+
+                        if (intermediateCallbacks.Any(intermediate =>
+                                string.Equals(uri.GetLeftPart(UriPartial.Path), intermediate.AbsoluteUri,
+                                    StringComparison.Ordinal)))
+                        {
+                            _logger.LogInformation("Cloud login intermediate callback allowed for {Host}.", uri.Host);
+                            return;
+                        }
+
+                        if (!string.Equals(uri.GetLeftPart(UriPartial.Path), callback.AbsoluteUri,
+                                StringComparison.Ordinal))
                         {
                             return;
                         }
 
                         args.Cancel = true;
+                        _logger.LogInformation("Cloud login OAuth callback captured for {Host}.", uri.Host);
                         Result = new WebLoginCaptureOutput { FinalUrl = args.Uri };
                         _ = Dispatcher.BeginInvoke(Close);
                     };
