@@ -138,6 +138,9 @@ public sealed record CloudWebLoginRequest
 
     [System.Text.Json.Serialization.JsonIgnore]
     public Uri? OAuthCallback { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyList<Uri>? OAuthIntermediateCallbacks { get; init; }
 }
 
 /// <summary>
