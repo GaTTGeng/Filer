@@ -23,6 +23,46 @@ public sealed class OperationDiagnosticsTests : IDisposable
         Assert.All(dispatcher.BuiltInMethods, method => Assert.Equal(method, FeedbackFields.Safe("operation", method)));
     }
 
+    [Fact]
+    public void FeedbackPreservesManagedCloudStageAndDropsUnexpectedValues()
+    {
+        using var host = Logger();
+        var logger = host.CreateLogger<CloudVolumeManager>();
+        OperationLog.Write(logger, "cloud_authorization", "cloud.signInAndMount", "authorization_start",
+            "start", provider: "quark", target: "managed_gateway");
+        OperationLog.Write(logger, "cloud_authorization", "quarkyun", "callback_validation",
+            "failure", provider: "quarkyun", errorType: "nonce_mismatch", route: "quarkyun");
+        OperationLog.Write(logger, "cloud_authorization", "cloud.signInAndMount", "token_exchange",
+            "failure", provider: "private@example.invalid", errorType: "Bearer test-secret",
+            route: "https://private.invalid/?nonce=test-secret", target: "/private-folder");
+
+        var entries = host.GetFeedbackContext();
+        Assert.Collection(entries,
+            start =>
+            {
+                Assert.Equal("cloud_authorization", start.Event);
+                Assert.Equal("authorization_start", start.Stage);
+                Assert.Equal("start", start.Outcome);
+                Assert.Equal("quark", start.Provider);
+                Assert.Equal("managed_gateway", start.Target);
+            },
+            callback =>
+            {
+                Assert.Equal("quarkyun", callback.Operation);
+                Assert.Equal("quarkyun", callback.Provider);
+                Assert.Equal("quarkyun", callback.Route);
+                Assert.Equal("callback_validation", callback.Stage);
+                Assert.Equal("nonce_mismatch", callback.Error);
+            },
+            unexpected =>
+            {
+                Assert.Null(unexpected.Provider);
+                Assert.Null(unexpected.Error);
+                Assert.Null(unexpected.Route);
+                Assert.Null(unexpected.Target);
+            });
+    }
+
     [Theory]
     [InlineData("status", "response", "http", 502, "IoError")]
     [InlineData("tls", "tls", "tls", null, "NetworkUnreachable")]

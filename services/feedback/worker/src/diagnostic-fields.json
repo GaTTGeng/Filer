@@ -41,7 +41,8 @@
     "token_refresh",
     "update_probe",
     "frontend_failure",
-    "desktop_crash"
+    "desktop_crash",
+    "cloud_authorization"
   ],
   "operation": [
     "system.ping",
@@ -174,7 +175,12 @@
     "update.machine.other",
     "update.machine.prepare",
     "update.machine.confirm",
-    "update.machine.ping"
+    "update.machine.ping",
+    "baiduyun",
+    "alicloud",
+    "onedrive",
+    "139yun",
+    "quarkyun"
   ],
   "provider": [
     "local",
@@ -182,7 +188,17 @@
     "cloud",
     "google",
     "webdav",
-    "gateway"
+    "gateway",
+    "googledrive",
+    "baidu",
+    "aliyun",
+    "onedrive",
+    "nextcloud",
+    "quark",
+    "baiduyun",
+    "alicloud",
+    "139yun",
+    "quarkyun"
   ],
   "stage": [
     "dispatch",
@@ -215,12 +231,27 @@
     "endpoint_validate",
     "http_response",
     "metadata_parse",
-    "frontend_runtime"
+    "frontend_runtime",
+    "authorization_start",
+    "authorization_complete",
+    "start_request",
+    "start_response",
+    "start_decode",
+    "login_url_validation",
+    "callback_capture",
+    "callback_validation",
+    "token_exchange",
+    "token_decode",
+    "gateway_register_start",
+    "gateway_register_complete",
+    "mount_start",
+    "mount_or_register"
   ],
   "outcome": [
     "success",
     "failure",
-    "canceled"
+    "canceled",
+    "start"
   ],
   "error": [
     "BridgeException",
@@ -309,12 +340,29 @@
     "RangeError",
     "ReferenceError",
     "AbortError",
-    "Other"
+    "Other",
+    "invalid_login_url",
+    "invalid_json",
+    "invalid_provider_redirect",
+    "invalid_provider_state",
+    "invalid_callback_redirect",
+    "invalid_callback",
+    "nonce_mismatch",
+    "invalid_code_callback",
+    "invalid_relay_response",
+    "invalid_token_payload",
+    "missing_refresh_token",
+    "FormatException"
   ],
   "route": [
     "direct",
     "proxy",
-    "unknown"
+    "unknown",
+    "baiduyun",
+    "alicloud",
+    "onedrive",
+    "139yun",
+    "quarkyun"
   ],
   "target": [
     "api",
@@ -329,6 +377,7 @@
     "window",
     "promise",
     "react",
-    "frontend"
+    "frontend",
+    "managed_gateway"
   ]
 }

@@ -249,6 +249,35 @@ test('v2 preserves informational timelines and distinguishes missing diagnostics
   }
 });
 
+test('managed cloud authorization stages survive feedback ingestion and encrypted storage', async () => {
+  const { env, db, encKey } = await createEnv();
+  const start = {
+    ...CONTEXT[0], event: 'cloud_authorization', operation: 'cloud.signInAndMount',
+    stage: 'authorization_start', outcome: 'start', provider: 'quark', target: 'managed_gateway', trace: 1,
+  };
+  const failure = {
+    ...CONTEXT[1], event: 'cloud_authorization', operation: 'quarkyun', stage: 'callback_validation',
+    outcome: 'failure', error: 'nonce_mismatch', provider: 'quarkyun', route: 'quarkyun', trace: 1,
+  };
+  const request = exceptionContext => worker.fetch(makeRequest('/filer/feedback', {
+    method: 'POST', body: { category: 'bug', body: 'test', attachments: [], capture: CAPTURE, exceptionContext },
+  }), env);
+
+  const exceptionContext = [start, failure];
+  const res = await request(exceptionContext);
+  assert.equal(res.status, 201);
+  const { id } = await res.json();
+  const row = await db.prepare('SELECT payload_enc FROM feedback WHERE id = ?1').bind(id).first();
+  const record = await decryptJson(await importAesKey(encKey), id, row.payload_enc);
+  assert.deepEqual(record.exceptionContext, exceptionContext);
+  for (const injected of [
+    { error: 'Bearer test-secret' }, { route: 'https://private.invalid/?nonce=test-secret' },
+    { provider: 'private@example.invalid' }, { target: '/private-folder' }, { refreshToken: 'test-secret' },
+  ]) {
+    assert.equal((await request([start, { ...failure, ...injected }])).status, 400);
+  }
+});
+
 test('v2 rejects injected text, unbounded metrics and invalid capture states', async () => {
   const { env } = await createEnv();
   const base = { category: 'bug', body: 'test', attachments: [], capture: CAPTURE, exceptionContext: [TRACE] };
