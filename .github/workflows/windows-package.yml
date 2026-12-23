@@ -40,6 +40,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.preview-commit || github.sha }}
+          fetch-depth: ${{ inputs.preview-commit != '' && '0' || '1' }}
           persist-credentials: false
 
       - name: Resolve release version
@@ -48,6 +49,7 @@ jobs:
         env:
           DRY_RUN_VERSION: ${{ inputs.version }}
           PREVIEW_COMMIT: ${{ inputs.preview-commit }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if ($env:PREVIEW_COMMIT) {
             if ($env:GITHUB_EVENT_NAME -ne "workflow_dispatch" -or $env:GITHUB_REF -ne "refs/heads/main" -or
@@ -55,9 +57,10 @@ jobs:
                 $env:PREVIEW_COMMIT -cne $env:GITHUB_SHA -or (git rev-parse HEAD) -cne $env:PREVIEW_COMMIT) {
               throw "Invalid preview commit"
             }
-            $props = [xml](Get-Content backend/Directory.Build.props -Raw)
-            $base = $props.Project.PropertyGroup.Version
-            if ($base -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version in Directory.Build.props" }
+            $base = python scripts/preview_version.py $env:PREVIEW_COMMIT
+            if ($LASTEXITCODE -ne 0 -or $base -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+              throw "Could not determine the next preview version"
+            }
             $ver = "${base}-release.g$($env:PREVIEW_COMMIT.Substring(0, 12))"
             $tag = "v$ver"
           } elseif ($env:GITHUB_REF.StartsWith("refs/tags/")) {
