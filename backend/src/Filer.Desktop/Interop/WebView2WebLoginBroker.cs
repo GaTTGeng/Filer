@@ -213,41 +213,56 @@ public sealed class WebView2WebLoginBroker : IWebLoginBroker
                 core.Settings.AreDevToolsEnabled = false;
                 core.Settings.AreDefaultContextMenusEnabled = true;
 
-                if (_request.OAuthCallback is { } callback)
+                if (_request.OAuthCallback is not null)
                 {
-                    var intermediateCallbacks = _request.OAuthIntermediateCallbacks ?? [];
-                    core.NewWindowRequested += (_, args) => args.Handled = true;
+                    void CompleteCallback(string url)
+                    {
+                        if (_completed) return;
+                        _completed = true;
+                        Result = new WebLoginCaptureOutput { FinalUrl = url };
+                        _ = Dispatcher.BeginInvoke(Close);
+                    }
+
+                    core.NewWindowRequested += (_, args) =>
+                    {
+                        args.Handled = true;
+                        if (_completed || !_request.TryMatchOAuthCallback(args.Uri, out var intermediate))
+                            return;
+
+                        var url = args.Uri;
+                        if (intermediate)
+                        {
+                            // Keep the provider redirect in the current private login session.
+                            _ = Dispatcher.BeginInvoke(() =>
+                            {
+                                if (!_completed) core.Navigate(url);
+                            });
+                        }
+                        else
+                        {
+                            CompleteCallback(url);
+                        }
+                    };
                     core.NavigationStarting += (_, args) =>
                     {
-                        if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+                        if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) ||
+                            uri.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(uri.UserInfo))
                         {
                             args.Cancel = true;
                             return;
                         }
 
-                        if (!string.IsNullOrEmpty(uri.UserInfo))
-                        {
+                        if (!_request.TryMatchOAuthCallback(args.Uri, out var intermediate))
                             return;
-                        }
 
-                        if (intermediateCallbacks.Any(intermediate =>
-                                string.Equals(uri.GetLeftPart(UriPartial.Path), intermediate.AbsoluteUri,
-                                    StringComparison.Ordinal)))
+                        if (intermediate)
                         {
-                            _logger.LogInformation("Cloud login intermediate callback allowed for {Host}.", uri.Host);
-                            return;
-                        }
-
-                        if (!string.Equals(uri.GetLeftPart(UriPartial.Path), callback.AbsoluteUri,
-                                StringComparison.Ordinal))
-                        {
+                            _statusText.Text = "正在完成云盘授权，请等待跳转…";
                             return;
                         }
 
                         args.Cancel = true;
-                        _logger.LogInformation("Cloud login OAuth callback captured for {Host}.", uri.Host);
-                        Result = new WebLoginCaptureOutput { FinalUrl = args.Uri };
-                        _ = Dispatcher.BeginInvoke(Close);
+                        CompleteCallback(args.Uri);
                     };
                     core.Navigate(_request.LoginUrl);
                     return;
@@ -406,6 +421,7 @@ public sealed class WebView2WebLoginBroker : IWebLoginBroker
 
         private void OnClosed(object? sender, EventArgs e)
         {
+            _completed = true;
             _pollTimer.Stop();
             try
             {

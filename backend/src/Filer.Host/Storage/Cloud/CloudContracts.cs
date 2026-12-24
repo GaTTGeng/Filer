@@ -141,6 +141,29 @@ public sealed record CloudWebLoginRequest
 
     [System.Text.Json.Serialization.JsonIgnore]
     public IReadOnlyList<Uri>? OAuthIntermediateCallbacks { get; init; }
+
+    // Only declared HTTPS callback endpoints may be promoted out of a login popup.
+    public bool TryMatchOAuthCallback(string url, out bool isIntermediate)
+    {
+        isIntermediate = false;
+        if (OAuthCallback is null ||
+            !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort ||
+            !string.IsNullOrEmpty(uri.UserInfo))
+        {
+            return false;
+        }
+
+        var endpoint = uri.GetLeftPart(UriPartial.Path);
+        if (string.Equals(endpoint, OAuthCallback.AbsoluteUri, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        isIntermediate = OAuthIntermediateCallbacks?.Any(candidate =>
+            string.Equals(endpoint, candidate.AbsoluteUri, StringComparison.Ordinal)) == true;
+        return isIntermediate;
+    }
 }
 
 /// <summary>
