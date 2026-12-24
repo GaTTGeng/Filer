@@ -11,6 +11,27 @@ namespace Filer.Host.Tests;
 public sealed class ManagedCloudAuthorizationTests
 {
     [Theory]
+    [InlineData("https://api.oplist.org/quarkyun/callback?nonce=sample", true, false)]
+    [InlineData("https://oauth.fnnas.com/api/v1/redirect/fromQuark?code=sample", true, true)]
+    [InlineData("https://api.oplist.org/quarkyun/callback/extra", false, false)]
+    [InlineData("https://api.oplist.org:8443/quarkyun/callback", false, false)]
+    [InlineData("https://user@api.oplist.org/quarkyun/callback", false, false)]
+    [InlineData("https://api.oplist.org.example.com/quarkyun/callback", false, false)]
+    [InlineData("http://api.oplist.org/quarkyun/callback", false, false)]
+    [InlineData("about:blank", false, false)]
+    public void BrowserCallback_OnlyMatchesDeclaredHttpsEndpoints(string url, bool accepted, bool intermediate)
+    {
+        var request = new CloudWebLoginRequest
+        {
+            OAuthCallback = new Uri("https://api.oplist.org/quarkyun/callback"),
+            OAuthIntermediateCallbacks = [new Uri("https://oauth.fnnas.com/api/v1/redirect/fromQuark")],
+        };
+
+        Assert.Equal(accepted, request.TryMatchOAuthCallback(url, out var actualIntermediate));
+        Assert.Equal(intermediate, actualIntermediate);
+    }
+
+    [Theory]
     [InlineData("baidu", "BaiduNetdisk", "baiduyun", "openapi.baidu.com", "baiduyun_go")]
     [InlineData("aliyun", "AliyundriveOpen", "alicloud", "openapi.aliyundrive.com", "alicloud_go")]
     [InlineData("onedrive", "Onedrive", "onedrive", "login.microsoftonline.com", "onedrive_go")]

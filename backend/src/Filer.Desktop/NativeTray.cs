@@ -13,7 +13,12 @@ internal sealed class NativeTray : IDisposable
 {
     private readonly Forms.NotifyIcon _icon;
     private readonly Icon? _ownedIcon;
-    private readonly Forms.ContextMenuStrip _menu = new();
+    private readonly Forms.ContextMenuStrip _menu = new()
+    {
+        ShowImageMargin = false,
+        ShowCheckMargin = true,
+        Renderer = new Forms.ToolStripProfessionalRenderer { RoundedEdges = true },
+    };
     private readonly Action<string, object?> _sendAction;
     private readonly Action _activate;
     private readonly Action _quit;
@@ -21,6 +26,8 @@ internal sealed class NativeTray : IDisposable
     private readonly Func<bool> _canSend;
     private TrayMenuSnapshot? _snapshot;
     private TrayPreferencesDto _config = new();
+    private string _tooltip = "Filer";
+    private bool _menuOpen;
 
     public NativeTray(Action<string, object?> sendAction, Action activate, Action quit, Func<bool> windowVisible, Func<bool> canSend)
     {
@@ -44,6 +51,16 @@ internal sealed class NativeTray : IDisposable
         };
         _icon.BalloonTipClicked += (_, _) => _activate();
         _menu.Opening += (_, _) => RebuildMenu();
+        _menu.Opened += (_, _) =>
+        {
+            _menuOpen = true;
+            _icon.Text = string.Empty;
+        };
+        _menu.Closed += (_, _) =>
+        {
+            _menuOpen = false;
+            _icon.Text = _tooltip;
+        };
         RebuildMenu();
     }
 
@@ -59,7 +76,8 @@ internal sealed class NativeTray : IDisposable
     {
         _snapshot = snapshot;
         var version = Trim(snapshot.AppVersion, 48);
-        _icon.Text = version.Length == 0 ? "Filer" : $"Filer · {version}";
+        _tooltip = version.Length == 0 ? "Filer" : $"Filer · {version}";
+        if (!_menuOpen) _icon.Text = _tooltip;
     }
 
     private void RebuildMenu()
@@ -83,6 +101,7 @@ internal sealed class NativeTray : IDisposable
         {
             _menu.Items.Add("显示 Filer", null, (_, _) => _activate());
             _menu.Items.Add("退出 Filer", null, (_, _) => _quit());
+            ApplyMenuAppearance(_menu);
             return;
         }
 
@@ -123,6 +142,24 @@ internal sealed class NativeTray : IDisposable
         Add("提交反馈", "open_feedback");
         _menu.Items.Add(new Forms.ToolStripSeparator());
         Add("退出 Filer", "quit");
+        ApplyMenuAppearance(_menu);
+    }
+
+    private static void ApplyMenuAppearance(Forms.ToolStrip menu)
+    {
+        foreach (Forms.ToolStripItem item in menu.Items)
+        {
+            if (item is not Forms.ToolStripMenuItem entry) continue;
+            entry.Padding = new Forms.Padding(8, 3, 8, 3);
+            if (!entry.HasDropDownItems) continue;
+            if (entry.DropDown is Forms.ToolStripDropDownMenu submenu)
+            {
+                submenu.ShowImageMargin = false;
+                submenu.ShowCheckMargin = true;
+            }
+            entry.DropDown.Renderer = menu.Renderer;
+            ApplyMenuAppearance(entry.DropDown);
+        }
     }
 
     public bool ShowBalloon(TrayBalloonRequest request)
@@ -163,8 +200,8 @@ internal sealed class NativeTray : IDisposable
     public void Dispose()
     {
         _icon.Visible = false;
-        _icon.Dispose();
         _menu.Dispose();
+        _icon.Dispose();
         _ownedIcon?.Dispose();
     }
 }
