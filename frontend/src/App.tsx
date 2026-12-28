@@ -1301,9 +1301,9 @@ export const App: React.FC = () => {
     (
       title: string,
       message: string,
-      options?: { tone?: 'info' | 'success' | 'warning'; allowSuppress?: boolean; force?: boolean }
+      options?: { tone?: 'info' | 'success' | 'warning'; allowSuppress?: boolean }
     ) => {
-      if (!options?.force && !trayPreferencesRef.current.showTrayBalloonNotifications) {
+      if (!trayPreferencesRef.current.showTrayBalloonNotifications) {
         return;
       }
       const id = `balloon-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -5733,23 +5733,6 @@ export const App: React.FC = () => {
         onCheckForUpdates={handleCheckForUpdates}
         trayPreferences={trayPreferences}
         onUpdateTrayPreferences={handleUpdateTrayPreferences}
-        onPreviewTrayMenu={() => {
-          setTrayContextMenu({
-            x: window.innerWidth - 262,
-            y: window.innerHeight - 54,
-            anchorBottom: true,
-          });
-        }}
-        onPreviewClosePrompt={() => {
-          setTrayClosePrompt({ reason: 'post_update' });
-        }}
-        onPreviewTrayBalloon={() => {
-          pushTrayBalloon(
-            'Filer 托盘通知预览',
-            '最小化到托盘后，云盘同步、NFS 映射与文件传输将在后台持续运行。',
-            { tone: 'info', force: true }
-          );
-        }}
         onResetFirstClosePrompt={() => {
           handleUpdateTrayPreferences({ lastPromptedVersion: null });
           showToast('已重置「更新后首次关闭提示」，下次点击关闭按钮将重新提示');

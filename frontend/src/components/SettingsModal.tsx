@@ -18,9 +18,6 @@ import {
   RotateCcw,
   Check,
   PanelBottom,
-  Bell,
-  Menu,
-  ArrowDownToLine,
 } from 'lucide-react';
 import {
   AppearanceTheme,
@@ -86,9 +83,6 @@ interface SettingsModalProps {
   // System Tray
   trayPreferences?: TrayPreferences;
   onUpdateTrayPreferences?: (patch: TrayPreferencesPatch) => void;
-  onPreviewTrayMenu?: () => void;
-  onPreviewClosePrompt?: () => void;
-  onPreviewTrayBalloon?: () => void;
   onResetFirstClosePrompt?: () => void;
   // Feedback & maintenance
   onOpenFeedback: () => void;
@@ -215,9 +209,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onCheckForUpdates,
   trayPreferences = DEFAULT_TRAY_PREFERENCES,
   onUpdateTrayPreferences,
-  onPreviewTrayMenu,
-  onPreviewClosePrompt,
-  onPreviewTrayBalloon,
   onResetFirstClosePrompt,
   onOpenFeedback,
   onResetPreferences,
@@ -874,46 +865,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           }
                           ariaLabel="后台保持远程卷在线"
                         />
-                      }
-                    />
-                    <SettingRow
-                      label="预览交互"
-                      control={
-                        <div className="flex items-center gap-1.5 flex-wrap justify-end">
-                          <button
-                            type="button"
-                            disabled={!trayEnabled || !onPreviewTrayMenu}
-                            onClick={() => {
-                              onClose();
-                              onPreviewTrayMenu?.();
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[12px] font-medium bg-neutral-100 dark:bg-white/[0.08] glass-surface-control border border-neutral-200/90 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.14] transition-all cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
-                          >
-                            <Menu className="w-3.5 h-3.5" />
-                            <span>托盘菜单</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={!trayEnabled || !onPreviewClosePrompt}
-                            onClick={() => {
-                              onClose();
-                              onPreviewClosePrompt?.();
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[12px] font-medium bg-neutral-100 dark:bg-white/[0.08] glass-surface-control border border-neutral-200/90 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.14] transition-all cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
-                          >
-                            <ArrowDownToLine className="w-3.5 h-3.5" />
-                            <span>关闭提示</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={!trayEnabled || !onPreviewTrayBalloon}
-                            onClick={() => onPreviewTrayBalloon?.()}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[7px] text-[12px] font-medium bg-neutral-100 dark:bg-white/[0.08] glass-surface-control border border-neutral-200/90 dark:border-white/[0.12] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.14] transition-all cursor-pointer disabled:opacity-40 disabled:pointer-events-none"
-                          >
-                            <Bell className="w-3.5 h-3.5" />
-                            <span>测试通知</span>
-                          </button>
-                        </div>
                       }
                     />
                   </div>
