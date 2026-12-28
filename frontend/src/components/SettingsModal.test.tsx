@@ -105,14 +105,11 @@ describe('SettingsModal', () => {
     expect(props.onSortFieldChange).toHaveBeenCalledWith('modifiedAt');
   });
 
-  it('renders the System Tray settings category and updates tray preferences & preview actions', () => {
+  it('updates tray preferences and resets the first-close prompt without preview controls', () => {
     const onUpdateTrayPreferences = vi.fn();
     const onResetFirstClosePrompt = vi.fn();
-    const onPreviewTrayMenu = vi.fn();
-    const onPreviewClosePrompt = vi.fn();
-    const onPreviewTrayBalloon = vi.fn();
 
-    const props = renderSettings({
+    renderSettings({
       initialCategory: 'tray',
       trayPreferences: {
         showTrayIcon: true,
@@ -128,9 +125,6 @@ describe('SettingsModal', () => {
       },
       onUpdateTrayPreferences,
       onResetFirstClosePrompt,
-      onPreviewTrayMenu,
-      onPreviewClosePrompt,
-      onPreviewTrayBalloon,
     });
 
     expect(screen.getByRole('tab', { name: '系统托盘' }).getAttribute('aria-selected')).toBe('true');
@@ -158,15 +152,9 @@ describe('SettingsModal', () => {
     fireEvent.click(within(screen.getByRole('listbox')).getByRole('option', { name: '新建标签页' }));
     expect(onUpdateTrayPreferences).toHaveBeenCalledWith({ trayClickAction: 'new_tab' });
 
-    // Preview buttons
-    fireEvent.click(screen.getByRole('button', { name: '测试通知' }));
-    expect(onPreviewTrayBalloon).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole('button', { name: '关闭提示' }));
-    expect(props.onClose).toHaveBeenCalled();
-    expect(onPreviewClosePrompt).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole('button', { name: '托盘菜单' }));
-    expect(onPreviewTrayMenu).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('预览交互')).toBeNull();
+    for (const name of ['托盘菜单', '关闭提示', '测试通知']) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    }
   });
 });
