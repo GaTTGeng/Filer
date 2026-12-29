@@ -77,7 +77,8 @@ public sealed class WebDavStorageProvider
         WebDavClient client,
         long totalBytes,
         long usedBytes,
-        ILogger<WebDavStorageProvider>? logger = null)
+        ILogger<WebDavStorageProvider>? logger = null,
+        ManagedDavWriteAccess? managedAccess = null)
     {
         VolumeId = StoragePath.ValidateVolumeId(volumeId);
         DisplayName = string.IsNullOrWhiteSpace(displayName) ? "WebDAV 云盘" : displayName.Trim();
@@ -89,6 +90,9 @@ public sealed class WebDavStorageProvider
         _remoteRoot = StoragePath.Normalize(config.BucketOrRoot);
         _logger = logger ?? NullLogger<WebDavStorageProvider>.Instance;
 
+        ManagedDavWriteAccess? access = credentialKey != CloudWebDavGatewayService.ManagedCredentialKey
+            ? null : config.ReadOnly ? ManagedDavWriteAccess.ReadOnly : managedAccess ?? ManagedDavWriteAccess.Unverified;
+        var readOnly = config.ReadOnly || access is ManagedDavWriteAccess.Unverified or ManagedDavWriteAccess.ReadOnly;
         Capabilities = new StorageCapabilities
         {
             SupportsPosixMode = false,
@@ -96,9 +100,10 @@ public sealed class WebDavStorageProvider
             SupportsSymlinks = false,
             SupportsDirectoryWatch = false,
             SupportsStreamingRead = true,
-            SupportsStreamingWrite = !config.ReadOnly,
+            ManagedDavAccess = access,
+            SupportsStreamingWrite = !readOnly,
             SupportsCaseSensitiveNames = true,
-            IsReadOnly = config.ReadOnly,
+            IsReadOnly = readOnly,
         };
     }
 
@@ -356,7 +361,7 @@ public sealed class WebDavStorageProvider
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        EnsureWritable(destinationPath);
+        EnsureWritable(destinationPath, requiresManage: true);
 
         var normalizedSource = StoragePath.Normalize(sourcePath);
         var normalizedDest = StoragePath.Normalize(destinationPath);
@@ -421,7 +426,7 @@ public sealed class WebDavStorageProvider
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        EnsureWritable(destinationPath);
+        EnsureWritable(destinationPath, requiresManage: true);
 
         var normalizedSource = StoragePath.Normalize(sourcePath);
         var normalizedDest = StoragePath.Normalize(destinationPath);
@@ -513,7 +518,7 @@ public sealed class WebDavStorageProvider
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        EnsureWritable(path);
+        EnsureWritable(path, requiresManage: true);
 
         var normalizedVirtual = StoragePath.Normalize(path);
         var remotePath = ToRemotePath(normalizedVirtual);
@@ -807,8 +812,10 @@ public sealed class WebDavStorageProvider
         }
     }
 
-    private void EnsureWritable(string path)
+    private void EnsureWritable(string path, bool requiresManage = false)
     {
+        if (requiresManage && Capabilities.ManagedDavAccess == ManagedDavWriteAccess.UploadOnly)
+            throw new StorageException(StorageErrorCode.PermissionDenied, "此云盘仅支持上传和新建文件夹，不支持移动、服务端复制或删除。", VolumeId, path);
         if (Capabilities.IsReadOnly)
         {
             throw new StorageException(
@@ -1044,7 +1051,7 @@ public sealed class WebDavProviderFactory : ICloudProviderFactory
                 client,
                 total,
                 used,
-                _loggerFactory.CreateLogger<WebDavStorageProvider>());
+                _loggerFactory.CreateLogger<WebDavStorageProvider>(), context.ManagedDavAccess);
         }
         catch
         {

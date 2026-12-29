@@ -67,6 +67,15 @@ loopback peer and listener, local database, and a single matching managed
 Google Drive. Stored permissions, read-only mounts and other verbs are not
 changed. No manual database, account or cloud service changes are needed.
 
+At mount or gateway rebind, Filer reads the local managed account's
+`/api/me` DAV permissions without changing them. No management permission
+means read-only, except for the matching bootstrap account with a scoped
+Google grant (PUT/MKCOL only). A missing or unrecognized permission response
+leaves browsing available but does not advertise writes. An already
+configured DAV-management account keeps its normal operations; the gateway
+and remote service still authorize every request. Remount after changing
+account permissions. Custom direct WebDAV mounts do not use this check.
+
 Managed uploads keep the original HTTPS resumable session URI, send a known
 length per chunk and require an exact intermediate acknowledgement or a
 completed file response. A missing or inconsistent acknowledgement fails

@@ -35,7 +35,7 @@ import {
   ViewMode,
   VolumeConnectionState,
 } from './types';
-import { isVolumeReadOnly, findReadOnlySource } from './utils/volumeAccess';
+import { isVolumeReadOnly, findNonManageableSource, canManageEntries, entryRestriction, managedAccessHint } from './utils/volumeAccess';
 import { formatAddress, parseAddress } from './utils/addressBar';
 import { formatPosixOctal } from './utils/format';
 import { Sidebar } from './components/Sidebar';
@@ -3010,8 +3010,9 @@ export const App: React.FC = () => {
   reconcileMovedSubtreeRef.current = reconcileMovedSubtree;
 
   // File Operations
-  const selectedReadOnlyVolume = useMemo(
-    () => findReadOnlySource(volumes, selectedNodes),
+  const cloudAccessHint = managedAccessHint(locationInfo.volume);
+  const selectedRestrictedVolume = useMemo(
+    () => findNonManageableSource(volumes, selectedNodes),
     [volumes, selectedNodes]
   );
 
@@ -3072,8 +3073,8 @@ export const App: React.FC = () => {
       const target = allKnownNodesMap.get(nodeId);
       if (!target || target.trashed) return;
       const vol = volumes.find((v) => v.id === target.volumeId);
-      if (vol && isVolumeReadOnly(vol)) {
-        showToast(`存储卷「${vol.name}」为只读挂载，无法重命名`);
+      if (vol && !canManageEntries(vol)) {
+        showToast(`存储卷「${vol.name}」${entryRestriction(vol)}，无法重命名`);
         return;
       }
       setRenamingId(nodeId);
@@ -3156,8 +3157,8 @@ export const App: React.FC = () => {
 
   const handleCut = useCallback(() => {
     if (selectedNodes.length === 0 || selectedNodes.some((node) => node.trashed)) return;
-    if (selectedReadOnlyVolume) {
-      showToast(`存储卷「${selectedReadOnlyVolume.name}」为只读挂载，无法剪切移动`);
+    if (selectedRestrictedVolume) {
+      showToast(`存储卷「${selectedRestrictedVolume.name}」${entryRestriction(selectedRestrictedVolume)}，无法剪切移动`);
       return;
     }
     const roots = recursiveRoots(selectedNodes);
@@ -3167,7 +3168,7 @@ export const App: React.FC = () => {
       sourceVolumeId: roots[0].volumeId,
     });
     showToast(`已剪切 ${roots.length} 个项目`);
-  }, [recursiveRoots, selectedNodes, selectedReadOnlyVolume, showToast]);
+  }, [recursiveRoots, selectedNodes, selectedRestrictedVolume, showToast]);
 
   // Unified transfer handler (drag-drop & paste) routed through filerApi.transfer.enqueue
   const performTransferToFolder = useCallback(
@@ -3213,9 +3214,9 @@ export const App: React.FC = () => {
 
         const itemsToTransfer = recursiveRoots(resolvedSources);
         if (itemsToTransfer.length === 0) return;
-        const readOnlySource = mode === 'cut' && findReadOnlySource(volumes, itemsToTransfer);
+        const readOnlySource = mode === 'cut' && findNonManageableSource(volumes, itemsToTransfer);
         if (readOnlySource) {
-          showToast(`存储卷「${readOnlySource.name}」为只读挂载，无法剪切移动`);
+          showToast(`存储卷「${readOnlySource.name}」${entryRestriction(readOnlySource)}，无法剪切移动`);
           return;
         }
 
@@ -3629,8 +3630,8 @@ export const App: React.FC = () => {
       return;
     }
     if (selectedNodes.length === 0) return;
-    if (selectedReadOnlyVolume) {
-      showToast(`存储卷「${selectedReadOnlyVolume.name}」为只读挂载，无法删除`);
+    if (selectedRestrictedVolume) {
+      showToast(`存储卷「${selectedRestrictedVolume.name}」${entryRestriction(selectedRestrictedVolume)}，无法删除`);
       return;
     }
 
@@ -3642,7 +3643,7 @@ export const App: React.FC = () => {
       destructive: true,
       onConfirm: () => executeDeleteNodes(selectedNodes, true),
     });
-  }, [systemTrashView, selectedIds, confirmRecycleBinItems, selectedNodes, selectedReadOnlyVolume, executeDeleteNodes, showToast]);
+  }, [systemTrashView, selectedIds, confirmRecycleBinItems, selectedNodes, selectedRestrictedVolume, executeDeleteNodes, showToast]);
 
   const handleDeleteSelected = useCallback(() => {
     if (systemTrashView || selectedNodes.some((n) => n.recycleBinItem)) {
@@ -3650,8 +3651,8 @@ export const App: React.FC = () => {
       return;
     }
     if (selectedNodes.length === 0) return;
-    if (selectedReadOnlyVolume) {
-      showToast(`存储卷「${selectedReadOnlyVolume.name}」为只读挂载，无法删除`);
+    if (selectedRestrictedVolume) {
+      showToast(`存储卷「${selectedRestrictedVolume.name}」${entryRestriction(selectedRestrictedVolume)}，无法删除`);
       return;
     }
 
@@ -3679,7 +3680,7 @@ export const App: React.FC = () => {
     selectedIds,
     confirmRecycleBinItems,
     selectedNodes,
-    selectedReadOnlyVolume,
+    selectedRestrictedVolume,
     volumeSupportsRecycleBin,
     isNfsVolume,
     isTrashView,
@@ -5407,6 +5408,12 @@ export const App: React.FC = () => {
             onToggleTransferPopover={() => setTransferPopoverOpen((v) => !v)}
           />
 
+          {cloudAccessHint && (
+            <p className="shrink-0 px-4 py-1 text-xs text-neutral-600 dark:text-neutral-300">
+              云盘权限：{cloudAccessHint}
+            </p>
+          )}
+
           {/* Content Area + Optional Right Inspector */}
           <div className="relative flex-1 min-h-0 flex overflow-hidden">
             <FileViews
@@ -5606,8 +5613,8 @@ export const App: React.FC = () => {
         targetNode={contextMenuTargetNode}
         canPaste={Boolean(clipboard) && canCreateFolderInActiveDir}
         canModifySelection={
-          !selectedReadOnlyVolume &&
-          (!contextMenuTargetNode || !findReadOnlySource(volumes, [contextMenuTargetNode]))
+          !selectedRestrictedVolume &&
+          (!contextMenuTargetNode || !findNonManageableSource(volumes, [contextMenuTargetNode]))
         }
         isTrashView={isTrashView}
         canCreateFolder={canCreateFolderInActiveDir}

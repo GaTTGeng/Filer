@@ -2659,6 +2659,27 @@ describe('App core state flows', () => {
       expect(createDirectoryMock).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['readOnly', false], ['uploadOnly', true], ['manage', true], ['unverified', false],
+    ] as const)('shows the managed %s access and gates file actions', async (access, mayUpload) => {
+      const volume: StorageVolume = {
+        ...mockLocalVolume, category: 'cloud', fileSystem: '云盘', readOnly: !mayUpload,
+        capabilities: { managedDavAccess: access, isReadOnly: !mayUpload, supportsPosixMode: false,
+          supportsRecycleBin: false, supportsSymlinks: false, supportsDirectoryWatch: false,
+          supportsStreamingRead: true, supportsStreamingWrite: mayUpload, supportsCaseSensitiveNames: true },
+      };
+      vi.mocked(filerApi.storage.listVolumes).mockResolvedValueOnce([volume]);
+      render(<App />);
+      const folder = await screen.findByText('Projects');
+      expect(await screen.findByText(/云盘权限：/)).toBeTruthy();
+      expect(newFolder().disabled).toBe(!mayUpload);
+      fireEvent.contextMenu(folder);
+      for (const action of ['重命名', '剪切', '删除…']) {
+        expect(button(action).disabled).toBe(access !== 'manage');
+      }
+      expect(button('拷贝').disabled).toBe(false);
+    });
+
     it('guards the whole selection when a writable item precedes a read-only NFS favorite', async () => {
       const remote = {
         ...rootEntries[1], name: 'remote.md', path: '/remote.md', id: 'vol-nfs-lab:/remote.md',

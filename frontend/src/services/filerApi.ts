@@ -908,7 +908,7 @@ class DemoBackendStore {
     return { unmounted: true, volumeId };
   }
 
-  mountCloud(displayName: string, config: CloudMountConfig): StorageVolume {
+  mountCloud(displayName: string, config: CloudMountConfig, managedAccess?: 'uploadOnly' | 'readOnly'): StorageVolume {
     const ts = Date.now();
     const volId = `vol-cloud-${ts}`;
     const rootId = toStorageNodeId({ volumeId: volId, path: STORAGE_ROOT_PATH });
@@ -924,7 +924,14 @@ class DemoBackendStore {
       mounted: true,
       usedBytes: 180 * GB,
       totalBytes: 2 * TB,
-      fileSystem: config.provider,
+      fileSystem: managedAccess ? '云盘' : config.provider,
+      readOnly: managedAccess === 'readOnly' || config.readOnly,
+      ...(managedAccess && { capabilities: {
+        managedDavAccess: managedAccess, supportsPosixMode: false, supportsRecycleBin: false,
+        supportsSymlinks: false, supportsDirectoryWatch: false, supportsStreamingRead: true,
+        supportsStreamingWrite: managedAccess === 'uploadOnly', supportsCaseSensitiveNames: true,
+        isReadOnly: managedAccess === 'readOnly',
+      } }),
       cloudConfig: config,
     };
     const now = new Date().toISOString();
@@ -1586,19 +1593,15 @@ export class FilerApiService {
         if (!preset) throw new Error('请选择要登录的云盘');
         if (preset.unavailableReason) throw new Error(preset.unavailableReason);
         return {
-          volume: await this.cloud.mount({
-            displayName: preset.defaultDisplayName,
-            config: {
-              provider: 'WebDAV',
-              endpoint: '',
-              bucketOrRoot: `/${preset.id}`,
-              account: '',
-              syncMode: '直连挂载',
-              readOnly: false,
-              allowInsecureTls: false,
-            },
-            autoMount: true,
-          }),
+          volume: this.demo.mountCloud(preset.defaultDisplayName, {
+            provider: 'WebDAV',
+            endpoint: '',
+            bucketOrRoot: `/${preset.id}`,
+            account: '',
+            syncMode: '直连挂载',
+            readOnly: false,
+            allowInsecureTls: false,
+          }, preset.id === 'googledrive' ? 'uploadOnly' : 'readOnly'),
         };
       }
       return hostBridge.cloud.signInAndMount(presetId);

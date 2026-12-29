@@ -54,8 +54,12 @@ internal sealed class CamelCaseEnumJsonConverter<TEnum> : JsonStringEnumConverte
     }
 }
 
+[JsonConverter(typeof(CamelCaseEnumJsonConverter<ManagedDavWriteAccess>))]
+public enum ManagedDavWriteAccess { Unverified, ReadOnly, UploadOnly, Manage }
+
 public sealed record StorageCapabilities
 {
+    public ManagedDavWriteAccess? ManagedDavAccess { get; init; }
     public bool SupportsPosixMode { get; init; }
     public bool SupportsRecycleBin { get; init; }
     public bool SupportsSymlinks { get; init; }

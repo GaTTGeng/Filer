@@ -40,6 +40,55 @@ public sealed class WebDavCloudStorageTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(0x71ff, false, "admin", "/", ManagedDavWriteAccess.ReadOnly)]
+    [InlineData(0x71ff, true, "admin", "/", ManagedDavWriteAccess.UploadOnly)]
+    [InlineData(0x71ff, true, "admin", "/other", ManagedDavWriteAccess.ReadOnly)]
+    [InlineData(0x01ff, true, "admin", "/", ManagedDavWriteAccess.ReadOnly)]
+    [InlineData(0x71ff, true, "guest", "/", ManagedDavWriteAccess.Unverified)]
+    [InlineData(0x73ff, false, "admin", "/", ManagedDavWriteAccess.Manage)]
+    [InlineData(0x0200, false, "admin", "/", ManagedDavWriteAccess.ReadOnly)]
+    public void ManagedAccountPermissions_AreNotInferredFromThePreset(
+        int permission, bool grant, string username, string basePath, ManagedDavWriteAccess expected)
+    {
+        var account = JsonSerializer.SerializeToElement(new { username, permission, role = 2, disabled = false, base_path = basePath });
+        Assert.Equal(expected, CloudWebDavGatewayService.ClassifyDavAccess(account, grant));
+        Assert.Equal(ManagedDavWriteAccess.Unverified, CloudWebDavGatewayService.ClassifyDavAccess(default, grant));
+    }
+
+    [Theory]
+    [InlineData(ManagedDavWriteAccess.Unverified, false)]
+    [InlineData(ManagedDavWriteAccess.ReadOnly, false)]
+    [InlineData(ManagedDavWriteAccess.UploadOnly, false)]
+    [InlineData(ManagedDavWriteAccess.Manage, true)]
+    public async Task RestrictedManagedMount_RejectsDisallowedVerbsBeforeMutation(ManagedDavWriteAccess access, bool mountReadOnly)
+    {
+        await using var server = new InMemoryWebDavMockServer();
+        var config = new CloudMountConfigDto { Endpoint = server.BaseUrl, ReadOnly = mountReadOnly };
+        using var client = new WebDavClient("managed", config, new CloudCredentialPayload());
+        using var provider = new WebDavStorageProvider("managed", "Managed", CloudWebDavGatewayService.ManagedCredentialKey,
+            config, client, 0, 0, managedAccess: access);
+        var canUpload = access == ManagedDavWriteAccess.UploadOnly && !mountReadOnly;
+        var dto = provider.ToVolumeDtoSnapshot();
+        Assert.Equal(!canUpload, dto.ReadOnly);
+        Assert.Equal(canUpload, provider.Capabilities.SupportsStreamingWrite);
+        Assert.Equal(mountReadOnly ? ManagedDavWriteAccess.ReadOnly : access, provider.Capabilities.ManagedDavAccess);
+        var error = canUpload ? StorageErrorCode.PermissionDenied : StorageErrorCode.ReadOnlyVolume;
+        Assert.Equal(error, (await Assert.ThrowsAsync<StorageException>(() => provider.MoveAsync("/a", "/b"))).ErrorCode);
+        Assert.Equal(error, (await Assert.ThrowsAsync<StorageException>(() => provider.CopyAsync("/a", "/b"))).ErrorCode);
+        Assert.Equal(error, (await Assert.ThrowsAsync<StorageException>(() => provider.DeleteAsync("/a"))).ErrorCode);
+        if (canUpload)
+        {
+            await provider.CreateDirectoryAsync("/created");
+            await provider.CreateFileAsync("/created/item");
+        }
+        else
+        {
+            await Assert.ThrowsAsync<StorageException>(() => provider.CreateDirectoryAsync("/created"));
+            await Assert.ThrowsAsync<StorageException>(() => provider.CreateFileAsync("/created/item"));
+        }
+    }
+
     [Fact]
     public async Task WebDavStorageProvider_Crud_Browse_ChineseNames_Move_Copy_Delete_EndToEnd()
     {

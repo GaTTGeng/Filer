@@ -632,13 +632,64 @@ public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDispo
             Timeout = TimeSpan.FromSeconds(60),
         };
 
+    internal async Task<ManagedDavWriteAccess> GetDavWriteAccessAsync(
+        CloudProviderMountContext context, CancellationToken cancellationToken)
+    {
+        if (context.Config.ReadOnly) return ManagedDavWriteAccess.ReadOnly;
+        var status = GetStatus();
+        var credentials = context.Credentials;
+        if (!status.Running || status.Endpoint != context.Config.Endpoint ||
+            credentials.PresetId != "builtin-gateway" || credentials.Username != ManagedAdminUsername ||
+            string.IsNullOrEmpty(credentials.Password) || !string.IsNullOrEmpty(credentials.BearerToken))
+            return ManagedDavWriteAccess.Unverified;
+
+        // Ask the active loopback gateway about this account, never probe by writing.
+        // Failure to determine write access must not stop a readable mount.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            using var client = CreateLocalAdminClient(status);
+            var token = await SignInAdminAsync(client, deadline.Token).ConfigureAwait(false);
+            var result = await SendAdminAsync(client, HttpMethod.Get, "api/me", token, null, deadline.Token)
+                .ConfigureAwait(false);
+            return result.Code == 200 ? ClassifyDavAccess(result.Data, context.GoogleUploadGrant is not null)
+                : ManagedDavWriteAccess.Unverified;
+        }
+        catch (StorageException) { return ManagedDavWriteAccess.Unverified; }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        { return ManagedDavWriteAccess.Unverified; }
+    }
+
+    internal static ManagedDavWriteAccess ClassifyDavAccess(JsonElement account, bool hasUploadGrant)
+    {
+        // OpenList v4.2.10 internal/model/user.go and server/webdav.go: DAV read and
+        // management are distinct bits. The bundled upload exception is narrower.
+        if (account.ValueKind != JsonValueKind.Object ||
+            !account.TryGetProperty("username", out var name) || name.ValueKind != JsonValueKind.String ||
+            name.GetString() != ManagedAdminUsername ||
+            !account.TryGetProperty("disabled", out var disabled) || disabled.ValueKind != JsonValueKind.False ||
+            !account.TryGetProperty("permission", out var perm) || perm.ValueKind != JsonValueKind.Number ||
+            !perm.TryGetInt32(out var bits) || bits < 0)
+            return ManagedDavWriteAccess.Unverified;
+        if ((bits & (1 << 8)) == 0) return ManagedDavWriteAccess.ReadOnly;
+        if ((bits & (1 << 9)) != 0) return ManagedDavWriteAccess.Manage;
+        if (hasUploadGrant && bits == 0x71ff &&
+            account.TryGetProperty("role", out var role) && role.ValueKind == JsonValueKind.Number &&
+            role.TryGetInt32(out var roleId) && roleId == 2 &&
+            account.TryGetProperty("base_path", out var root) && root.ValueKind == JsonValueKind.String && root.GetString() == "/")
+            return ManagedDavWriteAccess.UploadOnly;
+        return ManagedDavWriteAccess.ReadOnly;
+    }
+
     private async Task<string> SignInAdminAsync(HttpClient client, CancellationToken cancellationToken)
     {
         var credential = EnsureManagedAdminCredential();
         var login = await SendAdminAsync(client, HttpMethod.Post, "api/auth/login", null,
             new { username = credential.Username, password = credential.Password }, cancellationToken).ConfigureAwait(false);
         if (login.Code != 200 || login.Data.ValueKind != JsonValueKind.Object ||
-            !login.Data.TryGetProperty("token", out var token) || string.IsNullOrWhiteSpace(token.GetString()))
+            !login.Data.TryGetProperty("token", out var token) || token.ValueKind != JsonValueKind.String ||
+            string.IsNullOrWhiteSpace(token.GetString()))
         {
             throw new StorageException(StorageErrorCode.IoError, "无法初始化云盘连接。");
         }

@@ -46,7 +46,10 @@ export interface StorageAddress {
   path: string; // Canonical POSIX-style virtual path starting with '/', root is '/'
 }
 
+export type ManagedDavAccess = 'readOnly' | 'uploadOnly' | 'manage' | 'unverified';
+
 export interface StorageCapabilities {
+  managedDavAccess?: ManagedDavAccess | null;
   supportsPosixMode: boolean;
   supportsRecycleBin: boolean;
   supportsSymlinks: boolean;
