@@ -31,12 +31,21 @@ describe('Google Drive mount picker', () => {
     expect(signIn).not.toHaveBeenCalled();
   });
 
-  it('routes Mobile Cloud and Quark through the managed gateway by preset ID', async () => {
+  it('blocks new Mobile Cloud mounts but still routes Quark through the managed gateway', async () => {
     const { presets } = await new FilerApiService('demo').cloud.getPresets();
     vi.spyOn(filerApi.cloud, 'getPresets').mockResolvedValue({ webLoginSupported: true, presets });
     const webLogin = vi.spyOn(filerApi.cloud, 'startWebLogin');
     const signIn = vi.fn().mockResolvedValue(false);
     render(<MountModal open onMountNfs={vi.fn()} onSignInCloud={signIn} onClose={vi.fn()} />);
+
+    await expect(new FilerApiService('demo').cloud.signInAndMount('nextcloud')).rejects.toThrow(/暂不支持新建挂载/);
+    fireEvent.click(screen.getByRole('button', { name: /移动云盘.*暂不可用/ }));
+    expect(screen.getByRole('status').textContent).toContain('已有挂载不受此限制');
+    const unavailable = screen.getByRole('button', { name: '登录并连接 移动云盘' });
+    expect(unavailable.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(unavailable);
+    expect(signIn).not.toHaveBeenCalled();
+    expect(webLogin).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: /夸克网盘.*账号登录/ }));
     expect(screen.queryByLabelText('WebDAV 服务地址')).toBeNull();
@@ -60,7 +69,7 @@ describe('Google Drive mount picker', () => {
     fireEvent.change(endpoint, { target: { value: 'https://first.example.invalid/dav' } });
     fireEvent.click(screen.getByRole('button', { name: '登录并连接 WebDAV' }));
     expect(endpoint.hasAttribute('disabled')).toBe(true);
-    expect(screen.getByRole('button', { name: /移动云盘.*账号登录/ }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: /移动云盘.*暂不可用/ }).hasAttribute('disabled')).toBe(true);
     await screen.findByText('首次挂载失败');
     expect(screen.getByText('已登录')).toBeTruthy();
     expect(webLogin).toHaveBeenCalledWith(expect.objectContaining({ targetEndpoint: 'https://first.example.invalid/dav' }));

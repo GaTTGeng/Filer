@@ -94,12 +94,18 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
     public async Task<StorageVolumeDto?> SignInAndMountAsync(string presetId, CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
+        var preset = WebDavPresetCatalog.FindById(presetId);
+        // Google availability is deployment-specific and checked below.
+        if (preset is { UnavailableReason: { } reason } && preset.Id != GoogleDriveAuthorization.PresetId)
+        {
+            throw new StorageException(StorageErrorCode.UnsupportedOperation, reason);
+        }
+
         if (_gatewayService is null || !_webLoginBroker.IsSupported)
         {
             throw new StorageException(StorageErrorCode.UnsupportedOperation, "请在 Filer 桌面客户端中登录云盘。");
         }
 
-        var preset = WebDavPresetCatalog.FindById(presetId);
         if (preset is not { UsesBuiltInGateway: true })
         {
             throw new StorageException(StorageErrorCode.InvalidOperation, "请选择要登录的云盘。");

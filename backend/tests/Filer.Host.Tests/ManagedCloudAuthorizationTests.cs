@@ -35,7 +35,6 @@ public sealed class ManagedCloudAuthorizationTests
     [InlineData("baidu", "BaiduNetdisk", "baiduyun", "openapi.baidu.com", "baiduyun_go")]
     [InlineData("aliyun", "AliyundriveOpen", "alicloud", "openapi.aliyundrive.com", "alicloud_go")]
     [InlineData("onedrive", "Onedrive", "onedrive", "login.microsoftonline.com", "onedrive_go")]
-    [InlineData("nextcloud", "139Yun", "139yun", "yun.139.com", "139yun_go")]
     [InlineData("quark", "QuarkOpen", "quarkyun", "pan.quark.cn", "quarkyun_fn")]
     public async Task SignIn_ExchangesProviderCodeForRefreshToken(string preset, string driver, string route, string loginHost, string driverText)
     {
