@@ -29,6 +29,11 @@ jobs:
           cache: false
       - name: Prepare verified OpenList source and web files
         run: bash packaging/openlist/prepare.sh openlist-src
+      - name: Verify Mobile Cloud login contract against bundled driver
+        run: |
+          cp packaging/openlist/tests/139yun_test.go openlist-src/drivers/139/filer_contract_test.go
+          cd openlist-src
+          go test ./drivers/139 -run '^TestFilerMobileCloudLoginContract$' -v
       - name: Test Google routing, cold-start recovery and managed uploads
         working-directory: openlist-src
         run: |

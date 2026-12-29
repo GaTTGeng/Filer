@@ -60,6 +60,29 @@ public sealed class CloudWebDavGatewayTests : IDisposable
     }
 
     [Fact]
+    public async Task MobileCloud_RejectsNewManagedSignInWithoutChangingSavedMount()
+    {
+        var store = AppConfigStore.CreateInMemory();
+        var saved = new SavedCloudMountDto
+        {
+            VolumeId = "cloud-managed-139", DisplayName = "移动云盘",
+            CredentialKey = CloudWebDavGatewayService.ManagedCredentialKey,
+            Config = new CloudMountConfigDto { Endpoint = "http://127.0.0.1:5244/dav", BucketOrRoot = "/filer-existing" },
+        };
+        store.UpsertSavedCloudMount(saved);
+        using var manager = new CloudVolumeManager(new StorageRegistry(), store);
+        var preset = Assert.Single(manager.GetPresets(), p => p.Id == "nextcloud");
+        Assert.False(preset.SupportsWebLogin);
+        Assert.Contains("暂不支持新建挂载", preset.UnavailableReason);
+        var error = await Assert.ThrowsAsync<StorageException>(() =>
+            manager.SignInAndMountAsync(" NextCloud ", CancellationToken.None));
+        Assert.Equal(StorageErrorCode.UnsupportedOperation, error.ErrorCode);
+        Assert.Equal(preset.UnavailableReason, error.Message);
+        Assert.Equal(saved.VolumeId, Assert.Single(store.GetSnapshot().SavedCloudMounts).VolumeId);
+        Assert.Equal(0, manager.ActiveCount);
+    }
+
+    [Fact]
     public void PresetCatalog_GoogleDriveTakesFirstSlotWithoutChangingLegacyJianguoyun()
     {
         var google = WebDavPresetCatalog.All[0];
