@@ -368,7 +368,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[740px] h-[540px] max-h-[calc(100vh-36px)] flex rounded-[14px] bg-white dark:bg-[#1F2126] glass-modal-card border border-neutral-200/90 dark:border-white/[0.12] shadow-2xl overflow-hidden text-neutral-900 dark:text-neutral-100 select-none"
+        className="w-full max-w-[740px] h-[540px] max-h-[calc(100vh-36px)] flex rounded-[14px] bg-white dark:bg-[#1F2126] glass-modal-card glass-settings-card border border-neutral-200/90 dark:border-white/[0.12] shadow-2xl overflow-hidden text-neutral-900 dark:text-neutral-100 select-none"
       >
         {/* Left Category Menu */}
         <aside className="w-[188px] shrink-0 h-full flex flex-col bg-[#F5F6F8] dark:bg-[#191B1F] glass:bg-slate-900/[0.03] border-r border-neutral-200/85 dark:border-white/[0.08] glass:border-slate-900/[0.09]">

@@ -1,4 +1,11 @@
-import React from 'react';
+import React, { useEffect } from 'react';
+import { hostBridge } from '../bridge/hostBridge';
+
+let openOverlays = 0;
+function syncNativeBackdrop(visible: boolean) {
+  // Browser previews and older desktop hosts need no native frame update.
+  void hostBridge.windowControls.setModalBackdrop(visible).catch(() => {});
+}
 
 interface ModalOverlayProps {
   children: React.ReactNode;
@@ -26,6 +33,14 @@ export const ModalOverlay: React.FC<ModalOverlayProps> = ({
   ariaLabel,
   className = 'p-4',
 }) => {
+  useEffect(() => {
+    if (!window.chrome?.webview) return;
+    if (++openOverlays === 1) syncNativeBackdrop(true);
+    return () => {
+      if (--openOverlays === 0) syncNativeBackdrop(false);
+    };
+  }, []);
+
   return (
     <div
       role={role}

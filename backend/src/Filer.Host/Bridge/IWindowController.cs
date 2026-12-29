@@ -12,6 +12,7 @@ public interface IWindowController
     WindowStateSnapshot ToggleMaximize();
     void Close();
     void StartDrag();
+    void SetModalBackdrop(bool visible);
 
     event EventHandler<WindowStateSnapshot>? StateChanged;
 }
@@ -41,6 +42,8 @@ public sealed class NoOpWindowController : IWindowController
     {
         // No-op in headless mode.
     }
+
+    public void SetModalBackdrop(bool visible) { }
 
     public void StartDrag()
     {
