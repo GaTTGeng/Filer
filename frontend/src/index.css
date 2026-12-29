@@ -85,6 +85,13 @@ html.glass.desktop-host .glass-canvas {
     inset 0 0 18px rgba(255, 255, 255, 0.06);
 }
 
+.glass .glass-settings-card {
+  background: linear-gradient(135deg, rgb(255 255 255 / 66%), rgb(255 255 255 / 55%) 44%,
+    rgb(255 255 255 / 52%) 74%, rgb(255 255 255 / 60%)) !important;
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+}
+
 .glass .glass-popover {
   border-radius: 14px;
   background: linear-gradient(

@@ -506,7 +506,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   // transfer or thumbnail handlers to these rows, regardless of directory view mode.
   if (isTrashView && !isDemoMode) {
     return (
-      <section className="flex-1 min-w-0 flex flex-col bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl text-neutral-800 dark:text-neutral-100" aria-busy={trashLoading}>
+      <section className="flex-1 min-w-0 flex flex-col bg-white dark:bg-[#141517] glass:bg-white/[0.05] glass:backdrop-blur-lg glass:backdrop-saturate-150 text-neutral-800 dark:text-neutral-100" aria-busy={trashLoading}>
         {trashError ? (
           <p role="alert" className="m-auto p-6 text-sm text-amber-700 dark:text-amber-300">
             {trashError} 可在系统回收站中查看并管理项目。
@@ -617,7 +617,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
               : '无法加载目录内容';
 
     return (
-      <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
+      <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517] glass:bg-white/[0.05] glass:backdrop-blur-lg glass:backdrop-saturate-150">
         <div
           className={`w-14 h-14 rounded-2xl flex items-center justify-center mb-4 ${
             isPermission
@@ -715,7 +715,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   if (loading && items.length === 0) {
     if (isSearching) {
       return (
-        <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
+        <div className="flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none bg-white dark:bg-[#141517] glass:bg-white/[0.05] glass:backdrop-blur-lg glass:backdrop-saturate-150">
           <Loader2 className="w-7 h-7 text-[#007AFF] dark:text-[#409CFF] animate-spin mb-3" />
           <p className="text-[13.5px] font-medium text-neutral-800 dark:text-neutral-200">
             正在异步搜索「{searchQuery.trim()}」...
@@ -729,7 +729,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
 
     if (viewMode === 'icons') {
       return (
-        <div className="flex-1 min-w-0 p-5 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl overflow-hidden select-none">
+        <div className="flex-1 min-w-0 p-5 bg-white dark:bg-[#141517] glass:bg-white/[0.05] glass:backdrop-blur-lg glass:backdrop-saturate-150 overflow-hidden select-none">
           <div className="grid grid-cols-[repeat(auto-fill,minmax(122px,1fr))] gap-x-3 gap-y-4">
             {Array.from({ length: 12 }).map((_, i) => (
               <div key={i} className="flex flex-col items-center gap-2 p-2.5">
@@ -743,7 +743,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
     }
 
     return (
-      <div className="flex-1 min-w-0 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl overflow-hidden select-none">
+      <div className="flex-1 min-w-0 bg-white dark:bg-[#141517] glass:bg-white/[0.05] glass:backdrop-blur-lg glass:backdrop-saturate-150 overflow-hidden select-none">
         <div className="px-4 py-2.5 border-b border-neutral-200/80 dark:border-white/[0.07] glass:border-slate-900/[0.08] flex items-center gap-2 text-[12px] text-neutral-400 dark:text-neutral-500">
           <Loader2 className="w-3.5 h-3.5 animate-spin text-[#007AFF] dark:text-[#409CFF]" />
           <span>正在加载目录内容...</span>
@@ -780,7 +780,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
         className={`flex-1 min-w-0 flex flex-col items-center justify-center p-10 text-center select-none transition-colors ${
           dragOverCanvas
             ? 'bg-[#007AFF]/[0.05] ring-2 ring-inset ring-[#007AFF]/50'
-            : 'bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl'
+            : 'bg-white dark:bg-[#141517] glass:bg-white/[0.05] glass:backdrop-blur-lg glass:backdrop-saturate-150'
         }`}
       >
         <div className="w-14 h-14 rounded-2xl bg-neutral-100 dark:bg-white/[0.05] glass:bg-slate-900/[0.055] flex items-center justify-center mb-4 text-neutral-400 dark:text-neutral-500">
@@ -1108,7 +1108,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
     };
 
     return (
-      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.05] glass:backdrop-blur-lg glass:backdrop-saturate-150">
         <div
           ref={selectionRoot}
           onMouseDown={handleCanvasMouseDown}
@@ -1191,7 +1191,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   // ================= 2. ICON GRID VIEW =================
   if (viewMode === 'icons') {
     return (
-      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.05] glass:backdrop-blur-lg glass:backdrop-saturate-150">
         <div
           ref={selectionRoot}
           onMouseDown={handleCanvasMouseDown}
@@ -1357,7 +1357,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
         : undefined;
 
     return (
-      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.05] glass:backdrop-blur-lg glass:backdrop-saturate-150">
         <div
           ref={columnsContainerRef}
           className="flex-1 min-w-0 flex overflow-x-auto overflow-y-hidden divide-x divide-neutral-200/85 dark:divide-white/[0.08] glass:divide-slate-900/[0.09]"
@@ -1597,7 +1597,7 @@ export const FileViews: React.FC<FileViewsProps> = ({
   const activeGalleryNode = items.find((i) => i.id === selection.focus) ?? items[0];
 
   return (
-    <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.08] glass:backdrop-blur-xl">
+    <div className="flex-1 min-w-0 flex flex-col min-h-0 bg-white dark:bg-[#141517] glass:bg-white/[0.05] glass:backdrop-blur-lg glass:backdrop-saturate-150">
       <div
         onDragOver={handleCanvasDragOver}
         onDragLeave={handleCanvasDragLeave}

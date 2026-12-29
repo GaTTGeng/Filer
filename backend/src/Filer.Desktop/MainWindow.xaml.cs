@@ -41,6 +41,9 @@ public partial class MainWindow : Window
     private bool _restoreMaximizedOnInit;
     private bool _isDarkMode;
     private bool _isGlassMode;
+    private bool _modalBackdropVisible;
+    // Match ModalOverlay's light theme black/42 scrim on the native resize gutter.
+    private static readonly Brush LightModalFrameScrim = new SolidColorBrush(Color.FromArgb(107, 0, 0, 0));
     private bool _nativeBorderColorApplied;
     private bool _nativeBackdropApplied;
     private readonly bool _backgroundUpdateTrial;
@@ -192,6 +195,18 @@ public partial class MainWindow : Window
         UpdateWindowChromeFrame();
     }
 
+    internal void SetModalBackdrop(bool visible)
+    {
+        _modalBackdropVisible = visible;
+        UpdateFrameScrim();
+    }
+
+    private void UpdateFrameScrim()
+    {
+        RootFrameBorder.Background = _modalBackdropVisible && !_isDarkMode && !_isGlassMode
+            ? LightModalFrameScrim : Brushes.Transparent;
+    }
+
     private void UpdateWindowBackgroundBrush()
     {
         Background = _isGlassMode
@@ -227,10 +242,10 @@ public partial class MainWindow : Window
         if (_nativeBorderColorApplied)
         {
             // Windows 11 DWM renders the outer crisp 1px rounded border via DWMWA_BORDER_COLOR;
-            // keep a delicate inner hairline highlight here to avoid a heavy double stroke.
+            // light mode needs no second stroke inside that edge.
             RootFrameBorder.BorderBrush = _isDarkMode
                 ? new SolidColorBrush(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF))
-                : new SolidColorBrush(Color.FromArgb(0x0C, 0x00, 0x00, 0x00));
+                : Brushes.Transparent;
             return;
         }
 
@@ -255,6 +270,7 @@ public partial class MainWindow : Window
         ApplyNativeFrameAppearance();
         UpdateWindowBackgroundBrush();
         UpdateRootFrameBorderBrush();
+        UpdateFrameScrim();
     }
 
     private void OnLoadedIntoTray(object sender, RoutedEventArgs e)
@@ -669,8 +685,11 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e) =>
+    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
+    {
+        SetModalBackdrop(false);
         _dispatcher.ResetTransferSubmissions();
+    }
 
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
@@ -714,6 +733,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        SetModalBackdrop(false);
         var core = allowRetry ? WebView.CoreWebView2 : null;
         var retryUri = _frontendTarget?.EntryUri;
         WebView.Visibility = Visibility.Collapsed;

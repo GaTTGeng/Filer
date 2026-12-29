@@ -80,6 +80,22 @@ public sealed class BridgeDispatcherTests
     }
 
     [Fact]
+    public async Task ModalBackdrop_FollowsOpenAndCloseWithoutChangingWindowState()
+    {
+        var controller = new FakeWindowController();
+        using var dispatcher = new BridgeDispatcher(controller);
+        var initial = controller.GetState();
+        foreach (var visible in new[] { true, false })
+        {
+            var request = new { jsonrpc = "2.0", id = 1, method = "window.setModalBackdrop", @params = new { visible } };
+            using var result = JsonDocument.Parse(await dispatcher.DispatchJsonAsync(JsonSerializer.Serialize(request)));
+            Assert.True(result.RootElement.GetProperty("result").GetProperty("applied").GetBoolean());
+            Assert.Equal(visible, controller.BackdropVisible);
+            Assert.Equal(initial, controller.GetState());
+        }
+    }
+
+    [Fact]
     public async Task TrayCommands_UseFrontendContractAndDoNotClaimUnsupportedNativeActions()
     {
         var controller = new FakeWindowController();
@@ -208,6 +224,9 @@ public sealed class BridgeDispatcherTests
         }
 
         public void Close() => CloseCalls++;
+
+        public bool BackdropVisible { get; private set; }
+        public void SetModalBackdrop(bool visible) => BackdropVisible = visible;
 
         public void StartDrag() => StartDragCalls++;
         public TrayPreferencesDto? TrayConfig { get; private set; }

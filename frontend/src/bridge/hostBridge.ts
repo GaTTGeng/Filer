@@ -402,6 +402,8 @@ export class HostBridgeClient {
   }
 
   readonly windowControls = {
+    setModalBackdrop: (visible: boolean): Promise<{ applied: boolean }> =>
+      this.call('window.setModalBackdrop', { visible }),
     getState: (): Promise<WindowStateSnapshot> =>
       this.call<WindowStateSnapshot>('window.getState'),
     minimize: (): Promise<WindowStateSnapshot> =>

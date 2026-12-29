@@ -58,6 +58,7 @@
     "tray.syncMenu",
     "tray.showBalloon",
     "tray.setAutoStart",
+    "window.setModalBackdrop",
     "window.startDrag",
     "storage.listVolumes",
     "storage.refreshLocalVolumes",

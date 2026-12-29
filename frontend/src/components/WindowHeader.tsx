@@ -363,7 +363,7 @@ export const WindowHeader: React.FC<WindowHeaderProps> = ({
     : null;
 
   return (
-    <header className="relative z-40 shrink-0 bg-[#F8F9FA]/95 dark:bg-[#232428]/95 glass:bg-white/[0.15] glass:backdrop-blur-2xl glass:backdrop-saturate-200 backdrop-blur-xl border-b border-neutral-200/90 dark:border-white/[0.08] glass:border-slate-900/[0.09] select-none">
+    <header className="relative z-40 shrink-0 bg-[#F8F9FA]/95 dark:bg-[#232428]/95 glass:bg-white/[0.10] glass:backdrop-blur-xl glass:backdrop-saturate-200 backdrop-blur-xl border-b border-neutral-200/90 dark:border-white/[0.08] glass:border-slate-900/[0.09] select-none">
       {/* Row 1 (Top): Multi-Tab Strip + Native Windows 11 Window Caption Controls */}
       <div
         onMouseDown={(e) => {

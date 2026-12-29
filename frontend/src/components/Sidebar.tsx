@@ -488,7 +488,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   return (
-    <aside className="w-[254px] shrink-0 h-full flex flex-col bg-[#F3F4F6]/92 dark:bg-[#1C1D20]/95 glass:bg-white/[0.14] glass:backdrop-blur-2xl glass:backdrop-saturate-200 backdrop-blur-xl border-r border-neutral-200/90 dark:border-white/[0.08] glass:border-slate-900/[0.09] select-none">
+    <aside className="w-[254px] shrink-0 h-full flex flex-col bg-[#F3F4F6]/92 dark:bg-[#1C1D20]/95 glass:bg-white/[0.09] glass:backdrop-blur-xl glass:backdrop-saturate-200 backdrop-blur-xl border-r border-neutral-200/90 dark:border-white/[0.08] glass:border-slate-900/[0.09] select-none">
       {/* Scrollable sidebar groups */}
       <div className="flex-1 overflow-y-auto px-2.5 pb-4 pt-1 space-y-0.5">
         {/* Favorites */}

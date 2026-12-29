@@ -5260,7 +5260,7 @@ export const App: React.FC = () => {
           useSimulatedBrowserFrame
             ? 'rounded-[14px] border border-black/[0.13] dark:border-white/[0.15] glass:border-slate-900/[0.13] shadow-[0_22px_60px_-12px_rgba(15,23,42,0.26),0_4px_16px_-2px_rgba(15,23,42,0.10)] dark:shadow-[0_26px_70px_-12px_rgba(0,0,0,0.72),0_4px_18px_-2px_rgba(0,0,0,0.45)] glass:shadow-[0_24px_64px_-12px_rgba(15,23,42,0.18),inset_0_1px_0_rgba(255,255,255,0.58)]'
             : useDesktopInnerFrame
-              ? 'rounded-[6px] ring-1 ring-black/[0.06] dark:ring-white/[0.08] glass:rounded-none glass:ring-0'
+              ? 'dark:rounded-[6px] dark:ring-1 dark:ring-white/[0.08]'
               : ''
         }`}
       >

@@ -71,6 +71,8 @@ internal sealed class WpfWindowController : IWindowController, ITrayController, 
     public bool ShowBalloon(TrayBalloonRequest request) => InvokeOnUiThread(() => _window.ShowTrayBalloon(request));
     public bool SetAutoStart(bool enabled) => InvokeOnUiThread(() => NativeTray.SetAutoStart(enabled));
 
+    public void SetModalBackdrop(bool visible) => InvokeOnUiThread(() => _window.SetModalBackdrop(visible));
+
     public void StartDrag()
     {
         InvokeOnUiThread(() =>

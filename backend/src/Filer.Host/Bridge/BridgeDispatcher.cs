@@ -413,6 +413,13 @@ public sealed class BridgeDispatcher : IDisposable
             return Task.FromResult<object?>(new { enabled });
         });
 
+        Register("window.setModalBackdrop", (parameters, _) =>
+        {
+            var request = DeserializeRequiredParams<ModalBackdropParams>(parameters, "window.setModalBackdrop");
+            _windowController.SetModalBackdrop(request.Visible);
+            return Task.FromResult<object?>(new { applied = true });
+        });
+
         Register("window.startDrag", (_, _) =>
         {
             _windowController.StartDrag();
@@ -1774,6 +1781,7 @@ public sealed class BridgeDispatcher : IDisposable
     private sealed record SetCredentialParams(string? Key, string? Secret, string? Label);
     private sealed record CredentialKeyParams(string? Key);
     private sealed record CheckForUpdatesParams(bool? IncludeSkipped);
+    private sealed record ModalBackdropParams(bool Visible);
     private sealed record UpdateVersionParams(string? Version);
     private sealed record OpenReleasePageParams(string? Url);
 }
