@@ -540,6 +540,89 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         Assert.True(recorded.Anchor);
     }
 
+    [Theory]
+    [InlineData("account")]
+    [InlineData("io")]
+    [InlineData("timeout")]
+    [InlineData("cancel")]
+    public async Task ManagedMount_OptionalAccessProbeNeverReplacesCredentials(string failure)
+    {
+        const string key = CloudWebDavGatewayService.ManagedCredentialKey;
+        const string corruptRecord = "invalid json";
+        using var caller = new CancellationTokenSource();
+        var env = new FakeGatewayEnvironment(_tempRoot);
+        var store = AppConfigStore.CreateInMemory();
+        using var health = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)));
+        string? selectedPassword = null;
+        bool usedSelectedCredential = false, queriedAccount = false;
+        using var gateway = new CloudWebDavGatewayService(store, env, health)
+        {
+            CreateDavProbeClient = endpoint =>
+            {
+                // Simulate damage after the mount has obtained its DAV credential.
+                store.SetCredential(key, corruptRecord, "fixture");
+                if (failure == "cancel") caller.Cancel();
+                if (failure is "cancel" or "io") throw new IOException("probe unavailable");
+                if (failure == "timeout") throw new OperationCanceledException();
+                return new HttpClient(new StubHttpHandler(request =>
+                {
+                    if (request.RequestUri!.AbsolutePath == "/api/auth/login")
+                    {
+                        var body = JsonSerializer.SerializeToElement(((System.Net.Http.Json.JsonContent)request.Content!).Value);
+                        usedSelectedCredential = selectedPassword is not null &&
+                            body.GetProperty("password").GetString() == selectedPassword;
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent("""{"code":200,"data":{"token":"test-token"}}""", Encoding.UTF8, "application/json"),
+                        };
+                    }
+                    queriedAccount = request.Method == HttpMethod.Get && request.RequestUri.AbsolutePath == "/api/me";
+                    return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                })) { BaseAddress = new Uri($"http://127.0.0.1:{endpoint.Port}/") };
+            },
+        };
+        Directory.CreateDirectory(Path.GetDirectoryName(gateway.ManagedBinaryPath)!);
+        await File.WriteAllTextAsync(gateway.ManagedBinaryPath, "gateway");
+        var status = await gateway.StartAsync();
+        selectedPassword = Assert.Single(env.ExecutedCommands, c => c.Arguments[0] == "admin").Arguments[2];
+
+        var registry = new StorageRegistry();
+        var dav = new StubHttpHandler(_ => new HttpResponseMessage((HttpStatusCode)207)
+        {
+            Content = new StringContent("""
+                <D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/</D:href><D:propstat>
+                <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+                <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>
+                """, Encoding.UTF8, "application/xml"),
+        });
+        using var manager = new CloudVolumeManager(registry, store,
+            httpClientFactory: () => new HttpClient(dav, disposeHandler: false), gatewayService: gateway);
+        var mount = manager.MountAsync(new CloudMountRequest
+        {
+            Config = new CloudMountConfigDto { Provider = CloudProviderIds.WebDAV, Endpoint = status.Endpoint },
+            CredentialKey = key,
+        }, caller.Token);
+        if (failure == "cancel")
+        {
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => mount);
+            Assert.Equal(caller.Token, ex.CancellationToken);
+            Assert.Equal(0, manager.ActiveCount);
+        }
+        else
+        {
+            var mounted = await mount;
+            Assert.True(mounted.Mounted);
+            Assert.True(mounted.ReadOnly);
+            Assert.Equal(ManagedDavWriteAccess.Unverified, mounted.Capabilities.ManagedDavAccess);
+            Assert.False(mounted.Capabilities.SupportsStreamingWrite);
+            await registry.ListDirectoryAsync(StorageAddress.Create(mounted.Id, "/"));
+        }
+        Assert.Equal(failure == "account", usedSelectedCredential);
+        Assert.Equal(failure == "account", queriedAccount);
+        Assert.True(store.TryGetCredential(key, out var stored));
+        Assert.True(stored == corruptRecord, "The probe changed the stored credential.");
+    }
+
     [Fact]
     public async Task CloudVolumeManager_RebindsActiveManagedMount_WhenGatewayRestartsOnDifferentPort()
     {

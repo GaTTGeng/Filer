@@ -632,33 +632,42 @@ public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDispo
             Timeout = TimeSpan.FromSeconds(60),
         };
 
+    internal Func<CloudGatewayStatusDto, HttpClient> CreateDavProbeClient { get; init; } = CreateLocalAdminClient;
+
     internal async Task<ManagedDavWriteAccess> GetDavWriteAccessAsync(
         CloudProviderMountContext context, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (context.Config.ReadOnly) return ManagedDavWriteAccess.ReadOnly;
-        var status = GetStatus();
-        var credentials = context.Credentials;
-        if (!status.Running || status.Endpoint != context.Config.Endpoint ||
-            credentials.PresetId != "builtin-gateway" || credentials.Username != ManagedAdminUsername ||
-            string.IsNullOrEmpty(credentials.Password) || !string.IsNullOrEmpty(credentials.BearerToken))
-            return ManagedDavWriteAccess.Unverified;
 
-        // Ask the active loopback gateway about this account, never probe by writing.
-        // Failure to determine write access must not stop a readable mount.
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(TimeSpan.FromSeconds(3));
         try
         {
-            using var client = CreateLocalAdminClient(status);
-            var token = await SignInAdminAsync(client, deadline.Token).ConfigureAwait(false);
+            var status = GetStatus();
+            var credentials = context.Credentials;
+            if (!status.Running || status.Endpoint != context.Config.Endpoint ||
+                context.CredentialKey != ManagedCredentialKey ||
+                credentials.PresetId != "builtin-gateway" || credentials.Username != ManagedAdminUsername ||
+                string.IsNullOrWhiteSpace(credentials.Password) || !string.IsNullOrEmpty(credentials.BearerToken))
+                return ManagedDavWriteAccess.Unverified;
+
+            // Use the credential selected for this mount. An optional account lookup
+            // must never provision a credential or replace one in the shared store.
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(3));
+            using var client = CreateDavProbeClient(status);
+            var token = await SignInAdminAsync(client, credentials, deadline.Token).ConfigureAwait(false);
             var result = await SendAdminAsync(client, HttpMethod.Get, "api/me", token, null, deadline.Token)
                 .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             return result.Code == 200 ? ClassifyDavAccess(result.Data, context.GoogleUploadGrant is not null)
                 : ManagedDavWriteAccess.Unverified;
         }
-        catch (StorageException) { return ManagedDavWriteAccess.Unverified; }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        { return ManagedDavWriteAccess.Unverified; }
+        catch (Exception)
+        {
+            // An unavailable probe removes write capabilities, not read access.
+            cancellationToken.ThrowIfCancellationRequested();
+            return ManagedDavWriteAccess.Unverified;
+        }
     }
 
     internal static ManagedDavWriteAccess ClassifyDavAccess(JsonElement account, bool hasUploadGrant)
@@ -682,9 +691,12 @@ public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDispo
         return ManagedDavWriteAccess.ReadOnly;
     }
 
-    private async Task<string> SignInAdminAsync(HttpClient client, CancellationToken cancellationToken)
+    private Task<string> SignInAdminAsync(HttpClient client, CancellationToken cancellationToken) =>
+        SignInAdminAsync(client, EnsureManagedAdminCredential(), cancellationToken);
+
+    private static async Task<string> SignInAdminAsync(
+        HttpClient client, CloudCredentialPayload credential, CancellationToken cancellationToken)
     {
-        var credential = EnsureManagedAdminCredential();
         var login = await SendAdminAsync(client, HttpMethod.Post, "api/auth/login", null,
             new { username = credential.Username, password = credential.Password }, cancellationToken).ConfigureAwait(false);
         if (login.Code != 200 || login.Data.ValueKind != JsonValueKind.Object ||
