@@ -17,7 +17,7 @@ public static class DesktopWindowFramePolicy
     public const double NormalResizeBorderThickness = 6;
 
     /// <summary>
-    /// Visible 1px outer frame stroke thickness (in DIPs) when the window is normal.
+    /// Reserved outer border thickness (in DIPs), even when the stroke is transparent.
     /// </summary>
     public const double NormalOuterBorderThickness = 1;
 
@@ -39,6 +39,23 @@ public static class DesktopWindowFramePolicy
     /// a native hardware-accelerated drop shadow around the borderless window.
     /// </summary>
     public const double NormalGlassFrameThickness = 1;
+
+    // DWM uses COLORREF (BGR); WPF uses ARGB. Keep the native and fallback strokes
+    // together so an unsupported DWMWA_BORDER_COLOR cannot reintroduce a light outline.
+    public readonly record struct FrameStroke(uint NativeColorRef, uint WpfArgbWhenApplied, uint WpfArgbWhenUnsupported);
+
+    public static FrameStroke ResolveFrameStroke(bool isMaximized, bool darkMode, bool glassMode)
+    {
+        const uint noNativeStroke = 0xFFFFFFFE; // DWMWA_COLOR_NONE, not DWMWA_COLOR_DEFAULT
+        if (isMaximized || (!darkMode && !glassMode))
+        {
+            return new(noNativeStroke, 0, 0);
+        }
+
+        return glassMode
+            ? new(0xFFFFFFFF, 0, 0x280F172A) // glass: use system-selected DWM color
+            : new(0x004D433F, 0x14FFFFFF, 0x38FFFFFF); // dark: native #3F434D with a subtle inner stroke
+    }
 
     public readonly record struct FrameMetrics(
         double ResizeBorderThickness,
