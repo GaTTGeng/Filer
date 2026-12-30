@@ -20,8 +20,6 @@ internal static class Win32WindowInterop
 
     private const int DwmwcpDoNotRound = 1;
     private const int DwmwcpRound = 2;
-    private const uint DwmwaColorNone = 0xFFFFFFFEu;
-    private const uint DwmwaColorDefault = 0xFFFFFFFFu;
 
     private const int DwmsbtNone = 1;
     private const int DwmsbtTransientWindow = 3; // Desktop Acrylic (blurs actual Windows desktop & windows behind)
@@ -33,10 +31,6 @@ internal static class Win32WindowInterop
     private const int AccentFlagGradient = 2;
     private const uint LegacyGlassAcrylicTintColor = 0x26FFFFFFu; // AABBGGRR (~15% translucent white)
 
-    // COLORREF format: 0x00BBGGRR
-    private const uint LightModeBorderColorRef = 0x00D4CBC5u; // #C5CBD4
-    private const uint DarkModeBorderColorRef = 0x004D433Fu;  // #3F434D
-
     public readonly record struct NativeFrameAppearanceResult(
         bool NativeRoundedCornersApplied,
         bool NativeBorderColorApplied,
@@ -46,7 +40,8 @@ internal static class Win32WindowInterop
         Window window,
         bool darkMode,
         bool isMaximized,
-        bool isGlassMode = false)
+        bool isGlassMode,
+        uint borderColor)
     {
         var hwnd = new WindowInteropHelper(window).Handle;
         if (hwnd == IntPtr.Zero)
@@ -63,11 +58,6 @@ internal static class Win32WindowInterop
             var cornersApplied =
                 DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref cornerPreference, sizeof(int)) == 0;
 
-            var borderColor = isMaximized
-                ? DwmwaColorNone
-                : isGlassMode
-                    ? DwmwaColorDefault
-                    : (darkMode ? DarkModeBorderColorRef : LightModeBorderColorRef);
             var borderApplied =
                 DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref borderColor, sizeof(uint)) == 0;
 

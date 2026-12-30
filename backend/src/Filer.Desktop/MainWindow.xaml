@@ -24,7 +24,7 @@
 
     <Border x:Name="RootFrameBorder"
             BorderThickness="1"
-            BorderBrush="#30000000"
+            BorderBrush="Transparent"
             CornerRadius="8"
             Padding="4"
             Background="Transparent">

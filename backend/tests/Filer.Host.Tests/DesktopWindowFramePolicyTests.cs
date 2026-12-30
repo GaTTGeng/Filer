@@ -6,6 +6,23 @@ namespace Filer.Host.Tests;
 
 public sealed class DesktopWindowFramePolicyTests
 {
+    [Theory]
+    [InlineData(false, false, false, 0xFFFFFFFEu, 0u, 0u)] // normal light, Win11 and WPF fallback
+    [InlineData(false, true, false, 0x004D433Fu, 0x14FFFFFFu, 0x38FFFFFFu)]
+    [InlineData(false, false, true, 0xFFFFFFFFu, 0u, 0x280F172Au)]
+    [InlineData(true, false, false, 0xFFFFFFFEu, 0u, 0u)]
+    [InlineData(true, true, false, 0xFFFFFFFEu, 0u, 0u)]
+    [InlineData(true, false, true, 0xFFFFFFFEu, 0u, 0u)]
+    public void ResolveFrameStroke_MatchesNativeAndFallbackEdges(
+        bool maximized, bool dark, bool glass, uint nativeColor, uint appliedArgb, uint fallbackArgb)
+    {
+        var stroke = DesktopWindowFramePolicy.ResolveFrameStroke(maximized, dark, glass);
+
+        Assert.Equal(nativeColor, stroke.NativeColorRef);
+        Assert.Equal(appliedArgb, stroke.WpfArgbWhenApplied);
+        Assert.Equal(fallbackArgb, stroke.WpfArgbWhenUnsupported);
+    }
+
     [Fact]
     public void ResolveFrameMetrics_NormalState_LeavesResizeBorderExposedAroundWebView()
     {
