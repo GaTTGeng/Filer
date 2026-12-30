@@ -803,10 +803,10 @@ public sealed class CloudWebDavGatewayTests : IDisposable
             new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("pong") }));
         using var gateway = new CloudWebDavGatewayService(configStore, env, gatewayHttp);
 
-        var requestedEndpoints = new List<string>();
+        var requestedEndpoints = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var davHandler = new StubHttpHandler(req =>
         {
-            requestedEndpoints.Add(req.RequestUri!.AbsoluteUri);
+            requestedEndpoints.Enqueue(req.RequestUri!.AbsoluteUri);
             return new HttpResponseMessage((HttpStatusCode)207)
             {
                 Content = new StringContent(
@@ -863,7 +863,7 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         // ReconnectAsync (and/or automatic StateChanged rebind) must target the new port
         var rebound = await manager.ReconnectAsync(mounted.Id);
         Assert.Equal("http://127.0.0.1:16244/dav", rebound.CloudConfig?.Endpoint);
-        Assert.Contains(requestedEndpoints, uri => uri.StartsWith("http://127.0.0.1:16244/dav", StringComparison.Ordinal));
+        Assert.Contains(requestedEndpoints.ToArray(), uri => uri.StartsWith("http://127.0.0.1:16244/dav", StringComparison.Ordinal));
 
         var saved = Assert.Single(configStore.GetSnapshot().SavedCloudMounts, m => m.VolumeId == mounted.Id);
         Assert.Equal("http://127.0.0.1:16244/dav", saved.Config.Endpoint);
