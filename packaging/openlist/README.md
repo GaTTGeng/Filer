@@ -81,7 +81,6 @@ length per chunk and require an exact intermediate acknowledgement or a
 completed file response. A missing or inconsistent acknowledgement fails
 the transfer rather than advancing to the next chunk.
 
-
 ## Reconnecting saved mounts
 
 A running local gateway does not by itself mean a cloud directory is

@@ -164,6 +164,9 @@ public sealed class WebDavStorageProvider
     public Task<StorageVolumeDto> RefreshQuotaAsync(CancellationToken cancellationToken = default) =>
         RefreshRootAsync(cancellationToken, verifyListing: false);
 
+    internal void ReportConnectionFailure(StorageException error) =>
+        SetConnectionState(VolumeConnectionState.Disconnected, error.Message, error.ErrorCode.ToString());
+
     internal Task<StorageVolumeDto> VerifyRootListingAsync(CancellationToken cancellationToken) =>
         RefreshRootAsync(cancellationToken, verifyListing: true);
 
@@ -191,7 +194,7 @@ public sealed class WebDavStorageProvider
             cancellationToken.ThrowIfCancellationRequested();
             if (verifyListing || ex.ErrorCode is StorageErrorCode.NetworkUnreachable or StorageErrorCode.NetworkTimeout or StorageErrorCode.PermissionDenied)
             {
-                SetConnectionState(VolumeConnectionState.Disconnected, ex.Message, ex.ErrorCode.ToString());
+                ReportConnectionFailure(ex);
             }
 
             throw;

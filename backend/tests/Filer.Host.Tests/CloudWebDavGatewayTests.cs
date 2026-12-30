@@ -685,6 +685,37 @@ public sealed class CloudWebDavGatewayTests : IDisposable
     }
 
     [Fact]
+    public async Task ManagedReconnect_UnavailableGatewayMarksActiveVolumeDisconnectedButCancellationDoesNot()
+    {
+        using var fixture = new ManagedReconnectFixture(_tempRoot);
+        var mounted = await fixture.MountAsync();
+        var saved = Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts);
+        Assert.True(fixture.Registry.TryGetProvider(mounted.Id, out var registered));
+        var provider = Assert.IsType<WebDavStorageProvider>(registered);
+        await fixture.Gateway.StopAsync();
+        File.Delete(fixture.Gateway.ManagedBinaryPath);
+        Assert.False(fixture.Gateway.GetStatus().Installed);
+        var events = new List<CloudConnectionStateChangedEventDto>();
+        fixture.Manager.ConnectionStateChanged += (_, e) => events.Add(e);
+        using var caller = new CancellationTokenSource();
+        caller.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.Manager.ReconnectAsync(mounted.Id, caller.Token));
+        Assert.Empty(events);
+        Assert.Equal(VolumeConnectionState.Connected, provider.ConnectionState);
+
+        var error = await Assert.ThrowsAsync<StorageException>(() => fixture.Manager.ReconnectAsync(mounted.Id));
+        Assert.Equal(StorageErrorCode.NetworkUnreachable, error.ErrorCode);
+        Assert.Equal(VolumeConnectionState.Disconnected, provider.ConnectionState);
+        var disconnected = Assert.Single(events);
+        Assert.Equal(VolumeConnectionState.Disconnected, disconnected.State);
+        Assert.Equal(nameof(StorageErrorCode.NetworkUnreachable), disconnected.ErrorCode);
+        Assert.True(fixture.Registry.TryGetProvider(mounted.Id, out var retained));
+        Assert.Same(provider, retained);
+        Assert.Equal(saved, Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts));
+        Assert.Equal(new[] { "0" }, fixture.Depths.ToArray());
+    }
+
+    [Fact]
     public async Task ManagedRestore_CallerCancellationDuringListingIsNotAnAutoMountFailure()
     {
         using var fixture = new ManagedReconnectFixture(_tempRoot);
@@ -712,6 +743,7 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         await Assert.ThrowsAsync<StorageException>(() => fixture.Manager.ReconnectAsync(mounted.Id));
         Assert.True(fixture.Registry.TryGetProvider(mounted.Id, out var retained));
         Assert.Same(original, retained);
+        Assert.Equal(VolumeConnectionState.Disconnected, ((ICloudStorageProvider)retained!).ConnectionState);
         Assert.Equal(saved, Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts));
         Assert.Contains(16244, fixture.ListingPorts);
     }

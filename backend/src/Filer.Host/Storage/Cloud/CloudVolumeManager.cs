@@ -667,21 +667,31 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             if (_gatewayService is not null &&
                 string.Equals(active.CredentialKey, CloudWebDavGatewayService.ManagedCredentialKey, StringComparison.Ordinal))
             {
-                var gatewayStatus = _gatewayService.GetStatus();
-                if (!gatewayStatus.Running && gatewayStatus.Installed)
+                try
                 {
-                    gatewayStatus = await _gatewayService.StartAsync(cancellationToken).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var gatewayStatus = _gatewayService.GetStatus();
+                    if (!gatewayStatus.Running && gatewayStatus.Installed)
+                    {
+                        gatewayStatus = await _gatewayService.StartAsync(cancellationToken).ConfigureAwait(false);
+                    }
+
+                    if (!gatewayStatus.Running)
+                        throw new StorageException(StorageErrorCode.NetworkUnreachable, "本机云盘网关未运行，无法验证已挂载的目录。", validVolumeId, retryable: true);
+
+                    await EnsureGoogleDriveBrokerReadyAsync(validVolumeId, cancellationToken).ConfigureAwait(false);
+                    var expectedEndpoint = _gatewayService.RewriteEndpointToActivePort(active.Config.Endpoint);
+                    if (!string.Equals(active.Config.Endpoint, expectedEndpoint, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return await RebindGatewayProviderAsync(active, expectedEndpoint, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
                 }
-
-                if (!gatewayStatus.Running)
-                    throw new StorageException(StorageErrorCode.NetworkUnreachable, "本机云盘网关未运行，无法验证已挂载的目录。", validVolumeId, retryable: true);
-
-                await EnsureGoogleDriveBrokerReadyAsync(validVolumeId, cancellationToken).ConfigureAwait(false);
-                var expectedEndpoint = _gatewayService.RewriteEndpointToActivePort(active.Config.Endpoint);
-                if (!string.Equals(active.Config.Endpoint, expectedEndpoint, StringComparison.OrdinalIgnoreCase))
+                catch (StorageException ex)
                 {
-                    return await RebindGatewayProviderAsync(active, expectedEndpoint, cancellationToken)
-                        .ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ReportManagedReconnectFailure(active, ex);
+                    throw;
                 }
             }
 
@@ -707,6 +717,13 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             CredentialKey = saved.CredentialKey,
             AutoMount = !preserveAutoMount || saved.AutoMount,
         }, verifyDirectory: false, cancellationToken, restoring: true).ConfigureAwait(false);
+    }
+
+    private void ReportManagedReconnectFailure(ICloudStorageProvider provider, StorageException error)
+    {
+        if (provider is WebDavStorageProvider dav && _providers.TryGetValue(provider.VolumeId, out var registered) &&
+            ReferenceEquals(provider, registered))
+            dav.ReportConnectionFailure(error);
     }
 
     private static Task<StorageVolumeDto> VerifyReconnectedRootAsync(ICloudStorageProvider provider, CancellationToken cancellationToken) =>
@@ -765,6 +782,8 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             }
             catch (Exception ex)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (ex is StorageException storageError) ReportManagedReconnectFailure(provider, storageError);
                 _logger.LogWarning(
                     ex,
                     "Failed to reconnect managed cloud volume {VolumeId} after gateway restart.",
