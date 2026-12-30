@@ -528,6 +528,8 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 HttpClient = _httpClientFactory?.Invoke(),
             };
 
+            if (mountContext.CredentialKey == CloudWebDavGatewayService.ManagedCredentialKey && _gatewayService is not null)
+                mountContext = mountContext with { ManagedDavAccess = await _gatewayService.GetDavWriteAccessAsync(mountContext, cancellationToken).ConfigureAwait(false) };
             var provider = await factory.CreateAndVerifyAsync(mountContext, cancellationToken).ConfigureAwait(false);
 
             if (verifyDirectory)
@@ -816,6 +818,8 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 HttpClient = _httpClientFactory?.Invoke(),
             };
 
+            if (mountContext.CredentialKey == CloudWebDavGatewayService.ManagedCredentialKey && _gatewayService is not null)
+                mountContext = mountContext with { ManagedDavAccess = await _gatewayService.GetDavWriteAccessAsync(mountContext, cancellationToken).ConfigureAwait(false) };
             var replacement = await factory.CreateAndVerifyAsync(mountContext, cancellationToken).ConfigureAwait(false);
 
             current.ConnectionStateChanged -= OnProviderConnectionStateChanged;

@@ -79,7 +79,7 @@ public sealed class TransferManager : IDisposable
         ValidateDestinationPathSegments(destProvider, destAddress.Path);
         if (request.Operation == TransferOperationKind.Move)
         {
-            EnsureWritable(sourceProvider, sourceAddress.Path);
+            EnsureMovable(sourceProvider, sourceAddress.Path);
         }
 
         var sourceNode = await _storageRegistry.GetNodeAsync(sourceAddress, cancellationToken).ConfigureAwait(false);
@@ -365,7 +365,7 @@ public sealed class TransferManager : IDisposable
         EnsureWritable(destProvider, requestedDestPath);
         if (task.Operation == TransferOperationKind.Move)
         {
-            EnsureWritable(sourceProvider, sourcePath);
+            EnsureMovable(sourceProvider, sourcePath);
         }
 
         var sourceNode = await sourceProvider.GetNodeAsync(sourcePath, ct).ConfigureAwait(false);
@@ -1541,6 +1541,14 @@ public sealed class TransferManager : IDisposable
             _ =>
                 $"{source.Category} → {dest.Category} 流式传输",
         };
+    }
+
+    private static void EnsureMovable(IStorageProvider provider, string path)
+    {
+        EnsureWritable(provider, path);
+        if (provider.Capabilities.ManagedDavAccess == ManagedDavWriteAccess.UploadOnly)
+            throw new StorageException(StorageErrorCode.PermissionDenied,
+                "此云盘不支持移动或删除源文件；请改用复制。", provider.VolumeId, path);
     }
 
     private static void EnsureWritable(IStorageProvider provider, string path)
