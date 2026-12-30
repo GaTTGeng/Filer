@@ -161,12 +161,22 @@ public sealed class WebDavStorageProvider
         return Task.FromResult(ToVolumeDtoSnapshot());
     }
 
-    public async Task<StorageVolumeDto> RefreshQuotaAsync(CancellationToken cancellationToken = default)
+    public Task<StorageVolumeDto> RefreshQuotaAsync(CancellationToken cancellationToken = default) =>
+        RefreshRootAsync(cancellationToken, verifyListing: false);
+
+    internal void ReportConnectionFailure(StorageException error) =>
+        SetConnectionState(VolumeConnectionState.Disconnected, error.Message, error.ErrorCode.ToString());
+
+    internal Task<StorageVolumeDto> VerifyRootListingAsync(CancellationToken cancellationToken) =>
+        RefreshRootAsync(cancellationToken, verifyListing: true);
+
+    private async Task<StorageVolumeDto> RefreshRootAsync(CancellationToken cancellationToken, bool verifyListing)
     {
         ThrowIfDisposed();
         try
         {
-            var (self, _) = await _client.ProbeRootAsync(_remoteRoot, cancellationToken).ConfigureAwait(false);
+            var (self, _) = await _client.ProbeRootAsync(_remoteRoot, cancellationToken, verifyListing).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             var (total, used) = ComputeQuota(self);
             lock (_stateGate)
             {
@@ -175,14 +185,16 @@ public sealed class WebDavStorageProvider
                 _lastCheckedAtUtc = DateTimeOffset.UtcNow;
             }
 
-            SetConnectionState(VolumeConnectionState.Connected, null, null);
+            if (verifyListing || CredentialKey != CloudWebDavGatewayService.ManagedCredentialKey)
+                SetConnectionState(VolumeConnectionState.Connected, null, null);
             return ToVolumeDtoSnapshot();
         }
         catch (StorageException ex)
         {
-            if (ex.ErrorCode is StorageErrorCode.NetworkUnreachable or StorageErrorCode.NetworkTimeout or StorageErrorCode.PermissionDenied)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (verifyListing || ex.ErrorCode is StorageErrorCode.NetworkUnreachable or StorageErrorCode.NetworkTimeout or StorageErrorCode.PermissionDenied)
             {
-                SetConnectionState(VolumeConnectionState.Disconnected, ex.Message, ex.ErrorCode.ToString());
+                ReportConnectionFailure(ex);
             }
 
             throw;
@@ -1039,8 +1051,9 @@ public sealed class WebDavProviderFactory : ICloudProviderFactory
 
         try
         {
-            var (self, _) = await client.ProbeRootAsync(normalizedConfig.BucketOrRoot, cancellationToken)
+            var (self, _) = await client.ProbeRootAsync(normalizedConfig.BucketOrRoot, cancellationToken, context.VerifyManagedRootListing)
                 .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             var (total, used) = WebDavStorageProvider.ComputeQuota(self);
 
             return new WebDavStorageProvider(

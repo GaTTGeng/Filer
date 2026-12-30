@@ -421,7 +421,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
         MountAsync(request, verifyDirectory: false, cancellationToken);
 
     private async Task<StorageVolumeDto> MountAsync(
-        CloudMountRequest request, bool verifyDirectory, CancellationToken cancellationToken)
+        CloudMountRequest request, bool verifyDirectory, CancellationToken cancellationToken, bool restoring = false)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(request);
@@ -516,6 +516,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 DisplayName = displayName,
                 CredentialKey = credentialKey,
                 Config = configWithAccount,
+                VerifyManagedRootListing = restoring && isBuiltInGatewayMount,
                 Credentials = credentialPayload,
                 GoogleUploadGrant = _gatewayService?.GoogleUploadGrant(volumeId, configWithAccount, credentialKey),
                 PersistCredentialsAsync = !string.IsNullOrWhiteSpace(credentialKey)
@@ -666,14 +667,18 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             if (_gatewayService is not null &&
                 string.Equals(active.CredentialKey, CloudWebDavGatewayService.ManagedCredentialKey, StringComparison.Ordinal))
             {
-                var gatewayStatus = _gatewayService.GetStatus();
-                if (!gatewayStatus.Running && gatewayStatus.Installed)
+                try
                 {
-                    gatewayStatus = await _gatewayService.StartAsync(cancellationToken).ConfigureAwait(false);
-                }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var gatewayStatus = _gatewayService.GetStatus();
+                    if (!gatewayStatus.Running && gatewayStatus.Installed)
+                    {
+                        gatewayStatus = await _gatewayService.StartAsync(cancellationToken).ConfigureAwait(false);
+                    }
 
-                if (gatewayStatus.Running)
-                {
+                    if (!gatewayStatus.Running)
+                        throw new StorageException(StorageErrorCode.NetworkUnreachable, "本机云盘网关未运行，无法验证已挂载的目录。", validVolumeId, retryable: true);
+
                     await EnsureGoogleDriveBrokerReadyAsync(validVolumeId, cancellationToken).ConfigureAwait(false);
                     var expectedEndpoint = _gatewayService.RewriteEndpointToActivePort(active.Config.Endpoint);
                     if (!string.Equals(active.Config.Endpoint, expectedEndpoint, StringComparison.OrdinalIgnoreCase))
@@ -682,9 +687,15 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                             .ConfigureAwait(false);
                     }
                 }
+                catch (StorageException ex)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ReportManagedReconnectFailure(active, ex);
+                    throw;
+                }
             }
 
-            return await active.RefreshQuotaAsync(cancellationToken).ConfigureAwait(false);
+            return await VerifyReconnectedRootAsync(active, cancellationToken).ConfigureAwait(false);
         }
 
         var saved = _configStore.GetSnapshot().SavedCloudMounts
@@ -705,8 +716,20 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             Config = saved.Config,
             CredentialKey = saved.CredentialKey,
             AutoMount = !preserveAutoMount || saved.AutoMount,
-        }, cancellationToken).ConfigureAwait(false);
+        }, verifyDirectory: false, cancellationToken, restoring: true).ConfigureAwait(false);
     }
+
+    private void ReportManagedReconnectFailure(ICloudStorageProvider provider, StorageException error)
+    {
+        if (provider is WebDavStorageProvider dav && _providers.TryGetValue(provider.VolumeId, out var registered) &&
+            ReferenceEquals(provider, registered))
+            dav.ReportConnectionFailure(error);
+    }
+
+    private static Task<StorageVolumeDto> VerifyReconnectedRootAsync(ICloudStorageProvider provider, CancellationToken cancellationToken) =>
+        provider is WebDavStorageProvider dav && dav.CredentialKey == CloudWebDavGatewayService.ManagedCredentialKey
+            ? dav.VerifyRootListingAsync(cancellationToken)
+            : provider.RefreshQuotaAsync(cancellationToken);
 
     private void OnGatewayStateChanged(object? sender, CloudGatewayStatusDto status)
     {
@@ -759,6 +782,8 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
             }
             catch (Exception ex)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (ex is StorageException storageError) ReportManagedReconnectFailure(provider, storageError);
                 _logger.LogWarning(
                     ex,
                     "Failed to reconnect managed cloud volume {VolumeId} after gateway restart.",
@@ -787,7 +812,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
 
             if (string.Equals(current.Config.Endpoint, newEndpoint, StringComparison.OrdinalIgnoreCase))
             {
-                return await current.RefreshQuotaAsync(cancellationToken).ConfigureAwait(false);
+                return await VerifyReconnectedRootAsync(current, cancellationToken).ConfigureAwait(false);
             }
 
             var providerId = CloudProviderIds.Normalize(current.ProviderId);
@@ -806,6 +831,7 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                 DisplayName = current.DisplayName,
                 CredentialKey = current.CredentialKey,
                 Config = updatedConfig,
+                VerifyManagedRootListing = true,
                 Credentials = credentialPayload,
                 GoogleUploadGrant = _gatewayService?.GoogleUploadGrant(current.VolumeId, updatedConfig, current.CredentialKey),
                 PersistCredentialsAsync = !string.IsNullOrWhiteSpace(current.CredentialKey)
@@ -898,10 +924,10 @@ public sealed partial class CloudVolumeManager : IAsyncDisposable, IDisposable
                     Config = saved.Config,
                     CredentialKey = saved.CredentialKey,
                     AutoMount = true,
-                }, cancellationToken).ConfigureAwait(false);
+                }, verifyDirectory: false, cancellationToken, restoring: true).ConfigureAwait(false);
                 mounted.Add(vol);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 _logger.LogWarning(
                     ex,

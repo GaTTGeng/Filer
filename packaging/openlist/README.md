@@ -80,3 +80,19 @@ Managed uploads keep the original HTTPS resumable session URI, send a known
 length per chunk and require an exact intermediate acknowledgement or a
 completed file response. A missing or inconsistent acknowledgement fails
 the transfer rather than advancing to the next chunk.
+
+## Reconnecting saved mounts
+
+A running local gateway does not by itself mean a cloud directory is
+readable. Reconnecting a managed volume, restoring one at startup or
+from the tray, or switching it to a new gateway port requests a read-only
+WebDAV depth-1 listing of its configured root. A valid empty directory is
+enough; a successful response for a child alone is not. The old saved
+mount and credentials are retained if validation fails. Ordinary quota
+refreshes and direct custom WebDAV reconnects still read depth-0 metadata.
+
+The check proves only what the gateway can list at that instant, not that
+every child is accessible or that the upstream service bypassed its cache.
+A gateway authentication or path-access error is not evidence that a cloud
+provider login expired. The separate Google Drive authorization check still
+reports when a new sign-in is required.
