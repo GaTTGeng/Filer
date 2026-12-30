@@ -164,11 +164,12 @@ internal sealed class WebDavClient : IDisposable
 
     public async Task<(WebDavResourceEntry Self, string? ServerBanner)> ProbeRootAsync(
         string remoteRootPath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool verifyListing = false)
     {
         var requestUri = BuildResourceUri(remoteRootPath, isDirectoryHint: true);
         using var response = await SendAsync(
-            () => CreatePropfindRequest(requestUri, depth: "0"),
+            () => CreatePropfindRequest(requestUri, depth: verifyListing ? "1" : "0"),
             remoteRootPath,
             cancellationToken).ConfigureAwait(false);
 
@@ -176,7 +177,7 @@ internal sealed class WebDavClient : IDisposable
         {
             if (!response.IsSuccessStatusCode)
             {
-                throw MapHttpStatusToStorageException(response.StatusCode, "WebDAV 连接探测失败", remoteRootPath);
+                throw MapHttpStatusToStorageException(response.StatusCode, verifyListing ? "托管云盘根目录读取失败" : "WebDAV 连接探测失败", remoteRootPath);
             }
 
             throw new StorageException(
@@ -195,7 +196,7 @@ internal sealed class WebDavClient : IDisposable
 
         var decodeStarted = Stopwatch.GetTimestamp();
         var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries))
+        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries, out var failures))
         {
             OperationLog.Write(_logger, "webdav", "propfind", "decode", "failure", _provider, "decode", 207,
                 (long)Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds);
@@ -207,7 +208,12 @@ internal sealed class WebDavClient : IDisposable
                 retryable: false);
         }
 
-        if (entries.Count == 0)
+        var normalizedTarget = StoragePath.Normalize(remoteRootPath);
+        if (verifyListing && failures.FirstOrDefault(f => f.NormalizedRemotePath == normalizedTarget) is { } failure)
+        {
+            throw MapHttpStatusToStorageException(failure.StatusCode, "托管云盘根目录读取失败", remoteRootPath);
+        }
+        if (!verifyListing && entries.Count == 0)
         {
             ThrowIfMultistatusHasFailures(xml, "WebDAV 连接探测", remoteRootPath);
             throw new StorageException(
@@ -218,9 +224,10 @@ internal sealed class WebDavClient : IDisposable
                 retryable: false);
         }
 
-        var normalizedTarget = StoragePath.Normalize(remoteRootPath);
-        var self = entries.FirstOrDefault(e => string.Equals(e.NormalizedRemotePath, normalizedTarget, StringComparison.Ordinal))
-            ?? entries.FirstOrDefault(e => e.IsCollection);
+        var self = verifyListing
+            ? entries.FirstOrDefault(e => string.Equals(ExtractDecodedPathFromHref(e.Href),
+                NormalizeUriPath(Uri.UnescapeDataString(requestUri.AbsolutePath)), StringComparison.Ordinal))
+            : entries.FirstOrDefault(e => e.NormalizedRemotePath == normalizedTarget) ?? entries.FirstOrDefault(e => e.IsCollection);
 
         if (self is null)
         {

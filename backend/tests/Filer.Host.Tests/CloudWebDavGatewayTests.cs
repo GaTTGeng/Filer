@@ -623,6 +623,173 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         Assert.True(stored == corruptRecord, "The probe changed the stored credential.");
     }
 
+    [Theory]
+    [InlineData("upstream", StorageErrorCode.IoError)]
+    [InlineData("gateway-auth", StorageErrorCode.PermissionDenied)]
+    [InlineData("denied-self", StorageErrorCode.PermissionDenied)]
+    [InlineData("child-only", StorageErrorCode.PathNotFound)]
+    [InlineData("wrong-base", StorageErrorCode.PathNotFound)]
+    public async Task ManagedReconnect_RequiresReadableConfiguredRoot(string failure, StorageErrorCode code)
+    {
+        using var fixture = new ManagedReconnectFixture(_tempRoot);
+        var mounted = await fixture.MountAsync();
+        await fixture.Manager.RefreshQuotaAsync(mounted.Id);
+        Assert.Equal(new[] { "0", "0" }, fixture.Depths.ToArray());
+        Assert.True(fixture.Registry.TryGetProvider(mounted.Id, out var registered));
+        var saved = Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts);
+        Assert.True(fixture.Store.TryGetCredential(CloudWebDavGatewayService.ManagedCredentialKey, out var credential));
+
+        fixture.Response = failure;
+        var error = await Assert.ThrowsAsync<StorageException>(() => fixture.Manager.ReconnectAsync(mounted.Id));
+        Assert.Equal(code, error.ErrorCode);
+        Assert.DoesNotContain("private-upstream-message", error.Message);
+        Assert.Equal("1", fixture.Depths.Last());
+        Assert.True(fixture.Registry.TryGetProvider(mounted.Id, out var after));
+        Assert.Same(registered, after);
+        Assert.Equal(VolumeConnectionState.Disconnected, ((ICloudStorageProvider)after!).ConnectionState);
+        Assert.Equal(saved, Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts));
+        Assert.True(fixture.Store.TryGetCredential(CloudWebDavGatewayService.ManagedCredentialKey, out var retained));
+        Assert.True(credential == retained);
+
+        var metadataOnly = await fixture.Manager.RefreshQuotaAsync(mounted.Id);
+        Assert.Equal(VolumeConnectionState.Disconnected, metadataOnly.ConnectionState);
+        Assert.Equal("0", fixture.Depths.Last());
+        fixture.Response = "empty";
+        var recovered = await fixture.Manager.ReconnectAsync(mounted.Id);
+        Assert.Equal(VolumeConnectionState.Connected, recovered.ConnectionState);
+        Assert.Equal("1", fixture.Depths.Last());
+    }
+
+    [Theory]
+    [InlineData("reconnect")]
+    [InlineData("tray")]
+    [InlineData("startup")]
+    public async Task ManagedRestore_DoesNotRegisterOrRewriteSavedMountAfterListingFailure(string entry)
+    {
+        using var fixture = new ManagedReconnectFixture(_tempRoot);
+        var mounted = await fixture.MountAsync();
+        await fixture.Manager.UnmountAsync(mounted.Id, preserveAutoMount: true);
+        var saved = Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts);
+        fixture.Response = "upstream";
+        if (entry == "startup")
+            Assert.Empty(await fixture.Manager.AutoMountSavedAsync());
+        else
+            await Assert.ThrowsAsync<StorageException>(() => entry == "tray"
+                ? fixture.Manager.RestoreTrayMountAsync(mounted.Id) : fixture.Manager.ReconnectAsync(mounted.Id));
+        Assert.False(fixture.Registry.TryGetProvider(mounted.Id, out _));
+        Assert.Equal(saved, Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts));
+        Assert.Equal("1", fixture.Depths.Last());
+
+        fixture.Response = "empty";
+        Assert.Equal(mounted.Id, Assert.Single(await fixture.Manager.AutoMountSavedAsync()).Id);
+    }
+
+    [Fact]
+    public async Task ManagedRestore_CallerCancellationDuringListingIsNotAnAutoMountFailure()
+    {
+        using var fixture = new ManagedReconnectFixture(_tempRoot);
+        var mounted = await fixture.MountAsync();
+        await fixture.Manager.UnmountAsync(mounted.Id, preserveAutoMount: true);
+        var saved = Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts);
+        using var caller = new CancellationTokenSource();
+        fixture.OnListing = caller.Cancel;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.Manager.AutoMountSavedAsync(caller.Token));
+        Assert.False(fixture.Registry.TryGetProvider(mounted.Id, out _));
+        Assert.Equal(saved, Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts));
+    }
+
+    [Fact]
+    public async Task ManagedRebind_FailedListingAtNewPortLeavesOriginalBindingAndSavedRecord()
+    {
+        using var fixture = new ManagedReconnectFixture(_tempRoot);
+        var mounted = await fixture.MountAsync();
+        var saved = Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts);
+        Assert.True(fixture.Registry.TryGetProvider(mounted.Id, out var original));
+        await fixture.Gateway.StopAsync();
+        fixture.Environment.NextPort = 16244;
+        fixture.Response = "upstream";
+        await fixture.Gateway.StartAsync();
+        await Assert.ThrowsAsync<StorageException>(() => fixture.Manager.ReconnectAsync(mounted.Id));
+        Assert.True(fixture.Registry.TryGetProvider(mounted.Id, out var retained));
+        Assert.Same(original, retained);
+        Assert.Equal(saved, Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts));
+        Assert.Contains(16244, fixture.ListingPorts);
+    }
+
+    private sealed class ManagedReconnectFixture : IDisposable
+    {
+        private readonly HttpClient _health = new(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)));
+        private readonly StubHttpHandler _dav;
+        public readonly FakeGatewayEnvironment Environment;
+        public readonly AppConfigStore Store = AppConfigStore.CreateInMemory();
+        public readonly StorageRegistry Registry = new();
+        public readonly CloudWebDavGatewayService Gateway;
+        public readonly CloudVolumeManager Manager;
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> Depths = new();
+        public readonly System.Collections.Concurrent.ConcurrentQueue<int> ListingPorts = new();
+        public string Response = "empty";
+        public Action? OnListing;
+
+        public ManagedReconnectFixture(string root)
+        {
+            Environment = new FakeGatewayEnvironment(root) { NextPort = 15244 };
+            Gateway = new CloudWebDavGatewayService(Store, Environment, _health)
+            {
+                CreateDavProbeClient = _ => throw new IOException("optional account probe unavailable"),
+            };
+            Directory.CreateDirectory(Path.GetDirectoryName(Gateway.ManagedBinaryPath)!);
+            File.WriteAllText(Gateway.ManagedBinaryPath, "fixture");
+            _dav = new StubHttpHandler(request =>
+            {
+                Assert.Equal("PROPFIND", request.Method.Method);
+                Assert.Equal("/dav/library/", request.RequestUri!.AbsolutePath);
+                var depth = Assert.Single(request.Headers.GetValues("Depth"));
+                Depths.Enqueue(depth);
+                var outcome = "empty";
+                if (depth == "1")
+                {
+                    ListingPorts.Enqueue(request.RequestUri.Port);
+                    OnListing?.Invoke();
+                    outcome = Response;
+                }
+                if (outcome is "upstream" or "gateway-auth")
+                    return new HttpResponseMessage(outcome == "upstream" ? HttpStatusCode.InternalServerError : HttpStatusCode.Unauthorized)
+                    { Content = new StringContent("private-upstream-message") };
+                const string child = "<D:response><D:href>/dav/library/child/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+                var resources = outcome switch
+                {
+                    "denied-self" => "<D:response><D:href>/dav/library/</D:href><D:status>HTTP/1.1 403 Forbidden</D:status></D:response>" + child,
+                    "child-only" => child,
+                    "wrong-base" => child.Replace("/dav/library/child/", "/library/", StringComparison.Ordinal),
+                    _ => child.Replace("/library/child/", "/library/", StringComparison.Ordinal),
+                };
+                return new HttpResponseMessage(HttpStatusCode.MultiStatus)
+                { Content = new StringContent($"<D:multistatus xmlns:D='DAV:'>{resources}</D:multistatus>", Encoding.UTF8, "application/xml") };
+            });
+            Manager = new CloudVolumeManager(Registry, Store,
+                httpClientFactory: () => new HttpClient(_dav, disposeHandler: false), gatewayService: Gateway);
+        }
+
+        public async Task<StorageVolumeDto> MountAsync()
+        {
+            var status = await Gateway.StartAsync();
+            return await Manager.MountAsync(new CloudMountRequest
+            {
+                CredentialKey = CloudWebDavGatewayService.ManagedCredentialKey,
+                Config = new CloudMountConfigDto { Provider = CloudProviderIds.WebDAV, Endpoint = status.Endpoint, BucketOrRoot = "/library" },
+                AutoMount = true,
+            });
+        }
+
+        public void Dispose()
+        {
+            Manager.Dispose();
+            Gateway.Dispose();
+            _health.Dispose();
+            _dav.Dispose();
+        }
+    }
+
     [Fact]
     public async Task CloudVolumeManager_RebindsActiveManagedMount_WhenGatewayRestartsOnDifferentPort()
     {
