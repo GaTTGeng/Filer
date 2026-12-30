@@ -71,6 +71,8 @@ internal sealed class WebDavClient : IDisposable
     private readonly string? _googleUploadGrant;
     private bool _disposed;
 
+    private bool IsManaged => _provider == "gateway";
+
     public Uri BaseUri => _baseUri;
 
     public WebDavClient(
@@ -177,32 +179,34 @@ internal sealed class WebDavClient : IDisposable
         {
             if (!response.IsSuccessStatusCode)
             {
-                throw MapHttpStatusToStorageException(response.StatusCode, verifyListing ? "托管云盘根目录读取失败" : "WebDAV 连接探测失败", remoteRootPath);
+                throw MapHttpStatusToStorageException(response.StatusCode, verifyListing ? "托管云盘根目录读取失败" : "WebDAV 连接探测失败", remoteRootPath, verifyListing ? "验证挂载根目录" : "检查挂载属性");
             }
 
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
-                $"服务端未返回有效的 WebDAV Multi-Status (207) 响应（实际状态码 HTTP {(int)response.StatusCode}），请确认地址为正确的 WebDAV 端点且已完成登录认证。",
+                IsManaged ? $"检查云盘挂载失败：本机网关未返回预期的 DAV 207（HTTP {(int)response.StatusCode}）。" :
+                    $"服务端未返回有效的 WebDAV Multi-Status (207) 响应（实际状态码 HTTP {(int)response.StatusCode}），请确认地址为正确的 WebDAV 端点且已完成登录认证。",
                 _volumeId,
                 remoteRootPath,
                 retryable: false);
         }
 
-        var serverBanner = response.Headers.Server?.ToString();
-        if (string.IsNullOrWhiteSpace(serverBanner) && response.Headers.TryGetValues("DAV", out var davValues))
+        var serverBanner = IsManaged ? null : response.Headers.Server?.ToString();
+        if (!IsManaged && string.IsNullOrWhiteSpace(serverBanner) && response.Headers.TryGetValues("DAV", out var davValues))
         {
             serverBanner = $"DAV {string.Join(", ", davValues)}";
         }
 
         var decodeStarted = Stopwatch.GetTimestamp();
-        var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries, out var failures))
+        var xml = await ReadDavXmlAsync(response, remoteRootPath, "检查挂载目录", cancellationToken).ConfigureAwait(false);
+        if (!TryParseResponseMultistatus(xml, out var entries, out var failures))
         {
             OperationLog.Write(_logger, "webdav", "propfind", "decode", "failure", _provider, "decode", 207,
                 (long)Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds);
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
-                "WebDAV 服务端返回了无效的目录响应（非标准 DAV multistatus XML），请检查服务地址与认证状态。",
+                IsManaged ? "检查云盘挂载失败：本机网关返回了无效的目录响应，请重试。" :
+                    "WebDAV 服务端返回了无效的目录响应（非标准 DAV multistatus XML），请检查服务地址与认证状态。",
                 _volumeId,
                 remoteRootPath,
                 retryable: false);
@@ -211,11 +215,11 @@ internal sealed class WebDavClient : IDisposable
         var normalizedTarget = StoragePath.Normalize(remoteRootPath);
         if (verifyListing && failures.FirstOrDefault(f => f.NormalizedRemotePath == normalizedTarget) is { } failure)
         {
-            throw MapHttpStatusToStorageException(failure.StatusCode, "托管云盘根目录读取失败", remoteRootPath);
+            throw MapHttpStatusToStorageException(failure.StatusCode, "托管云盘根目录读取失败", remoteRootPath, "验证挂载根目录", resourceStatus: true);
         }
         if (!verifyListing && entries.Count == 0)
         {
-            ThrowIfMultistatusHasFailures(xml, "WebDAV 连接探测", remoteRootPath);
+            ThrowIfMultistatusHasFailures(xml, "WebDAV 连接探测", remoteRootPath, "检查挂载属性");
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
                 "WebDAV 服务端未返回有效的根目录属性，请检查服务地址与访问权限。",
@@ -271,29 +275,38 @@ internal sealed class WebDavClient : IDisposable
         {
             if (!response.IsSuccessStatusCode)
             {
-                throw MapHttpStatusToStorageException(response.StatusCode, "获取 WebDAV 属性失败", normalized);
+                throw MapHttpStatusToStorageException(response.StatusCode, "获取 WebDAV 属性失败", normalized, "读取文件属性");
             }
 
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
-                $"获取 WebDAV 属性时收到非标准响应（HTTP {(int)response.StatusCode}），请确认认证状态有效。",
+                IsManaged ? $"读取文件属性失败：本机网关返回非标准 DAV 响应（HTTP {(int)response.StatusCode}）。" :
+                    $"获取 WebDAV 属性时收到非标准响应（HTTP {(int)response.StatusCode}），请确认认证状态有效。",
                 _volumeId,
                 normalized,
                 retryable: false);
         }
 
         var decodeStarted = Stopwatch.GetTimestamp();
-        var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries))
+        var xml = await ReadDavXmlAsync(response, normalized, "读取文件属性", cancellationToken).ConfigureAwait(false);
+        if (!TryParseResponseMultistatus(xml, out var entries, out var failures))
         {
             OperationLog.Write(_logger, "webdav", "propfind", "decode", "failure", _provider, "decode", 207,
                 (long)Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds);
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
-                "无法解析 WebDAV 属性响应（非标准 DAV multistatus XML）。",
+                IsManaged ? "读取文件属性失败：本机网关返回了无效的 DAV 响应。" :
+                    "无法解析 WebDAV 属性响应（非标准 DAV multistatus XML）。",
                 _volumeId,
                 normalized,
                 retryable: false);
+        }
+
+        if (IsManaged && failures.FirstOrDefault(f => f.NormalizedRemotePath == normalized) is { } failure)
+        {
+            if (failure.StatusCode == HttpStatusCode.NotFound) return null;
+            throw MapHttpStatusToStorageException(failure.StatusCode, "获取 WebDAV 属性失败", normalized,
+                "读取文件属性", resourceStatus: true);
         }
 
         return entries.FirstOrDefault(e => string.Equals(e.NormalizedRemotePath, normalized, StringComparison.Ordinal))
@@ -321,50 +334,54 @@ internal sealed class WebDavClient : IDisposable
         {
             if (!response.IsSuccessStatusCode)
             {
-                throw MapHttpStatusToStorageException(response.StatusCode, $"列出 WebDAV 目录 '{normalizedDir}' 失败", normalizedDir);
+                throw MapHttpStatusToStorageException(response.StatusCode, $"列出 WebDAV 目录 '{normalizedDir}' 失败", normalizedDir, "读取目录");
             }
 
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
-                $"列出 WebDAV 目录 '{normalizedDir}' 时收到非标准响应（HTTP {(int)response.StatusCode}），可能已跳转至登录页或地址无效。",
+                IsManaged ? $"读取目录失败：本机网关返回非标准 DAV 响应（HTTP {(int)response.StatusCode}）。" :
+                    $"列出 WebDAV 目录 '{normalizedDir}' 时收到非标准响应（HTTP {(int)response.StatusCode}），可能已跳转至登录页或地址无效。",
                 _volumeId,
                 normalizedDir,
                 retryable: false);
         }
 
         var decodeStarted = Stopwatch.GetTimestamp();
-        var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (!TryParseMultistatus(xml, _basePathPrefix, out var entries, out var failedResources))
+        var xml = await ReadDavXmlAsync(response, normalizedDir, "读取目录", cancellationToken).ConfigureAwait(false);
+        if (!TryParseResponseMultistatus(xml, out var entries, out var failedResources))
         {
             OperationLog.Write(_logger, "webdav", "propfind", "decode", "failure", _provider, "decode", 207,
                 (long)Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds);
             throw new StorageException(
                 StorageErrorCode.InvalidOperation,
-                $"列出 WebDAV 目录 '{normalizedDir}' 时返回了无效的 DAV multistatus XML。",
+                IsManaged ? "读取目录失败：本机网关返回了无效的 DAV 目录响应。" :
+                    $"列出 WebDAV 目录 '{normalizedDir}' 时返回了无效的 DAV multistatus XML。",
                 _volumeId,
                 normalizedDir,
                 retryable: false);
         }
 
-        if (strict && failedResources.Count > 0)
+        var rootFailure = IsManaged ? failedResources.FirstOrDefault(f => f.NormalizedRemotePath == normalizedDir) : null;
+        if (rootFailure is not null || (strict && failedResources.Count > 0))
         {
-            var firstFailure = failedResources[0];
+            var firstFailure = rootFailure ?? failedResources[0];
             OperationLog.Write(_logger, "webdav", "propfind", "decode", "failure",
                 _provider, "http", (int)firstFailure.StatusCode, (long)Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds);
             if (firstFailure.ErrorCodeOverride.HasValue)
             {
                 throw new StorageException(
                     firstFailure.ErrorCodeOverride.Value,
-                    $"无法完整读取 WebDAV 目录 '{normalizedDir}'：资源 '{firstFailure.NormalizedRemotePath}' 包含不受支持的路径字符（{firstFailure.RawStatus}）。",
+                    IsManaged ? "读取云盘目录失败：网关返回了不受支持的路径字符。" :
+                        $"无法完整读取 WebDAV 目录 '{normalizedDir}'：资源 '{firstFailure.NormalizedRemotePath}' 包含不受支持的路径字符（{firstFailure.RawStatus}）。",
                     _volumeId,
-                    firstFailure.NormalizedRemotePath,
+                    IsManaged ? normalizedDir : firstFailure.NormalizedRemotePath,
                     retryable: false);
             }
 
             throw MapHttpStatusToStorageException(
                 firstFailure.StatusCode,
                 $"无法完整读取 WebDAV 目录 '{normalizedDir}'：资源 '{firstFailure.NormalizedRemotePath}' 元数据读取失败（{firstFailure.RawStatus}）",
-                firstFailure.NormalizedRemotePath);
+                IsManaged ? normalizedDir : firstFailure.NormalizedRemotePath, "读取目录", resourceStatus: true);
         }
 
         if (IsJianguoyunEndpoint(_baseUri) && (entries.Count + failedResources.Count) >= JianguoyunSingleRequestEntryLimit)
@@ -433,7 +450,7 @@ internal sealed class WebDavClient : IDisposable
                 normalized);
         }
 
-        throw MapHttpStatusToStorageException(response.StatusCode, $"创建 WebDAV 目录 '{normalized}' 失败", normalized);
+        throw MapHttpStatusToStorageException(response.StatusCode, $"创建 WebDAV 目录 '{normalized}' 失败", normalized, "新建文件夹");
     }
 
     public async Task PutStreamAsync(
@@ -480,20 +497,21 @@ internal sealed class WebDavClient : IDisposable
         {
             throw new StorageException(
                 StorageErrorCode.NetworkTimeout,
-                $"上传 WebDAV 文件 '{normalized}' 超时。",
+                IsManaged ? "上传文件失败：本机网关或上游云盘响应超时，请稍后重试。" : $"上传 WebDAV 文件 '{normalized}' 超时。",
                 _volumeId,
                 normalized,
                 retryable: true);
         }
-        catch (HttpRequestException ex)
+        catch (Exception ex) when (ex is HttpRequestException || (IsManaged && ex is IOException))
         {
+            if (IsManaged) cancellationToken.ThrowIfCancellationRequested();
             throw new StorageException(
                 StorageErrorCode.NetworkUnreachable,
-                $"上传 WebDAV 文件 '{normalized}' 失败：{ex.Message}",
+                IsManaged ? "上传文件失败：与本机网关的数据传输中断，请检查网关状态及源文件后重试。" : $"上传 WebDAV 文件 '{normalized}' 失败：{ex.Message}",
                 _volumeId,
                 normalized,
                 retryable: true,
-                innerException: ex);
+                innerException: IsManaged ? null : ex);
         }
 
         using (response)
@@ -512,7 +530,7 @@ internal sealed class WebDavClient : IDisposable
                     normalized);
             }
 
-            throw MapHttpStatusToStorageException(response.StatusCode, $"上传 WebDAV 文件 '{normalized}' 失败", normalized);
+            throw MapHttpStatusToStorageException(response.StatusCode, $"上传 WebDAV 文件 '{normalized}' 失败", normalized, "上传文件");
         }
     }
 
@@ -542,21 +560,22 @@ internal sealed class WebDavClient : IDisposable
             request.Dispose();
             throw new StorageException(
                 StorageErrorCode.NetworkTimeout,
-                $"读取 WebDAV 文件 '{normalized}' 超时。",
+                IsManaged ? "下载文件失败：本机网关或上游云盘响应超时，请稍后重试。" : $"读取 WebDAV 文件 '{normalized}' 超时。",
                 _volumeId,
                 normalized,
                 retryable: true);
         }
-        catch (HttpRequestException ex)
+        catch (Exception ex) when (ex is HttpRequestException || (IsManaged && ex is IOException))
         {
             request.Dispose();
+            if (IsManaged) cancellationToken.ThrowIfCancellationRequested();
             throw new StorageException(
                 StorageErrorCode.NetworkUnreachable,
-                $"读取 WebDAV 文件 '{normalized}' 失败：{ex.Message}",
+                IsManaged ? "下载文件失败：无法完成与本机网关的数据传输，请检查网关状态后重试。" : $"读取 WebDAV 文件 '{normalized}' 失败：{ex.Message}",
                 _volumeId,
                 normalized,
                 retryable: true,
-                innerException: ex);
+                innerException: IsManaged ? null : ex);
         }
 
         if (!response.IsSuccessStatusCode)
@@ -564,28 +583,43 @@ internal sealed class WebDavClient : IDisposable
             var status = response.StatusCode;
             response.Dispose();
             request.Dispose();
-            throw MapHttpStatusToStorageException(status, $"读取 WebDAV 文件 '{normalized}' 失败", normalized);
+            throw MapHttpStatusToStorageException(status, $"读取 WebDAV 文件 '{normalized}' 失败", normalized, "下载文件");
         }
 
-        var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        if (rangeStart is > 0 && response.StatusCode == HttpStatusCode.OK)
+        try
         {
-            var remainingToSkip = rangeStart.Value;
-            var discardBuffer = new byte[16 * 1024];
-            while (remainingToSkip > 0)
+            var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            if (rangeStart is > 0 && response.StatusCode == HttpStatusCode.OK)
             {
-                var toRead = (int)Math.Min(discardBuffer.Length, remainingToSkip);
-                var read = await contentStream.ReadAsync(discardBuffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
-                if (read == 0)
+                var remainingToSkip = rangeStart.Value;
+                var discardBuffer = new byte[16 * 1024];
+                while (remainingToSkip > 0)
                 {
-                    break;
+                    var toRead = (int)Math.Min(discardBuffer.Length, remainingToSkip);
+                    var read = await contentStream.ReadAsync(discardBuffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    remainingToSkip -= read;
                 }
-
-                remainingToSkip -= read;
             }
-        }
 
-        return new HttpResponseOwnedStream(contentStream, response, request);
+            return new HttpResponseOwnedStream(contentStream, response, request,
+                IsManaged ? error => ManagedDownloadFailure(normalized, error) : null);
+        }
+        catch (Exception ex)
+        {
+            response.Dispose();
+            request.Dispose();
+            if (IsManaged && IsContentTransportFailure(ex))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw ManagedDownloadFailure(normalized, ex);
+            }
+            throw;
+        }
     }
 
     public async Task MoveAsync(
@@ -614,6 +648,7 @@ internal sealed class WebDavClient : IDisposable
         await EnsureMutationSucceededAsync(
             response,
             operationLabel: "移动/重命名 WebDAV 项目",
+            managedAction: "移动或重命名",
             contextPath: normSource,
             conflictDestPath: normDest,
             cancellationToken).ConfigureAwait(false);
@@ -646,6 +681,7 @@ internal sealed class WebDavClient : IDisposable
         await EnsureMutationSucceededAsync(
             response,
             operationLabel: "复制 WebDAV 项目",
+            managedAction: "复制文件",
             contextPath: normSource,
             conflictDestPath: normDest,
             cancellationToken).ConfigureAwait(false);
@@ -666,6 +702,7 @@ internal sealed class WebDavClient : IDisposable
         await EnsureMutationSucceededAsync(
             response,
             operationLabel: $"删除 WebDAV 项目 '{normalized}'",
+            managedAction: "删除文件",
             contextPath: normalized,
             conflictDestPath: null,
             cancellationToken).ConfigureAwait(false);
@@ -674,14 +711,15 @@ internal sealed class WebDavClient : IDisposable
     private async Task EnsureMutationSucceededAsync(
         HttpResponseMessage response,
         string operationLabel,
+        string managedAction,
         string contextPath,
         string? conflictDestPath,
         CancellationToken cancellationToken)
     {
         if (response.StatusCode == HttpStatusCode.MultiStatus)
         {
-            var xml = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            ThrowIfMultistatusHasFailures(xml, operationLabel, contextPath);
+            var xml = await ReadDavXmlAsync(response, contextPath, managedAction, cancellationToken).ConfigureAwait(false);
+            ThrowIfMultistatusHasFailures(xml, operationLabel, contextPath, managedAction);
             return;
         }
 
@@ -699,10 +737,10 @@ internal sealed class WebDavClient : IDisposable
                 conflictDestPath);
         }
 
-        throw MapHttpStatusToStorageException(response.StatusCode, $"{operationLabel}失败", contextPath);
+        throw MapHttpStatusToStorageException(response.StatusCode, $"{operationLabel}失败", contextPath, managedAction);
     }
 
-    private void ThrowIfMultistatusHasFailures(string xmlContent, string operationLabel, string contextPath)
+    private void ThrowIfMultistatusHasFailures(string xmlContent, string operationLabel, string contextPath, string managedAction)
     {
         if (string.IsNullOrWhiteSpace(xmlContent))
         {
@@ -721,7 +759,7 @@ internal sealed class WebDavClient : IDisposable
                 $"{operationLabel}返回了无法解析的 HTTP 207 Multi-Status 响应。",
                 _volumeId,
                 contextPath,
-                innerException: ex);
+                innerException: IsManaged ? null : ex);
         }
 
         var responseElements = doc.Descendants()
@@ -732,7 +770,7 @@ internal sealed class WebDavClient : IDisposable
             var hrefRaw = respEl.Elements()
                 .FirstOrDefault(e => e.Name.LocalName.Equals("href", StringComparison.OrdinalIgnoreCase))
                 ?.Value?.Trim();
-            var failedPath = string.IsNullOrWhiteSpace(hrefRaw)
+            var failedPath = IsManaged || string.IsNullOrWhiteSpace(hrefRaw)
                 ? contextPath
                 : StripBasePrefix(ExtractDecodedPathFromHref(hrefRaw), _basePathPrefix);
 
@@ -752,7 +790,7 @@ internal sealed class WebDavClient : IDisposable
                     throw MapHttpStatusToStorageException(
                         statusCode,
                         $"{operationLabel}部分失败（资源 '{failedPath}'）",
-                        failedPath);
+                        failedPath, managedAction, resourceStatus: true);
                 }
             }
         }
@@ -881,24 +919,64 @@ internal sealed class WebDavClient : IDisposable
         {
             throw new StorageException(
                 StorageErrorCode.NetworkTimeout,
-                "请求 WebDAV 服务器超时，请检查网络或服务地址后重试。",
+                IsManaged ? $"{ManagedRequestAction(request)}失败：本机网关或上游云盘响应超时，请稍后重试。" :
+                    "请求 WebDAV 服务器超时，请检查网络或服务地址后重试。",
                 _volumeId,
                 contextPath,
                 retryable: true);
         }
-        catch (HttpRequestException ex)
+        catch (Exception ex) when (ex is HttpRequestException || (IsManaged && ex is IOException))
         {
+            if (IsManaged) cancellationToken.ThrowIfCancellationRequested();
             throw new StorageException(
                 StorageErrorCode.NetworkUnreachable,
-                $"无法连接 WebDAV 服务器（{ex.Message}）。",
+                IsManaged ? $"{ManagedRequestAction(request)}失败：无法完成与本机网关的通信，请检查网关状态后重试。" :
+                    $"无法连接 WebDAV 服务器（{ex.Message}）。",
                 _volumeId,
                 contextPath,
                 retryable: true,
-                innerException: ex);
+                innerException: IsManaged ? null : ex);
         }
     }
 
-    private StorageException MapHttpStatusToStorageException(HttpStatusCode statusCode, string message, string? path) =>
+    private static string ManagedRequestAction(HttpRequestMessage request) => request.Method.Method switch
+    {
+        "PROPFIND" when request.Headers.TryGetValues("Depth", out var depths) && depths.Contains("1") => "读取目录",
+        "PROPFIND" => "读取属性",
+        "MKCOL" => "新建文件夹",
+        "MOVE" => "移动或重命名",
+        "COPY" => "复制文件",
+        "DELETE" => "删除文件",
+        _ => "访问云盘",
+    };
+
+    private StorageException MapHttpStatusToStorageException(HttpStatusCode statusCode, string message, string? path,
+        string managedAction, bool resourceStatus = false)
+    {
+        var mapped = MapDirectDavStatus(statusCode, message, path);
+        if (!IsManaged) return mapped;
+
+        // A DAV status describes the boundary that answered this request. Neither
+        // local authentication failures nor remote permission failures prove expired consent.
+        var guidance = statusCode switch
+        {
+            HttpStatusCode.Unauthorized => resourceStatus
+                ? "网关报告该资源未通过认证；不能据此判断云盘登录已过期。"
+                : "本机网关的 WebDAV 认证失败；这不代表云盘账号授权已过期。",
+            HttpStatusCode.Forbidden => "网关或云盘拒绝此次操作，请检查该挂载及目标的访问权限。",
+            HttpStatusCode.NotFound => "网关未找到目标，请检查挂载位置或刷新目录。",
+            HttpStatusCode.InsufficientStorage => "网关报告存储空间不足。",
+            HttpStatusCode.Locked => "网关报告目标已锁定，请稍后重试。",
+            HttpStatusCode.TooManyRequests => "网关或上游云盘限制了请求，请稍后重试。",
+            HttpStatusCode.RequestTimeout or HttpStatusCode.GatewayTimeout => "网关或上游云盘响应超时，请稍后重试。",
+            _ when (int)statusCode >= 500 => "本机网关或上游云盘处理失败，请检查网关状态和网络后重试。",
+            _ => "本机网关拒绝或未完成此次请求，请检查操作和挂载状态。",
+        };
+        return new StorageException(mapped.ErrorCode, $"{managedAction}失败（HTTP {(int)statusCode}）：{guidance}",
+            _volumeId, path, retryable: mapped.Retryable);
+    }
+
+    private StorageException MapDirectDavStatus(HttpStatusCode statusCode, string message, string? path) =>
         statusCode switch
         {
             HttpStatusCode.Unauthorized => new StorageException(
@@ -967,6 +1045,38 @@ internal sealed class WebDavClient : IDisposable
         HttpStatusCode StatusCode,
         string RawStatus,
         StorageErrorCode? ErrorCodeOverride = null);
+
+    private async Task<string> ReadDavXmlAsync(HttpResponseMessage response, string path, string managedAction,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsManaged && ex is InvalidOperationException or ArgumentException or IOException or HttpRequestException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new StorageException(StorageErrorCode.InvalidOperation,
+                $"{managedAction}失败：本机网关返回了无法读取的 DAV 响应。", _volumeId, path);
+        }
+    }
+
+    private bool TryParseResponseMultistatus(string xml, out IReadOnlyList<WebDavResourceEntry> entries,
+        out IReadOnlyList<WebDavFailedResource> failures)
+    {
+        try
+        {
+            return TryParseMultistatus(xml, _basePathPrefix, out entries, out failures);
+        }
+        catch (Exception ex) when (IsManaged && ex is StorageException or UriFormatException or ArgumentException)
+        {
+            // Malformed remote paths may appear in parser exceptions. Treat them
+            // as an invalid managed response without forwarding their contents.
+            entries = Array.Empty<WebDavResourceEntry>();
+            failures = Array.Empty<WebDavFailedResource>();
+            return false;
+        }
+    }
 
     internal static bool TryParseMultistatus(
         string xmlContent,
@@ -1292,18 +1402,31 @@ internal sealed class WebDavClient : IDisposable
         }
     }
 
+    private static bool IsContentTransportFailure(Exception error) =>
+        error is IOException or HttpRequestException or OperationCanceledException;
+
+    private StorageException ManagedDownloadFailure(string path, Exception error) =>
+        error is OperationCanceledException
+            ? new StorageException(StorageErrorCode.NetworkTimeout, "下载文件失败：本机网关或上游云盘响应超时，请稍后重试。",
+                _volumeId, path, retryable: true)
+            : new StorageException(StorageErrorCode.NetworkUnreachable, "下载文件失败：本机网关的数据传输中断或响应不完整，请重试。",
+                _volumeId, path, retryable: true);
+
     private sealed class HttpResponseOwnedStream : Stream
     {
         private readonly Stream _inner;
         private readonly HttpResponseMessage _response;
         private readonly HttpRequestMessage _request;
+        private readonly Func<Exception, StorageException>? _managedFailure;
         private bool _disposed;
 
-        public HttpResponseOwnedStream(Stream inner, HttpResponseMessage response, HttpRequestMessage request)
+        public HttpResponseOwnedStream(Stream inner, HttpResponseMessage response, HttpRequestMessage request,
+            Func<Exception, StorageException>? managedFailure)
         {
             _inner = inner;
             _response = response;
             _request = request;
+            _managedFailure = managedFailure;
         }
 
         public override bool CanRead => _inner.CanRead;
@@ -1317,11 +1440,26 @@ internal sealed class WebDavClient : IDisposable
         }
 
         public override void Flush() => _inner.Flush();
-        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            _inner.ReadAsync(buffer, offset, count, cancellationToken);
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            _inner.ReadAsync(buffer, cancellationToken);
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            try { return _inner.Read(buffer, offset, count); }
+            catch (Exception ex) when (_managedFailure is not null && IsContentTransportFailure(ex))
+            { throw _managedFailure(ex); }
+        }
+
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            try { return await _inner.ReadAsync(buffer, offset, count, cancellationToken).ConfigureAwait(false); }
+            catch (Exception ex) when (_managedFailure is not null && IsContentTransportFailure(ex))
+            { cancellationToken.ThrowIfCancellationRequested(); throw _managedFailure(ex); }
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            try { return await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false); }
+            catch (Exception ex) when (_managedFailure is not null && IsContentTransportFailure(ex))
+            { cancellationToken.ThrowIfCancellationRequested(); throw _managedFailure(ex); }
+        }
         public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();

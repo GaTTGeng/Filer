@@ -18,6 +18,33 @@ public sealed class GoogleDriveRecoveryTests
     private static GoogleDriveGrant Grant(string subject = "original-subject") =>
         new(subject, "new-refresh-fixture", "new-access-fixture", 3600, "alice@gmail.com", "dev-1", "pk-fixture");
 
+    [Fact]
+    public async Task BrokerReadiness_DistinguishesExplicitReauthorizationFromGatewayFailureAndCancellation()
+    {
+        var denied = await Assert.ThrowsAsync<StorageException>(() =>
+            CloudVolumeManager.EnsureGoogleDriveBrokerReadyAsync("fixture", (_, _) =>
+                Task.FromResult(GoogleDriveBrokerState.NeedsSignIn), CancellationToken.None));
+        Assert.Contains("授权已失效，请重新登录", denied.Message);
+        Assert.Equal(StorageErrorCode.PermissionDenied, denied.ErrorCode);
+        var retry = await Assert.ThrowsAsync<StorageException>(() =>
+            CloudVolumeManager.EnsureGoogleDriveBrokerReadyAsync("fixture", (_, _) =>
+                Task.FromResult(GoogleDriveBrokerState.Retry), CancellationToken.None));
+        Assert.Contains("请重试", retry.Message);
+        Assert.DoesNotContain("重新登录", retry.Message);
+        var failure = await Assert.ThrowsAsync<StorageException>(() =>
+            CloudVolumeManager.EnsureGoogleDriveBrokerReadyAsync("fixture", (_, _) =>
+                throw new HttpRequestException("private fixture token"), CancellationToken.None));
+        Assert.Contains("本机网关或授权服务", failure.Message);
+        Assert.DoesNotContain("private fixture token", failure.ToString());
+        Assert.DoesNotContain("重新登录", failure.Message);
+
+        using var cancel = new CancellationTokenSource();
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            CloudVolumeManager.EnsureGoogleDriveBrokerReadyAsync("fixture", (_, _) =>
+                Task.FromResult(GoogleDriveBrokerState.Ready), cancel.Token));
+    }
+
     [Theory]
     [InlineData("invalid_grant", false, null, "NeedsSignIn", 0)]
     [InlineData("failed to refresh token: invalid_grant", false, null, "NeedsSignIn", 0)]

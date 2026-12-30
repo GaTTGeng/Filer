@@ -428,6 +428,8 @@ vi.mock('./services/filerApi', async (importOriginal) => {
         })),
         unmount: vi.fn().mockResolvedValue({ unmounted: true, volumeId: 'vol-cloud-aliyun' }),
         reconnect: vi.fn(),
+        googleDriveStatus: vi.fn().mockResolvedValue({ status: null }),
+        signInAgain: vi.fn(),
         refreshQuota: vi.fn(),
         mountDemo: vi.fn(),
         unmountDemo: vi.fn(),
@@ -4589,6 +4591,21 @@ describe('App core state flows', () => {
       expect(filerApi.windowControls.showFromTray).toHaveBeenCalledOnce();
       const dialog = await screen.findByRole('dialog');
       expect(within(dialog).getByRole('tab', { name: category }).getAttribute('aria-selected')).toBe('true');
+    });
+
+    it('checks explicit recovery evidence after a tray cloud reconnect failure without starting consent', async () => {
+      vi.mocked(filerApi.config.get).mockResolvedValueOnce(postUpdateConfig);
+      const managedId = 'cloud-managed-42';
+      vi.mocked(filerApi.cloud.reconnect).mockRejectedValueOnce(new Error('读取目录失败：本机网关认证失败。'));
+      vi.mocked(filerApi.cloud.googleDriveStatus).mockResolvedValueOnce({ status: 'NeedsSignIn' });
+      render(<App />);
+      await screen.findByText('Projects');
+
+      act(() => {
+        listeners.trayAction.forEach(fn => fn({ action: 'reconnect_volume', payload: { volumeId: managedId, category: 'cloud' } }));
+      });
+      await waitFor(() => expect(filerApi.cloud.googleDriveStatus).toHaveBeenCalledWith(managedId, false));
+      expect(filerApi.cloud.signInAgain).not.toHaveBeenCalled();
     });
 
     it('opens the tray right-click menu from host event and supports quick actions, settings jump, and quitting', async () => {

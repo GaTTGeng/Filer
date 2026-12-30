@@ -444,8 +444,10 @@ public sealed partial class CloudWebDavGatewayService : IAsyncDisposable, IDispo
             await StopProcessInternalAsync().ConfigureAwait(false);
             if (ex is not StorageException)
             {
-                SetStateAndNotify(CloudGatewayState.Error, ex.Message);
-                throw new StorageException(StorageErrorCode.IoError, $"启动内置 WebDAV 服务失败: {ex.Message}", innerException: ex);
+                const string message = "本机云盘网关启动失败，请检查网关安装、端口及本机权限后重试。";
+                SetStateAndNotify(CloudGatewayState.Error, message);
+                // Exception details can embed the bootstrap command or credential.
+                throw new StorageException(StorageErrorCode.IoError, message, retryable: true);
             }
 
             SetStateAndNotify(CloudGatewayState.Error, ex.Message);
