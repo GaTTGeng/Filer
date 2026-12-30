@@ -624,6 +624,80 @@ public sealed class CloudWebDavGatewayTests : IDisposable
     }
 
     [Theory]
+    [InlineData("gateway-auth", StorageErrorCode.PermissionDenied, "WebDAV 认证失败")]
+    [InlineData("upstream", StorageErrorCode.IoError, "网关或上游云盘")]
+    [InlineData("transport", StorageErrorCode.NetworkUnreachable, "本机网关的通信")]
+    [InlineData("denied-self", StorageErrorCode.PermissionDenied, "访问权限")]
+    [InlineData("malformed-path", StorageErrorCode.InvalidOperation, "无效的 DAV")]
+    [InlineData("malformed-charset", StorageErrorCode.InvalidOperation, "无法读取的 DAV")]
+    public async Task ManagedListing_UsesRedactedActionableMessages(string outcome, StorageErrorCode code, string guidance)
+    {
+        using var fixture = new ManagedReconnectFixture(_tempRoot);
+        var mounted = await fixture.MountAsync();
+        var saved = Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts);
+        fixture.Response = outcome;
+        var e = await Assert.ThrowsAsync<StorageException>(() => fixture.Registry.ListDirectoryAsync(StorageAddress.Create(mounted.Id, "/")));
+        Assert.Equal(code, e.ErrorCode);
+        Assert.Contains("读取目录", e.Message);
+        Assert.Contains(guidance, e.Message);
+        Assert.DoesNotContain("请重新登录", e.Message);
+        Assert.DoesNotContain("private-upstream-message", e.ToString());
+        Assert.DoesNotContain("private-upstream-message", JsonSerializer.Serialize(e.ToErrorPayload()));
+        Assert.Equal(saved, Assert.Single(fixture.Store.GetSnapshot().SavedCloudMounts));
+    }
+
+    [Fact]
+    public async Task ManagedReconnect_RpcAndVolumeStateExposeSameSafeDiagnostic()
+    {
+        using var fixture = new ManagedReconnectFixture(_tempRoot);
+        var mounted = await fixture.MountAsync();
+        using var dispatcher = new BridgeDispatcher(storageRegistry: fixture.Registry, appConfigStore: fixture.Store,
+            cloudVolumeManager: fixture.Manager, cloudGatewayService: fixture.Gateway);
+        fixture.Response = "transport";
+        var response = await dispatcher.DispatchAsync(new RpcRequest
+        {
+            Id = JsonSerializer.SerializeToElement("fixture"),
+            Method = "cloud.reconnect",
+            Params = JsonSerializer.SerializeToElement(new { volumeId = mounted.Id }),
+        });
+        var error = Assert.IsType<RpcError>(response.Error);
+        var data = Assert.IsType<StorageErrorPayload>(error.Data);
+        Assert.Equal(StorageErrorCode.NetworkUnreachable, data.ErrorCode);
+        Assert.Equal(error.Message, data.Message);
+        Assert.Contains("读取目录", data.Message);
+        var volume = await fixture.Registry.GetVolumeInfoAsync(mounted.Id);
+        Assert.Equal(VolumeConnectionState.Disconnected, volume.ConnectionState);
+        Assert.Equal(data.Message, volume.ConnectionError);
+        Assert.DoesNotContain("private-upstream-message", JsonSerializer.Serialize(response));
+    }
+
+    [Fact]
+    public async Task ManagedListing_StrictFailureDoesNotExposeServerSuppliedHrefOrReason()
+    {
+        using var fixture = new ManagedReconnectFixture(_tempRoot);
+        var volume = await fixture.MountAsync();
+        fixture.Response = "denied-child";
+        var ex = await Assert.ThrowsAsync<StorageException>(() =>
+            fixture.Registry.ListDirectoryAsync(StorageAddress.Create(volume.Id, "/"), new ListDirectoryOptions { StrictAttributes = true }));
+        Assert.Equal(StorageErrorCode.PermissionDenied, ex.ErrorCode);
+        Assert.Contains("HTTP 403", ex.Message);
+        Assert.DoesNotContain("private-upstream-message", JsonSerializer.Serialize(ex.ToErrorPayload()));
+        Assert.DoesNotContain("private-upstream-message", ex.ToString());
+    }
+
+    [Fact]
+    public async Task GatewayStartupFailure_StatusAndExceptionNeverEchoChildCommandDetails()
+    {
+        using var fixture = new ManagedReconnectFixture(_tempRoot);
+        fixture.Environment.StartFailure = new IOException("private-upstream-message");
+        var ex = await Assert.ThrowsAsync<StorageException>(() => fixture.Gateway.StartAsync());
+        Assert.Equal(StorageErrorCode.IoError, ex.ErrorCode);
+        Assert.Contains("本机云盘网关启动失败", ex.Message);
+        Assert.DoesNotContain("private-upstream-message", ex.ToString());
+        Assert.DoesNotContain("private-upstream-message", JsonSerializer.Serialize(fixture.Gateway.GetStatus()));
+    }
+
+    [Theory]
     [InlineData("upstream", StorageErrorCode.IoError)]
     [InlineData("gateway-auth", StorageErrorCode.PermissionDenied)]
     [InlineData("denied-self", StorageErrorCode.PermissionDenied)]
@@ -748,6 +822,63 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         Assert.Contains(16244, fixture.ListingPorts);
     }
 
+    [Theory]
+    [InlineData("upload", "上传文件")]
+    [InlineData("download", "下载文件")]
+    [InlineData("mkdir", "新建文件夹")]
+    [InlineData("move", "移动或重命名")]
+    [InlineData("copy", "复制文件")]
+    [InlineData("delete", "删除文件")]
+    public async Task ManagedFileOperations_ReportActionWithoutRawTransportDetails(string operation, string label)
+    {
+        using var http = new HttpClient(new StubHttpHandler(_ => throw new HttpRequestException("private-upstream-message")));
+        using var dav = new WebDavClient("cloud-fixture", new CloudMountConfigDto { Endpoint = "http://127.0.0.1:15244/dav" },
+            new CloudCredentialPayload { PresetId = "builtin-gateway" }, http);
+        using var source = new MemoryStream(new byte[] { 1 });
+        var e = await Assert.ThrowsAsync<StorageException>(async () =>
+        {
+            switch (operation)
+            {
+                case "upload": await dav.PutStreamAsync("/a", source, true); break;
+                case "download": await using (await dav.OpenGetStreamAsync("/a")) { } break;
+                case "mkdir": await dav.CreateDirectoryAsync("/a"); break;
+                case "move": await dav.MoveAsync("/a", "/b", true, false); break;
+                case "copy": await dav.CopyAsync("/a", "/b", true, false); break;
+                default: await dav.DeleteAsync("/a", false); break;
+            }
+        });
+        Assert.Equal(StorageErrorCode.NetworkUnreachable, e.ErrorCode);
+        Assert.Contains(label, e.Message);
+        Assert.DoesNotContain("private-upstream-message", e.ToString());
+    }
+
+    [Fact]
+    public async Task ManagedDownload_StreamReadFailureIsRedactedButCallerCancellationPropagates()
+    {
+        using var http = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new FailingDownloadStream()),
+        }));
+        using var dav = new WebDavClient("cloud-fixture", new CloudMountConfigDto { Endpoint = "http://127.0.0.1:15244/dav" },
+            new CloudCredentialPayload { PresetId = "builtin-gateway" }, http);
+        await using var stream = await dav.OpenGetStreamAsync("/file");
+        var failure = await Assert.ThrowsAsync<StorageException>(async () => await stream.ReadExactlyAsync(new byte[1].AsMemory()));
+        Assert.Contains("下载文件失败", failure.Message);
+        Assert.DoesNotContain("private-upstream-message", failure.ToString());
+        using var cancel = new CancellationTokenSource();
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await stream.ReadExactlyAsync(new byte[1].AsMemory(), cancel.Token));
+    }
+
+    private sealed class FailingDownloadStream : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new IOException("private-upstream-message");
+        }
+    }
+
     private sealed class ManagedReconnectFixture : IDisposable
     {
         private readonly HttpClient _health = new(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)));
@@ -784,6 +915,7 @@ public sealed class CloudWebDavGatewayTests : IDisposable
                     OnListing?.Invoke();
                     outcome = Response;
                 }
+                if (outcome == "transport") throw new HttpRequestException("private-upstream-message");
                 if (outcome is "upstream" or "gateway-auth")
                     return new HttpResponseMessage(outcome == "upstream" ? HttpStatusCode.InternalServerError : HttpStatusCode.Unauthorized)
                     { Content = new StringContent("private-upstream-message") };
@@ -791,12 +923,16 @@ public sealed class CloudWebDavGatewayTests : IDisposable
                 var resources = outcome switch
                 {
                     "denied-self" => "<D:response><D:href>/dav/library/</D:href><D:status>HTTP/1.1 403 Forbidden</D:status></D:response>" + child,
+                    "denied-child" => child.Replace("/library/child/", "/library/", StringComparison.Ordinal) +
+                        "<D:response><D:href>/dav/library/private-upstream-message</D:href><D:status>HTTP/1.1 403 private-upstream-message</D:status></D:response>",
+                    "malformed-path" => child.Replace("/dav/library/child/", "/dav/../../private-upstream-message/", StringComparison.Ordinal),
                     "child-only" => child,
                     "wrong-base" => child.Replace("/dav/library/child/", "/library/", StringComparison.Ordinal),
                     _ => child.Replace("/library/child/", "/library/", StringComparison.Ordinal),
                 };
-                return new HttpResponseMessage(HttpStatusCode.MultiStatus)
-                { Content = new StringContent($"<D:multistatus xmlns:D='DAV:'>{resources}</D:multistatus>", Encoding.UTF8, "application/xml") };
+                var content = new StringContent($"<D:multistatus xmlns:D='DAV:'>{resources}</D:multistatus>", Encoding.UTF8, "application/xml");
+                if (outcome == "malformed-charset") content.Headers.ContentType!.CharSet = "private-upstream-message";
+                return new HttpResponseMessage(HttpStatusCode.MultiStatus) { Content = content };
             });
             Manager = new CloudVolumeManager(Registry, Store,
                 httpClientFactory: () => new HttpClient(_dav, disposeHandler: false), gatewayService: Gateway);
@@ -1047,6 +1183,7 @@ public sealed class CloudWebDavGatewayTests : IDisposable
         public FakeManagedProcess? LastStartedProcess { get; private set; }
         public string? GoogleBrokerAtLaunch { get; private set; }
         public int? NextPort { get; set; }
+        public Exception? StartFailure { get; set; }
 
         public FakeGatewayEnvironment(string root)
         {
@@ -1078,6 +1215,7 @@ public sealed class CloudWebDavGatewayTests : IDisposable
             Action<string> onErrorLine,
             string? googleBrokerRenewUrl = null)
         {
+            if (StartFailure is not null) throw StartFailure;
             ExecutedCommands.Add((filePath, arguments.ToArray()));
             GoogleBrokerAtLaunch = googleBrokerRenewUrl;
             LastStartedProcess = new FakeManagedProcess();

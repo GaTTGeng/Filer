@@ -92,14 +92,33 @@ public sealed partial class CloudVolumeManager
             .ConfigureAwait(false);
     }
 
-    private async Task EnsureGoogleDriveBrokerReadyAsync(string volumeId, CancellationToken cancellationToken)
+    private Task EnsureGoogleDriveBrokerReadyAsync(string volumeId, CancellationToken cancellationToken) =>
+        EnsureGoogleDriveBrokerReadyAsync(volumeId, GetGoogleDriveBrokerStateAsync, cancellationToken);
+
+    internal static async Task EnsureGoogleDriveBrokerReadyAsync(string volumeId,
+        Func<string, CancellationToken, Task<GoogleDriveBrokerState>> check, CancellationToken cancellationToken)
     {
-        switch (await GetGoogleDriveBrokerStateAsync(volumeId, cancellationToken).ConfigureAwait(false))
+        GoogleDriveBrokerState state;
+        try
+        {
+            state = await check(volumeId, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch (Exception ex)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var code = ex is StorageException storage ? storage.ErrorCode :
+                ex is OperationCanceledException ? StorageErrorCode.NetworkTimeout : StorageErrorCode.IoError;
+            throw new StorageException(code, "无法检查 Google Drive 授权：本机网关或授权服务暂不可用，请重试。",
+                volumeId, retryable: true);
+        }
+
+        switch (state)
         {
             case GoogleDriveBrokerState.NeedsSignIn:
-                throw new StorageException(StorageErrorCode.PermissionDenied, "Google Drive 授权已失效，请重新登录。");
+                throw new StorageException(StorageErrorCode.PermissionDenied, "Google Drive 授权已失效，请重新登录。", volumeId);
             case GoogleDriveBrokerState.Retry:
-                throw new StorageException(StorageErrorCode.IoError, "本机网关未能为 Google Drive 刷新令牌，请重试。");
+                throw new StorageException(StorageErrorCode.IoError, "本机网关未能确认 Google Drive 授权状态，请重试。", volumeId, retryable: true);
         }
     }
 

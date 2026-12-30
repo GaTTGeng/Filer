@@ -96,3 +96,19 @@ every child is accessible or that the upstream service bypassed its cache.
 A gateway authentication or path-access error is not evidence that a cloud
 provider login expired. The separate Google Drive authorization check still
 reports when a new sign-in is required.
+
+## Managed cloud failure messages
+
+Request and directory diagnostics identify the failed action and the numeric
+HTTP status when one is available. A failed local DAV authentication or a
+permission denial is not evidence of expired provider consent. A generic
+server error may originate in the local gateway or the upstream driver;
+Filer does not guess which. Only the existing verified Google Drive
+authorization flow can determine that signing in again is required.
+
+Managed errors at the DAV request, multistatus and download-read boundaries
+do not copy raw exception messages, server-provided error hrefs, HTTP reason
+phrases or response bodies into renderer messages. The error payload can
+carry the original requested path, not a server-provided failed resource.
+Direct custom WebDAV retains its existing diagnostics. Feedback's structured
+allowlist and consent requirements are unchanged.

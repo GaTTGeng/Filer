@@ -5149,10 +5149,15 @@ export const App: React.FC = () => {
             if (evt.payload.category === 'cloud' || volumesRef.current.find((v) => v.id === id)?.category === 'cloud') {
               void filerApi.cloud.reconnect(id).then(
                 async (volume) => {
+                  clearDrive(id);
                   await syncAllVolumes(false);
                   navigateTo({ type: 'folder', address: getVolumeRootAddress(volume) });
                 },
-                (error: unknown) => showToast(error instanceof Error ? error.message : '无法重新连接云盘。')
+                (error: unknown) => {
+                  // Check explicit provider recovery evidence, not the WebDAV error text.
+                  checkDrive(id, false);
+                  showToast(error instanceof Error ? error.message : '无法重新连接云盘。');
+                }
               );
             } else {
               void handleReconnectNfs(id);
@@ -5213,6 +5218,8 @@ export const App: React.FC = () => {
       unsubTrayAction?.();
     };
   }, [
+    checkDrive,
+    clearDrive,
     executeHideToTray,
     handleCheckForUpdates,
     handleCloseWindow,
